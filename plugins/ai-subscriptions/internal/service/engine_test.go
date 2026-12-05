@@ -272,10 +272,10 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 		t.Fatalf("expected encrypted secrets in host vault, got ok=%v", ok)
 	}
 
-	// Verify aggregated quota across 3 keys ($12.5 * 3 = $37.5).
+	// Verify aggregated quota across 3 keys ($12.50 * 3 = $37.50).
 	agg := AggregateProvider(eng.state.Providers[0])
-	if agg.Summary != "合计 $37.5" {
-		t.Fatalf("expected aggregated USD sum '合计 $37.5', got %q", agg.Summary)
+	if agg.Summary != "合计 $37.50" {
+		t.Fatalf("expected aggregated USD sum '合计 $37.50', got %q", agg.Summary)
 	}
 
 	// 3. Append 1 more key to the SAME URL via provider.addKeys (skipping duplicate).
@@ -524,11 +524,11 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 	}
 	eng.mu.Unlock()
 
-	// 1. Default host (no ui.rings): ZERO hero blocks, ZERO list blocks, money card has Progress == nil,
-	//    multi-period API renders as compact vertical bars card (no single-line text truncation!).
+	// 1. Default host (no ui.rings): ZERO hero, ZERO list, ZERO bars (柱形),
+	//    multi-period API renders as compact multi-column numeric small cards (no truncation!).
 	page := eng.RenderPage()
 	pop := eng.RenderPopover()
-	var barsFound bool
+	var periodGroupFound bool
 	for _, b := range append(page.Blocks, pop.Blocks...) {
 		if b.Type == "hero" {
 			t.Fatalf("found forbidden hero wide bar block: %s", b.ID)
@@ -536,16 +536,19 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 		if b.Type == "list" {
 			t.Fatalf("found forbidden full-width list block in card-only layout: %s", b.ID)
 		}
-		if b.Type == "bars" && b.ID == "card-bars-p-period" {
-			barsFound = true
-			barItems := b.Items.([]UIBarItem)
-			if len(barItems) != 4 {
-				t.Fatalf("expected 4 period bars (5H, 日, 周, 月), got %d", len(barItems))
+		if b.Type == "bars" {
+			t.Fatalf("found forbidden vertical bars block (user requested zero bars): %s", b.ID)
+		}
+		if b.Type == "metrics" && b.ID == "card-periods-p-period" {
+			periodGroupFound = true
+			pItems := b.Items.([]UIMetricItem)
+			if len(pItems) != 4 {
+				t.Fatalf("expected 4 period small cards (5H, 日, 周, 月), got %d", len(pItems))
 			}
 		}
 	}
-	if !barsFound {
-		t.Fatal("expected multi-period API service to render as compact vertical bars card on non-ring host")
+	if !periodGroupFound {
+		t.Fatal("expected multi-period API service to render as compact numeric small cards on non-ring host")
 	}
 	if len(page.Blocks) == 0 || page.Blocks[0].Type != "metrics" {
 		t.Fatalf("expected leading Bento metrics block, got %+v", page.Blocks)
@@ -564,7 +567,7 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 			if item.Progress != nil {
 				t.Fatalf("monetary small metric card must not have progress bar: %+v", item)
 			}
-			if item.Value != "$12.5" {
+			if item.Value != "$12.50" {
 				t.Fatalf("unexpected monetary card value: %q", item.Value)
 			}
 		}

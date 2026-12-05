@@ -78,13 +78,14 @@ type CredentialRecord struct {
 
 // ProviderRecord represents one user-named API base URL with 1..N encrypted API keys.
 type ProviderRecord struct {
-	ID          string             `json:"id"`
-	Name        string             `json:"name"`
-	BaseURL     string             `json:"baseURL"`
-	Protocol    string             `json:"protocol"`
-	Expanded    bool               `json:"expanded"`
-	CreatedAt   string             `json:"createdAt"`
-	Credentials []CredentialRecord `json:"credentials"`
+	ID               string             `json:"id"`
+	Name             string             `json:"name"`
+	BaseURL          string             `json:"baseURL"`
+	Protocol         string             `json:"protocol"`
+	Expanded         bool               `json:"expanded"`
+	ShowKeyBreakdown bool               `json:"showKeyBreakdown,omitempty"`
+	CreatedAt        string             `json:"createdAt"`
+	Credentials      []CredentialRecord `json:"credentials"`
 }
 
 // CodexSnapshot caches the latest read-only official Codex quota result.

@@ -14,7 +14,7 @@ import (
 const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
-	PluginVersion = "1.3.0"
+	PluginVersion = "1.3.1"
 )
 
 // MARK: - AI Bro v1.2.2 Declarative UI & Menu Bar Wire Models
@@ -292,6 +292,18 @@ func trimTrailingZeros(s string) string {
 	return s
 }
 
+func formatMoneyAmount(v float64) string {
+	abs := math.Abs(v)
+	if abs >= 1_000 {
+		return formatCompactNumber(v)
+	}
+	rounded := math.Round(v*100) / 100
+	if math.Abs(rounded-math.Round(rounded)) < 0.005 {
+		return fmt.Sprintf("%.0f", math.Round(rounded))
+	}
+	return fmt.Sprintf("%.2f", rounded)
+}
+
 func formatQuotaCompact(q store.QuotaItem) string {
 	switch q.Kind {
 	case store.QuotaKindPercent:
@@ -299,15 +311,15 @@ func formatQuotaCompact(q store.QuotaItem) string {
 	case store.QuotaKindMoney:
 		cur := strings.ToUpper(strings.TrimSpace(q.Currency))
 		if cur == "USD" {
-			return "$" + formatCompactNumber(q.Amount)
+			return "$" + formatMoneyAmount(q.Amount)
 		}
 		if cur == "CNY" || cur == "RMB" {
-			return "¥" + formatCompactNumber(q.Amount)
+			return "¥" + formatMoneyAmount(q.Amount)
 		}
 		if cur == "" {
-			return formatCompactNumber(q.Amount)
+			return formatMoneyAmount(q.Amount)
 		}
-		return cur + " " + formatCompactNumber(q.Amount)
+		return cur + " " + formatMoneyAmount(q.Amount)
 	case store.QuotaKindPoints:
 		return formatCompactNumber(q.Amount) + " 积分"
 	case store.QuotaKindQuantity:

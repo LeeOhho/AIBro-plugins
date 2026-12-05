@@ -16,6 +16,7 @@ func (e *Engine) RenderPage() PageDocument {
 	st := cloneState(e.state)
 	opts := e.options
 	supportsRings := e.hostCapabilities["ui.rings"]
+	supportsBentoTitles := e.hostCapabilities["ui.bentoMetrics"]
 	var bannerCopy *statusBanner
 	if e.banner != nil {
 		b := *e.banner
@@ -25,7 +26,7 @@ func (e *Engine) RenderPage() PageDocument {
 	lastUpdated := e.lastUpdated
 	e.mu.RUnlock()
 
-	blocks := make([]UIBlock, 0, 12)
+	blocks := make([]UIBlock, 0, 10)
 
 	if bannerCopy != nil {
 		blocks = append(blocks, UIBlock{
@@ -42,10 +43,8 @@ func (e *Engine) RenderPage() PageDocument {
 		})
 	}
 
-	// 1. Primary Bento Small-Card Grid (Codex + monetary/points/single-window/ring API cards)
-	//    Multi-period APIs (e.g. openkodo 5H/7D/Monthly) render as dedicated compact bar-matrix cards
-	//    when the host does not yet support ui.rings, preventing single-line text truncation.
-	topCards, periodBarCards := buildSubscriptionCards(st, opts, supportsRings, false)
+	// 1. Primary Bento Small-Card Grid (Codex + merged 1-card-per-URL API cards; zero bars/hero/list!)
+	topCards, periodGroups := buildSubscriptionCards(st, opts, supportsRings, false)
 
 	// Avoid stretching a lone card across the entire window width when no APIs are configured yet.
 	if len(topCards) == 1 && len(st.Providers) == 0 {
@@ -54,8 +53,9 @@ func (e *Engine) RenderPage() PageDocument {
 				ID:     "card-api-empty-hint",
 				Label:  "自定义 API",
 				Value:  "0 个服务",
-				Detail: "点击右上角「添加 API」录入",
+				Detail: "点击右上角「新增」录入",
 				Tone:   "neutral",
+				Symbol: "key.horizontal",
 			},
 			buildMenuBarFocusSmallCard(st, opts),
 		)
@@ -65,16 +65,18 @@ func (e *Engine) RenderPage() PageDocument {
 		blocks = append(blocks, chunkMetricsBlocks("sub-cards", "订阅额度", topCards, 6)...)
 	}
 
-	// 2. Multi-Period Compact Bar Cards (e.g. openkodo: 5H / 周 / 月 side-by-side vertical mini-bars)
-	blocks = append(blocks, periodBarCards...)
+	// 2. Multi-Period Small-Card Grids (e.g. openkodo: 5H 100% | 周 52% | 月 81% — zero vertical bars!)
+	//    When host supports ui.rings, multi-period providers already sit inside topCards as 1 multi-ring card.
+	blocks = append(blocks, periodGroups...)
 
-	// 3. Multi-Key Per-Key Small-Card Grids (ONLY for URLs with >= 2 keys — single-key URLs are never duplicated!)
-	multiKeyGridCount := 0
+	// 3. Optional Per-Key Breakdown Grids (default COLLAPSED so 1 URL = 1 merged card!
+	//    Shown ONLY when the user explicitly toggles breakdown in 「管理」.)
+	breakdownCount := 0
 	for _, p := range st.Providers {
-		if len(p.Credentials) < 2 {
+		if len(p.Credentials) < 2 || !p.ShowKeyBreakdown {
 			continue
 		}
-		if multiKeyGridCount >= 6 {
+		if breakdownCount >= 4 {
 			break
 		}
 		keyCards := make([]UIMetricItem, 0, min(len(p.Credentials), 8))
@@ -82,16 +84,16 @@ func (e *Engine) RenderPage() PageDocument {
 			if i >= 8 {
 				break
 			}
-			keyCards = append(keyCards, buildCredentialSmallCard(p, c, st.Focus, supportsRings))
+			keyCards = append(keyCards, buildCredentialSmallCard(p, c, st.Focus, supportsRings, !supportsBentoTitles))
 		}
 		blocks = append(blocks, UIBlock{
 			Type:  "metrics",
 			ID:    "provider-key-cards-" + p.ID,
-			Title: fmt.Sprintf("%s · %d 把 Key", p.Name, len(p.Credentials)),
+			Title: fmt.Sprintf("%s · %d 把 Key 明细", p.Name, len(p.Credentials)),
 			Style: "bento",
 			Items: keyCards,
 		})
-		multiKeyGridCount++
+		breakdownCount++
 	}
 
 	// 4. Empty onboarding card when user has not added any custom API services yet
@@ -106,9 +108,9 @@ func (e *Engine) RenderPage() PageDocument {
 		})
 	}
 
-	// Header Actions (max 4): all CRUD & key management cleanly lives in native modal sheets!
+	// Header Actions (max 4, compact space-free titles so buttons NEVER wrap onto 2 lines!)
 	headerActions := []UIAction{
-		*addProviderAction("添加 API", "primary"),
+		*addProviderAction("新增", "primary"),
 	}
 	if len(st.Providers) > 0 {
 		headerActions = append(headerActions,
@@ -381,25 +383,68 @@ func buildProviderCardRepresentation(
 			}}, nil
 		}
 
-		// Host without ui.rings: render multi-period windows as a clean vertical mini-bar card (`bars`)!
-		barItems := make([]UIBarItem, 0, len(periodic))
-		for _, q := range periodic {
+		// Host without ui.rings (NEVER use vertical bars!):
+		// - Main page: crisp 3-column numeric small cards (e.g. openkodo · 5H 100% | 周 52% | 月 81%)
+		// - Compact popover: single compact card showing primary constrained % + all windows in detail
+		if compact {
+			val := formatPercent(mostConstrainedPercent(periodic))
+			if len(numeric) > 0 {
+				val = formatQuotaList(numeric)
+			}
+			var wParts []string
+			for _, q := range periodic {
+				wParts = append(wParts, fmt.Sprintf("%s %s", windowShortLabel(q.Window), formatPercent(q.Amount)))
+			}
+			tone := uiToneForFraction(agg.Fraction)
+			if agg.HasAttention && tone != "critical" {
+				tone = "warning"
+			}
+			badge, badgeTone := providerCardBadge(p, agg, isFocused)
+			return []UIMetricItem{{
+				ID:        "card-provider-" + p.ID,
+				Label:     p.Name,
+				Value:     val,
+				Detail:    strings.Join(wParts, " · "),
+				Progress:  agg.Fraction,
+				Tone:      tone,
+				Symbol:    "gauge.with.dots.needle.67percent",
+				Badge:     badge,
+				BadgeTone: badgeTone,
+			}}, nil
+		}
+
+		periodCards := make([]UIMetricItem, 0, len(periodic))
+		for idx, q := range periodic {
 			frac := math.Max(0, math.Min(1, q.Amount/100.0))
 			fCopy := frac
-			barItems = append(barItems, UIBarItem{
-				ID:        fmt.Sprintf("bar-%s-%s", p.ID, emptyWindowID(q.Window)),
-				Label:     windowShortLabel(q.Window),
-				Fraction:  frac,
-				ValueText: formatPercent(q.Amount),
+			wDetail := periodWindowDescription(q.Window)
+			if r := formatResetClock(q.ResetAt); r != "" {
+				wDetail = r
+			} else if idx == len(periodic)-1 && detail != "" {
+				wDetail = detail
+			}
+			badge, badgeTone := "", ""
+			if idx == 0 {
+				badge, badgeTone = providerCardBadge(p, agg, isFocused)
+			}
+			periodCards = append(periodCards, UIMetricItem{
+				ID:        fmt.Sprintf("pcard-%s-%s", p.ID, emptyWindowID(q.Window)),
+				Label:     fmt.Sprintf("%s · %s", p.Name, windowShortLabel(q.Window)),
+				Value:     formatPercent(q.Amount),
+				Detail:    wDetail,
+				Progress:  &fCopy,
 				Tone:      uiToneForFraction(&fCopy),
+				Symbol:    "gauge.with.dots.needle.67percent",
+				Badge:     badge,
+				BadgeTone: badgeTone,
 			})
 		}
-		barCard := &UIBlock{
-			Type:     "bars",
-			ID:       "card-bars-" + p.ID,
-			Title:    label,
-			Subtitle: detail,
-			Items:    barItems,
+		periodBlock := &UIBlock{
+			Type:  "metrics",
+			ID:    "card-periods-" + p.ID,
+			Title: label,
+			Style: "bento",
+			Items: periodCards,
 		}
 		// If the service ALSO has a monetary/points balance alongside periodic windows, keep its pure numeric card too!
 		if len(numeric) > 0 {
@@ -413,9 +458,9 @@ func buildProviderCardRepresentation(
 				Symbol:    providerNumericSymbol(numeric),
 				Badge:     badge,
 				BadgeTone: badgeTone,
-			}}, barCard
+			}}, periodBlock
 		}
-		return nil, barCard
+		return nil, periodBlock
 	}
 
 	// Case 2: Single periodic window (e.g. only 5H or only 周)
@@ -463,6 +508,21 @@ func buildProviderCardRepresentation(
 		Badge:     badge,
 		BadgeTone: badgeTone,
 	}}, nil
+}
+
+func periodWindowDescription(w string) string {
+	switch w {
+	case "fiveHour":
+		return "5 小时滚动额度"
+	case "daily":
+		return "每日滚动额度"
+	case "sevenDay":
+		return "7 天滚动额度"
+	case "monthly":
+		return "月度总额度"
+	default:
+		return "周期剩余额度"
+	}
 }
 
 func providerNumericSymbol(numeric []store.QuotaItem) string {
@@ -588,8 +648,12 @@ func buildMenuBarFocusSmallCard(st store.State, opts Options) UIMetricItem {
 	}
 }
 
-func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, focus store.FocusTarget, supportsRings bool) UIMetricItem {
+func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, focus store.FocusTarget, supportsRings bool, includeProviderPrefix bool) UIMetricItem {
 	isFocused := focus.Kind == "credential" && focus.ProviderID == p.ID && focus.CredentialID == c.ID
+	cardLabel := c.Label
+	if includeProviderPrefix {
+		cardLabel = fmt.Sprintf("%s · %s", p.Name, c.Label)
+	}
 
 	periodic := extractPeriodicQuotas(c.Quotas)
 	numeric := extractNumericQuotas(c.Quotas)
@@ -635,7 +699,7 @@ func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, 
 		}
 		item := UIMetricItem{
 			ID:        "kcard-" + c.ID,
-			Label:     c.Label,
+			Label:     cardLabel,
 			Value:     val,
 			Detail:    detail,
 			Tone:      badgeTone,
@@ -672,7 +736,7 @@ func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, 
 	}
 	return UIMetricItem{
 		ID:        "kcard-" + c.ID,
-		Label:     c.Label,
+		Label:     cardLabel,
 		Value:     val,
 		Detail:    detail,
 		Tone:      badgeTone,
@@ -825,7 +889,7 @@ func headerAddKeysAction(providers []store.ProviderRecord) *UIAction {
 	}
 	return &UIAction{
 		ID:          "provider.addKeys",
-		Title:       "追加 Key",
+		Title:       "加Key",
 		SystemImage: "key.fill",
 		Style:       "secondary",
 		Form: &UIFormSpec{
@@ -888,9 +952,13 @@ func headerManageSubscriptionAction(st store.State, opts Options) *UIAction {
 			if !c.Enabled {
 				stateMark = " · 已停用"
 			}
+			quotaSuffix := ""
+			if q := formatQuotaList(c.Quotas); q != "" {
+				quotaSuffix = " · " + q
+			}
 			targets = append(targets, OptionChoice{
 				Value: fmt.Sprintf("cred:%s:%s", p.ID, c.ID),
-				Label: fmt.Sprintf("%s · %s（%s%s）", p.Name, c.Label, c.MaskedHint, stateMark),
+				Label: fmt.Sprintf("%s · %s%s（%s%s）", p.Name, c.Label, quotaSuffix, c.MaskedHint, stateMark),
 			})
 		}
 	}
@@ -927,6 +995,7 @@ func headerManageSubscriptionAction(st store.State, opts Options) *UIAction {
 						{Value: "focus", Label: "设为菜单栏盯盘"},
 						{Value: "refresh", Label: "立即刷新额度与目录"},
 						{Value: "verify", Label: "显式验证模型调用"},
+						{Value: "toggleBreakdown", Label: "展开 / 收起该服务 Key 明细卡片"},
 						{Value: "save", Label: "保存启停 / 模型 / 重命名修改"},
 						{Value: "deleteKey", Label: "删除所选这把 Key"},
 						{Value: "deleteProvider", Label: "移除整个 API 服务（销毁全部 Key）"},

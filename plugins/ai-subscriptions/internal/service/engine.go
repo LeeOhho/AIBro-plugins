@@ -1040,6 +1040,16 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 			e.pushLiveUpdates()
 		})
 		return
+	case "toggleBreakdown":
+		e.mu.Lock()
+		if idx := e.state.FindProviderByID(providerID); idx >= 0 {
+			e.state.Providers[idx].ShowKeyBreakdown = !e.state.Providers[idx].ShowKeyBreakdown
+		}
+		snapshot := cloneState(e.state)
+		e.mu.Unlock()
+		_ = store.SaveState(ctx, e.host, snapshot)
+		e.pushLiveUpdates()
+		return
 	case "focus":
 		if credID == "" {
 			e.setBanner(&statusBanner{Title: "无法盯盘", Message: "该服务下尚无可用 Key。", Tone: "warning"})
