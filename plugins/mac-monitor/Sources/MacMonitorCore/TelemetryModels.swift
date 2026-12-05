@@ -227,6 +227,7 @@ public struct NetworkInterfaceRate: Sendable, Equatable {
 
 public struct NetworkSnapshot: Sendable, Equatable {
     public let interfaceName: String
+    public let interfaceDisplayName: String
     public let ipAddress: String?
     public let rxBytesPerSec: Double
     public let txBytesPerSec: Double
@@ -236,6 +237,7 @@ public struct NetworkSnapshot: Sendable, Equatable {
 
     public init(
         interfaceName: String,
+        interfaceDisplayName: String? = nil,
         ipAddress: String?,
         rxBytesPerSec: Double,
         txBytesPerSec: Double,
@@ -244,12 +246,50 @@ public struct NetworkSnapshot: Sendable, Equatable {
         interfaces: [NetworkInterfaceRate] = []
     ) {
         self.interfaceName = interfaceName
+        self.interfaceDisplayName = interfaceDisplayName ?? interfaceName
         self.ipAddress = ipAddress
         self.rxBytesPerSec = rxBytesPerSec
         self.txBytesPerSec = txBytesPerSec
         self.isTunnel = isTunnel
         self.proxy = proxy
         self.interfaces = interfaces
+    }
+}
+
+public struct FanSnapshot: Sendable, Equatable {
+    public let index: Int
+    public let actualRPM: Double
+    public let minRPM: Double
+    public let maxRPM: Double
+
+    public init(index: Int, actualRPM: Double, minRPM: Double, maxRPM: Double) {
+        self.index = index
+        self.actualRPM = actualRPM
+        self.minRPM = minRPM
+        self.maxRPM = maxRPM
+    }
+
+    public var speedFraction: Double {
+        guard maxRPM > 0 else { return 0 }
+        return min(1.0, max(0.0, actualRPM / maxRPM))
+    }
+
+    public var speedPercent: Int {
+        Int((speedFraction * 100.0).rounded())
+    }
+}
+
+public struct SensorThermalSnapshot: Sendable, Equatable {
+    public let cpuTempCelsius: Double?
+    public let gpuTempCelsius: Double?
+    public let fans: [FanSnapshot]
+
+    public static let empty = SensorThermalSnapshot(cpuTempCelsius: nil, gpuTempCelsius: nil, fans: [])
+
+    public init(cpuTempCelsius: Double?, gpuTempCelsius: Double?, fans: [FanSnapshot] = []) {
+        self.cpuTempCelsius = cpuTempCelsius
+        self.gpuTempCelsius = gpuTempCelsius
+        self.fans = fans
     }
 }
 
@@ -434,6 +474,7 @@ public struct ProcessSnapshot: Sendable, Equatable {
     public let cpuPercent: Double
     public let memoryPercent: Double
     public let rssBytes: UInt64
+    public let processCount: Int
 
     public init(
         pid: Int32,
@@ -443,7 +484,8 @@ public struct ProcessSnapshot: Sendable, Equatable {
         command: String = "",
         cpuPercent: Double,
         memoryPercent: Double,
-        rssBytes: UInt64
+        rssBytes: UInt64,
+        processCount: Int = 1
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -453,6 +495,7 @@ public struct ProcessSnapshot: Sendable, Equatable {
         self.cpuPercent = cpuPercent
         self.memoryPercent = memoryPercent
         self.rssBytes = rssBytes
+        self.processCount = max(1, processCount)
     }
 }
 
@@ -532,6 +575,7 @@ public struct MacSystemSnapshot: Sendable, Equatable {
     public let diskIO: DiskIOSnapshot
     public let disks: [DiskSnapshot]
     public let power: PowerSnapshot
+    public let sensors: SensorThermalSnapshot
     public let bluetoothDevices: [BluetoothDeviceSnapshot]
     public let topProcesses: [ProcessSnapshot]
     public let processCollectedAt: Date?
@@ -550,6 +594,7 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         diskIO: DiskIOSnapshot = .zero,
         disks: [DiskSnapshot],
         power: PowerSnapshot = .empty,
+        sensors: SensorThermalSnapshot = .empty,
         bluetoothDevices: [BluetoothDeviceSnapshot],
         topProcesses: [ProcessSnapshot],
         processCollectedAt: Date? = nil,
@@ -567,6 +612,7 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         self.diskIO = diskIO
         self.disks = disks
         self.power = power
+        self.sensors = sensors
         self.bluetoothDevices = bluetoothDevices
         self.topProcesses = topProcesses
         self.processCollectedAt = processCollectedAt

@@ -314,6 +314,7 @@ private func makeFixtureSnapshot(now: Date = .now) -> MacSystemSnapshot {
         gpu: GPUSnapshot(modelName: "Apple M6", deviceUtilization: 8.0, rendererUtilization: 6.0, tilerUtilization: 2.0, inUseMemoryBytes: 536_870_912, allocatedMemoryBytes: 1_073_741_824),
         network: NetworkSnapshot(
             interfaceName: "en1",
+            interfaceDisplayName: "Wi-Fi",
             ipAddress: "192.168.31.10",
             rxBytesPerSec: 2_500_000,
             txBytesPerSec: 400_000,
@@ -328,6 +329,11 @@ private func makeFixtureSnapshot(now: Date = .now) -> MacSystemSnapshot {
             DiskSnapshot(name: "Macintosh HD", mountPath: "/", totalBytes: 2_000_000_000_000, availableBytes: 1_750_000_000_000, purgeableBytes: 45_000_000_000, isExternal: false, smartStatus: .verified),
         ],
         power: PowerSnapshot(hasBattery: false, batteryPercent: nil, isCharging: false, isPluggedIn: true, timeRemainingMinutes: nil, cycleCount: nil, healthPercent: nil, condition: nil, batteryTempCelsius: nil, adapterWatts: nil, systemPowerWatts: 4.8, batteryPowerWatts: nil),
+        sensors: SensorThermalSnapshot(
+            cpuTempCelsius: 53.2,
+            gpuTempCelsius: 43.8,
+            fans: [FanSnapshot(index: 0, actualRPM: 1000, minRPM: 1000, maxRPM: 4900)]
+        ),
         bluetoothDevices: [
             BluetoothDeviceSnapshot(name: "Mi DMMS2", typeLabel: "鼠标", batteryPercent: 82, batteryDetail: nil, rssi: -55),
         ],
@@ -518,7 +524,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.3.0 schema")
+@Test("manifest.json is valid JSON with updated v1.4.0 schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -528,7 +534,7 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.3.0")
+    #expect(obj["version"] as? String == "1.4.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     let options = try #require(obj["optionsSchema"] as? [[String: Any]])
@@ -618,19 +624,24 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(barItems[0]["label"] as? String == "C1")
     #expect(barItems[0]["valueText"] as? String == "42%")
 
-    // Sparklines emitted on main page metrics (m-net, m-cpu, m-gpu, m-power), details grid (d-disk-io), and popover 2x3 grid
+    // Sparklines, badges, icons & miniBars emitted on main page metrics, details grid, and popover 2x3 bento grid
     let metricsBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-metrics" })
+    #expect(metricsBlock["style"] as? String == "bento")
     let metricItems = try #require(metricsBlock["items"] as? [[String: Any]])
     #expect(metricItems.count == 6)
     let netMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-net" })
+    #expect(netMetric["badge"] as? String == "Wi-Fi")
     #expect((netMetric["sparkline"] as? [Double])?.count == 4)
     #expect((netMetric["sparklineSecondary"] as? [Double])?.count == 4)
     let cpuMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-cpu" })
+    #expect(cpuMetric["badge"] as? String == "53℃")
+    #expect((cpuMetric["miniBars"] as? [Double])?.count == 12)
     #expect((cpuMetric["sparkline"] as? [Double])?.count == 4)
-    let powerMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-power" })
-    #expect((powerMetric["sparkline"] as? [Double])?.count == 4)
+    let fanMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-fan" })
+    #expect(fanMetric["value"] as? String == "1,000 RPM")
+    #expect(fanMetric["badge"] as? String == "转速 20%")
 
-    // Details grid (3x2 small cards) replaces full-width list rows and includes Disk I/O dual sparkline
+    // Details grid (3x2 small cards) includes Disk I/O dual sparkline and desktop power sparkline
     let detailsGrid = try #require(newBlocks.first { ($0["id"] as? String) == "page-details-grid" })
     #expect(detailsGrid["type"] as? String == "metrics")
     let detailItems = try #require(detailsGrid["items"] as? [[String: Any]])
@@ -638,6 +649,8 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     let diskIOCard = try #require(detailItems.first { ($0["id"] as? String) == "d-disk-io" })
     #expect((diskIOCard["sparkline"] as? [Double])?.count == 4)
     #expect((diskIOCard["sparklineSecondary"] as? [Double])?.count == 4)
+    let powerCard = try #require(detailItems.first { ($0["id"] as? String) == "d-power-thermal" })
+    #expect((powerCard["sparkline"] as? [Double])?.count == 4)
 
     // Bluetooth renders as multi-column small-card grid, not a full-width list
     let btGrid = try #require(newBlocks.first { ($0["id"] as? String) == "page-bluetooth-grid" })
@@ -650,15 +663,82 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     let procRows = try #require(listBlocks[0]["rows"] as? [[String: Any]])
     #expect(procRows.allSatisfy { $0["progress"] == nil })
 
-    // Popover uses 2x3 small-card grid (no full-width hero strip) + bluetooth small-card grid
+    // Popover uses 2x3 small-card bento grid (no full-width hero strip) + single-line compact bluetooth & process rows
     let popDoc = try #require(newCaptured.all().first { ($0["id"] as? String) == "pop1" }?["result"] as? [String: Any])
     let popBlocks = try #require(popDoc["blocks"] as? [[String: Any]])
     #expect(popBlocks.contains { ($0["type"] as? String) == "hero" } == false)
     let popMetrics = try #require(popBlocks.first { ($0["id"] as? String) == "pop-metrics" })
+    #expect(popMetrics["style"] as? String == "bento")
     let popMetricItems = try #require(popMetrics["items"] as? [[String: Any]])
     #expect(popMetricItems.count == 6)
     let popNet = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-net" })
+    #expect(popNet["badge"] as? String == "Wi-Fi")
     #expect((popNet["sparkline"] as? [Double])?.count == 4)
     #expect((popNet["sparklineSecondary"] as? [Double])?.count == 4)
-    #expect(popBlocks.contains { ($0["id"] as? String) == "pop-bt-grid" && ($0["type"] as? String) == "metrics" })
+    let popBT = try #require(popBlocks.first { ($0["id"] as? String) == "pop-bt" })
+    #expect(popBT["layout"] as? String == "compact")
+    let popProcs = try #require(popBlocks.first { ($0["id"] as? String) == "pop-procs" })
+    #expect(popProcs["layout"] as? String == "compact")
+    let popProcRows = try #require(popProcs["rows"] as? [[String: Any]])
+    #expect(popProcRows.allSatisfy { $0["subtitle"] == nil && $0["secondaryValue"] != nil })
+}
+
+// MARK: - App Grouping, CJK BLE Battery & Friendly Network Port Tests
+
+@Test("Processes inside nested .app helpers and spaced paths aggregate cleanly under outermost app name")
+func appBundleProcessAggregation() {
+    let psSample = """
+      10     1 S     5.0  1.0  200000 /Applications/Antigravity.app/Contents/MacOS/Antigravity
+      11    10 R    18.4  5.0 1500000 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer)
+      12    10 S     4.0  2.0  500000 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (GPU).app/Contents/MacOS/Antigravity Helper (GPU)
+      15     1 S     8.2  1.4  229472 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+      16    15 R    34.6  3.0  501120 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/158.0.8127.108/Helpers/Google Chrome Helper (Aperitif Renderer).app/Contents/MacOS/Google Chrome Helper (Aperitif Renderer)
+      17     1 S     2.5  0.8  170000 /Applications/AI Pro.app/Contents/MacOS/AIBro
+      20     1 R    30.0  4.0  900000 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+    """
+    let parsed = TelemetryAlgorithms.parseProcessTable(psSample, selfPID: 9999)
+    #expect(parsed.count == 7)
+
+    let byCPU = TelemetryAlgorithms.aggregateProcessesByApp(parsed, sortBy: "cpu", limit: 5)
+    #expect(byCPU.count == 4)
+    #expect(byCPU[0].name == "Google Chrome")
+    #expect(byCPU[0].processCount == 2)
+    #expect(abs(byCPU[0].cpuPercent - 42.8) < 0.01)
+    #expect(byCPU[1].name == "WindowServer")
+    #expect(byCPU[2].name == "Antigravity")
+    #expect(byCPU[2].processCount == 3)
+    #expect(abs(byCPU[2].cpuPercent - 27.4) < 0.01)
+    #expect(byCPU[2].rssBytes == 2_200_000 * 1024)
+    #expect(byCPU[3].name == "AI Pro")
+
+    let byMem = TelemetryAlgorithms.aggregateProcessesByApp(parsed, sortBy: "memory", limit: 5)
+    #expect(byMem[0].name == "Antigravity")
+
+    // Basename helper fallback when no .app/ path is present
+    #expect(TelemetryAlgorithms.extractAppBundleName(fromCommand: "Antigravity Helper (Renderer)") == "Antigravity")
+    #expect(TelemetryAlgorithms.extractAppBundleName(fromCommand: "Google Chrome Helper") == "Google Chrome")
+    #expect(TelemetryAlgorithms.extractAppBundleName(fromCommand: "/usr/sbin/bluetoothd") == nil)
+}
+
+@Test("pmset accps detailed parser preserves unnamed CJK BLE accessory batteries while skipping InternalBattery")
+func pmsetDetailedPreservesUnnamedBLE() {
+    let sample = """
+    Now drawing from 'AC Power'
+     -InternalBattery-0 (id=1234)\t95%; charging
+     -Mi DMMS2 (id=53811168)\t79%; 
+     -Bluetooth Keyboard (id=53811169)\t84%; 
+     - (id=53810058)\t87%; discharging present: true
+    """
+    let parsed = TelemetryAlgorithms.parsePmsetAccpsDetailed(sample)
+    #expect(parsed.named["Mi DMMS2"] == 79)
+    #expect(parsed.named["Bluetooth Keyboard"] == 84)
+    #expect(parsed.named["InternalBattery-0"] == nil)
+    #expect(parsed.unnamed == [87])
+}
+
+@Test("Network port display names localize cleanly")
+func networkPortDisplayNames() {
+    #expect(TelemetryAlgorithms.localizeNetworkPortName("Wi-Fi", bsdName: "en1", isTunnel: false) == "Wi-Fi")
+    #expect(TelemetryAlgorithms.localizeNetworkPortName("Ethernet", bsdName: "en0", isTunnel: false) == "以太网")
+    #expect(TelemetryAlgorithms.localizeNetworkPortName(nil, bsdName: "utun4", isTunnel: true) == "VPN")
 }

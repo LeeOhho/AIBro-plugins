@@ -18,6 +18,8 @@ public enum TelemetryCollectionMode: Sendable {
 public final class MacTelemetryCollector: @unchecked Sendable {
     private let lock = NSLock()
     private let scStore: SCDynamicStore?
+    private let smcClient = AppleSMCClient()
+    private let interfaceDisplayNames: [String: String]
 
     // CPU ticks per core for Apple Silicon parked-core aware delta
     private var prevCoreTicks: [CPUCoreTicks] = []
@@ -95,8 +97,10 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         let batteryPercent: Int?
         let batteryDetail: String?
         let rssi: Int?
+        let isHIDBLE: Bool
     }
     private var cachedPmsetBatteries: [String: Int] = [:]
+    private var cachedPmsetUnnamedBatteries: [Int] = []
     private var lastPmsetFetch: Date = .distantPast
     private var isFetchingPmset = false
 
@@ -106,6 +110,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
 
     public init() {
         scStore = SCDynamicStoreCreate(nil, "com.aibro.plugin.mac-monitor" as CFString, nil, nil)
+        interfaceDisplayNames = Self.readNetworkInterfaceDisplayNames()
         let clk = sysconf(_SC_CLK_TCK)
         ticksPerSecond = clk > 0 ? Double(clk) : 100.0
         logicalCores = max(1, ProcessInfo.processInfo.processorCount)
@@ -153,7 +158,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         let network = collectNetwork(now: now)
         let diskIO = collectDiskIO(now: now)
         let disks = collectDisksFast()
-        let power = collectPower()
+        let smcReading = smcClient.readTelemetry()
+        let power = collectPower(smcDesktopWatts: smcReading.desktopWatts)
         let hardware = collectHardware(now: now)
 
         // 2. Schedule non-blocking background slow-tier refreshes as TTLs expire.
@@ -203,6 +209,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             diskIO: diskIO,
             disks: disks,
             power: power,
+            sensors: smcReading.sensors,
             bluetoothDevices: bluetooth,
             topProcesses: topProcs,
             processCollectedAt: procTime,
@@ -539,7 +546,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 let snap = TelemetryAlgorithms.summarizeNetwork(
                     interfaces: rates,
                     defaultRouteInterface: defaultInterface,
-                    proxy: proxy
+                    proxy: proxy,
+                    interfaceDisplayNames: interfaceDisplayNames
                 )
                 cachedNetwork = snap
                 return snap
@@ -560,11 +568,25 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             let snap = TelemetryAlgorithms.summarizeNetwork(
                 interfaces: initialRates,
                 defaultRouteInterface: defaultInterface,
-                proxy: proxy
+                proxy: proxy,
+                interfaceDisplayNames: interfaceDisplayNames
             )
             cachedNetwork = snap
             return snap
         }
+    }
+
+    private static func readNetworkInterfaceDisplayNames() -> [String: String] {
+        guard let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return [:] }
+        var map: [String: String] = [:]
+        for iface in list {
+            if let bsd = SCNetworkInterfaceGetBSDName(iface) as String?,
+               let name = SCNetworkInterfaceGetLocalizedDisplayName(iface) as String?,
+               !bsd.isEmpty, !name.isEmpty {
+                map[bsd] = name
+            }
+        }
+        return map
     }
 
     /// Reads 64-bit `if_data64` byte counters via `sysctl(NET_RT_IFLIST2)` — immune to 32-bit wrap-around.
@@ -826,11 +848,10 @@ public final class MacTelemetryCollector: @unchecked Sendable {
 
     // MARK: 7. Mac Power / Battery / Desktop SMC Watts (IOKit — 0 subprocesses)
 
-    private func collectPower() -> PowerSnapshot {
+    private func collectPower(smcDesktopWatts: Double?) -> PowerSnapshot {
         let (sysCond, sysMaxCap) = lock.withLock { (cachedBatteryCondition, cachedBatteryMaxCapPercent) }
 
         guard let batteryDict = readFirstIOServiceProperties(className: "AppleSmartBattery") else {
-            let smcWatts = AppleSMCReader.readDesktopSystemWatts()
             return PowerSnapshot(
                 hasBattery: false,
                 batteryPercent: nil,
@@ -842,7 +863,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 condition: nil,
                 batteryTempCelsius: nil,
                 adapterWatts: nil,
-                systemPowerWatts: smcWatts,
+                systemPowerWatts: smcDesktopWatts,
                 batteryPowerWatts: nil
             )
         }
@@ -860,25 +881,13 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         let installed = (batteryDict["BatteryInstalled"] as? Bool)
             ?? ((batteryDict["BatteryInstalled"] as? NSNumber)?.boolValue ?? false)
 
-        // Probe SMC only on batteryless desktops when PowerTelemetryData didn't supply wattage
-        let initial = TelemetryAlgorithms.parseAppleSmartBatteryProperties(
+        return TelemetryAlgorithms.parseAppleSmartBatteryProperties(
             batteryDict,
             packTempCelsius: packTemp,
-            smcDesktopWatts: nil,
+            smcDesktopWatts: installed ? nil : smcDesktopWatts,
             systemCondition: sysCond,
             systemMaxCapacityPercent: sysMaxCap
         )
-        if !installed && (initial.systemPowerWatts == nil || initial.systemPowerWatts == 0) {
-            let smcWatts = AppleSMCReader.readDesktopSystemWatts()
-            return TelemetryAlgorithms.parseAppleSmartBatteryProperties(
-                batteryDict,
-                packTempCelsius: packTemp,
-                smcDesktopWatts: smcWatts,
-                systemCondition: sysCond,
-                systemMaxCapacityPercent: sysMaxCap
-            )
-        }
-        return initial
     }
 
     private func triggerPowerInfoRefreshIfNeeded(force: Bool) {
@@ -1006,7 +1015,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     // MARK: 9. Connected Bluetooth Devices & Live Batteries (Async Cached `pmset` + `SPBluetooth` + Live IOKit)
 
     private func collectBluetoothDevices() -> [BluetoothDeviceSnapshot] {
-        var powerBatteries = lock.withLock { cachedPmsetBatteries }
+        var (powerBatteries, unnamedBatteries) = lock.withLock { (cachedPmsetBatteries, cachedPmsetUnnamedBatteries) }
 
         // Live IOKit power sources (zero subprocesses) for any external accessory exposed there
         if let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -1032,18 +1041,45 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         }
 
         let spItems = lock.withLock { cachedSPBluetooth }
-        var merged: [BluetoothDeviceSnapshot] = []
         var matchedNames: Set<String> = []
+        var resolvedPercentByIndex: [Int: Int] = [:]
 
-        for item in spItems {
-            let livePct = powerBatteries[item.name] ?? item.batteryPercent
-            if powerBatteries[item.name] != nil {
+        for (idx, item) in spItems.enumerated() {
+            if let livePct = powerBatteries[item.name] {
+                resolvedPercentByIndex[idx] = livePct
                 matchedNames.insert(item.name)
+            } else if let spPct = item.batteryPercent {
+                resolvedPercentByIndex[idx] = spPct
             }
+        }
+
+        // Pair unnamed BLE accessory batteries from `pmset -g accps` (macOS drops pure CJK names like
+        // "小米蓝牙语音遥控器" in pmset output) with unmatched connected HID BLE devices (preferring non-ASCII names).
+        if !unnamedBatteries.isEmpty {
+            let candidateIndices = spItems.enumerated()
+                .filter { idx, item in
+                    resolvedPercentByIndex[idx] == nil && item.isHIDBLE
+                }
+                .sorted { lhs, rhs in
+                    let lNonASCII = lhs.element.name.unicodeScalars.contains { !$0.isASCII }
+                    let rNonASCII = rhs.element.name.unicodeScalars.contains { !$0.isASCII }
+                    if lNonASCII != rNonASCII { return lNonASCII }
+                    return lhs.offset < rhs.offset
+                }
+                .map(\.offset)
+
+            for (idx, pct) in zip(candidateIndices, unnamedBatteries) {
+                resolvedPercentByIndex[idx] = pct
+            }
+            unnamedBatteries = Array(unnamedBatteries.dropFirst(min(candidateIndices.count, unnamedBatteries.count)))
+        }
+
+        var merged: [BluetoothDeviceSnapshot] = []
+        for (idx, item) in spItems.enumerated() {
             merged.append(BluetoothDeviceSnapshot(
                 name: item.name,
                 typeLabel: item.typeLabel,
-                batteryPercent: livePct,
+                batteryPercent: resolvedPercentByIndex[idx],
                 batteryDetail: item.batteryDetail,
                 rssi: item.rssi
             ))
@@ -1052,7 +1088,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         for (name, pct) in powerBatteries where !matchedNames.contains(name) {
             merged.append(BluetoothDeviceSnapshot(
                 name: name,
-                typeLabel: "蓝牙外设",
+                typeLabel: Self.inferBluetoothTypeFromName(name) ?? "蓝牙外设",
                 batteryPercent: pct,
                 batteryDetail: nil,
                 rssi: nil
@@ -1084,19 +1120,20 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         guard shouldStart else { return }
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let parsed: [String: Int]?
+            let parsed: (named: [String: Int], unnamed: [Int])?
             if let text = BoundedCommandRunner.runText(
                 executable: "/usr/bin/pmset",
                 arguments: ["-g", "accps"],
                 timeoutSeconds: 1.5
             ) {
-                parsed = TelemetryAlgorithms.parsePmsetAccps(text)
+                parsed = TelemetryAlgorithms.parsePmsetAccpsDetailed(text)
             } else {
                 parsed = nil
             }
             self?.lock.withLock {
                 if let parsed {
-                    self?.cachedPmsetBatteries = parsed
+                    self?.cachedPmsetBatteries = parsed.named
+                    self?.cachedPmsetUnnamedBatteries = parsed.unnamed
                 }
                 self?.lastPmsetFetch = Date.now
                 self?.isFetchingPmset = false
@@ -1142,7 +1179,9 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 for (name, rawProps) in deviceWrapper {
                     guard let props = rawProps as? [String: Any] else { continue }
                     let minor = (props["device_minorType"] as? String) ?? ""
-                    let typeLabel = localizedBluetoothType(minor)
+                    let typeLabel = localizedBluetoothType(minor, deviceName: name)
+                    let services = (props["device_services"] as? String) ?? ""
+                    let isHIDBLE = services.contains("HID") && services.contains("BLE")
                     let rssi = (props["device_rssi"] as? String).flatMap(Int.init)
                         ?? (props["device_rssi"] as? NSNumber)?.intValue
 
@@ -1162,7 +1201,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                         typeLabel: typeLabel,
                         batteryPercent: effectivePct,
                         batteryDetail: detailParts.isEmpty ? nil : detailParts.joined(separator: " · "),
-                        rssi: rssi
+                        rssi: rssi,
+                        isHIDBLE: isHIDBLE
                     ))
                 }
             }
@@ -1170,7 +1210,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         return items
     }
 
-    private static func localizedBluetoothType(_ raw: String) -> String {
+    private static func localizedBluetoothType(_ raw: String, deviceName: String) -> String {
         switch raw.lowercased() {
         case "keyboard": "键盘"
         case "mouse": "鼠标"
@@ -1178,9 +1218,20 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         case "headphones", "headset": "耳机/音箱"
         case "speaker", "loudspeaker": "音箱"
         case "gamepad", "joystick": "手柄"
-        case "": "蓝牙设备"
+        case "":
+            inferBluetoothTypeFromName(deviceName) ?? "蓝牙设备"
         default: raw
         }
+    }
+
+    private static func inferBluetoothTypeFromName(_ name: String) -> String? {
+        let lower = name.lowercased()
+        if name.contains("遥控") || lower.contains("remote") { return "遥控器" }
+        if name.contains("键盘") || lower.contains("keyboard") { return "键盘" }
+        if name.contains("鼠标") || lower.contains("mouse") { return "鼠标" }
+        if name.contains("音箱") || lower.contains("speaker") { return "音箱" }
+        if name.contains("耳机") || lower.contains("airpods") || lower.contains("headphone") { return "耳机" }
+        return nil
     }
 
     // MARK: 10. Process Tier (`ps` with `LC_ALL=C` + Sustained Runaway Watcher + Zombie Summary)
@@ -1188,7 +1239,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private func refreshProcessTable(now: Date) {
         guard let text = BoundedCommandRunner.runText(
             executable: "/bin/ps",
-            arguments: ["-Aceo", "pid=,ppid=,state=,pcpu=,pmem=,rss=,comm="],
+            arguments: ["-Aeo", "pid=,ppid=,state=,pcpu=,pmem=,rss=,comm="],
             timeoutSeconds: 2.0
         ) else {
             return
@@ -1209,21 +1260,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     }
 
     private static func sortTopProcesses(_ list: [ProcessSnapshot], sortBy: String, limit: Int) -> [ProcessSnapshot] {
-        let sorted: [ProcessSnapshot]
-        if sortBy == "memory" {
-            sorted = list.sorted { lhs, rhs in
-                if lhs.rssBytes != rhs.rssBytes { return lhs.rssBytes > rhs.rssBytes }
-                if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
-                return lhs.pid < rhs.pid
-            }
-        } else {
-            sorted = list.sorted { lhs, rhs in
-                if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
-                if lhs.rssBytes != rhs.rssBytes { return lhs.rssBytes > rhs.rssBytes }
-                return lhs.pid < rhs.pid
-            }
-        }
-        return Array(sorted.prefix(max(0, limit)))
+        TelemetryAlgorithms.aggregateProcessesByApp(list, sortBy: sortBy, limit: limit)
     }
 
     // MARK: - Sysctl Helpers

@@ -174,6 +174,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                     diskIO: existing.diskIO,
                     disks: existing.disks,
                     power: existing.power,
+                    sensors: existing.sensors,
                     bluetoothDevices: existing.bluetoothDevices,
                     topProcesses: resorted,
                     processCollectedAt: existing.processCollectedAt,

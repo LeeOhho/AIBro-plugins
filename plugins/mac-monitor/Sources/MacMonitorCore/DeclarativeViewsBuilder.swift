@@ -31,7 +31,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "Mac 状态监控"
-    public static let pluginVersion = "1.3.0"
+    public static let pluginVersion = "1.4.0"
 
     // MARK: Formatting Helpers
 
@@ -95,6 +95,39 @@ public enum MacMonitorPresenter {
             return String(format: "%.0f W", watts)
         }
         return String(format: "%.1f W", watts)
+    }
+
+    public static func formatRPM(_ rpm: Double) -> String {
+        let rounded = Int(max(0, rpm).rounded())
+        if rounded >= 1_000 {
+            return String(format: "%d,%03d", rounded / 1_000, rounded % 1_000)
+        }
+        return "\(rounded)"
+    }
+
+    public static func formatTemp(_ celsius: Double) -> String {
+        "\(Int(celsius.rounded()))℃"
+    }
+
+    public static func tempTone(_ celsius: Double) -> String {
+        if celsius >= 88 { return "critical" }
+        if celsius >= 72 { return "warning" }
+        return "neutral"
+    }
+
+    public static func bluetoothSymbol(typeLabel: String, name: String) -> String {
+        let lower = name.lowercased()
+        switch typeLabel {
+        case "鼠标": return "computermouse"
+        case "键盘": return "keyboard"
+        case "触控板": return "rectangle.and.hand.point.up.left"
+        case "遥控器": return "av.remote"
+        case "耳机", "耳机/音箱":
+            return lower.contains("音箱") || lower.contains("speaker") ? "hifispeaker" : "headphones"
+        case "音箱": return "hifispeaker"
+        case "手柄": return "gamecontroller"
+        default: return "dot.radiowaves.left.and.right"
+        }
     }
 
     public static func loadTone(percent: Double) -> String {
@@ -323,12 +356,18 @@ public enum MacMonitorPresenter {
 
         var tooltipLines = [
             "\(snapshot.hardware.modelName) · \(snapshot.hardware.chipName)",
-            "网速：↓ \(formatRate(snapshot.network.rxBytesPerSec)) · ↑ \(formatRate(snapshot.network.txBytesPerSec)) (\(snapshot.network.interfaceName)\(snapshot.network.proxy.enabled ? " · \(snapshot.network.proxy.shortLabel)" : ""))",
-            "CPU：\(cpuInt)% (\(snapshot.cpu.topologySummary)) · 温控：\(snapshot.cpu.thermalState.label)",
+            "网速：↓ \(formatRate(snapshot.network.rxBytesPerSec)) · ↑ \(formatRate(snapshot.network.txBytesPerSec)) (\(snapshot.network.interfaceDisplayName)\(snapshot.network.proxy.enabled ? " · \(snapshot.network.proxy.shortLabel)" : ""))",
+            "CPU：\(cpuInt)% (\(snapshot.cpu.topologySummary))"
+                + (snapshot.sensors.cpuTempCelsius.map { " · \(formatTemp($0))" } ?? "")
+                + " · 温控：\(snapshot.cpu.thermalState.label)",
             "内存：\(formatBytes(snapshot.memory.usedBytes))/\(formatBytes(snapshot.memory.totalBytes)) (\(snapshot.memory.pressureLabel))"
                 + (snapshot.memory.swapUsedBytes > 0 ? " · Swap \(formatBytes(snapshot.memory.swapUsedBytes))" : ""),
-            "GPU：\(snapshot.gpu.modelName) \(gpuInt.map { "\($0)%" } ?? "空闲")",
+            "GPU：\(snapshot.gpu.modelName) \(gpuInt.map { "\($0)%" } ?? "空闲")"
+                + (snapshot.sensors.gpuTempCelsius.map { " · \(formatTemp($0))" } ?? ""),
         ]
+        if let fan = snapshot.sensors.fans.first {
+            tooltipLines.append("风扇：\(formatRPM(fan.actualRPM)) RPM（转速 \(fan.speedPercent)%）")
+        }
         if let disk = rootDisk {
             tooltipLines.append(
                 "存储：剩余 \(formatDiskBytes(disk.availableBytes)) / \(formatDiskBytes(disk.totalBytes)) · 读 \(formatRate(snapshot.diskIO.readBytesPerSec)) / 写 \(formatRate(snapshot.diskIO.writeBytesPerSec))"
@@ -381,14 +420,19 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        // Block 1: 2x3 Core Bento Small-Card Grid (Network, CPU, GPU, Memory, Storage, Power)
-        var netDetailParts = ["↑ \(formatRate(snapshot.network.txBytesPerSec, compact: true))", snapshot.network.interfaceName]
+        // Block 1: 2x3 Core Bento Small-Card Grid (Network, CPU, GPU, Memory, Storage, Fan/Power)
+        var netDetailParts = ["↑ \(formatRate(snapshot.network.txBytesPerSec, compact: true))"]
         if snapshot.network.proxy.enabled {
             netDetailParts.append(snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind)
+        } else {
+            netDetailParts.append(snapshot.network.interfaceDisplayName)
         }
         var popNetCard: [String: Any] = [
             "id": "pm-net",
-            "label": "实时网速",
+            "label": "网络",
+            "symbol": "network",
+            "badge": snapshot.network.interfaceDisplayName,
+            "badgeTone": "neutral",
             "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
             "detail": netDetailParts.joined(separator: " · "),
             "tone": "accent",
@@ -400,121 +444,139 @@ public enum MacMonitorPresenter {
             }
         }
 
-        let cpuDetail = snapshot.cpu.thermalState == .nominal
-            ? String(format: "Load %.2f", snapshot.cpu.load1)
-            : String(format: "Load %.2f · %@", snapshot.cpu.load1, snapshot.cpu.thermalState.label)
+        let cpuTempStr = snapshot.sensors.cpuTempCelsius.map(formatTemp)
+        let cpuDetail = cpuTempStr.map { "\($0) · \(snapshot.cpu.logicalCores) 核" }
+            ?? String(format: "Load %.2f · %d 核", snapshot.cpu.load1, snapshot.cpu.logicalCores)
         var popCPUCard: [String: Any] = [
             "id": "pm-cpu",
             "label": "CPU",
+            "symbol": "cpu",
             "value": "\(cpuInt)%",
             "detail": cpuDetail,
             "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
             "tone": loadTone(percent: snapshot.cpu.usagePercent),
         ]
+        if let cpuTemp = snapshot.sensors.cpuTempCelsius {
+            popCPUCard["badge"] = formatTemp(cpuTemp)
+            popCPUCard["badgeTone"] = tempTone(cpuTemp)
+        }
+        if !snapshot.cpu.perCoreUsage.isEmpty {
+            popCPUCard["miniBars"] = snapshot.cpu.perCoreUsage.prefix(24).map { min(1.0, max(0.0, $0 / 100.0)) }
+        }
         if snapshot.history.cpu.count >= 2 {
             popCPUCard["sparkline"] = snapshot.history.cpu
         }
 
+        let gpuTempStr = snapshot.sensors.gpuTempCelsius.map(formatTemp)
+        let gpuVramStr = snapshot.gpu.inUseMemoryBytes.map { "显存 \(formatBytes($0))" }
+        let gpuDetail = [gpuTempStr, gpuVramStr ?? snapshot.gpu.modelName].compactMap { $0 }.joined(separator: " · ")
         var popGPUCard: [String: Any] = [
             "id": "pm-gpu",
             "label": "GPU",
+            "symbol": "cpu.fill",
             "value": gpuInt.map { "\($0)%" } ?? "空闲",
-            "detail": snapshot.gpu.inUseMemoryBytes.map { "显存 \(formatBytes($0))" } ?? snapshot.gpu.modelName,
+            "detail": gpuDetail,
             "progress": (snapshot.gpu.deviceUtilization ?? 0) / 100.0,
             "tone": loadTone(percent: snapshot.gpu.deviceUtilization ?? 0),
         ]
+        if let gpuTemp = snapshot.sensors.gpuTempCelsius {
+            popGPUCard["badge"] = formatTemp(gpuTemp)
+            popGPUCard["badgeTone"] = tempTone(gpuTemp)
+        }
         if snapshot.history.gpu.count >= 2 {
             popGPUCard["sparkline"] = snapshot.history.gpu
         }
 
+        let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "success")
         let memDetail = snapshot.memory.swapUsedBytes > 0
             ? "\(formatBytes(snapshot.memory.usedBytes)) · Swap \(formatBytes(snapshot.memory.swapUsedBytes))"
-            : "\(formatBytes(snapshot.memory.usedBytes)) · \(snapshot.memory.pressureLabel)"
+            : "\(formatBytes(snapshot.memory.usedBytes)) / \(formatBytes(snapshot.memory.totalBytes))"
         let popMemCard: [String: Any] = [
             "id": "pm-mem",
             "label": "内存",
+            "symbol": "memorychip",
+            "badge": "压力\(snapshot.memory.pressureLabel)",
+            "badgeTone": memTone,
             "value": "\(memInt)%",
             "detail": memDetail,
             "progress": snapshot.memory.usedFraction,
-            "tone": snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "success"),
+            "tone": memTone,
         ]
 
         var metricItems: [[String: Any]] = [popNetCard, popCPUCard, popGPUCard, popMemCard]
 
         if let rootDisk = snapshot.disks.first {
             let ioText = (snapshot.diskIO.readBytesPerSec + snapshot.diskIO.writeBytesPerSec) >= 102_400
-                ? "读 \(formatRate(snapshot.diskIO.readBytesPerSec, compact: true)) 写 \(formatRate(snapshot.diskIO.writeBytesPerSec, compact: true))"
+                ? "读 \(formatRate(snapshot.diskIO.readBytesPerSec, compact: true)) · 写 \(formatRate(snapshot.diskIO.writeBytesPerSec, compact: true))"
                 : "已用 \(Int((rootDisk.usedFraction * 100).rounded()))%"
             metricItems.append([
                 "id": "pm-disk",
-                "label": "系统存储",
-                "value": "余 \(formatDiskBytes(rootDisk.availableBytes))",
+                "label": "可用空间",
+                "symbol": "internaldrive",
+                "badge": formatDiskBytes(rootDisk.totalBytes),
+                "badgeTone": "neutral",
+                "value": formatDiskBytes(rootDisk.availableBytes),
                 "detail": ioText,
                 "progress": rootDisk.usedFraction,
                 "tone": diskTone(rootDisk),
             ])
         }
 
-        metricItems.append(compactPowerMetricCard(snapshot: snapshot))
+        metricItems.append(compactPowerOrFanMetricCard(snapshot: snapshot))
 
         blocks.append([
             "type": "metrics",
             "id": "pop-metrics",
+            "style": "bento",
             "items": metricItems,
         ])
 
-        // Block 2: Connected Bluetooth Devices as 2-Column Small Cards
+        // Block 2: Compact Single-Line Bluetooth Battery Strip (shows all battery accessories including CJK remotes cleanly)
         let btWithBattery = snapshot.bluetoothDevices.filter { $0.batteryPercent != nil }
-        let btDisplay = btWithBattery.isEmpty ? Array(snapshot.bluetoothDevices.prefix(4)) : Array(btWithBattery.prefix(4))
+        let btDisplay = btWithBattery.isEmpty ? Array(snapshot.bluetoothDevices.prefix(3)) : Array(btWithBattery.prefix(4))
         if !btDisplay.isEmpty {
-            let btCards: [[String: Any]] = btDisplay.map { dev in
-                var card: [String: Any] = [
+            let btRows: [[String: Any]] = btDisplay.map { dev in
+                [
                     "id": "pbt-\(dev.name)",
-                    "label": dev.name,
+                    "symbol": bluetoothSymbol(typeLabel: dev.typeLabel, name: dev.name),
+                    "title": dev.name,
+                    "badge": dev.batteryDetail ?? dev.typeLabel,
+                    "badgeTone": dev.batteryPercent.map(batteryTone) ?? "neutral",
                     "value": dev.batteryPercent.map { "\($0)%" } ?? "已连接",
-                    "detail": dev.batteryDetail ?? (dev.rssi.map { "\(dev.typeLabel) · \($0) dBm" } ?? dev.typeLabel),
-                    "tone": dev.batteryPercent.map(batteryTone) ?? "neutral",
                 ]
-                if let pct = dev.batteryPercent {
-                    card["progress"] = Double(pct) / 100.0
-                }
-                return card
             }
             blocks.append([
-                "type": "metrics",
-                "id": "pop-bt-grid",
-                "items": btCards,
+                "type": "list",
+                "id": "pop-bt",
+                "layout": "compact",
+                "rows": btRows,
             ])
         }
 
-        // Block 3: Top 4 High-Usage Processes (compact, zero full-width progress bars)
+        // Block 3: Top 5 App-Grouped Processes (compact single-line rows so everything fits without scrolling)
         let runawayPIDs = Set(snapshot.processAlerts.map(\.pid))
-        let procRows: [[String: Any]] = snapshot.topProcesses.prefix(4).map { proc in
-            let primaryValue = options.processSort == "memory"
-                ? formatBytes(proc.rssBytes)
-                : String(format: "%.1f%%", proc.cpuPercent)
-            let subtitle = options.processSort == "memory"
-                ? String(format: "PID %d · CPU %.1f%%", proc.pid, proc.cpuPercent)
-                : "PID \(proc.pid) · 内存 \(formatBytes(proc.rssBytes))"
+        let procRows: [[String: Any]] = snapshot.topProcesses.prefix(5).map { proc in
+            let cpuStr = String(format: "%.1f%%", proc.cpuPercent)
+            let memStr = formatBytes(proc.rssBytes)
             let isRunaway = runawayPIDs.contains(proc.pid)
-            var row: [String: Any] = [
-                "id": "pproc-\(proc.pid)",
+            let primaryValue = options.processSort == "memory" ? memStr : cpuStr
+            let secondaryValue = options.processSort == "memory" ? cpuStr : memStr
+            return [
+                "id": "pproc-\(proc.name)-\(proc.pid)",
                 "title": proc.name,
-                "subtitle": subtitle,
-                "value": primaryValue,
+                "badge": isRunaway ? "持续高载" : secondaryValue,
                 "badgeTone": isRunaway ? "critical" : (proc.cpuPercent >= 80 ? "warning" : "neutral"),
+                "secondaryValue": secondaryValue,
+                "value": primaryValue,
             ]
-            if isRunaway {
-                row["badge"] = "持续高载"
-            }
-            return row
         }
-        let procTitleBase = options.processSort == "memory" ? "高内存进程" : "高 CPU 进程"
-        let procTitle = snapshot.zombieCount > 0 ? "\(procTitleBase) · \(snapshot.zombieCount) 个僵尸进程" : procTitleBase
+        let procTitleBase = options.processSort == "memory" ? "高内存应用" : "高占用应用"
+        let procTitle = snapshot.zombieCount > 0 ? "\(procTitleBase) · \(snapshot.zombieCount) 僵尸" : procTitleBase
         blocks.append([
             "type": "list",
             "id": "pop-procs",
             "title": procTitle,
+            "layout": "compact",
             "rows": procRows,
         ])
 
@@ -524,7 +586,7 @@ public enum MacMonitorPresenter {
             "items": [
                 [
                     "id": "toggle-sort",
-                    "title": options.processSort == "memory" ? "切换按 CPU 排序" : "切换按内存排序",
+                    "title": options.processSort == "memory" ? "按 CPU 排序" : "按内存排序",
                     "systemImage": "arrow.up.arrow.down",
                     "style": "quiet",
                 ],
@@ -533,33 +595,60 @@ public enum MacMonitorPresenter {
 
         return [
             "title": pluginName,
-            "badge": "CPU \(cpuInt)%",
+            "badge": cpuTempStr.map { "CPU \(cpuInt)% · \($0)" } ?? "CPU \(cpuInt)%",
             "badgeTone": loadTone(percent: snapshot.cpu.usagePercent),
             "blocks": blocks,
         ]
     }
 
-    private static func compactPowerMetricCard(snapshot: MacSystemSnapshot) -> [String: Any] {
+    private static func compactPowerOrFanMetricCard(snapshot: MacSystemSnapshot) -> [String: Any] {
         let p = snapshot.power
         if p.hasBattery, let pct = p.batteryPercent {
-            var details: [String] = [p.batteryStateLabel]
-            if let watts = p.systemPowerWatts { details.append(formatWatts(watts)) }
-            if let rem = p.timeRemainingMinutes { details.append(TelemetryAlgorithms.formatDurationMinutes(rem)) }
+            var details: [String] = []
+            if let watts = p.systemPowerWatts { details.append("整机 \(formatWatts(watts))") }
+            if let health = p.healthPercent { details.append("健康 \(health)%") }
+            if details.isEmpty { details.append(p.batteryStateLabel) }
             return [
                 "id": "pm-power",
                 "label": "本机电池",
+                "symbol": p.isCharging ? "battery.100percent.bolt" : "battery.100",
+                "badge": p.batteryStateLabel,
+                "badgeTone": p.isCharging ? "accent" : batteryTone(percent: pct),
                 "value": "\(pct)%",
                 "detail": details.joined(separator: " · "),
                 "progress": Double(pct) / 100.0,
                 "tone": p.isCharging ? "accent" : batteryTone(percent: pct),
             ]
         }
+        if let fan = snapshot.sensors.fans.first {
+            var detailParts: [String] = []
+            if let watts = p.systemPowerWatts { detailParts.append("整机 \(formatWatts(watts))") }
+            detailParts.append("转速 \(fan.speedPercent)%")
+            var card: [String: Any] = [
+                "id": "pm-fan-power",
+                "label": "风扇与功耗",
+                "symbol": "fan",
+                "badge": "转速 \(fan.speedPercent)%",
+                "badgeTone": fan.speedPercent >= 75 ? "warning" : "neutral",
+                "value": "\(formatRPM(fan.actualRPM)) RPM",
+                "detail": detailParts.joined(separator: " · "),
+                "progress": fan.speedFraction,
+                "tone": fan.speedPercent >= 75 ? "warning" : "accent",
+            ]
+            if snapshot.history.powerWatts.count >= 2 {
+                card["sparkline"] = snapshot.history.powerWatts
+            }
+            return card
+        }
         if let watts = p.systemPowerWatts {
             var card: [String: Any] = [
                 "id": "pm-power",
                 "label": "整机功耗",
+                "symbol": "bolt.fill",
+                "badge": "温控\(snapshot.cpu.thermalState.label)",
+                "badgeTone": snapshot.cpu.thermalState.tone,
                 "value": formatWatts(watts),
-                "detail": "温控\(snapshot.cpu.thermalState.label) · \(snapshot.network.proxy.shortLabel)",
+                "detail": "温控\(snapshot.cpu.thermalState.label) · \(snapshot.network.proxy.enabled ? (snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind) : "直连")",
                 "tone": snapshot.cpu.thermalState == .nominal ? "accent" : snapshot.cpu.thermalState.tone,
             ]
             if snapshot.history.powerWatts.count >= 2 {
@@ -570,8 +659,9 @@ public enum MacMonitorPresenter {
         return [
             "id": "pm-net-proxy",
             "label": "网络代理",
+            "symbol": "globe",
             "value": snapshot.network.proxy.enabled ? (snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind) : "直连",
-            "detail": snapshot.network.ipAddress ?? snapshot.network.interfaceName,
+            "detail": snapshot.network.ipAddress ?? snapshot.network.interfaceDisplayName,
             "tone": snapshot.network.proxy.enabled ? "accent" : "neutral",
         ]
     }
@@ -587,9 +677,11 @@ public enum MacMonitorPresenter {
         let gpuInt = snapshot.gpu.deviceUtilization.map { Int($0.rounded()) }
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
 
-        let coreDetail = "\(snapshot.cpu.topologySummary) · Load \(String(format: "%.2f", snapshot.cpu.load1))"
+        let cpuTempStr = snapshot.sensors.cpuTempCelsius.map(formatTemp)
+        let coreDetail = [snapshot.cpu.topologySummary, cpuTempStr ?? String(format: "Load %.2f", snapshot.cpu.load1)]
+            .joined(separator: " · ")
         let gpuDetailParts: [String] = [
-            snapshot.gpu.modelName,
+            snapshot.sensors.gpuTempCelsius.map(formatTemp),
             snapshot.gpu.rendererUtilization.map { "渲染 \(Int($0.rounded()))%" },
             snapshot.gpu.inUseMemoryBytes.map { "显存 \(formatBytes($0))" },
         ].compactMap { $0 }
@@ -653,10 +745,13 @@ public enum MacMonitorPresenter {
         }
 
         // Block 1: 3x2 Primary Real-Time Bento Grid (6 Small Cards)
-        let netDetail = "↑ \(formatRate(snapshot.network.txBytesPerSec)) · \(snapshot.network.interfaceName)"
+        let netDetail = "↑ \(formatRate(snapshot.network.txBytesPerSec)) · \(snapshot.network.interfaceDisplayName)"
         var netCard: [String: Any] = [
             "id": "m-net",
             "label": "实时网速",
+            "symbol": "network",
+            "badge": snapshot.network.interfaceDisplayName,
+            "badgeTone": "neutral",
             "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
             "detail": netDetail,
             "tone": "accent",
@@ -671,11 +766,19 @@ public enum MacMonitorPresenter {
         var cpuCard: [String: Any] = [
             "id": "m-cpu",
             "label": "CPU 占用",
+            "symbol": "cpu",
             "value": "\(cpuInt)%",
             "detail": coreDetail,
             "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
             "tone": loadTone(percent: snapshot.cpu.usagePercent),
         ]
+        if let cpuTemp = snapshot.sensors.cpuTempCelsius {
+            cpuCard["badge"] = formatTemp(cpuTemp)
+            cpuCard["badgeTone"] = tempTone(cpuTemp)
+        }
+        if !snapshot.cpu.perCoreUsage.isEmpty {
+            cpuCard["miniBars"] = snapshot.cpu.perCoreUsage.prefix(24).map { min(1.0, max(0.0, $0 / 100.0)) }
+        }
         if snapshot.history.cpu.count >= 2 {
             cpuCard["sparkline"] = snapshot.history.cpu
         }
@@ -683,49 +786,65 @@ public enum MacMonitorPresenter {
         var gpuCard: [String: Any] = [
             "id": "m-gpu",
             "label": "GPU 占用",
+            "symbol": "cpu.fill",
             "value": gpuInt.map { "\($0)%" } ?? "空闲",
-            "detail": gpuDetailParts.joined(separator: " · "),
+            "detail": gpuDetailParts.isEmpty ? snapshot.gpu.modelName : gpuDetailParts.joined(separator: " · "),
             "progress": (snapshot.gpu.deviceUtilization ?? 0) / 100.0,
             "tone": loadTone(percent: snapshot.gpu.deviceUtilization ?? 0),
         ]
+        if let gpuTemp = snapshot.sensors.gpuTempCelsius {
+            gpuCard["badge"] = formatTemp(gpuTemp)
+            gpuCard["badgeTone"] = tempTone(gpuTemp)
+        }
         if snapshot.history.gpu.count >= 2 {
             gpuCard["sparkline"] = snapshot.history.gpu
         }
 
+        let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "success")
         let memCard: [String: Any] = [
             "id": "m-mem",
             "label": "物理内存",
+            "symbol": "memorychip",
+            "badge": "压力\(snapshot.memory.pressureLabel)",
+            "badgeTone": memTone,
             "value": "\(formatBytes(snapshot.memory.usedBytes)) / \(formatBytes(snapshot.memory.totalBytes))",
             "detail": "占用 \(memInt)% · 压力\(snapshot.memory.pressureLabel)",
             "progress": snapshot.memory.usedFraction,
-            "tone": snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "success"),
+            "tone": memTone,
         ]
 
         var primaryCards: [[String: Any]] = [netCard, cpuCard, gpuCard, memCard]
 
         if let rootDisk = snapshot.disks.first {
-            var diskDetailParts = ["共 \(formatDiskBytes(rootDisk.totalBytes))"]
+            var diskDetailParts: [String] = []
             if rootDisk.purgeableBytes > 0 {
                 diskDetailParts.append("可清除 \(formatDiskBytes(rootDisk.purgeableBytes))")
             }
             if let smartLabel = rootDisk.smartStatus.label {
                 diskDetailParts.append(smartLabel)
             }
+            if diskDetailParts.isEmpty {
+                diskDetailParts.append("共 \(formatDiskBytes(rootDisk.totalBytes))")
+            }
             primaryCards.append([
                 "id": "m-disk",
-                "label": "系统存储",
-                "value": "余 \(formatDiskBytes(rootDisk.availableBytes))",
+                "label": "可用空间",
+                "symbol": "internaldrive",
+                "badge": formatDiskBytes(rootDisk.totalBytes),
+                "badgeTone": "neutral",
+                "value": formatDiskBytes(rootDisk.availableBytes),
                 "detail": diskDetailParts.joined(separator: " · "),
                 "progress": rootDisk.usedFraction,
                 "tone": diskTone(rootDisk),
             ])
         }
 
-        primaryCards.append(powerOrBluetoothSummaryCard(snapshot: snapshot))
+        primaryCards.append(primarySixthCard(snapshot: snapshot))
 
         blocks.append([
             "type": "metrics",
             "id": "page-metrics",
+            "style": "bento",
             "items": primaryCards,
         ])
 
@@ -750,12 +869,13 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        // Block 3: 3x2 System Details Bento Grid (Memory breakdown, Swap, Disk I/O sparkline, Proxy/VPN, Thermal/Battery Health)
+        // Block 3: 3x2 System Details Bento Grid (Memory breakdown, Swap, Disk I/O sparkline, Proxy/VPN, Power/Thermal)
         let totalMemDouble = max(1.0, Double(snapshot.memory.totalBytes))
         let appWiredBytes = snapshot.memory.appBytes + snapshot.memory.wiredBytes
         let memAppWiredCard: [String: Any] = [
             "id": "d-mem-app",
             "label": "应用与联动内存",
+            "symbol": "square.stack.3d.up",
             "value": formatBytes(appWiredBytes),
             "detail": "应用 \(formatBytes(snapshot.memory.appBytes)) · 联动 \(formatBytes(snapshot.memory.wiredBytes))",
             "progress": min(1.0, Double(appWiredBytes) / totalMemDouble),
@@ -765,6 +885,7 @@ public enum MacMonitorPresenter {
         let memCompressedCard: [String: Any] = [
             "id": "d-mem-comp",
             "label": "压缩与文件缓存",
+            "symbol": "archivebox",
             "value": formatBytes(snapshot.memory.compressedBytes),
             "detail": "压缩 \(formatBytes(snapshot.memory.compressedBytes)) · 缓存 \(formatBytes(snapshot.memory.cachedBytes))",
             "progress": min(1.0, Double(snapshot.memory.compressedBytes) / totalMemDouble),
@@ -775,18 +896,24 @@ public enum MacMonitorPresenter {
         let swapCard: [String: Any] = [
             "id": "d-swap",
             "label": "虚拟内存 Swap",
+            "symbol": "arrow.left.arrow.right",
+            "badge": snapshot.memory.swapTotalBytes > 0 ? "\(Int((snapshot.memory.swapUsedFraction * 100).rounded()))%" : nil,
+            "badgeTone": swapTone,
             "value": snapshot.memory.swapUsedBytes > 0 ? formatBytes(snapshot.memory.swapUsedBytes) : "0 MB",
             "detail": snapshot.memory.swapTotalBytes > 0
                 ? "总量 \(formatBytes(snapshot.memory.swapTotalBytes)) · 占 \(Int((snapshot.memory.swapUsedFraction * 100).rounded()))%"
                 : "未占用加密交换空间",
             "progress": snapshot.memory.swapTotalBytes > 0 ? snapshot.memory.swapUsedFraction : 0,
             "tone": snapshot.memory.swapUsedBytes > 0 ? swapTone : "neutral",
-        ]
+        ].compactMapValues { $0 }
 
         let rootSmartLabel = snapshot.disks.first?.smartStatus.label ?? "内置卷"
         var diskIOCard: [String: Any] = [
             "id": "d-disk-io",
             "label": "磁盘实时读写",
+            "symbol": "internaldrive",
+            "badge": rootSmartLabel,
+            "badgeTone": snapshot.disks.first?.smartStatus == .failing ? "critical" : "neutral",
             "value": "读 \(formatRate(snapshot.diskIO.readBytesPerSec))",
             "detail": "写 \(formatRate(snapshot.diskIO.writeBytesPerSec)) · \(rootSmartLabel)",
             "tone": "accent",
@@ -809,21 +936,25 @@ public enum MacMonitorPresenter {
         if snapshot.network.proxy.enabled && !snapshot.network.proxy.host.isEmpty {
             proxyDetails.append(snapshot.network.proxy.host)
         }
-        proxyDetails.append(snapshot.network.interfaceName + (snapshot.network.ipAddress.map { " (\($0))" } ?? ""))
+        proxyDetails.append(snapshot.network.interfaceDisplayName + (snapshot.network.ipAddress.map { " (\($0))" } ?? ""))
         let proxyCard: [String: Any] = [
             "id": "d-net-proxy",
             "label": "网络与代理",
+            "symbol": "globe",
+            "badge": snapshot.network.interfaceDisplayName,
+            "badgeTone": "neutral",
             "value": proxyValue,
             "detail": proxyDetails.joined(separator: " · "),
             "tone": snapshot.network.proxy.enabled ? "accent" : "neutral",
         ]
 
-        let thermalOrBatteryCard = secondaryThermalOrBatteryCard(snapshot: snapshot)
+        let thermalOrPowerCard = secondaryPowerOrThermalCard(snapshot: snapshot)
 
         blocks.append([
             "type": "metrics",
             "id": "page-details-grid",
-            "items": [memAppWiredCard, memCompressedCard, swapCard, diskIOCard, proxyCard, thermalOrBatteryCard],
+            "style": "bento",
+            "items": [memAppWiredCard, memCompressedCard, swapCard, diskIOCard, proxyCard, thermalOrPowerCard],
         ])
 
         // Block 4: Multi-Volume Disk Small-Card Grid (only when multiple disks/external drives are mounted)
@@ -835,7 +966,10 @@ public enum MacMonitorPresenter {
                 if let smartLabel = disk.smartStatus.label { subParts.append(smartLabel) }
                 return [
                     "id": "disk-\(disk.mountPath)",
-                    "label": "\(disk.name) · \(disk.isExternal ? "外置" : "内置")",
+                    "label": disk.name,
+                    "symbol": disk.isExternal ? "externaldrive" : "internaldrive",
+                    "badge": disk.isExternal ? "外置" : "内置",
+                    "badgeTone": "neutral",
                     "value": "余 \(formatDiskBytes(disk.availableBytes))",
                     "detail": subParts.joined(separator: " · "),
                     "progress": disk.usedFraction,
@@ -845,6 +979,8 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "metrics",
                 "id": "page-disks-grid",
+                "title": "磁盘卷",
+                "style": "bento",
                 "items": diskCards,
             ])
         }
@@ -858,6 +994,9 @@ public enum MacMonitorPresenter {
                 var card: [String: Any] = [
                     "id": "bt-\(dev.name)",
                     "label": dev.name,
+                    "symbol": bluetoothSymbol(typeLabel: dev.typeLabel, name: dev.name),
+                    "badge": dev.typeLabel,
+                    "badgeTone": "neutral",
                     "value": dev.batteryPercent.map { "\($0)%" } ?? "已连接",
                     "detail": detailParts.joined(separator: " · "),
                     "tone": dev.batteryPercent.map(batteryTone) ?? "neutral",
@@ -870,27 +1009,35 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "metrics",
                 "id": "page-bluetooth-grid",
+                "title": "已连接蓝牙外设",
+                "style": "bento",
                 "items": btCards,
             ])
         }
 
-        // Block 6: Compact High-Usage Processes List (Top 6, clean rows WITHOUT giant full-width progress bars)
+        // Block 6: Compact App-Grouped High-Usage Processes List (Top 6, zero full-width progress bars)
         let runawayByPID = Dictionary(uniqueKeysWithValues: snapshot.processAlerts.map { ($0.pid, $0) })
         var procRows: [[String: Any]] = snapshot.topProcesses.prefix(6).map { proc in
             let runaway = runawayByPID[proc.pid]
             let tone = runaway != nil ? "critical" : (proc.cpuPercent >= 100 ? "critical" : (proc.cpuPercent >= 50 ? "warning" : "accent"))
+            let cpuStr = String(format: "%.1f%%", proc.cpuPercent)
+            let memStr = formatBytes(proc.rssBytes)
+            let secondaryValue = options.processSort == "memory" ? cpuStr : memStr
+            let primaryValue = options.processSort == "memory" ? memStr : cpuStr
+            let countTag = proc.processCount > 1 ? " · \(proc.processCount) 个进程" : " · PID \(proc.pid)"
             let badgeText: String = if let alert = runaway {
                 "持续高载 \(alert.sustainedSeconds)s"
             } else if options.processSort == "memory" {
                 String(format: "%.0f%% CPU", proc.cpuPercent)
             } else {
-                formatBytes(proc.rssBytes)
+                memStr
             }
             return [
-                "id": "proc-\(proc.pid)",
+                "id": "proc-\(proc.name)-\(proc.pid)",
                 "title": proc.name,
-                "subtitle": String(format: "PID %d · CPU %.1f%% · 内存 %@ (%.1f%%)", proc.pid, proc.cpuPercent, formatBytes(proc.rssBytes), proc.memoryPercent),
-                "value": options.processSort == "memory" ? formatBytes(proc.rssBytes) : String(format: "%.1f%%", proc.cpuPercent),
+                "subtitle": String(format: "CPU %.1f%% · 内存 %@ (%.1f%%)%@", proc.cpuPercent, memStr, proc.memoryPercent, countTag),
+                "secondaryValue": secondaryValue,
+                "value": primaryValue,
                 "badge": badgeText,
                 "badgeTone": tone,
             ]
@@ -910,12 +1057,13 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        let procTitleBase = options.processSort == "memory" ? "高占用进程（按内存排序）" : "高占用进程（按 CPU 排序）"
+        let procTitleBase = options.processSort == "memory" ? "高占用应用（按内存排序）" : "高占用应用（按 CPU 排序）"
         let procTitle = snapshot.zombieCount > 0 ? "\(procTitleBase) · \(snapshot.zombieCount) 个僵尸进程" : procTitleBase
         blocks.append([
             "type": "list",
             "id": "page-processes",
             "title": procTitle,
+            "layout": "compact",
             "rows": procRows,
         ])
 
@@ -950,19 +1098,40 @@ public enum MacMonitorPresenter {
         ]
     }
 
-    private static func secondaryThermalOrBatteryCard(snapshot: MacSystemSnapshot) -> [String: Any] {
+    private static func primarySixthCard(snapshot: MacSystemSnapshot) -> [String: Any] {
+        if let fan = snapshot.sensors.fans.first, !snapshot.power.hasBattery {
+            let detail = fan.maxRPM > 0
+                ? "转速 \(fan.speedPercent)% · 上限 \(formatRPM(fan.maxRPM)) RPM"
+                : "由系统自动调节"
+            return [
+                "id": "m-fan",
+                "label": "风扇转速",
+                "symbol": "fan",
+                "badge": "转速 \(fan.speedPercent)%",
+                "badgeTone": fan.speedPercent >= 75 ? "warning" : "neutral",
+                "value": "\(formatRPM(fan.actualRPM)) RPM",
+                "detail": detail,
+                "progress": fan.speedFraction,
+                "tone": fan.speedPercent >= 75 ? "warning" : "accent",
+            ]
+        }
+        return powerOrBluetoothSummaryCard(snapshot: snapshot)
+    }
+
+    private static func secondaryPowerOrThermalCard(snapshot: MacSystemSnapshot) -> [String: Any] {
         let p = snapshot.power
         if p.hasBattery {
             var details: [String] = []
             if let cycles = p.cycleCount { details.append("循环 \(cycles) 次") }
             if let temp = p.batteryTempCelsius { details.append(String(format: "%.1f℃", temp)) }
+            if let fan = snapshot.sensors.fans.first { details.append("风扇 \(formatRPM(fan.actualRPM)) RPM") }
             if let adapter = p.adapterWatts { details.append(String(format: "适配器 %.0fW", adapter)) }
-            if let batW = p.batteryPowerWatts {
-                details.append(batW > 0 ? "放电 \(formatWatts(abs(batW)))" : "充电 \(formatWatts(abs(batW)))")
-            }
             var card: [String: Any] = [
                 "id": "d-battery-health",
-                "label": "电池健康与温控",
+                "label": "电池健康与散热",
+                "symbol": "battery.100",
+                "badge": "温控\(snapshot.cpu.thermalState.label)",
+                "badgeTone": snapshot.cpu.thermalState.tone,
                 "value": p.healthPercent.map { "健康 \($0)%" } ?? (p.condition ?? "温控\(snapshot.cpu.thermalState.label)"),
                 "detail": details.isEmpty ? "温控\(snapshot.cpu.thermalState.label)" : details.joined(separator: " · "),
                 "tone": p.condition == "建议维修" ? "critical" : snapshot.cpu.thermalState.tone,
@@ -972,9 +1141,28 @@ public enum MacMonitorPresenter {
             }
             return card
         }
+        if let watts = p.systemPowerWatts {
+            var card: [String: Any] = [
+                "id": "d-power-thermal",
+                "label": "整机功耗与温控",
+                "symbol": "bolt.fill",
+                "badge": "温控\(snapshot.cpu.thermalState.label)",
+                "badgeTone": snapshot.cpu.thermalState.tone,
+                "value": formatWatts(watts),
+                "detail": String(format: "Load %.2f / %.2f / %.2f · 温控%@", snapshot.cpu.load1, snapshot.cpu.load5, snapshot.cpu.load15, snapshot.cpu.thermalState.label),
+                "tone": snapshot.cpu.thermalState == .nominal ? "accent" : snapshot.cpu.thermalState.tone,
+            ]
+            if snapshot.history.powerWatts.count >= 2 {
+                card["sparkline"] = snapshot.history.powerWatts
+            }
+            return card
+        }
         return [
             "id": "d-thermal-load",
             "label": "温控与系统负载",
+            "symbol": "thermometer.medium",
+            "badge": "温控\(snapshot.cpu.thermalState.label)",
+            "badgeTone": snapshot.cpu.thermalState.tone,
             "value": "温控\(snapshot.cpu.thermalState.label)",
             "detail": String(
                 format: "Load %.2f / %.2f / %.2f · %@",
@@ -998,6 +1186,9 @@ public enum MacMonitorPresenter {
             return [
                 "id": "m-power",
                 "label": "本机电池",
+                "symbol": p.isCharging ? "battery.100percent.bolt" : "battery.100",
+                "badge": p.batteryStateLabel,
+                "badgeTone": p.isCharging ? "accent" : batteryTone(percent: pct),
                 "value": "\(pct)%",
                 "detail": details.joined(separator: " · "),
                 "progress": Double(pct) / 100.0,
@@ -1008,6 +1199,9 @@ public enum MacMonitorPresenter {
             var card: [String: Any] = [
                 "id": "m-power",
                 "label": "整机功耗",
+                "symbol": "bolt.fill",
+                "badge": "温控\(snapshot.cpu.thermalState.label)",
+                "badgeTone": snapshot.cpu.thermalState.tone,
                 "value": formatWatts(watts),
                 "detail": "整机实时功耗 · 温控\(snapshot.cpu.thermalState.label)",
                 "tone": snapshot.cpu.thermalState == .nominal ? "accent" : snapshot.cpu.thermalState.tone,
@@ -1022,6 +1216,7 @@ public enum MacMonitorPresenter {
             return [
                 "id": "m-bt",
                 "label": "蓝牙外设电量",
+                "symbol": bluetoothSymbol(typeLabel: lowest.typeLabel, name: lowest.name),
                 "value": "\(pct)%",
                 "detail": "\(lowest.name) · 共 \(snapshot.bluetoothDevices.count) 台已连接",
                 "progress": Double(pct) / 100.0,
@@ -1031,6 +1226,7 @@ public enum MacMonitorPresenter {
         return [
             "id": "m-bt",
             "label": "蓝牙设备",
+            "symbol": "dot.radiowaves.left.and.right",
             "value": "\(snapshot.bluetoothDevices.count) 台已连",
             "detail": snapshot.bluetoothDevices.first?.name ?? "无已连接蓝牙外设",
             "tone": "neutral",

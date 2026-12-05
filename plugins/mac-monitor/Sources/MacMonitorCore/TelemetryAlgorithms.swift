@@ -100,7 +100,8 @@ public enum TelemetryAlgorithms {
     public static func summarizeNetwork(
         interfaces: [NetworkInterfaceRate],
         defaultRouteInterface: String?,
-        proxy: ProxySnapshot
+        proxy: ProxySnapshot,
+        interfaceDisplayNames: [String: String] = [:]
     ) -> NetworkSnapshot {
         // Filter out idle, IP-less secondary ports (e.g. unplugged Thunderbolt ports) unless default route
         let meaningful = interfaces.filter { iface in
@@ -153,8 +154,16 @@ public enum TelemetryAlgorithms {
                 ?? visible.first
         }
 
+        let resolvedName = primary?.name ?? defaultRouteInterface ?? "en0"
+        let displayName = localizeNetworkPortName(
+            interfaceDisplayNames[resolvedName],
+            bsdName: resolvedName,
+            isTunnel: primary?.isTunnel ?? false
+        )
+
         return NetworkSnapshot(
-            interfaceName: primary?.name ?? defaultRouteInterface ?? "en0",
+            interfaceName: resolvedName,
+            interfaceDisplayName: displayName,
             ipAddress: primary?.ipAddress,
             rxBytesPerSec: totalRx,
             txBytesPerSec: totalTx,
@@ -162,6 +171,27 @@ public enum TelemetryAlgorithms {
             proxy: proxy,
             interfaces: visible
         )
+    }
+
+    public static func localizeNetworkPortName(_ rawDisplayName: String?, bsdName: String, isTunnel: Bool) -> String {
+        if isTunnel { return "VPN" }
+        guard let raw = rawDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return bsdName
+        }
+        let lower = raw.lowercased()
+        if lower.contains("wi-fi") || lower.contains("wifi") || lower.contains("airport") {
+            return "Wi-Fi"
+        }
+        if lower == "ethernet" || lower.hasPrefix("ethernet") || lower.contains("lan") {
+            return "以太网"
+        }
+        if lower.contains("thunderbolt") {
+            return "雷雳网桥"
+        }
+        if lower.contains("usb") {
+            return "USB 网络"
+        }
+        return raw
     }
 
     // MARK: 3. System Proxy & VPN Tunnel Classification
@@ -413,7 +443,7 @@ public enum TelemetryAlgorithms {
 
     // MARK: 6. Strict `ps` Parsing & Zombie Attribution
 
-    /// Parses output from `/bin/ps -Aceo pid=,ppid=,state=,pcpu=,pmem=,rss=,comm=`.
+    /// Parses output from `/bin/ps -Aeo pid=,ppid=,state=,pcpu=,pmem=,rss=,comm=`.
     public static func parseProcessTable(_ text: String, selfPID: Int32) -> [ProcessSnapshot] {
         var list: [ProcessSnapshot] = []
         list.reserveCapacity(128)
@@ -483,10 +513,137 @@ public enum TelemetryAlgorithms {
         return (zombieCount, Array(parents.prefix(max(0, limit))))
     }
 
+    /// Extracts the outermost `.app` bundle name from a macOS executable path so multi-process
+    /// apps (e.g. `Antigravity Helper (Renderer)`, `QQ Helper`, `Google Chrome Helper`) aggregate
+    /// under their parent application name (`Antigravity`, `QQ`, `Google Chrome`).
+    /// Falls back to stripping `" Helper"` / `" Helper (...)"` suffixes if only a process basename is available.
+    public static func extractAppBundleName(fromCommand command: String) -> String? {
+        if let range = command.range(of: ".app/") {
+            let beforeDotApp = command[..<range.lowerBound]
+            if let lastSlash = beforeDotApp.lastIndex(of: "/") {
+                let name = String(beforeDotApp[beforeDotApp.index(after: lastSlash)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { return name }
+            } else {
+                let trimmed = String(beforeDotApp).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        let baseName = command.split(separator: "/").last.map(String.init) ?? command
+        if let helperRange = baseName.range(of: " Helper (") {
+            let prefix = String(baseName[..<helperRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty { return prefix }
+        } else if baseName.hasSuffix(" Helper") {
+            let prefix = String(baseName.dropLast(" Helper".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty { return prefix }
+        }
+        return nil
+    }
+
+    /// Aggregates processes belonging to the same `.app` bundle (summing CPU, memory%, and RSS)
+    /// while preserving standalone daemons/CLIs individually, then sorts and returns top `limit`.
+    public static func aggregateProcessesByApp(
+        _ processes: [ProcessSnapshot],
+        sortBy: String,
+        limit: Int
+    ) -> [ProcessSnapshot] {
+        struct Bucket {
+            var displayName: String
+            var leadPID: Int32
+            var leadPPID: Int32
+            var leadState: String
+            var leadCommand: String
+            var leadCPU: Double
+            var totalCPU: Double
+            var totalMemPercent: Double
+            var totalRSS: UInt64
+            var count: Int
+        }
+
+        var buckets: [String: Bucket] = [:]
+        var standalone: [ProcessSnapshot] = []
+        standalone.reserveCapacity(processes.count)
+
+        for proc in processes {
+            if let appName = extractAppBundleName(fromCommand: proc.command) {
+                let key = appName.lowercased()
+                if var existing = buckets[key] {
+                    existing.totalCPU += proc.cpuPercent
+                    existing.totalMemPercent += proc.memoryPercent
+                    existing.totalRSS &+= proc.rssBytes
+                    existing.count += 1
+                    if proc.cpuPercent > existing.leadCPU {
+                        existing.leadCPU = proc.cpuPercent
+                        existing.leadPID = proc.pid
+                        existing.leadPPID = proc.ppid
+                        existing.leadState = proc.state
+                        existing.leadCommand = proc.command
+                    }
+                    buckets[key] = existing
+                } else {
+                    buckets[key] = Bucket(
+                        displayName: appName,
+                        leadPID: proc.pid,
+                        leadPPID: proc.ppid,
+                        leadState: proc.state,
+                        leadCommand: proc.command,
+                        leadCPU: proc.cpuPercent,
+                        totalCPU: proc.cpuPercent,
+                        totalMemPercent: proc.memoryPercent,
+                        totalRSS: proc.rssBytes,
+                        count: 1
+                    )
+                }
+            } else {
+                standalone.append(proc)
+            }
+        }
+
+        var combined = standalone
+        combined.reserveCapacity(standalone.count + buckets.count)
+        for bucket in buckets.values {
+            combined.append(ProcessSnapshot(
+                pid: bucket.leadPID,
+                ppid: bucket.leadPPID,
+                state: bucket.leadState,
+                name: bucket.displayName,
+                command: bucket.leadCommand,
+                cpuPercent: bucket.totalCPU,
+                memoryPercent: bucket.totalMemPercent,
+                rssBytes: bucket.totalRSS,
+                processCount: bucket.count
+            ))
+        }
+
+        let sorted: [ProcessSnapshot]
+        if sortBy == "memory" {
+            sorted = combined.sorted { lhs, rhs in
+                if lhs.rssBytes != rhs.rssBytes { return lhs.rssBytes > rhs.rssBytes }
+                if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
+                return lhs.pid < rhs.pid
+            }
+        } else {
+            sorted = combined.sorted { lhs, rhs in
+                if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
+                if lhs.rssBytes != rhs.rssBytes { return lhs.rssBytes > rhs.rssBytes }
+                return lhs.pid < rhs.pid
+            }
+        }
+        return Array(sorted.prefix(max(0, limit)))
+    }
+
     // MARK: 7. Bluetooth `pmset -g accps` Parser
 
     public static func parsePmsetAccps(_ text: String) -> [String: Int] {
-        var result: [String: Int] = [:]
+        parsePmsetAccpsDetailed(text).named
+    }
+
+    /// Parses `/usr/bin/pmset -g accps`, returning both named accessory batteries AND unnamed
+    /// BLE accessory battery lines (e.g. ` - (id=53810058)\t87%;` emitted when macOS strips CJK
+    /// names like `小米蓝牙语音遥控器`). Always excludes `InternalBattery*`.
+    public static func parsePmsetAccpsDetailed(_ text: String) -> (named: [String: Int], unnamed: [Int]) {
+        var named: [String: Int] = [:]
+        var unnamed: [Int] = []
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = String(rawLine)
             guard let dashIdx = line.firstIndex(of: "-"),
@@ -501,16 +658,22 @@ public enum TelemetryAlgorithms {
             } else {
                 name = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            guard !name.isEmpty, !name.hasPrefix("InternalBattery") else { continue }
+            guard !name.hasPrefix("InternalBattery") else { continue }
             let valuePart = String(line[line.index(after: tabIdx)...])
-            if let pctIdx = valuePart.firstIndex(of: "%") {
-                let numStr = String(valuePart[..<pctIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let pct = Int(numStr) {
-                    result[name] = min(100, max(0, pct))
+            guard let pctIdx = valuePart.firstIndex(of: "%") else { continue }
+            let numStr = String(valuePart[..<pctIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let rawPct = Int(numStr) else { continue }
+            let pct = min(100, max(0, rawPct))
+            if name.isEmpty {
+                // Only treat as BLE accessory when line has `(id=...)` and is not InternalBattery
+                if rawHeader.contains("(id=") {
+                    unnamed.append(pct)
                 }
+            } else {
+                named[name] = pct
             }
         }
-        return result
+        return (named, unnamed)
     }
 
     // MARK: 8. Tier Label Normalization
