@@ -52,6 +52,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private var netTxHistory = TelemetryRingBuffer(capacity: 60)
     private var cpuHistory = TelemetryRingBuffer(capacity: 60)
     private var gpuHistory = TelemetryRingBuffer(capacity: 60)
+    private var diskReadHistory = TelemetryRingBuffer(capacity: 60)
+    private var diskWriteHistory = TelemetryRingBuffer(capacity: 60)
     private var powerWattsHistory = TelemetryRingBuffer(capacity: 60)
     private var lastHistoryRecordedAt: Date = .distantPast
 
@@ -176,6 +178,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             gpuPercent: gpu.deviceUtilization,
             netRxBytesPerSec: network.rxBytesPerSec,
             netTxBytesPerSec: network.txBytesPerSec,
+            diskReadBytesPerSec: diskIO.readBytesPerSec,
+            diskWriteBytesPerSec: diskIO.writeBytesPerSec,
             systemPowerWatts: power.systemPowerWatts
         )
 
@@ -215,6 +219,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         gpuPercent: Double?,
         netRxBytesPerSec: Double,
         netTxBytesPerSec: Double,
+        diskReadBytesPerSec: Double,
+        diskWriteBytesPerSec: Double,
         systemPowerWatts: Double?
     ) -> TelemetryHistorySnapshot {
         lock.withLock {
@@ -223,6 +229,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 netTxHistory.append(netTxBytesPerSec)
                 cpuHistory.append(cpuPercent)
                 gpuHistory.append(gpuPercent ?? 0)
+                diskReadHistory.append(diskReadBytesPerSec)
+                diskWriteHistory.append(diskWriteBytesPerSec)
                 if let watts = systemPowerWatts, watts.isFinite, watts >= 0 {
                     powerWattsHistory.append(watts)
                 }
@@ -234,11 +242,18 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 secondary: netTxHistory.values(),
                 floor: 65_536.0 // 64 KB/s floor prevents tiny background pings from spiking full-height
             )
+            let diskPair = TelemetryAlgorithms.normalizeRatePair(
+                primary: diskReadHistory.values(),
+                secondary: diskWriteHistory.values(),
+                floor: 1_048_576.0 // 1 MB/s floor keeps idle metadata flushes calm near baseline
+            )
             return TelemetryHistorySnapshot(
                 netRx: netPair.primary,
                 netTx: netPair.secondary,
                 cpu: TelemetryAlgorithms.normalizePercentSeries(cpuHistory.values()),
                 gpu: TelemetryAlgorithms.normalizePercentSeries(gpuHistory.values()),
+                diskRead: diskPair.primary,
+                diskWrite: diskPair.secondary,
                 powerWatts: TelemetryAlgorithms.normalizePeakSeries(powerWattsHistory.values(), floor: 25.0)
             )
         }

@@ -489,6 +489,8 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
     public let netTx: [Double]
     public let cpu: [Double]
     public let gpu: [Double]
+    public let diskRead: [Double]
+    public let diskWrite: [Double]
     public let powerWatts: [Double]
 
     public static let empty = TelemetryHistorySnapshot(
@@ -496,6 +498,8 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
         netTx: [],
         cpu: [],
         gpu: [],
+        diskRead: [],
+        diskWrite: [],
         powerWatts: []
     )
 
@@ -504,12 +508,16 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
         netTx: [Double],
         cpu: [Double],
         gpu: [Double],
+        diskRead: [Double] = [],
+        diskWrite: [Double] = [],
         powerWatts: [Double]
     ) {
         self.netRx = netRx
         self.netTx = netTx
         self.cpu = cpu
         self.gpu = gpu
+        self.diskRead = diskRead
+        self.diskWrite = diskWrite
         self.powerWatts = powerWatts
     }
 }

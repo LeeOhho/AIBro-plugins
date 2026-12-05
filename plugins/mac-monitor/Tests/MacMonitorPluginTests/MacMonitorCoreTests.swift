@@ -343,6 +343,8 @@ private func makeFixtureSnapshot(now: Date = .now) -> MacSystemSnapshot {
             netTx: [0.05, 0.12, 0.18, 0.14],
             cpu: [0.15, 0.20, 0.30, 0.24],
             gpu: [0.05, 0.10, 0.12, 0.08],
+            diskRead: [0.20, 0.65, 0.40, 0.30],
+            diskWrite: [0.05, 0.15, 0.10, 0.08],
             powerWatts: [0.18, 0.22, 0.20, 0.19]
         )
     )
@@ -411,7 +413,8 @@ func serverAvoidsDoubleCollectionAndConformsToHostSchema() throws {
     #expect(jsonText.contains("Apple M6"))
     #expect(jsonText.contains("Swap"))
     #expect(jsonText.contains("SMART 正常"))
-    #expect(jsonText.contains("代理 SOCKS 127.0.0.1:17890"))
+    #expect(jsonText.contains("代理 SOCKS"))
+    #expect(jsonText.contains("127.0.0.1:17890"))
 
     // Verify every block uses only host-supported PluginUIBlock types and valid tones
     let allowedBlockTypes: Set<String> = ["hero", "metrics", "bars", "list", "callout", "actions", "empty"]
@@ -515,7 +518,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.2.0 schema")
+@Test("manifest.json is valid JSON with updated v1.3.0 schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -525,7 +528,7 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.2.0")
+    #expect(obj["version"] as? String == "1.3.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     let options = try #require(obj["optionsSchema"] as? [[String: Any]])
@@ -615,9 +618,10 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(barItems[0]["label"] as? String == "C1")
     #expect(barItems[0]["valueText"] as? String == "42%")
 
-    // Sparklines emitted on main page metrics (m-net, m-cpu, m-gpu, m-power) and popover hero
+    // Sparklines emitted on main page metrics (m-net, m-cpu, m-gpu, m-power), details grid (d-disk-io), and popover 2x3 grid
     let metricsBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-metrics" })
     let metricItems = try #require(metricsBlock["items"] as? [[String: Any]])
+    #expect(metricItems.count == 6)
     let netMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-net" })
     #expect((netMetric["sparkline"] as? [Double])?.count == 4)
     #expect((netMetric["sparklineSecondary"] as? [Double])?.count == 4)
@@ -626,9 +630,35 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     let powerMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-power" })
     #expect((powerMetric["sparkline"] as? [Double])?.count == 4)
 
+    // Details grid (3x2 small cards) replaces full-width list rows and includes Disk I/O dual sparkline
+    let detailsGrid = try #require(newBlocks.first { ($0["id"] as? String) == "page-details-grid" })
+    #expect(detailsGrid["type"] as? String == "metrics")
+    let detailItems = try #require(detailsGrid["items"] as? [[String: Any]])
+    #expect(detailItems.count == 6)
+    let diskIOCard = try #require(detailItems.first { ($0["id"] as? String) == "d-disk-io" })
+    #expect((diskIOCard["sparkline"] as? [Double])?.count == 4)
+    #expect((diskIOCard["sparklineSecondary"] as? [Double])?.count == 4)
+
+    // Bluetooth renders as multi-column small-card grid, not a full-width list
+    let btGrid = try #require(newBlocks.first { ($0["id"] as? String) == "page-bluetooth-grid" })
+    #expect(btGrid["type"] as? String == "metrics")
+
+    // Only one compact list (top processes) and zero full-width progress bars on process rows
+    let listBlocks = newBlocks.filter { ($0["type"] as? String) == "list" }
+    #expect(listBlocks.count == 1)
+    #expect(listBlocks[0]["id"] as? String == "page-processes")
+    let procRows = try #require(listBlocks[0]["rows"] as? [[String: Any]])
+    #expect(procRows.allSatisfy { $0["progress"] == nil })
+
+    // Popover uses 2x3 small-card grid (no full-width hero strip) + bluetooth small-card grid
     let popDoc = try #require(newCaptured.all().first { ($0["id"] as? String) == "pop1" }?["result"] as? [String: Any])
     let popBlocks = try #require(popDoc["blocks"] as? [[String: Any]])
-    let popHero = try #require(popBlocks.first { ($0["id"] as? String) == "pop-network" })
-    #expect((popHero["sparkline"] as? [Double])?.count == 4)
-    #expect((popHero["sparklineSecondary"] as? [Double])?.count == 4)
+    #expect(popBlocks.contains { ($0["type"] as? String) == "hero" } == false)
+    let popMetrics = try #require(popBlocks.first { ($0["id"] as? String) == "pop-metrics" })
+    let popMetricItems = try #require(popMetrics["items"] as? [[String: Any]])
+    #expect(popMetricItems.count == 6)
+    let popNet = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-net" })
+    #expect((popNet["sparkline"] as? [Double])?.count == 4)
+    #expect((popNet["sparklineSecondary"] as? [Double])?.count == 4)
+    #expect(popBlocks.contains { ($0["id"] as? String) == "pop-bt-grid" && ($0["type"] as? String) == "metrics" })
 }

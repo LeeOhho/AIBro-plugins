@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "com.aibro.plugin.mac-monitor",
   "name": "Mac 状态监控",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "minHostVersion": "1.1.0",
   "summary": "实时监控 Mac 网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/功耗、蓝牙外设电量与失控进程，纯只读不执行任何清理。",
   "runtime": {
