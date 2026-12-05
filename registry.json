@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-05T17:47:21Z",
+  "updatedAt": "2026-12-05T18:03:01Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -102,14 +102,14 @@
       "id": "com.aibro.plugin.mac-monitor",
       "name": "Mac 状态监控",
       "nameEn": "Mac Monitor",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "minHostVersion": "1.1.0",
-      "summary": "实时监控 Mac 网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/功耗、蓝牙外设电量与失控进程，纯只读不执行任何清理。",
-      "summaryEn": "Real-time read-only telemetry for network throughput, VPN/proxy, per-core CPU/GPU load, memory & swap, disk I/O & SMART, power/SMC watts, Bluetooth battery, and top processes.",
+      "summary": "实时监控 Mac 网速曲线、代理/VPN、CPU/GPU 温度与各核心柱阵、风扇转速、内存与 Swap、磁盘读写与 SMART、本机电源/功耗、蓝牙外设电量与应用级高占用进程，纯只读不执行任何清理。",
+      "summaryEn": "Real-time read-only telemetry for network throughput, VPN/proxy, CPU/GPU temperature & per-core load, fan speed, memory & swap, disk I/O & SMART, power/SMC watts, Bluetooth battery, and app-grouped processes.",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/v1.2.1/mac-monitor-1.3.0-darwin-arm64.tar.gz",
-      "sha256": "3a5a18931be03e145b962ea2e4a8e0113eb72b2f76973b62699d8a437cc5f932",
-      "sizeBytes": 229398,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v1.4.0/mac-monitor-1.4.0-darwin-arm64.tar.gz",
+      "sha256": "3639dd0fd03602cd1ee0e458938e54eb0428615711c3fd6ba332728ad4ae2175",
+      "sizeBytes": 257123,
       "capabilities": [
         "companion",
         "ui.page",
