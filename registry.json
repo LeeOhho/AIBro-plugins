@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-05T17:11:16Z",
+  "updatedAt": "2026-12-05T17:24:08Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -60,13 +60,14 @@
     {
       "id": "com.aibro.plugin.local-usage",
       "name": "本机用量统计",
-      "version": "1.0.0",
-      "minHostVersion": "2026.12.5",
+      "version": "1.1.0",
+      "minHostVersion": "1.0.0",
       "summary": "离线增量统计 30 个本机 AI 开发工具的 Token 用量、缓存命中率、趋势明细与真实调用速度，不读正文、不上传。",
+      "icon": "chart.bar",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.0.0/local-usage-1.0.0-darwin-arm64.tar.gz",
-      "sha256": "6a589f0b8974e286ff5954ce971c6264cedd9c12d74efec43d5034776b0b4512",
-      "sizeBytes": 628560,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/v1.2.1/local-usage-1.1.0-darwin-arm64.tar.gz",
+      "sha256": "28ab6ee6707426af6802f71e37c3f72134fbe8e2358e0070cc1177dc962bf1bb",
+      "sizeBytes": 730558,
       "capabilities": [
         "local.usage"
       ],
@@ -90,13 +91,13 @@
     {
       "id": "com.aibro.plugin.mac-monitor",
       "name": "Mac 状态监控",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "minHostVersion": "1.1.0",
       "summary": "实时监控 Mac 网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/功耗、蓝牙外设电量与失控进程，纯只读不执行任何清理。",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.1.2/mac-monitor-1.2.0-darwin-arm64.tar.gz",
-      "sha256": "e9c8704ac1dcec5e387c0364cb1d849c822ec4957f63823ce753be62d9d0e658",
-      "sizeBytes": 230630,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/v1.2.1/mac-monitor-1.3.0-darwin-arm64.tar.gz",
+      "sha256": "3a5a18931be03e145b962ea2e4a8e0113eb72b2f76973b62699d8a437cc5f932",
+      "sizeBytes": 229398,
       "capabilities": [
         "companion",
         "ui.page",
