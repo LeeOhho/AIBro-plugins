@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-05T15:36:56Z",
+  "updatedAt": "2026-12-05T17:06:20Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.codex-quota",
@@ -101,13 +101,13 @@
     {
       "id": "com.aibro.plugin.mac-monitor",
       "name": "Mac 状态监控",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "minHostVersion": "1.1.0",
-      "summary": "实时监控 Mac 网速、代理/VPN、CPU/GPU、内存与 Swap、磁盘读写与 SMART、本机电源/功耗、蓝牙外设电量与失控进程，纯只读不执行任何清理。",
+      "summary": "实时监控 Mac 网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/功耗、蓝牙外设电量与失控进程，纯只读不执行任何清理。",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.1.1/mac-monitor-1.1.0-darwin-arm64.tar.gz",
-      "sha256": "3beef1b98df2015efaf6a90042619ccf31116388ce362026b3f2f4fedb7eb5a4",
-      "sizeBytes": 221213,
+      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.1.2/mac-monitor-1.2.0-darwin-arm64.tar.gz",
+      "sha256": "e9c8704ac1dcec5e387c0364cb1d849c822ec4957f63823ce753be62d9d0e658",
+      "sizeBytes": 230630,
       "capabilities": [
         "companion",
         "ui.page",
