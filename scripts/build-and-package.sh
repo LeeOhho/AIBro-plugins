@@ -1,45 +1,61 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.0.0}"
+RELEASE_TAG="${1:-1.1.0}"
+ONLY_SLUG="${2:-}"
 REPO_OWNER="${AIBRO_PLUGINS_OWNER:-ysq3058301557-a11y}"
 REPO_NAME="${AIBRO_PLUGINS_REPO:-AIBro-plugins}"
 SIGN_IDENTITY="${AIBRO_PLUGIN_SIGN_IDENTITY:--}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
-DIST="${ROOT}/dist/v${VERSION}"
+DIST="${ROOT}/dist/v${RELEASE_TAG}"
 rm -rf "${DIST}"
 mkdir -p "${DIST}"
 
-# Resolve Go binary (honors AIBRO_GO_BIN override or PATH).
-GO_BIN="${AIBRO_GO_BIN:-$(command -v go || true)}"
-if [[ -z "${GO_BIN}" || ! -x "${GO_BIN}" ]]; then
-  echo "error: go binary not found in PATH (or set AIBRO_GO_BIN)" >&2
-  exit 1
+should_build() {
+  [[ -z "${ONLY_SLUG}" || "${ONLY_SLUG}" == "$1" ]]
+}
+
+if should_build "codex-quota"; then
+  echo "==> Building codex-quota (Swift arm64 Release)"
+  (cd "${ROOT}/plugins/codex-quota" && swift build -c release)
 fi
 
-echo "==> Building codex-quota (Swift arm64 Release)"
-(cd "${ROOT}/plugins/codex-quota" && swift build -c release)
+if should_build "api-quota"; then
+  GO_BIN="${AIBRO_GO_BIN:-$(command -v go || true)}"
+  if [[ -z "${GO_BIN}" || ! -x "${GO_BIN}" ]]; then
+    echo "error: go binary not found in PATH (or set AIBRO_GO_BIN)" >&2
+    exit 1
+  fi
+  echo "==> Building api-quota (Go arm64 Release)"
+  (
+    cd "${ROOT}/plugins/api-quota"
+    "${GO_BIN}" test -race ./...
+    mkdir -p .build/release
+    GOARCH=arm64 GOOS=darwin "${GO_BIN}" build -trimpath -o .build/release/aibro-plugin-api-quota ./cmd/aibro-plugin-api-quota
+  )
+fi
 
-echo "==> Building api-quota (Go arm64 Release)"
-(
-  cd "${ROOT}/plugins/api-quota"
-  "${GO_BIN}" test -race ./...
-  mkdir -p .build/release
-  GOARCH=arm64 GOOS=darwin "${GO_BIN}" build -trimpath -o .build/release/aibro-plugin-api-quota ./cmd/aibro-plugin-api-quota
-)
+if should_build "local-usage"; then
+  echo "==> Building local-usage (Swift arm64 Release)"
+  (cd "${ROOT}/plugins/local-usage" && swift build -c release)
+fi
 
-echo "==> Building local-usage (Swift arm64 Release)"
-(cd "${ROOT}/plugins/local-usage" && swift build -c release)
+if should_build "mac-monitor"; then
+  echo "==> Building mac-monitor (Swift arm64 Release)"
+  (cd "${ROOT}/plugins/mac-monitor" && swift build -c release)
+fi
 
 package_plugin() {
   local slug="$1"
   local bin_name="$2"
   local bin_src="$3"
   local manifest_src="${ROOT}/plugins/${slug}/manifest.json"
+  local pkg_version
+  pkg_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${manifest_src}")"
   local stage="${DIST}/stage-${slug}"
-  local archive="${DIST}/${slug}-${VERSION}-darwin-arm64.tar.gz"
+  local archive="${DIST}/${slug}-${pkg_version}-darwin-arm64.tar.gz"
 
   rm -rf "${stage}"
   mkdir -p "${stage}/bin"
@@ -53,33 +69,47 @@ package_plugin() {
   echo "Packaged ${archive}"
 }
 
-package_plugin "codex-quota" "aibro-plugin-codex-quota" "${ROOT}/plugins/codex-quota/.build/release/aibro-plugin-codex-quota"
-package_plugin "api-quota" "aibro-plugin-api-quota" "${ROOT}/plugins/api-quota/.build/release/aibro-plugin-api-quota"
-package_plugin "local-usage" "aibro-plugin-local-usage" "${ROOT}/plugins/local-usage/.build/release/aibro-plugin-local-usage"
+should_build "codex-quota" && package_plugin "codex-quota" "aibro-plugin-codex-quota" "${ROOT}/plugins/codex-quota/.build/release/aibro-plugin-codex-quota"
+should_build "api-quota" && package_plugin "api-quota" "aibro-plugin-api-quota" "${ROOT}/plugins/api-quota/.build/release/aibro-plugin-api-quota"
+should_build "local-usage" && package_plugin "local-usage" "aibro-plugin-local-usage" "${ROOT}/plugins/local-usage/.build/release/aibro-plugin-local-usage"
+should_build "mac-monitor" && package_plugin "mac-monitor" "aibro-plugin-mac-monitor" "${ROOT}/plugins/mac-monitor/.build/release/aibro-plugin-mac-monitor"
 
-python3 - "${ROOT}" "${DIST}" "${VERSION}" "${REPO_OWNER}" "${REPO_NAME}" <<'PY'
+python3 - "${ROOT}" "${DIST}" "${RELEASE_TAG}" "${REPO_OWNER}" "${REPO_NAME}" "${ONLY_SLUG}" <<'PY'
 import datetime, hashlib, json, os, sys
 
-root, dist, version, owner, repo = sys.argv[1:]
-slugs = ["codex-quota", "api-quota", "local-usage"]
+root, dist, release_tag, owner, repo, only_slug = sys.argv[1:]
+registry_path = os.path.join(root, "registry.json")
+existing_by_id = {}
+if os.path.exists(registry_path):
+    with open(registry_path, "r", encoding="utf-8") as f:
+        for item in json.load(f).get("plugins", []):
+            existing_by_id[item["id"]] = item
+
+slugs = ["codex-quota", "api-quota", "local-usage", "mac-monitor"]
 entries = []
 for slug in slugs:
     manifest_path = os.path.join(root, "plugins", slug, "manifest.json")
     with open(manifest_path, "r", encoding="utf-8") as f:
         m = json.load(f)
-    archive_name = f"{slug}-{version}-darwin-arm64.tar.gz"
+    pkg_version = m["version"]
+    archive_name = f"{slug}-{pkg_version}-darwin-arm64.tar.gz"
     archive_path = os.path.join(dist, archive_name)
+    if only_slug and slug != only_slug:
+        if m["id"] in existing_by_id:
+            entries.append(existing_by_id[m["id"]])
+            continue
+        raise SystemExit(f"Missing existing registry entry for {m['id']}")
     with open(archive_path, "rb") as f:
         data = f.read()
     sha256 = hashlib.sha256(data).hexdigest()
     entries.append({
         "id": m["id"],
         "name": m["name"],
-        "version": version,
+        "version": pkg_version,
         "minHostVersion": m["minHostVersion"],
         "summary": m["summary"],
         "platform": "darwin-arm64",
-        "downloadURL": f"https://github.com/{owner}/{repo}/releases/download/v{version}/{archive_name}",
+        "downloadURL": f"https://github.com/{owner}/{repo}/releases/download/v{release_tag}/{archive_name}",
         "sha256": sha256,
         "sizeBytes": len(data),
         "capabilities": m["capabilities"],
@@ -92,7 +122,7 @@ catalog = {
     "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "plugins": entries,
 }
-with open(os.path.join(root, "registry.json"), "w", encoding="utf-8") as f:
+with open(registry_path, "w", encoding="utf-8") as f:
     json.dump(catalog, f, ensure_ascii=False, indent=2)
     f.write("\n")
 print("Wrote registry.json with", len(entries), "plugins")

@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.plugin.mac-monitor",
+  "name": "Mac 状态监控",
+  "version": "1.0.0",
+  "minHostVersion": "1.1.0",
+  "summary": "实时监控 Mac 网速、CPU、GPU、内存、磁盘存储、已连接蓝牙外设电量与高占用进程，纯只读不执行任何清理。",
+  "runtime": {
+    "kind": "executable",
+    "entry": "bin/aibro-plugin-mac-monitor",
+    "transport": "stdio-jsonrpc",
+    "lifecycle": "resident"
+  },
+  "capabilities": [
+    "companion",
+    "ui.page",
+    "ui.popover",
+    "host.events"
+  ],
+  "slots": {
+    "menuBarMetrics": true,
+    "overviewCard": false,
+    "popoverCard": true,
+    "sidebarPage": {
+      "id": "mac-monitor",
+      "title": "本机监控",
+      "systemImage": "cpu",
+      "order": 15
+    }
+  },
+  "permissions": [
+    {
+      "kind": "system.telemetry",
+      "reason": "只读读取本机 CPU、GPU、内存、网卡流量、磁盘容量、蓝牙设备电量与进程占用，不执行任何清理或文件修改"
+    },
+    {
+      "kind": "host.notifications",
+      "reason": "当已连接蓝牙设备电量低于 20% 或系统盘空间不足 10% 时发送低频桌面提醒"
+    }
+  ],
+  "optionsSchema": [
+    {
+      "key": "menuBarMetric",
+      "title": "菜单栏指标",
+      "description": "选择接管菜单栏时展示的主要状态",
+      "kind": "choice",
+      "defaultValue": "network",
+      "choices": [
+        { "value": "network", "label": "实时网速" },
+        { "value": "cpu", "label": "CPU 与内存" },
+        { "value": "cpu_gpu", "label": "CPU 与 GPU" },
+        { "value": "disk", "label": "磁盘剩余空间" },
+        { "value": "bluetooth", "label": "蓝牙最低电量" }
+      ]
+    },
+    {
+      "key": "refreshSeconds",
+      "title": "采样间隔",
+      "description": "后台实时采样的刷新周期",
+      "kind": "choice",
+      "defaultValue": "3",
+      "choices": [
+        { "value": "2", "label": "2 秒" },
+        { "value": "3", "label": "3 秒（推荐）" },
+        { "value": "5", "label": "5 秒（省电）" },
+        { "value": "10", "label": "10 秒" }
+      ]
+    },
+    {
+      "key": "processSort",
+      "title": "高占用进程排序",
+      "kind": "choice",
+      "defaultValue": "cpu",
+      "choices": [
+        { "value": "cpu", "label": "按 CPU 占用" },
+        { "value": "memory", "label": "按内存占用" }
+      ]
+    },
+    {
+      "key": "lowBatteryAlert",
+      "title": "蓝牙低电提醒",
+      "description": "外设电量低于 20% 时推送提醒",
+      "kind": "toggle",
+      "defaultValue": true
+    },
+    {
+      "key": "lowDiskAlert",
+      "title": "存储不足提醒",
+      "description": "系统盘可用空间低于 10% 时推送提醒",
+      "kind": "toggle",
+      "defaultValue": true
+    }
+  ]
+}

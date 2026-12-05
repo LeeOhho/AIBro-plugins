@@ -11,6 +11,7 @@ AI Pro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 | `com.aibro.plugin.codex-quota` | Codex 额度监控 | Swift 可执行插件 | 只读监控官方 ChatGPT/Codex 5 小时与每周剩余额度 |
 | `com.aibro.plugin.api-quota` | API 额度监控 | Go 可执行插件 | 支持自定义 URL + 多把 Key 的模型目录读取、额度监控与显式调用诊断 |
 | `com.aibro.plugin.local-usage` | 本机用量统计 | Swift 可执行插件 | 增量统计 30 个本机 AI 工具用量、缓存命中率与调用速度 |
+| `com.aibro.plugin.mac-monitor` | Mac 状态监控 | Swift 常驻陪伴插件 | 纯只读实时监控网速、CPU、GPU、内存、磁盘存储、已连接蓝牙外设电量与高占用进程（需 AI Bro v1.1.0+） |
 
 ## 打包与发布
 
