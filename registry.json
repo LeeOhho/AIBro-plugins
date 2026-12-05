@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-05T18:09:26Z",
+  "updatedAt": "2026-12-05T18:18:05Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "minHostVersion": "1.2.2",
       "summary": "合并监控官方 ChatGPT / Codex 双周期额度与自定义 API 服务，支持单 URL 自定义命名并录入多把 AES-GCM 加密 Key、模型目录读取与调用诊断。",
       "summaryEn": "Unified monitor for official ChatGPT / Codex quota cycles and custom API services with multi-key AES-GCM vault, model catalog discovery, and invocation diagnostics.",
@@ -16,9 +16,9 @@
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.3.0/ai-subscriptions-1.3.0-darwin-arm64.tar.gz",
-      "sha256": "f40b70e13d3cbe76cb73df3b56471d5f15854c32205dbebab2b75ffdb7a84f70",
-      "sizeBytes": 6837794,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.3.1/ai-subscriptions-1.3.1-darwin-arm64.tar.gz",
+      "sha256": "c730a47243afb9c0a9765f509f1c105cdd535584559921cb44ccb9ac4b5ddb82",
+      "sizeBytes": 6840577,
       "capabilities": [
         "quota.codex",
         "quota.api",
