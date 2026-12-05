@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-05T17:24:36Z",
+  "updatedAt": "2026-12-05T17:35:10Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "minHostVersion": "1.2.2",
       "summary": "合并监控官方 ChatGPT / Codex 双周期额度与自定义 API 服务，支持单 URL 自定义命名并录入多把 AES-GCM 加密 Key、模型目录读取与调用诊断。",
       "summaryEn": "Unified monitor for official ChatGPT / Codex quota cycles and custom API services with multi-key AES-GCM vault, model catalog discovery, and invocation diagnostics.",
@@ -16,9 +16,9 @@
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/v1.2.0/ai-subscriptions-1.0.0-darwin-arm64.tar.gz",
-      "sha256": "0ead75d603401bb07cf2e29930865770753c30300967240fa442c015ed6a90ca",
-      "sizeBytes": 6817596,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/v1.2.3/ai-subscriptions-1.1.0-darwin-arm64.tar.gz",
+      "sha256": "225974c26ebcbccf5c53081d360ae57fef9545bb1953f6a5523f354be9f5ac83",
+      "sizeBytes": 6829087,
       "capabilities": [
         "quota.codex",
         "quota.api",
@@ -57,6 +57,10 @@
         {
           "kind": "storage.pluginKV",
           "reason": "在插件专属隔离目录保存自定义 API 名称、地址、模型选择与最近一次额度缓存"
+        },
+        {
+          "kind": "migration.legacyApiProviders",
+          "reason": "首次升级时通过宿主受控只读接口继承旧版 API 服务名称、地址与加密 Key（仅执行一次，绝不绕过宿主沙盒）"
         }
       ]
     },
