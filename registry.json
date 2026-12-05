@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-05T10:02:15Z",
+  "updatedAt": "2026-12-05T13:35:22Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.codex-quota",
@@ -95,6 +95,44 @@
         {
           "kind": "filesystem.localUsageLogs",
           "reason": "只读增量采集已支持的 30 个本机 AI 工具用量元数据目录及用户主动添加的目录，不读取对话正文或项目源码"
+        }
+      ]
+    },
+    {
+      "id": "com.aibro.plugin.mac-monitor",
+      "name": "Mac 状态监控",
+      "version": "1.0.0",
+      "minHostVersion": "1.1.0",
+      "summary": "实时监控 Mac 网速、CPU、GPU、内存、磁盘存储、已连接蓝牙外设电量与高占用进程，纯只读不执行任何清理。",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.1.0/mac-monitor-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "0bd2ccf71c1ee31a98950361d3c3f4ee92c890dacdd4fbbba2c0d920437ab286",
+      "sizeBytes": 101685,
+      "capabilities": [
+        "companion",
+        "ui.page",
+        "ui.popover",
+        "host.events"
+      ],
+      "slots": {
+        "menuBarMetrics": true,
+        "overviewCard": false,
+        "popoverCard": true,
+        "sidebarPage": {
+          "id": "mac-monitor",
+          "title": "本机监控",
+          "systemImage": "cpu",
+          "order": 15
+        }
+      },
+      "permissions": [
+        {
+          "kind": "system.telemetry",
+          "reason": "只读读取本机 CPU、GPU、内存、网卡流量、磁盘容量、蓝牙设备电量与进程占用，不执行任何清理或文件修改"
+        },
+        {
+          "kind": "host.notifications",
+          "reason": "当已连接蓝牙设备电量低于 20% 或系统盘空间不足 10% 时发送低频桌面提醒"
         }
       ]
     }
