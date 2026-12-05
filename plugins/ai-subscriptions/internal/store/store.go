@@ -1,0 +1,528 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"aibro.plugins/ai-subscriptions/internal/hostrpc"
+)
+
+const (
+	StateStorageKey    = "state.v1"
+	MaxProviders       = 120
+	MaxKeysPerProvider = 64
+	MaxTotalKeys       = 254
+	MaxURLBytes        = 8 * 1024
+	MaxNameBytes       = 512
+	MaxModelBytes      = 4 * 1024
+	MaxKeyBytes        = 4 * 1024
+	MaxHistoryPoints   = 30
+)
+
+// Protocol constants aligned with gatewayv1.ProviderProtocol.
+const (
+	ProtocolOpenAI    = "openai"
+	ProtocolAnthropic = "anthropic"
+	ProtocolGemini    = "gemini"
+)
+
+// QuotaKind constants.
+const (
+	QuotaKindPercent  = "percent"
+	QuotaKindMoney    = "money"
+	QuotaKindPoints   = "points"
+	QuotaKindQuantity = "quantity"
+)
+
+// QuotaItem represents one normalized quota reading.
+type QuotaItem struct {
+	Kind     string  `json:"kind"`               // percent | money | points | quantity
+	Window   string  `json:"window,omitempty"`   // fiveHour | sevenDay | monthly | overall
+	Currency string  `json:"currency,omitempty"` // USD | CNY | ...
+	Unit     string  `json:"unit,omitempty"`
+	Amount   float64 `json:"amount"`
+	ResetAt  string  `json:"resetAt,omitempty"`
+}
+
+// CredentialRecord stores non-secret metadata and cached diagnostics for one API key under a URL.
+// Raw API keys are NEVER placed in this struct; they live strictly in host AES-GCM secrets vault.
+type CredentialRecord struct {
+	ID                  string      `json:"id"`
+	Label               string      `json:"label"`
+	MaskedHint          string      `json:"maskedHint"`
+	Enabled             bool        `json:"enabled"`
+	SelectedModel       string      `json:"selectedModel,omitempty"`
+	Models              []string    `json:"models,omitempty"`
+	ConnectionState     string      `json:"connectionState"` // untested | connected | failed
+	ConnectionError     string      `json:"connectionError,omitempty"`
+	Quotas              []QuotaItem `json:"quotas,omitempty"`
+	QuotaError          string      `json:"quotaError,omitempty"`
+	QuotaUnsupported    bool        `json:"quotaUnsupported,omitempty"`
+	QuotaNotEntitled    bool        `json:"quotaNotEntitled,omitempty"`
+	InvocationState     string      `json:"invocationState,omitempty"` // "" | verified | failed
+	InvocationModel     string      `json:"invocationModel,omitempty"`
+	InvocationDetail    string      `json:"invocationDetail,omitempty"`
+	InvocationCheckedAt string      `json:"invocationCheckedAt,omitempty"`
+	LastCheckedAt       string      `json:"lastCheckedAt,omitempty"`
+	History             []float64   `json:"history,omitempty"`
+}
+
+// ProviderRecord represents one user-named API base URL with 1..N encrypted API keys.
+type ProviderRecord struct {
+	ID          string             `json:"id"`
+	Name        string             `json:"name"`
+	BaseURL     string             `json:"baseURL"`
+	Protocol    string             `json:"protocol"`
+	Expanded    bool               `json:"expanded"`
+	CreatedAt   string             `json:"createdAt"`
+	Credentials []CredentialRecord `json:"credentials"`
+}
+
+// CodexSnapshot caches the latest read-only official Codex quota result.
+type CodexSnapshot struct {
+	Status          string    `json:"status"` // idle | available | signedOut | applicationMissing | unavailable
+	MaskedEmail     string    `json:"maskedEmail,omitempty"`
+	FiveHourPercent *float64  `json:"fiveHourPercent,omitempty"`
+	SevenDayPercent *float64  `json:"sevenDayPercent,omitempty"`
+	FiveHourResetAt string    `json:"fiveHourResetAt,omitempty"`
+	SevenDayResetAt string    `json:"sevenDayResetAt,omitempty"`
+	LastCheckedAt   string    `json:"lastCheckedAt,omitempty"`
+	HistoryFiveHour []float64 `json:"historyFiveHour,omitempty"`
+	HistorySevenDay []float64 `json:"historySevenDay,omitempty"`
+}
+
+// FocusTarget identifies which subscription drives the menu bar and popover hero card.
+type FocusTarget struct {
+	Kind         string `json:"kind"` // codex | credential
+	ProviderID   string `json:"providerId,omitempty"`
+	CredentialID string `json:"credentialId,omitempty"`
+}
+
+// State is the complete non-secret persisted state stored via host.storage.
+type State struct {
+	SchemaVersion int              `json:"schemaVersion"`
+	Codex         CodexSnapshot    `json:"codex"`
+	Providers     []ProviderRecord `json:"providers"`
+	Focus         FocusTarget      `json:"focus"`
+}
+
+// NewDefaultState creates an empty initial state with Codex as default focus.
+func NewDefaultState() State {
+	return State{
+		SchemaVersion: 1,
+		Codex:         CodexSnapshot{Status: "idle"},
+		Providers:     []ProviderRecord{},
+		Focus:         FocusTarget{Kind: "codex"},
+	}
+}
+
+// NewID generates a random 16-byte lowercase hex identifier safe for vault/storage keys.
+func NewID() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "id0000000000000000"
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+// ProviderVaultKey returns the namespaced vault key storing all encrypted API keys for one URL provider.
+func ProviderVaultKey(providerID string) string {
+	return "provider_keys:" + providerID
+}
+
+// LoadState reads State from host scoped storage.
+func LoadState(ctx context.Context, host hostrpc.HostClient) (State, error) {
+	st := NewDefaultState()
+	if host == nil {
+		return st, nil
+	}
+	exists, err := host.StorageGet(ctx, StateStorageKey, &st)
+	if err != nil {
+		return st, err
+	}
+	if !exists {
+		return NewDefaultState(), nil
+	}
+	if st.SchemaVersion == 0 {
+		st.SchemaVersion = 1
+	}
+	if st.Codex.Status == "" {
+		st.Codex.Status = "idle"
+	}
+	if st.Focus.Kind != "codex" && st.Focus.Kind != "credential" {
+		st.Focus = FocusTarget{Kind: "codex"}
+	}
+	if st.Providers == nil {
+		st.Providers = []ProviderRecord{}
+	}
+	return st, nil
+}
+
+// SaveState persists non-secret State via host scoped storage.
+func SaveState(ctx context.Context, host hostrpc.HostClient, st State) error {
+	if host == nil {
+		return nil
+	}
+	st.SchemaVersion = 1
+	return host.StorageSet(ctx, StateStorageKey, st)
+}
+
+// LoadProviderSecrets loads the map[credentialID]rawAPIKey for a provider from the host AES-GCM vault.
+func LoadProviderSecrets(ctx context.Context, host hostrpc.HostClient, providerID string) (map[string]string, error) {
+	if host == nil {
+		return map[string]string{}, nil
+	}
+	raw, exists, err := host.SecretGet(ctx, ProviderVaultKey(providerID))
+	if err != nil {
+		return nil, err
+	}
+	if !exists || strings.TrimSpace(raw) == "" {
+		return map[string]string{}, nil
+	}
+	var out map[string]string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string]string{}
+	}
+	return out, nil
+}
+
+// SaveProviderSecrets persists map[credentialID]rawAPIKey for a provider in the host AES-GCM vault.
+func SaveProviderSecrets(ctx context.Context, host hostrpc.HostClient, providerID string, secrets map[string]string) error {
+	if host == nil {
+		return nil
+	}
+	if len(secrets) == 0 {
+		return host.SecretDelete(ctx, ProviderVaultKey(providerID))
+	}
+	encoded, err := json.Marshal(secrets)
+	if err != nil {
+		return err
+	}
+	return host.SecretSet(ctx, ProviderVaultKey(providerID), string(encoded))
+}
+
+// DeleteProviderSecrets wipes all encrypted keys for a provider from the host AES-GCM vault.
+func DeleteProviderSecrets(ctx context.Context, host hostrpc.HostClient, providerID string) error {
+	if host == nil {
+		return nil
+	}
+	return host.SecretDelete(ctx, ProviderVaultKey(providerID))
+}
+
+// ValidateProviderName enforces that every URL has an explicit, valid user-provided name.
+func ValidateProviderName(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return "", errors.New("服务名称不能包含换行或控制字符。")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("请为这个 API 地址输入名称。")
+	}
+	if len(trimmed) > MaxNameBytes {
+		return "", errors.New("服务名称过长，请缩短至 512 字节以内。")
+	}
+	return trimmed, nil
+}
+
+// ValidateOptionalModel validates an optional user-entered model name.
+func ValidateOptionalModel(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return "", errors.New("模型名称不能包含换行或控制字符。")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) > MaxModelBytes {
+		return "", errors.New("模型名称过长。")
+	}
+	return trimmed, nil
+}
+
+// NormalizeBaseURL normalizes a user-pasted URL and infers its protocol (openai / anthropic / gemini),
+// matching AI Bro's ProviderURLNormalizer behavior.
+func NormalizeBaseURL(raw string) (string, string, error) {
+	value := strings.TrimSpace(raw)
+	value = strings.Trim(value, `"'`+"`")
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > MaxURLBytes {
+		return "", "", errors.New("请检查 API 地址；远程服务需使用 HTTPS，本机地址可用 HTTP。")
+	}
+	if strings.ContainsAny(value, "\x00\r\n\t ") {
+		return "", "", errors.New("API 地址不能包含空白或控制字符。")
+	}
+	if !strings.Contains(value, "://") {
+		if looksLikeLoopback(value) {
+			value = "http://" + value
+		} else {
+			value = "https://" + value
+		}
+	}
+	u, err := url.Parse(value)
+	if err != nil || u == nil {
+		return "", "", errors.New("请检查 API 地址；远程服务需使用 HTTPS，本机地址可用 HTTP。")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", "", errors.New("仅支持 HTTPS（或本机 HTTP）API 地址。")
+	}
+	if u.User != nil {
+		return "", "", errors.New("API 地址中不允许嵌入账号密码。")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", "", errors.New("请检查 API 地址；缺少有效主机名。")
+	}
+	if scheme == "http" && !isLoopbackHost(host) {
+		return "", "", errors.New("远程 API 地址必须使用 HTTPS；仅本机地址允许 HTTP。")
+	}
+
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		if strings.Contains(host, ":") {
+			u.Host = "[" + host + "]:" + port
+		} else {
+			u.Host = host + ":" + port
+		}
+	} else {
+		if strings.Contains(host, ":") {
+			u.Host = "[" + host + "]"
+		} else {
+			u.Host = host
+		}
+	}
+	u.Scheme = scheme
+	u.RawQuery = ""
+	u.Fragment = ""
+
+	path := u.Path
+	for len(path) > 1 && strings.HasSuffix(path, "/") {
+		path = path[:len(path)-1]
+	}
+
+	proto := inferProtocol(host, path)
+
+	if proto == ProtocolGemini {
+		if idx := strings.Index(strings.ToLower(path), "/models/"); idx >= 0 {
+			path = path[:idx]
+		}
+	}
+	lowerPath := strings.ToLower(path)
+	for _, suffix := range []string{"/chat/completions", "/responses", "/completions", "/embeddings", "/models", "/messages"} {
+		if strings.HasSuffix(lowerPath, suffix) {
+			path = path[:len(path)-len(suffix)]
+			break
+		}
+	}
+	if path == "" || path == "/" {
+		if proto == ProtocolGemini {
+			path = "/v1beta"
+		} else {
+			path = "/v1"
+		}
+	}
+	for len(path) > 1 && strings.HasSuffix(path, "/") {
+		path = path[:len(path)-1]
+	}
+	u.Path = path
+	u.RawPath = ""
+
+	return u.String(), proto, nil
+}
+
+func inferProtocol(host, path string) string {
+	lowerHost := strings.ToLower(host)
+	lowerPath := strings.ToLower(path)
+	if lowerHost == "api.anthropic.com" || strings.HasSuffix(lowerHost, ".anthropic.com") || strings.HasSuffix(lowerPath, "/messages") {
+		return ProtocolAnthropic
+	}
+	if lowerHost == "generativelanguage.googleapis.com" ||
+		strings.Contains(lowerPath, "/v1beta/models/") ||
+		strings.Contains(lowerPath, ":generatecontent") ||
+		strings.Contains(lowerPath, ":streamgeneratecontent") {
+		return ProtocolGemini
+	}
+	return ProtocolOpenAI
+}
+
+func looksLikeLoopback(raw string) bool {
+	authority := raw
+	if idx := strings.IndexByte(authority, '/'); idx >= 0 {
+		authority = authority[:idx]
+	}
+	if strings.HasPrefix(authority, "[::1]") {
+		return true
+	}
+	host := authority
+	if h, _, err := net.SplitHostPort(authority); err == nil {
+		host = h
+	}
+	return isLoopbackHost(strings.ToLower(host))
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "::1" || host == "[::1]" {
+		return true
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) != 4 || parts[0] != "127" {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 || n > 255 {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseAPIKeys extracts, normalizes, validates, and deduplicates one or multiple API keys
+// from the single masked SecretField plus optional multiline TextEditor input.
+func ParseAPIKeys(singleKey, multilineKeys string) ([]string, int, error) {
+	var rawLines []string
+	if strings.TrimSpace(singleKey) != "" {
+		rawLines = append(rawLines, strings.Split(singleKey, "\n")...)
+	}
+	if strings.TrimSpace(multilineKeys) != "" {
+		rawLines = append(rawLines, strings.Split(multilineKeys, "\n")...)
+	}
+
+	seen := make(map[string]struct{}, len(rawLines))
+	keys := make([]string, 0, len(rawLines))
+	duplicates := 0
+
+	for _, line := range rawLines {
+		cleaned := cleanSingleAPIKey(line)
+		if cleaned == "" {
+			continue
+		}
+		if err := ValidateAPIKey(cleaned); err != nil {
+			return nil, 0, err
+		}
+		if _, exists := seen[cleaned]; exists {
+			duplicates++
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		keys = append(keys, cleaned)
+	}
+
+	if len(keys) == 0 {
+		return nil, 0, errors.New("请至少录入一把有效的 API Key（可在加密框输入，或在多行框每行粘贴一把）。")
+	}
+	if len(keys) > MaxKeysPerProvider {
+		return nil, 0, fmt.Errorf("同一 API 地址最多录入 %d 把 Key。", MaxKeysPerProvider)
+	}
+	return keys, duplicates, nil
+}
+
+func cleanSingleAPIKey(line string) string {
+	s := strings.TrimSpace(line)
+	s = strings.Trim(s, `"'`+"`,;")
+	s = strings.TrimSpace(s)
+	if len(s) >= 7 && strings.EqualFold(s[:7], "bearer ") {
+		s = strings.TrimSpace(s[7:])
+	}
+	return s
+}
+
+// ValidateAPIKey ensures a single key is syntactically safe for HTTP headers and vault storage.
+func ValidateAPIKey(key string) error {
+	if len(key) < 4 {
+		return errors.New("API Key 长度过短，请检查后重试。")
+	}
+	if len(key) > MaxKeyBytes {
+		return errors.New("API Key 超过长度上限。")
+	}
+	for _, r := range key {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return errors.New("API Key 包含空白或无效控制字符，请检查是否误粘了额外文本。")
+		}
+	}
+	return nil
+}
+
+// MaskAPIKey returns a safe non-secret hint for display in UI lists.
+func MaskAPIKey(raw string) string {
+	r := []rune(raw)
+	if len(r) >= 10 {
+		return string(r[:3]) + "•••" + string(r[len(r)-4:])
+	}
+	if len(r) >= 4 {
+		return "•••" + string(r[len(r)-2:])
+	}
+	return "••••"
+}
+
+// AppendHistory appends a clamped [0, 1] fraction point to a sparkline ring buffer.
+func AppendHistory(existing []float64, fraction float64) []float64 {
+	if fraction < 0 {
+		fraction = 0
+	}
+	if fraction > 1 {
+		fraction = 1
+	}
+	out := append(existing, fraction)
+	if len(out) > MaxHistoryPoints {
+		out = out[len(out)-MaxHistoryPoints:]
+	}
+	return out
+}
+
+// TotalCredentialCount returns total stored API keys across all providers.
+func (s *State) TotalCredentialCount() int {
+	total := 0
+	for _, p := range s.Providers {
+		total += len(p.Credentials)
+	}
+	return total
+}
+
+// FindProviderByID locates a provider index by ID.
+func (s *State) FindProviderByID(id string) int {
+	for i := range s.Providers {
+		if s.Providers[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// FindProviderByURL locates an existing provider sharing the same normalized URL and protocol.
+func (s *State) FindProviderByURL(baseURL, proto string) int {
+	for i := range s.Providers {
+		if s.Providers[i].BaseURL == baseURL && s.Providers[i].Protocol == proto {
+			return i
+		}
+	}
+	return -1
+}
+
+// NextKeyNumber returns the next sequential Key label number for a provider.
+func NextKeyNumber(creds []CredentialRecord) int {
+	maxNum := len(creds)
+	for _, c := range creds {
+		if strings.HasPrefix(c.Label, "Key ") {
+			if n, err := strconv.Atoi(strings.TrimSpace(c.Label[4:])); err == nil && n > maxNum {
+				maxNum = n
+			}
+		}
+	}
+	return maxNum + 1
+}

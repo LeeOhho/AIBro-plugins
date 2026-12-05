@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RELEASE_TAG="${1:-1.1.0}"
+RELEASE_TAG="${1:-1.2.0}"
 ONLY_SLUG="${2:-}"
 REPO_OWNER="${AIBRO_PLUGINS_OWNER:-ysq3058301557-a11y}"
 REPO_NAME="${AIBRO_PLUGINS_REPO:-AIBro-plugins}"
@@ -17,18 +17,46 @@ should_build() {
   [[ -z "${ONLY_SLUG}" || "${ONLY_SLUG}" == "$1" ]]
 }
 
-if should_build "codex-quota"; then
-  echo "==> Building codex-quota (Swift arm64 Release)"
-  (cd "${ROOT}/plugins/codex-quota" && swift build -c release)
-fi
+should_build_legacy() {
+  [[ -n "${ONLY_SLUG}" && "${ONLY_SLUG}" == "$1" ]]
+}
 
-if should_build "api-quota"; then
-  GO_BIN="${AIBRO_GO_BIN:-$(command -v go || true)}"
-  if [[ -z "${GO_BIN}" || ! -x "${GO_BIN}" ]]; then
+resolve_go_bin() {
+  local candidate="${AIBRO_GO_BIN:-$(command -v go || true)}"
+  if [[ -z "${candidate}" || ! -x "${candidate}" ]]; then
+    for fallback in "${ROOT}/../AIBro/.aibro-local/toolchains/"*/go/bin/go; do
+      if [[ -x "${fallback}" ]]; then
+        candidate="${fallback}"
+        break
+      fi
+    done
+  fi
+  if [[ -z "${candidate}" || ! -x "${candidate}" ]]; then
     echo "error: go binary not found in PATH (or set AIBRO_GO_BIN)" >&2
     exit 1
   fi
-  echo "==> Building api-quota (Go arm64 Release)"
+  echo "${candidate}"
+}
+
+if should_build "ai-subscriptions"; then
+  GO_BIN="$(resolve_go_bin)"
+  echo "==> Building ai-subscriptions (Go arm64 Release + macOS Security.framework)"
+  (
+    cd "${ROOT}/plugins/ai-subscriptions"
+    CGO_ENABLED=1 "${GO_BIN}" test -race ./...
+    mkdir -p .build/release
+    CGO_ENABLED=1 GOARCH=arm64 GOOS=darwin "${GO_BIN}" build -trimpath -o .build/release/aibro-plugin-ai-subscriptions ./cmd/aibro-plugin-ai-subscriptions
+  )
+fi
+
+if should_build_legacy "codex-quota"; then
+  echo "==> Building legacy codex-quota (Swift arm64 Release)"
+  (cd "${ROOT}/plugins/codex-quota" && swift build -c release)
+fi
+
+if should_build_legacy "api-quota"; then
+  GO_BIN="$(resolve_go_bin)"
+  echo "==> Building legacy api-quota (Go arm64 Release)"
   (
     cd "${ROOT}/plugins/api-quota"
     "${GO_BIN}" test -race ./...
@@ -69,8 +97,9 @@ package_plugin() {
   echo "Packaged ${archive}"
 }
 
-should_build "codex-quota" && package_plugin "codex-quota" "aibro-plugin-codex-quota" "${ROOT}/plugins/codex-quota/.build/release/aibro-plugin-codex-quota"
-should_build "api-quota" && package_plugin "api-quota" "aibro-plugin-api-quota" "${ROOT}/plugins/api-quota/.build/release/aibro-plugin-api-quota"
+should_build "ai-subscriptions" && package_plugin "ai-subscriptions" "aibro-plugin-ai-subscriptions" "${ROOT}/plugins/ai-subscriptions/.build/release/aibro-plugin-ai-subscriptions"
+should_build_legacy "codex-quota" && package_plugin "codex-quota" "aibro-plugin-codex-quota" "${ROOT}/plugins/codex-quota/.build/release/aibro-plugin-codex-quota"
+should_build_legacy "api-quota" && package_plugin "api-quota" "aibro-plugin-api-quota" "${ROOT}/plugins/api-quota/.build/release/aibro-plugin-api-quota"
 should_build "local-usage" && package_plugin "local-usage" "aibro-plugin-local-usage" "${ROOT}/plugins/local-usage/.build/release/aibro-plugin-local-usage"
 should_build "mac-monitor" && package_plugin "mac-monitor" "aibro-plugin-mac-monitor" "${ROOT}/plugins/mac-monitor/.build/release/aibro-plugin-mac-monitor"
 
@@ -85,7 +114,8 @@ if os.path.exists(registry_path):
         for item in json.load(f).get("plugins", []):
             existing_by_id[item["id"]] = item
 
-slugs = ["codex-quota", "api-quota", "local-usage", "mac-monitor"]
+# Store catalog promotes the merged AI Subscriptions plugin (retiring standalone codex-quota / api-quota from new discovery).
+slugs = ["ai-subscriptions", "local-usage", "mac-monitor"]
 entries = []
 for slug in slugs:
     manifest_path = os.path.join(root, "plugins", slug, "manifest.json")
@@ -102,12 +132,18 @@ for slug in slugs:
     with open(archive_path, "rb") as f:
         data = f.read()
     sha256 = hashlib.sha256(data).hexdigest()
-    entries.append({
+    entry = {
         "id": m["id"],
         "name": m["name"],
         "version": pkg_version,
         "minHostVersion": m["minHostVersion"],
         "summary": m["summary"],
+    }
+    if m.get("icon"):
+        entry["icon"] = m["icon"]
+    if m.get("replaces"):
+        entry["replaces"] = m["replaces"]
+    entry.update({
         "platform": "darwin-arm64",
         "downloadURL": f"https://github.com/{owner}/{repo}/releases/download/v{release_tag}/{archive_name}",
         "sha256": sha256,
@@ -116,6 +152,7 @@ for slug in slugs:
         "slots": m["slots"],
         "permissions": m["permissions"],
     })
+    entries.append(entry)
 
 catalog = {
     "schemaVersion": 1,

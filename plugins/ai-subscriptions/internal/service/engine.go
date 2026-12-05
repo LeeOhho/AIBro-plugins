@@ -1,0 +1,1328 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
+	"aibro.plugins/ai-subscriptions/internal/codex"
+	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/hostrpc"
+	"aibro.plugins/ai-subscriptions/internal/store"
+)
+
+// CodexReader abstracts official Codex quota reads for testability.
+type CodexReader interface {
+	Read(ctx context.Context) codex.ReadResponse
+}
+
+// APIProber abstracts probe.Service for testability.
+type APIProber interface {
+	ProbeWithQuotaHint(ctx context.Context, source config.Source, includeQuota bool, hint *gatewayv1.QuotaProbeHint) *gatewayv1.ProbeSourceResponse
+	VerifyInvocation(ctx context.Context, source config.Source) *gatewayv1.ProbeSourceResponse
+}
+
+// Options mirrors manifest.json optionsSchema.
+type Options struct {
+	RefreshIntervalSeconds int
+	EnableCodex            bool
+}
+
+func DefaultOptions() Options {
+	return Options{
+		RefreshIntervalSeconds: 300,
+		EnableCodex:            true,
+	}
+}
+
+type statusBanner struct {
+	Title   string
+	Message string
+	Tone    string // accent | success | warning | critical
+}
+
+// Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
+type Engine struct {
+	host   hostrpc.HostClient
+	codex  CodexReader
+	prober APIProber
+	now    func() time.Time
+
+	mu          sync.RWMutex
+	state       store.State
+	options     Options
+	banner      *statusBanner
+	loadOnce    sync.Once
+	loadedCh    chan struct{}
+	refreshing  bool
+	codexBusy   bool
+	busyCredIDs map[string]bool
+	lastUpdated time.Time
+
+	sem         chan struct{}
+	optionsCh   chan struct{}
+	rootCtx     context.Context
+	rootCancel  context.CancelFunc
+	wg          sync.WaitGroup
+}
+
+// NewEngine creates a new AI Subscriptions plugin engine.
+func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProber) *Engine {
+	return &Engine{
+		host:        host,
+		codex:       codexReader,
+		prober:      prober,
+		now:         time.Now,
+		state:       store.NewDefaultState(),
+		options:     DefaultOptions(),
+		loadedCh:    make(chan struct{}),
+		busyCredIDs: make(map[string]bool),
+		sem:         make(chan struct{}, 4),
+		optionsCh:   make(chan struct{}, 1),
+	}
+}
+
+// ApplyOptions applies handshake or live option updates from the host.
+func (e *Engine) ApplyOptions(raw map[string]any) {
+	if len(raw) == 0 {
+		return
+	}
+	e.mu.Lock()
+	if v, ok := raw["refreshIntervalSeconds"]; ok {
+		if sec, ok := parseOptionInt(v); ok {
+			if sec < 60 {
+				sec = 60
+			}
+			if sec > 3600 {
+				sec = 3600
+			}
+			e.options.RefreshIntervalSeconds = sec
+		}
+	}
+	if v, ok := raw["enableCodex"].(bool); ok {
+		e.options.EnableCodex = v
+	}
+	e.mu.Unlock()
+
+	select {
+	case e.optionsCh <- struct{}{}:
+	default:
+	}
+
+	e.pushLiveUpdates()
+}
+
+func parseOptionInt(raw any) (int, bool) {
+	switch v := raw.(type) {
+	case float64:
+		return int(v), true
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n), true
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// Start loads persisted state and launches the resident background refresh loop.
+func (e *Engine) Start(ctx context.Context) {
+	e.mu.Lock()
+	if e.rootCtx != nil {
+		e.mu.Unlock()
+		return
+	}
+	e.rootCtx, e.rootCancel = context.WithCancel(ctx)
+	runCtx := e.rootCtx
+	e.mu.Unlock()
+
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		e.loadInitialState(runCtx)
+		e.RefreshAll(runCtx)
+
+		for {
+			interval := e.refreshInterval()
+			timer := time.NewTimer(interval)
+			select {
+			case <-runCtx.Done():
+				timer.Stop()
+				return
+			case <-e.optionsCh:
+				timer.Stop()
+				continue
+			case <-timer.C:
+				e.RefreshAll(runCtx)
+			}
+		}
+	}()
+}
+
+// Stop cancels all background work cleanly.
+func (e *Engine) Stop() {
+	e.mu.Lock()
+	cancel := e.rootCancel
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	e.wg.Wait()
+}
+
+func (e *Engine) refreshInterval() time.Duration {
+	e.mu.RLock()
+	sec := e.options.RefreshIntervalSeconds
+	e.mu.RUnlock()
+	if sec < 60 {
+		sec = 60
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (e *Engine) loadInitialState(ctx context.Context) {
+	e.loadOnce.Do(func() {
+		defer close(e.loadedCh)
+		st, err := store.LoadState(ctx, e.host)
+		e.mu.Lock()
+		if err == nil {
+			e.state = st
+		}
+		e.mu.Unlock()
+		if err != nil && e.host != nil {
+			e.host.Log("warning", "加载插件状态失败，使用空初始状态："+err.Error())
+		}
+		e.pushLiveUpdates()
+	})
+}
+
+func (e *Engine) EnsureLoaded(ctx context.Context) {
+	go e.loadInitialState(ctx)
+	select {
+	case <-e.loadedCh:
+	case <-ctx.Done():
+	}
+}
+
+func (e *Engine) ensureLoaded(ctx context.Context) {
+	e.EnsureLoaded(ctx)
+}
+
+func (e *Engine) persistStateLocked(ctx context.Context) error {
+	snapshot := cloneState(e.state)
+	return store.SaveState(ctx, e.host, snapshot)
+}
+
+func (e *Engine) pushLiveUpdates() {
+	if e.host == nil {
+		return
+	}
+	e.host.PushMenuBar(e.RenderMenuBar())
+	e.host.PushBadge(e.ComputeBadge())
+	e.host.InvalidateUI("all")
+}
+
+// RefreshAll refreshes Codex (if enabled) and all enabled API credentials concurrently with bounded permits.
+func (e *Engine) RefreshAll(ctx context.Context) {
+	e.ensureLoaded(ctx)
+	e.mu.Lock()
+	if e.refreshing {
+		e.mu.Unlock()
+		return
+	}
+	e.refreshing = true
+	enableCodex := e.options.EnableCodex
+	providerIDs := make([]string, 0, len(e.state.Providers))
+	for _, p := range e.state.Providers {
+		providerIDs = append(providerIDs, p.ID)
+	}
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		e.refreshing = false
+		e.lastUpdated = e.now()
+		e.mu.Unlock()
+		e.pushLiveUpdates()
+	}()
+
+	var wg sync.WaitGroup
+	if enableCodex {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.RefreshCodex(ctx)
+		}()
+	}
+	for _, pid := range providerIDs {
+		wg.Add(1)
+		go func(providerID string) {
+			defer wg.Done()
+			e.RefreshProvider(ctx, providerID)
+		}(pid)
+	}
+	wg.Wait()
+}
+
+// RefreshCodex performs a read-only official Codex quota query.
+func (e *Engine) RefreshCodex(ctx context.Context) {
+	e.mu.Lock()
+	if !e.options.EnableCodex || e.codexBusy || e.codex == nil {
+		e.mu.Unlock()
+		return
+	}
+	e.codexBusy = true
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		e.codexBusy = false
+		e.mu.Unlock()
+	}()
+
+	qCtx, cancel := context.WithTimeout(ctx, 16*time.Second)
+	defer cancel()
+
+	resp := e.codex.Read(qCtx)
+	nowISO := e.now().UTC().Format(time.RFC3339)
+
+	e.mu.Lock()
+	e.state.Codex.Status = resp.Status
+	e.state.Codex.LastCheckedAt = nowISO
+	if resp.Status == "available" && resp.Account != nil {
+		if resp.Account.MaskedEmail != nil {
+			e.state.Codex.MaskedEmail = *resp.Account.MaskedEmail
+		}
+		e.state.Codex.FiveHourPercent = nil
+		e.state.Codex.SevenDayPercent = nil
+		e.state.Codex.FiveHourResetAt = ""
+		e.state.Codex.SevenDayResetAt = ""
+		for _, m := range resp.Account.Quota {
+			if m.RemainingPercent == nil {
+				continue
+			}
+			val := m.RemainingPercent.Amount
+			switch m.RemainingPercent.Window {
+			case codex.WindowFiveHour:
+				e.state.Codex.FiveHourPercent = &val
+				e.state.Codex.HistoryFiveHour = store.AppendHistory(e.state.Codex.HistoryFiveHour, val/100.0)
+			case codex.WindowSevenDay:
+				e.state.Codex.SevenDayPercent = &val
+				e.state.Codex.HistorySevenDay = store.AppendHistory(e.state.Codex.HistorySevenDay, val/100.0)
+			}
+		}
+		if resp.Account.ResetDates != nil {
+			if ts, ok := resp.Account.ResetDates[codex.WindowFiveHour]; ok {
+				e.state.Codex.FiveHourResetAt = ts.UTC().Format(time.RFC3339)
+			}
+			if ts, ok := resp.Account.ResetDates[codex.WindowSevenDay]; ok {
+				e.state.Codex.SevenDayResetAt = ts.UTC().Format(time.RFC3339)
+			}
+		}
+	} else if resp.Status == "signedOut" || resp.Status == "applicationMissing" {
+		e.state.Codex.MaskedEmail = ""
+		e.state.Codex.FiveHourPercent = nil
+		e.state.Codex.SevenDayPercent = nil
+		e.state.Codex.FiveHourResetAt = ""
+		e.state.Codex.SevenDayResetAt = ""
+	}
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
+}
+
+// RefreshProvider refreshes all enabled credentials under one URL provider with bounded concurrency.
+func (e *Engine) RefreshProvider(ctx context.Context, providerID string) {
+	e.mu.RLock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.RUnlock()
+		return
+	}
+	provider := e.state.Providers[pIdx]
+	credIDs := make([]string, 0, len(provider.Credentials))
+	for _, c := range provider.Credentials {
+		if c.Enabled {
+			credIDs = append(credIDs, c.ID)
+		}
+	}
+	e.mu.RUnlock()
+
+	if len(credIDs) == 0 {
+		return
+	}
+
+	secrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
+	if err != nil {
+		if e.host != nil {
+			e.host.Log("error", fmt.Sprintf("读取「%s」加密凭据失败：%v", provider.Name, err))
+		}
+		return
+	}
+
+	var wg sync.WaitGroup
+	for _, cid := range credIDs {
+		rawKey := secrets[cid]
+		wg.Add(1)
+		go func(credID, apiKey string) {
+			defer wg.Done()
+			e.probeSingleCredential(ctx, providerID, credID, apiKey)
+		}(cid, rawKey)
+	}
+	wg.Wait()
+}
+
+func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, rawKey string) {
+	if e.prober == nil {
+		return
+	}
+	select {
+	case e.sem <- struct{}{}:
+		defer func() { <-e.sem }()
+	case <-ctx.Done():
+		return
+	}
+
+	e.mu.Lock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	provider := e.state.Providers[pIdx]
+	cIdx := findCredIndex(provider.Credentials, credID)
+	if cIdx < 0 || !provider.Credentials[cIdx].Enabled {
+		e.mu.Unlock()
+		return
+	}
+	cred := provider.Credentials[cIdx]
+	e.busyCredIDs[credID] = true
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		delete(e.busyCredIDs, credID)
+		e.mu.Unlock()
+	}()
+
+	nowISO := e.now().UTC().Format(time.RFC3339)
+
+	if strings.TrimSpace(rawKey) == "" {
+		e.applyCredentialMissingSecret(ctx, providerID, credID, nowISO)
+		return
+	}
+
+	parsedURL, err := url.Parse(provider.BaseURL)
+	if err != nil {
+		return
+	}
+	src := config.Source{
+		ID:            cred.ID,
+		DisplayName:   provider.Name,
+		BaseURL:       parsedURL,
+		APIKey:        rawKey,
+		UpstreamModel: cred.SelectedModel,
+		Protocol:      toConfigProtocol(provider.Protocol),
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
+	defer cancel()
+	resp := e.prober.ProbeWithQuotaHint(probeCtx, src, true, nil)
+
+	e.mu.Lock()
+	pIdx = e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	// Ensure URL did not change while probe was in flight.
+	if e.state.Providers[pIdx].BaseURL != provider.BaseURL {
+		e.mu.Unlock()
+		return
+	}
+	cIdx = findCredIndex(e.state.Providers[pIdx].Credentials, credID)
+	if cIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	target := &e.state.Providers[pIdx].Credentials[cIdx]
+	target.LastCheckedAt = nowISO
+
+	if resp.GetReachable() {
+		target.ConnectionState = "connected"
+		target.ConnectionError = ""
+		target.Models = resp.GetModels()
+		if target.SelectedModel == "" && len(target.Models) > 0 {
+			target.SelectedModel = target.Models[0]
+		}
+	} else {
+		target.ConnectionState = "failed"
+		target.ConnectionError = formatProbeError(resp.GetErrorCode(), resp.GetErrorMessage())
+	}
+
+	if len(resp.GetQuota()) > 0 {
+		items := convertProtoQuotas(resp.GetQuota())
+		target.Quotas = items
+		target.QuotaError = ""
+		target.QuotaUnsupported = false
+		target.QuotaNotEntitled = false
+		if frac := fractionFromQuota(items); frac != nil {
+			target.History = store.AppendHistory(target.History, *frac)
+		}
+	} else if code := resp.GetQuotaErrorCode(); code != "" {
+		target.Quotas = nil
+		target.QuotaUnsupported = code == "quota_unsupported" || code == "unsupported"
+		target.QuotaNotEntitled = code == "quota_not_entitled"
+		if target.QuotaUnsupported || target.QuotaNotEntitled {
+			target.QuotaError = ""
+		} else {
+			target.QuotaError = formatProbeError(code, resp.GetQuotaErrorMessage())
+		}
+	}
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
+}
+
+func (e *Engine) applyCredentialMissingSecret(ctx context.Context, providerID, credID, nowISO string) {
+	e.mu.Lock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx >= 0 {
+		cIdx := findCredIndex(e.state.Providers[pIdx].Credentials, credID)
+		if cIdx >= 0 {
+			c := &e.state.Providers[pIdx].Credentials[cIdx]
+			c.ConnectionState = "failed"
+			c.ConnectionError = "加密凭据缺失，请删除后重新录入该 Key"
+			c.LastCheckedAt = nowISO
+		}
+	}
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
+}
+
+// VerifyCredential runs an explicit, short model invocation diagnostic for a single credential.
+func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string) (string, bool) {
+	if e.prober == nil {
+		return "探测服务不可用", false
+	}
+	e.mu.RLock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.RUnlock()
+		return "服务已不存在", false
+	}
+	provider := e.state.Providers[pIdx]
+	cIdx := findCredIndex(provider.Credentials, credID)
+	if cIdx < 0 {
+		e.mu.RUnlock()
+		return "Key 已不存在", false
+	}
+	cred := provider.Credentials[cIdx]
+	e.mu.RUnlock()
+
+	if !cred.Enabled {
+		return "该 Key 已停用，请先启用后再验证调用", false
+	}
+	if strings.TrimSpace(cred.SelectedModel) == "" {
+		return "请先选择或填写一个模型名称后再验证调用", false
+	}
+
+	secrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
+	if err != nil {
+		return "读取加密凭据失败：" + err.Error(), false
+	}
+	rawKey := secrets[credID]
+	if strings.TrimSpace(rawKey) == "" {
+		return "该 Key 的加密凭据缺失，请重新录入", false
+	}
+	parsedURL, err := url.Parse(provider.BaseURL)
+	if err != nil {
+		return "服务地址无效", false
+	}
+
+	src := config.Source{
+		ID:            cred.ID,
+		DisplayName:   provider.Name,
+		BaseURL:       parsedURL,
+		APIKey:        rawKey,
+		UpstreamModel: cred.SelectedModel,
+		Protocol:      toConfigProtocol(provider.Protocol),
+	}
+
+	vCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	resp := e.prober.VerifyInvocation(vCtx, src)
+	nowISO := e.now().UTC().Format(time.RFC3339)
+
+	passed := false
+	detail := "调用未返回有效响应"
+	if inv := resp.GetInvocation(); inv != nil && inv.GetResult() != nil {
+		res := inv.GetResult()
+		if res.GetState() == gatewayv1.InvocationCheckState_INVOCATION_CHECK_STATE_PASSED {
+			passed = true
+			detail = fmt.Sprintf("调用通过（%d ms）", res.GetLatencyMs())
+		} else {
+			detail = formatProbeError(res.GetCode(), fmt.Sprintf("HTTP %d", res.GetHttpStatus()))
+		}
+	} else if resp.GetErrorCode() != "" {
+		detail = formatProbeError(resp.GetErrorCode(), resp.GetErrorMessage())
+	}
+
+	e.mu.Lock()
+	pIdx = e.state.FindProviderByID(providerID)
+	if pIdx >= 0 && e.state.Providers[pIdx].BaseURL == provider.BaseURL {
+		cIdx = findCredIndex(e.state.Providers[pIdx].Credentials, credID)
+		if cIdx >= 0 && e.state.Providers[pIdx].Credentials[cIdx].SelectedModel == cred.SelectedModel {
+			target := &e.state.Providers[pIdx].Credentials[cIdx]
+			if passed {
+				target.InvocationState = "verified"
+			} else {
+				target.InvocationState = "failed"
+			}
+			target.InvocationModel = cred.SelectedModel
+			target.InvocationDetail = detail
+			target.InvocationCheckedAt = nowISO
+		}
+	}
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
+	return detail, passed
+}
+
+// MARK: - Declarative Action Dispatcher
+
+type actionPayload struct {
+	ProviderID   string         `json:"providerId,omitempty"`
+	CredentialID string         `json:"credentialId,omitempty"`
+	FocusKind    string         `json:"focusKind,omitempty"`
+	Values       map[string]any `json:"values,omitempty"`
+}
+
+// HandleAction executes a declarative UI action (instant button or native modal form submit)
+// and returns the refreshed PageDocument.
+func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload json.RawMessage) PageDocument {
+	e.ensureLoaded(ctx)
+	var p actionPayload
+	if len(rawPayload) > 0 && string(rawPayload) != "null" {
+		_ = json.Unmarshal(rawPayload, &p)
+	}
+
+	switch actionID {
+	case "banner.dismiss":
+		e.setBanner(nil)
+
+	case "refresh.all":
+		e.setBanner(&statusBanner{Title: "正在刷新", Message: "已触发 Codex 与全部已启用 API 的额度刷新。", Tone: "accent"})
+		e.launchBackground(func(bgCtx context.Context) {
+			e.RefreshAll(bgCtx)
+			e.setBanner(nil)
+			e.pushLiveUpdates()
+		})
+
+	case "codex.refresh":
+		e.launchBackground(func(bgCtx context.Context) {
+			e.RefreshCodex(bgCtx)
+		})
+
+	case "focus.set":
+		e.handleFocusSet(ctx, p)
+
+	case "provider.add":
+		e.handleAddProvider(ctx, p.Values)
+
+	case "provider.addKeys":
+		e.handleAddKeys(ctx, p.ProviderID, p.Values)
+
+	case "provider.edit":
+		e.handleEditProvider(ctx, p.ProviderID, p.Values)
+
+	case "provider.toggleExpand":
+		e.handleToggleExpand(ctx, p.ProviderID)
+
+	case "provider.refresh":
+		pid := p.ProviderID
+		e.launchBackground(func(bgCtx context.Context) {
+			e.RefreshProvider(bgCtx, pid)
+		})
+
+	case "provider.delete":
+		e.handleDeleteProvider(ctx, p.ProviderID, p.Values)
+
+	case "credential.manage":
+		e.handleManageCredential(ctx, p.ProviderID, p.CredentialID, p.Values)
+	}
+
+	return e.RenderPage()
+}
+
+func (e *Engine) launchBackground(fn func(context.Context)) {
+	e.mu.RLock()
+	runCtx := e.rootCtx
+	e.mu.RUnlock()
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		fn(runCtx)
+	}()
+}
+
+func (e *Engine) setBanner(b *statusBanner) {
+	e.mu.Lock()
+	e.banner = b
+	e.mu.Unlock()
+}
+
+func (e *Engine) handleFocusSet(ctx context.Context, p actionPayload) {
+	e.mu.Lock()
+	switch p.FocusKind {
+	case "codex":
+		e.state.Focus = store.FocusTarget{Kind: "codex"}
+	case "credential":
+		if p.ProviderID != "" && p.CredentialID != "" {
+			e.state.Focus = store.FocusTarget{
+				Kind:         "credential",
+				ProviderID:   p.ProviderID,
+				CredentialID: p.CredentialID,
+			}
+		}
+	}
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
+}
+
+func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
+	nameRaw := stringField(values, "name")
+	urlRaw := stringField(values, "baseURL")
+	singleKey := stringField(values, "apiKey")
+	extraKeys := stringField(values, "extraKeys")
+	modelRaw := stringField(values, "selectedModel")
+
+	// Enforce explicit user naming for every URL!
+	name, err := store.ValidateProviderName(nameRaw)
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "无法添加服务", Message: err.Error(), Tone: "warning"})
+		return
+	}
+	baseURL, proto, err := store.NormalizeBaseURL(urlRaw)
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "API 地址无效", Message: err.Error(), Tone: "warning"})
+		return
+	}
+	selectedModel, err := store.ValidateOptionalModel(modelRaw)
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "模型名称无效", Message: err.Error(), Tone: "warning"})
+		return
+	}
+	keys, dupInBatch, err := store.ParseAPIKeys(singleKey, extraKeys)
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "API Key 无效", Message: err.Error(), Tone: "warning"})
+		return
+	}
+
+	e.mu.RLock()
+	existingIdx := e.state.FindProviderByURL(baseURL, proto)
+	totalKeys := e.state.TotalCredentialCount()
+	providerCount := len(e.state.Providers)
+	var existingProvider store.ProviderRecord
+	if existingIdx >= 0 {
+		existingProvider = e.state.Providers[existingIdx]
+	}
+	e.mu.RUnlock()
+
+	// If URL already exists, append unique keys into that URL's pool (preserving existing user name).
+	if existingIdx >= 0 {
+		e.appendKeysToProvider(ctx, existingProvider.ID, keys, selectedModel, dupInBatch, true)
+		return
+	}
+
+	if providerCount >= store.MaxProviders {
+		e.setBanner(&statusBanner{Title: "已达服务数量上限", Message: fmt.Sprintf("最多支持配置 %d 个独立 API 地址。", store.MaxProviders), Tone: "warning"})
+		return
+	}
+	if totalKeys+len(keys) > store.MaxTotalKeys {
+		e.setBanner(&statusBanner{Title: "Key 总数超出上限", Message: fmt.Sprintf("全部服务最多共保存 %d 把 Key。", store.MaxTotalKeys), Tone: "warning"})
+		return
+	}
+
+	providerID := store.NewID()
+	nowISO := e.now().UTC().Format(time.RFC3339)
+	creds := make([]store.CredentialRecord, 0, len(keys))
+	secretMap := make(map[string]string, len(keys))
+	for i, rawKey := range keys {
+		cid := store.NewID()
+		creds = append(creds, store.CredentialRecord{
+			ID:              cid,
+			Label:           fmt.Sprintf("Key %d", i+1),
+			MaskedHint:      store.MaskAPIKey(rawKey),
+			Enabled:         true,
+			SelectedModel:   selectedModel,
+			ConnectionState: "untested",
+		})
+		secretMap[cid] = rawKey
+	}
+
+	// Write encrypted secrets to host AES-GCM vault FIRST; never commit metadata if vault write fails.
+	if err := store.SaveProviderSecrets(ctx, e.host, providerID, secretMap); err != nil {
+		e.setBanner(&statusBanner{Title: "加密保存失败", Message: "写入基座加密凭据仓失败：" + err.Error(), Tone: "critical"})
+		return
+	}
+
+	newProvider := store.ProviderRecord{
+		ID:          providerID,
+		Name:        name,
+		BaseURL:     baseURL,
+		Protocol:    proto,
+		Expanded:    len(creds) > 1,
+		CreatedAt:   nowISO,
+		Credentials: creds,
+	}
+
+	e.mu.Lock()
+	e.state.Providers = append(e.state.Providers, newProvider)
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
+		// Rollback encrypted vault on storage failure.
+		_ = store.DeleteProviderSecrets(ctx, e.host, providerID)
+		e.mu.Lock()
+		if idx := e.state.FindProviderByID(providerID); idx >= 0 {
+			e.state.Providers = append(e.state.Providers[:idx], e.state.Providers[idx+1:]...)
+		}
+		e.mu.Unlock()
+		e.setBanner(&statusBanner{Title: "保存配置失败", Message: err.Error(), Tone: "critical"})
+		return
+	}
+
+	msg := fmt.Sprintf("已保存「%s」（%d 把加密 Key），正在后台读取模型目录与额度。", name, len(creds))
+	if dupInBatch > 0 {
+		msg += fmt.Sprintf("（已自动去除 %d 把重复 Key）", dupInBatch)
+	}
+	e.setBanner(&statusBanner{Title: "已添加 API 服务", Message: msg, Tone: "success"})
+	if e.host != nil {
+		e.host.Log("info", fmt.Sprintf("已添加服务「%s」（%d 把 Key）", name, len(creds)))
+	}
+	e.pushLiveUpdates()
+
+	e.launchBackground(func(bgCtx context.Context) {
+		e.RefreshProvider(bgCtx, providerID)
+	})
+}
+
+func (e *Engine) handleAddKeys(ctx context.Context, providerID string, values map[string]any) {
+	singleKey := stringField(values, "apiKey")
+	extraKeys := stringField(values, "extraKeys")
+	modelRaw := stringField(values, "selectedModel")
+
+	selectedModel, err := store.ValidateOptionalModel(modelRaw)
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "模型名称无效", Message: err.Error(), Tone: "warning"})
+		return
+	}
+	keys, dupInBatch, err := store.ParseAPIKeys(singleKey, extraKeys)
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "API Key 无效", Message: err.Error(), Tone: "warning"})
+		return
+	}
+	e.appendKeysToProvider(ctx, providerID, keys, selectedModel, dupInBatch, false)
+}
+
+func (e *Engine) appendKeysToProvider(
+	ctx context.Context,
+	providerID string,
+	incomingKeys []string,
+	selectedModel string,
+	dupInBatch int,
+	mergedBySameURL bool,
+) {
+	e.mu.RLock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.RUnlock()
+		e.setBanner(&statusBanner{Title: "服务不存在", Message: "目标 API 服务已被移除。", Tone: "warning"})
+		return
+	}
+	provider := e.state.Providers[pIdx]
+	totalKeys := e.state.TotalCredentialCount()
+	e.mu.RUnlock()
+
+	existingSecrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "读取凭据仓失败", Message: err.Error(), Tone: "critical"})
+		return
+	}
+	existingValues := make(map[string]struct{}, len(existingSecrets))
+	for _, v := range existingSecrets {
+		existingValues[v] = struct{}{}
+	}
+
+	var uniqueNew []string
+	dupExisting := 0
+	for _, k := range incomingKeys {
+		if _, exists := existingValues[k]; exists {
+			dupExisting++
+			continue
+		}
+		uniqueNew = append(uniqueNew, k)
+	}
+	if len(uniqueNew) == 0 {
+		e.setBanner(&statusBanner{
+			Title:   "无新增 Key",
+			Message: fmt.Sprintf("「%s」已包含这些 Key，未重复写入。", provider.Name),
+			Tone:    "warning",
+		})
+		return
+	}
+	if len(provider.Credentials)+len(uniqueNew) > store.MaxKeysPerProvider {
+		e.setBanner(&statusBanner{
+			Title:   "超出单服务上限",
+			Message: fmt.Sprintf("「%s」最多保存 %d 把 Key，当前还可新增 %d 把。", provider.Name, store.MaxKeysPerProvider, max(0, store.MaxKeysPerProvider-len(provider.Credentials))),
+			Tone:    "warning",
+		})
+		return
+	}
+	if totalKeys+len(uniqueNew) > store.MaxTotalKeys {
+		e.setBanner(&statusBanner{Title: "Key 总数超出上限", Message: fmt.Sprintf("全部服务最多共保存 %d 把 Key。", store.MaxTotalKeys), Tone: "warning"})
+		return
+	}
+
+	nextNum := store.NextKeyNumber(provider.Credentials)
+	newCreds := make([]store.CredentialRecord, 0, len(uniqueNew))
+	updatedSecrets := make(map[string]string, len(existingSecrets)+len(uniqueNew))
+	for k, v := range existingSecrets {
+		updatedSecrets[k] = v
+	}
+	for i, rawKey := range uniqueNew {
+		cid := store.NewID()
+		newCreds = append(newCreds, store.CredentialRecord{
+			ID:              cid,
+			Label:           fmt.Sprintf("Key %d", nextNum+i),
+			MaskedHint:      store.MaskAPIKey(rawKey),
+			Enabled:         true,
+			SelectedModel:   selectedModel,
+			ConnectionState: "untested",
+		})
+		updatedSecrets[cid] = rawKey
+	}
+
+	if err := store.SaveProviderSecrets(ctx, e.host, providerID, updatedSecrets); err != nil {
+		e.setBanner(&statusBanner{Title: "加密保存失败", Message: err.Error(), Tone: "critical"})
+		return
+	}
+
+	e.mu.Lock()
+	pIdx = e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	e.state.Providers[pIdx].Credentials = append(e.state.Providers[pIdx].Credentials, newCreds...)
+	e.state.Providers[pIdx].Expanded = true
+	providerName := e.state.Providers[pIdx].Name
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
+		_ = store.SaveProviderSecrets(ctx, e.host, providerID, existingSecrets)
+		e.setBanner(&statusBanner{Title: "保存配置失败", Message: err.Error(), Tone: "critical"})
+		return
+	}
+
+	prefix := fmt.Sprintf("已为「%s」追加 %d 把加密 Key", providerName, len(newCreds))
+	if mergedBySameURL {
+		prefix = fmt.Sprintf("检测到相同 URL，已将 %d 把新 Key 合并至「%s」Key 池", len(newCreds), providerName)
+	}
+	if totalDups := dupInBatch + dupExisting; totalDups > 0 {
+		prefix += fmt.Sprintf("（跳过 %d 把重复 Key）", totalDups)
+	}
+	e.setBanner(&statusBanner{Title: "已更新 Key 池", Message: prefix + "，正在后台刷新额度。", Tone: "success"})
+	e.pushLiveUpdates()
+
+	e.launchBackground(func(bgCtx context.Context) {
+		for _, c := range newCreds {
+			e.probeSingleCredential(bgCtx, providerID, c.ID, updatedSecrets[c.ID])
+		}
+	})
+}
+
+func (e *Engine) handleEditProvider(ctx context.Context, providerID string, values map[string]any) {
+	name, err := store.ValidateProviderName(stringField(values, "name"))
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "名称无效", Message: err.Error(), Tone: "warning"})
+		return
+	}
+	baseURL, proto, err := store.NormalizeBaseURL(stringField(values, "baseURL"))
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "API 地址无效", Message: err.Error(), Tone: "warning"})
+		return
+	}
+
+	urlChanged := false
+	e.mu.Lock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	for i, other := range e.state.Providers {
+		if i != pIdx && other.BaseURL == baseURL && other.Protocol == proto {
+			e.mu.Unlock()
+			e.setBanner(&statusBanner{Title: "地址冲突", Message: fmt.Sprintf("该 URL 已被服务「%s」使用。", other.Name), Tone: "warning"})
+			return
+		}
+	}
+	target := &e.state.Providers[pIdx]
+	target.Name = name
+	if target.BaseURL != baseURL || target.Protocol != proto {
+		urlChanged = true
+		target.BaseURL = baseURL
+		target.Protocol = proto
+		// Clear stale catalog/quota/invocation evidence after URL change.
+		for i := range target.Credentials {
+			c := &target.Credentials[i]
+			c.Models = nil
+			c.Quotas = nil
+			c.QuotaError = ""
+			c.ConnectionState = "untested"
+			c.ConnectionError = ""
+			c.InvocationState = ""
+			c.InvocationDetail = ""
+			c.History = nil
+		}
+	}
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.setBanner(&statusBanner{Title: "已更新服务", Message: fmt.Sprintf("服务名称已更新为「%s」。", name), Tone: "success"})
+	e.pushLiveUpdates()
+
+	if urlChanged {
+		e.launchBackground(func(bgCtx context.Context) {
+			e.RefreshProvider(bgCtx, providerID)
+		})
+	}
+}
+
+func (e *Engine) handleToggleExpand(ctx context.Context, providerID string) {
+	e.mu.Lock()
+	if idx := e.state.FindProviderByID(providerID); idx >= 0 {
+		e.state.Providers[idx].Expanded = !e.state.Providers[idx].Expanded
+	}
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
+}
+
+func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, values map[string]any) {
+	if values != nil {
+		if confirmed, ok := values["confirm"].(bool); ok && !confirmed {
+			e.setBanner(&statusBanner{Title: "已取消移除", Message: "未勾选确认开关，服务与加密 Key 均已保留。", Tone: "neutral"})
+			return
+		}
+	}
+	e.mu.Lock()
+	idx := e.state.FindProviderByID(providerID)
+	if idx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	removedName := e.state.Providers[idx].Name
+	e.state.Providers = append(e.state.Providers[:idx], e.state.Providers[idx+1:]...)
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.DeleteProviderSecrets(ctx, e.host, providerID)
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.setBanner(&statusBanner{Title: "已移除服务", Message: fmt.Sprintf("已移除「%s」并销毁其全部加密 Key。", removedName), Tone: "accent"})
+	e.pushLiveUpdates()
+}
+
+func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID string, values map[string]any) {
+	op := stringField(values, "operation")
+	if op == "" {
+		op = "save"
+	}
+
+	if op == "delete" {
+		e.deleteSingleCredential(ctx, providerID, credID)
+		return
+	}
+
+	manualModel, err := store.ValidateOptionalModel(stringField(values, "manualModel"))
+	if err != nil {
+		e.setBanner(&statusBanner{Title: "模型名称无效", Message: err.Error(), Tone: "warning"})
+		return
+	}
+	chosenModel := strings.TrimSpace(stringField(values, "selectedModel"))
+	finalModel := chosenModel
+	if manualModel != "" {
+		finalModel = manualModel
+	}
+	enabledProvided := false
+	enabledVal := true
+	if v, ok := values["enabled"].(bool); ok {
+		enabledProvided = true
+		enabledVal = v
+	}
+
+	e.mu.Lock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	cIdx := findCredIndex(e.state.Providers[pIdx].Credentials, credID)
+	if cIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	target := &e.state.Providers[pIdx].Credentials[cIdx]
+	if enabledProvided {
+		target.Enabled = enabledVal
+	}
+	if finalModel != "" && finalModel != target.SelectedModel {
+		target.SelectedModel = finalModel
+		// Do not reuse mismatched invocation evidence after switching model.
+		target.InvocationState = ""
+		target.InvocationModel = ""
+		target.InvocationDetail = ""
+		target.InvocationCheckedAt = ""
+	}
+	if op == "focus" {
+		e.state.Focus = store.FocusTarget{
+			Kind:         "credential",
+			ProviderID:   providerID,
+			CredentialID: credID,
+		}
+	}
+	credLabel := target.Label
+	providerName := e.state.Providers[pIdx].Name
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+
+	switch op {
+	case "focus":
+		e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: fmt.Sprintf("菜单栏现在展示 %s · %s。", providerName, credLabel), Tone: "success"})
+		e.pushLiveUpdates()
+	case "refresh":
+		e.setBanner(&statusBanner{Title: "正在刷新", Message: fmt.Sprintf("正在刷新 %s · %s 的目录与额度。", providerName, credLabel), Tone: "accent"})
+		e.pushLiveUpdates()
+		e.launchBackground(func(bgCtx context.Context) {
+			secrets, err := store.LoadProviderSecrets(bgCtx, e.host, providerID)
+			if err == nil {
+				e.probeSingleCredential(bgCtx, providerID, credID, secrets[credID])
+			}
+			e.setBanner(nil)
+			e.pushLiveUpdates()
+		})
+	case "verify":
+		detail, ok := e.VerifyCredential(ctx, providerID, credID)
+		if ok {
+			e.setBanner(&statusBanner{Title: "模型调用验证通过", Message: fmt.Sprintf("%s · %s：%s", providerName, credLabel, detail), Tone: "success"})
+		} else {
+			e.setBanner(&statusBanner{Title: "模型调用验证失败", Message: fmt.Sprintf("%s · %s：%s", providerName, credLabel, detail), Tone: "warning"})
+		}
+		e.pushLiveUpdates()
+	default:
+		e.setBanner(&statusBanner{Title: "已保存 Key 设置", Message: fmt.Sprintf("已更新 %s · %s 配置。", providerName, credLabel), Tone: "success"})
+		e.pushLiveUpdates()
+	}
+}
+
+func (e *Engine) deleteSingleCredential(ctx context.Context, providerID, credID string) {
+	secrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
+	if err == nil {
+		delete(secrets, credID)
+		_ = store.SaveProviderSecrets(ctx, e.host, providerID, secrets)
+	}
+
+	e.mu.Lock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	creds := e.state.Providers[pIdx].Credentials
+	cIdx := findCredIndex(creds, credID)
+	if cIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	removedLabel := creds[cIdx].Label
+	providerName := e.state.Providers[pIdx].Name
+	e.state.Providers[pIdx].Credentials = append(creds[:cIdx], creds[cIdx+1:]...)
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.setBanner(&statusBanner{Title: "已移除 Key", Message: fmt.Sprintf("已删除 %s · %s 并销毁加密凭据。", providerName, removedLabel), Tone: "accent"})
+	e.pushLiveUpdates()
+}
+
+// MARK: - Helpers
+
+func findCredIndex(creds []store.CredentialRecord, credID string) int {
+	for i := range creds {
+		if creds[i].ID == credID {
+			return i
+		}
+	}
+	return -1
+}
+
+func stringField(values map[string]any, key string) string {
+	if values == nil {
+		return ""
+	}
+	v, ok := values[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+func toConfigProtocol(proto string) config.Protocol {
+	switch proto {
+	case store.ProtocolAnthropic:
+		return config.ProtocolAnthropic
+	case store.ProtocolGemini:
+		return config.ProtocolGemini
+	default:
+		return config.ProtocolOpenAI
+	}
+}
+
+func convertProtoQuotas(raw []*gatewayv1.QuotaMetric) []store.QuotaItem {
+	out := make([]store.QuotaItem, 0, len(raw))
+	for _, m := range raw {
+		if m == nil {
+			continue
+		}
+		amt, err := strconv.ParseFloat(strings.TrimSpace(m.GetAmountDecimal()), 64)
+		if err != nil {
+			continue
+		}
+		item := store.QuotaItem{
+			Currency: m.GetCurrency(),
+			Unit:     m.GetUnit(),
+			Amount:   amt,
+		}
+		switch m.GetKind() {
+		case gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_REMAINING_PERCENT:
+			item.Kind = store.QuotaKindPercent
+			item.Window = protoWindowName(m.GetWindow())
+		case gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_MONEY:
+			item.Kind = store.QuotaKindMoney
+		case gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_POINTS:
+			item.Kind = store.QuotaKindPoints
+		case gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_QUANTITY:
+			item.Kind = store.QuotaKindQuantity
+		default:
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func protoWindowName(w gatewayv1.QuotaWindow) string {
+	switch w {
+	case gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR:
+		return "fiveHour"
+	case gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY:
+		return "sevenDay"
+	case gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY:
+		return "monthly"
+	default:
+		return "overall"
+	}
+}
+
+func formatProbeError(code, message string) string {
+	switch code {
+	case "auth_failed", "unauthorized", "invalid_api_key":
+		return "Key 鉴权失败，请检查 Key 是否有效"
+	case "forbidden":
+		return "权限不足（403）"
+	case "rate_limited":
+		return "触发限流（429），稍后重试"
+	case "timeout":
+		return "请求超时"
+	case "network_error", "network_unavailable", "unreachable":
+		return "无法连接到服务地址"
+	case "invalid_quota_response":
+		return "额度接口返回格式无法识别"
+	case "model_not_found":
+		return "所选模型不可用"
+	default:
+		if strings.TrimSpace(message) != "" {
+			return message
+		}
+		if code != "" {
+			return code
+		}
+		return "读取失败"
+	}
+}
+
+func cloneState(st store.State) store.State {
+	cp := st
+	if st.Codex.FiveHourPercent != nil {
+		v := *st.Codex.FiveHourPercent
+		cp.Codex.FiveHourPercent = &v
+	}
+	if st.Codex.SevenDayPercent != nil {
+		v := *st.Codex.SevenDayPercent
+		cp.Codex.SevenDayPercent = &v
+	}
+	cp.Codex.HistoryFiveHour = append([]float64(nil), st.Codex.HistoryFiveHour...)
+	cp.Codex.HistorySevenDay = append([]float64(nil), st.Codex.HistorySevenDay...)
+	cp.Providers = make([]store.ProviderRecord, len(st.Providers))
+	for i, p := range st.Providers {
+		pCopy := p
+		pCopy.Credentials = make([]store.CredentialRecord, len(p.Credentials))
+		for j, c := range p.Credentials {
+			cCopy := c
+			cCopy.Models = append([]string(nil), c.Models...)
+			cCopy.Quotas = append([]store.QuotaItem(nil), c.Quotas...)
+			cCopy.History = append([]float64(nil), c.History...)
+			pCopy.Credentials[j] = cCopy
+		}
+		cp.Providers[i] = pCopy
+	}
+	return cp
+}

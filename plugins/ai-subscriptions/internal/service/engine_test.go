@@ -1,0 +1,465 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
+	"aibro.plugins/ai-subscriptions/internal/codex"
+	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/store"
+)
+
+type fakeHostClient struct {
+	mu           sync.Mutex
+	secrets      map[string]string
+	storage      map[string]json.RawMessage
+	menuBarPushes []MenuBarPayload
+	invalidates  int
+	badges       []any
+	logs         []string
+}
+
+func newFakeHost() *fakeHostClient {
+	return &fakeHostClient{
+		secrets: make(map[string]string),
+		storage: make(map[string]json.RawMessage),
+	}
+}
+
+func (f *fakeHostClient) SecretGet(_ context.Context, key string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.secrets[key]
+	return v, ok, nil
+}
+
+func (f *fakeHostClient) SecretSet(_ context.Context, key, value string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.secrets[key] = value
+	return nil
+}
+
+func (f *fakeHostClient) SecretDelete(_ context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.secrets, key)
+	return nil
+}
+
+func (f *fakeHostClient) SecretList(_ context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := make([]string, 0, len(f.secrets))
+	for k := range f.secrets {
+		keys = append(keys, k)
+	}
+	return keys, nil
+}
+
+func (f *fakeHostClient) StorageGet(_ context.Context, key string, dst any) (bool, error) {
+	f.mu.Lock()
+	raw, ok := f.storage[key]
+	f.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	if dst != nil {
+		if err := json.Unmarshal(raw, dst); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (f *fakeHostClient) StorageSet(_ context.Context, key string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.storage[key] = raw
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeHostClient) StorageDelete(_ context.Context, key string) error {
+	f.mu.Lock()
+	delete(f.storage, key)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeHostClient) PushMenuBar(payload any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p, ok := payload.(MenuBarPayload); ok {
+		f.menuBarPushes = append(f.menuBarPushes, p)
+	}
+}
+
+func (f *fakeHostClient) InvalidateUI(_ string) {
+	f.mu.Lock()
+	f.invalidates++
+	f.mu.Unlock()
+}
+
+func (f *fakeHostClient) PushBadge(badge any) {
+	f.mu.Lock()
+	f.badges = append(f.badges, badge)
+	f.mu.Unlock()
+}
+
+func (f *fakeHostClient) Log(_, msg string) {
+	f.mu.Lock()
+	f.logs = append(f.logs, msg)
+	f.mu.Unlock()
+}
+
+type fakeCodexReader struct {
+	resp codex.ReadResponse
+}
+
+func (f fakeCodexReader) Read(_ context.Context) codex.ReadResponse {
+	return f.resp
+}
+
+type fakeAPIProber struct {
+	mu           sync.Mutex
+	probeResp    func(src config.Source) *gatewayv1.ProbeSourceResponse
+	verifyResp   func(src config.Source) *gatewayv1.ProbeSourceResponse
+	probedKeys   []string
+	verifiedKeys []string
+}
+
+func (f *fakeAPIProber) ProbeWithQuotaHint(_ context.Context, src config.Source, _ bool, _ *gatewayv1.QuotaProbeHint) *gatewayv1.ProbeSourceResponse {
+	f.mu.Lock()
+	f.probedKeys = append(f.probedKeys, src.APIKey)
+	fn := f.probeResp
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(src)
+	}
+	return &gatewayv1.ProbeSourceResponse{
+		Reachable: true,
+		Models:    []string{"gpt-5.4", "deepseek-chat"},
+		Quota: []*gatewayv1.QuotaMetric{
+			{
+				Kind:          gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_MONEY,
+				AmountDecimal: "12.5",
+				Currency:      "USD",
+			},
+		},
+	}
+}
+
+func (f *fakeAPIProber) VerifyInvocation(_ context.Context, src config.Source) *gatewayv1.ProbeSourceResponse {
+	f.mu.Lock()
+	f.verifiedKeys = append(f.verifiedKeys, src.APIKey)
+	fn := f.verifyResp
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(src)
+	}
+	return &gatewayv1.ProbeSourceResponse{
+		Reachable: true,
+		Invocation: &gatewayv1.ModelInvocationCheck{
+			Model: src.UpstreamModel,
+			Result: &gatewayv1.InvocationCheckResult{
+				State:      gatewayv1.InvocationCheckState_INVOCATION_CHECK_STATE_PASSED,
+				HttpStatus: 200,
+				LatencyMs:  240,
+			},
+		},
+	}
+}
+
+func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing.T) {
+	host := newFakeHost()
+	email := "le***@example.com"
+	cx := fakeCodexReader{
+		resp: codex.ReadResponse{
+			Status: "available",
+			Account: &codex.AccountPayload{
+				MaskedEmail: &email,
+				Quota: []codex.QuotaMetric{
+					{RemainingPercent: &codex.RemainingPercentPayload{Window: codex.WindowFiveHour, Amount: 88}},
+					{RemainingPercent: &codex.RemainingPercentPayload{Window: codex.WindowSevenDay, Amount: 76}},
+				},
+				LastCheckedAt: codex.ISO8601Date(time.Date(2026, 12, 6, 1, 0, 0, 0, time.UTC)),
+			},
+		},
+	}
+	prober := &fakeAPIProber{}
+	eng := NewEngine(host, cx, prober)
+	eng.RefreshCodex(context.Background())
+
+	// 1. Reject adding URL without explicit user-provided name.
+	badPayload, _ := json.Marshal(map[string]any{
+		"values": map[string]any{
+			"name":    "   ",
+			"baseURL": "https://api.example.com/v1",
+			"apiKey":  "sk-secret-key-0001",
+		},
+	})
+	doc := eng.HandleAction(context.Background(), "provider.add", badPayload)
+	if len(eng.state.Providers) != 0 {
+		t.Fatalf("expected 0 providers when name is blank, got %d", len(eng.state.Providers))
+	}
+	if len(doc.Blocks) == 0 || doc.Blocks[0].Type != "callout" || !strings.Contains(doc.Blocks[0].Message, "输入名称") {
+		t.Fatalf("expected naming validation callout, got %+v", doc.Blocks)
+	}
+
+	// 2. Add named URL with 3 keys (1 in SecretField + 2 in multiline + 1 duplicate).
+	addPayload, _ := json.Marshal(map[string]any{
+		"values": map[string]any{
+			"name":          "团队中转站",
+			"baseURL":       "api.example.com/v1/chat/completions",
+			"apiKey":        "sk-secret-key-0001",
+			"extraKeys":     "sk-secret-key-0002\nsk-secret-key-0001\nsk-secret-key-0003",
+			"selectedModel": "gpt-5.4",
+		},
+	})
+	doc = eng.HandleAction(context.Background(), "provider.add", addPayload)
+	eng.Stop() // wait for background probes to finish
+
+	if len(eng.state.Providers) != 1 {
+		t.Fatalf("expected 1 provider, got %d", len(eng.state.Providers))
+	}
+	p := eng.state.Providers[0]
+	if p.Name != "团队中转站" {
+		t.Fatalf("unexpected provider name: %q", p.Name)
+	}
+	if p.BaseURL != "https://api.example.com/v1" {
+		t.Fatalf("unexpected normalized URL: %q", p.BaseURL)
+	}
+	if len(p.Credentials) != 3 {
+		t.Fatalf("expected 3 deduplicated keys under same URL, got %d", len(p.Credentials))
+	}
+
+	// Verify ZERO plaintext keys appear in host.storage or rendered UI!
+	storageRaw := string(host.storage[store.StateStorageKey])
+	for _, secret := range []string{"sk-secret-key-0001", "sk-secret-key-0002", "sk-secret-key-0003"} {
+		if strings.Contains(storageRaw, secret) {
+			t.Fatalf("plaintext secret %q leaked into host.storage!", secret)
+		}
+	}
+	renderedJSON, _ := json.Marshal(eng.RenderPage())
+	if strings.Contains(string(renderedJSON), "sk-secret-key-0001") {
+		t.Fatal("plaintext secret leaked into declarative page JSON!")
+	}
+	// Verify all 3 secrets live in host AES-GCM secrets vault under provider_keys:<id>.
+	vaultRaw, ok := host.secrets[store.ProviderVaultKey(p.ID)]
+	if !ok || !strings.Contains(vaultRaw, "sk-secret-key-0003") {
+		t.Fatalf("expected encrypted secrets in host vault, got ok=%v", ok)
+	}
+
+	// Verify aggregated quota across 3 keys ($12.5 * 3 = $37.5).
+	agg := AggregateProvider(eng.state.Providers[0])
+	if agg.Summary != "合计 $37.5" {
+		t.Fatalf("expected aggregated USD sum '合计 $37.5', got %q", agg.Summary)
+	}
+
+	// 3. Append 1 more key to the SAME URL via provider.addKeys (skipping duplicate).
+	appendPayload, _ := json.Marshal(map[string]any{
+		"providerId": p.ID,
+		"values": map[string]any{
+			"apiKey":    "sk-secret-key-0004",
+			"extraKeys": "sk-secret-key-0002", // duplicate of existing key in vault
+		},
+	})
+	_ = eng.HandleAction(context.Background(), "provider.addKeys", appendPayload)
+	eng.Stop()
+	if len(eng.state.Providers[0].Credentials) != 4 {
+		t.Fatalf("expected 4 keys after appending unique key, got %d", len(eng.state.Providers[0].Credentials))
+	}
+
+	// 4. Explicit invocation verification + switch menu bar focus to Key 1.
+	firstCredID := eng.state.Providers[0].Credentials[0].ID
+	verifyPayload, _ := json.Marshal(map[string]any{
+		"providerId":   p.ID,
+		"credentialId": firstCredID,
+		"values": map[string]any{
+			"enabled":   true,
+			"operation": "verify",
+		},
+	})
+	_ = eng.HandleAction(context.Background(), "credential.manage", verifyPayload)
+	if eng.state.Providers[0].Credentials[0].InvocationState != "verified" {
+		t.Fatalf("expected verified invocation state, got %q", eng.state.Providers[0].Credentials[0].InvocationState)
+	}
+
+	// Switch focus to Key 1 and verify MenuBar + Popover switch cleanly.
+	focusPayload, _ := json.Marshal(map[string]any{
+		"focusKind":    "credential",
+		"providerId":   p.ID,
+		"credentialId": firstCredID,
+	})
+	_ = eng.HandleAction(context.Background(), "focus.set", focusPayload)
+
+	mb := eng.RenderMenuBar()
+	if mb.PluginID != PluginID || !strings.Contains(mb.StandardText, "团队中转站") || !strings.Contains(mb.StandardText, "$12.5") {
+		t.Fatalf("unexpected focused API menu bar payload: %+v", mb)
+	}
+
+	// Switch focus back to Codex and verify MenuBar shows Codex 76% + 5H 88%.
+	codexFocus, _ := json.Marshal(map[string]any{"focusKind": "codex"})
+	_ = eng.HandleAction(context.Background(), "focus.set", codexFocus)
+	mbCodex := eng.RenderMenuBar()
+	if mbCodex.CompactText != "76%" || !strings.Contains(mbCodex.DetailedText, "5H 88%") {
+		t.Fatalf("unexpected Codex menu bar payload: %+v", mbCodex)
+	}
+
+	// Verify popover stays within host 8-block limit and never emits modal forms.
+	pop := eng.RenderPopover()
+	if len(pop.Blocks) == 0 || len(pop.Blocks) > 8 {
+		t.Fatalf("unexpected popover block count: %d", len(pop.Blocks))
+	}
+	popJSON, _ := json.Marshal(pop)
+	if strings.Contains(string(popJSON), `"form"`) {
+		t.Fatal("popover must not include modal form actions")
+	}
+
+	// 5. Unchecked confirmation toggle preserves provider and secrets.
+	cancelDelPayload, _ := json.Marshal(map[string]any{
+		"providerId": p.ID,
+		"values":     map[string]any{"confirm": false},
+	})
+	_ = eng.HandleAction(context.Background(), "provider.delete", cancelDelPayload)
+	if len(eng.state.Providers) != 1 {
+		t.Fatalf("expected provider retained when confirm=false, got %d", len(eng.state.Providers))
+	}
+
+	// 6. Delete provider with confirm=true wipes encrypted vault entry completely.
+	delPayload, _ := json.Marshal(map[string]any{
+		"providerId": p.ID,
+		"values":     map[string]any{"confirm": true},
+	})
+	_ = eng.HandleAction(context.Background(), "provider.delete", delPayload)
+	if len(eng.state.Providers) != 0 {
+		t.Fatalf("expected 0 providers after delete, got %d", len(eng.state.Providers))
+	}
+	if _, exists := host.secrets[store.ProviderVaultKey(p.ID)]; exists {
+		t.Fatal("expected host secrets vault entry to be wiped on provider deletion")
+	}
+}
+
+func TestEngineEditProviderRenameMergeSameURLAndSingleKeyDelete(t *testing.T) {
+	host := newFakeHost()
+	prober := &fakeAPIProber{}
+	eng := NewEngine(host, nil, prober)
+	eng.ApplyOptions(map[string]any{"enableCodex": false})
+
+	addOne, _ := json.Marshal(map[string]any{
+		"values": map[string]any{
+			"name":    "个人主站",
+			"baseURL": "https://api.openai.com/v1",
+			"apiKey":  "sk-key-alpha-1111",
+		},
+	})
+	_ = eng.HandleAction(context.Background(), "provider.add", addOne)
+	eng.Stop()
+	if len(eng.state.Providers) != 1 {
+		t.Fatalf("expected 1 provider, got %d", len(eng.state.Providers))
+	}
+	pid := eng.state.Providers[0].ID
+
+	// Adding same URL via provider.add merges into existing URL pool while keeping user's name.
+	addDupURL, _ := json.Marshal(map[string]any{
+		"values": map[string]any{
+			"name":    "会被忽略的新名",
+			"baseURL": "api.openai.com/v1/chat/completions",
+			"apiKey":  "sk-key-beta-2222",
+		},
+	})
+	_ = eng.HandleAction(context.Background(), "provider.add", addDupURL)
+	eng.Stop()
+	if len(eng.state.Providers) != 1 || eng.state.Providers[0].Name != "个人主站" || len(eng.state.Providers[0].Credentials) != 2 {
+		t.Fatalf("expected merged pool under original user name, got %+v", eng.state.Providers)
+	}
+
+	// Rename rejects blank name.
+	badRename, _ := json.Marshal(map[string]any{
+		"providerId": pid,
+		"values": map[string]any{
+			"name":    "   ",
+			"baseURL": "https://api.openai.com/v1",
+		},
+	})
+	_ = eng.HandleAction(context.Background(), "provider.edit", badRename)
+	if eng.state.Providers[0].Name != "个人主站" {
+		t.Fatalf("expected name unchanged on blank edit, got %q", eng.state.Providers[0].Name)
+	}
+
+	// Valid rename preserves keys and updates name.
+	goodRename, _ := json.Marshal(map[string]any{
+		"providerId": pid,
+		"values": map[string]any{
+			"name":    "生产 OpenAI 池",
+			"baseURL": "https://api.openai.com/v1",
+		},
+	})
+	_ = eng.HandleAction(context.Background(), "provider.edit", goodRename)
+	if eng.state.Providers[0].Name != "生产 OpenAI 池" {
+		t.Fatalf("expected renamed provider, got %q", eng.state.Providers[0].Name)
+	}
+
+	// Delete a single key removes only that key from vault and state.
+	secondCredID := eng.state.Providers[0].Credentials[1].ID
+	delOneKey, _ := json.Marshal(map[string]any{
+		"providerId":   pid,
+		"credentialId": secondCredID,
+		"values":       map[string]any{"operation": "delete"},
+	})
+	_ = eng.HandleAction(context.Background(), "credential.manage", delOneKey)
+	if len(eng.state.Providers[0].Credentials) != 1 {
+		t.Fatalf("expected 1 remaining key, got %d", len(eng.state.Providers[0].Credentials))
+	}
+	vaultJSON := host.secrets[store.ProviderVaultKey(pid)]
+	if strings.Contains(vaultJSON, "sk-key-beta-2222") || !strings.Contains(vaultJSON, "sk-key-alpha-1111") {
+		t.Fatalf("unexpected vault content after single-key delete: %s", vaultJSON)
+	}
+}
+
+func TestAggregateProviderNeverCombinesIncompatibleUnitsOrMissingReadings(t *testing.T) {
+	// Incompatible currencies: USD + CNY must not be summed.
+	pMixed := store.ProviderRecord{
+		Name: "混币服务",
+		Credentials: []store.CredentialRecord{
+			{ID: "1", Enabled: true, Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 10}}},
+			{ID: "2", Enabled: true, Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "CNY", Amount: 50}}},
+		},
+	}
+	if agg := AggregateProvider(pMixed); agg.Summary != "口径不一致" {
+		t.Fatalf("expected '口径不一致', got %q", agg.Summary)
+	}
+
+	// Partial readings: missing key must not be treated as 0.
+	pPartial := store.ProviderRecord{
+		Name: "部分已读",
+		Credentials: []store.CredentialRecord{
+			{ID: "1", Enabled: true, Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 10}}},
+			{ID: "2", Enabled: true, Quotas: nil},
+		},
+	}
+	if agg := AggregateProvider(pPartial); agg.Summary != "1/2 把额度已读" {
+		t.Fatalf("expected '1/2 把额度已读', got %q", agg.Summary)
+	}
+
+	// Percent windows take minimum across keys in pool.
+	pPct := store.ProviderRecord{
+		Name: "周期池",
+		Credentials: []store.CredentialRecord{
+			{ID: "1", Enabled: true, Quotas: []store.QuotaItem{{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 80}}},
+			{ID: "2", Enabled: true, Quotas: []store.QuotaItem{{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 35}}},
+		},
+	}
+	if agg := AggregateProvider(pPct); agg.Summary != "池内最低 5H剩 35%" {
+		t.Fatalf("expected '池内最低 5H剩 35%%', got %q", agg.Summary)
+	}
+}
