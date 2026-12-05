@@ -1,70 +1,59 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-05T17:06:20Z",
+  "updatedAt": "2026-12-05T17:11:16Z",
   "plugins": [
     {
-      "id": "com.aibro.plugin.codex-quota",
-      "name": "Codex 额度监控",
+      "id": "com.aibro.plugin.ai-subscriptions",
+      "name": "AI 订阅",
       "version": "1.0.0",
-      "minHostVersion": "2026.12.5",
-      "summary": "只读检测本机官方 ChatGPT / Codex 客户端的 5 小时与每周剩余额度及重置时间。",
+      "minHostVersion": "1.2.2",
+      "summary": "合并监控官方 ChatGPT / Codex 双周期额度与自定义 API 服务，支持单 URL 自定义命名并录入多把 AES-GCM 加密 Key、模型目录读取与调用诊断。",
+      "icon": "key.horizontal",
+      "replaces": [
+        "com.aibro.plugin.codex-quota",
+        "com.aibro.plugin.api-quota"
+      ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.0.0/codex-quota-1.0.0-darwin-arm64.tar.gz",
-      "sha256": "32c751601266f1ced898babb05021de6229d3e8ea61a6aa6812bb098685ecc0c",
-      "sizeBytes": 80318,
+      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.2.0/ai-subscriptions-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "0ead75d603401bb07cf2e29930865770753c30300967240fa442c015ed6a90ca",
+      "sizeBytes": 6817596,
       "capabilities": [
-        "quota.provider"
+        "quota.codex",
+        "quota.api",
+        "quota.provider",
+        "provider.catalog",
+        "provider.invocation",
+        "ui.page",
+        "ui.popover",
+        "host.events"
       ],
       "slots": {
         "menuBarMetrics": true,
-        "overviewCard": true,
+        "overviewCard": false,
+        "popoverCard": true,
         "sidebarPage": {
-          "id": "services",
-          "title": "服务",
+          "id": "ai-subscriptions",
+          "title": "AI 订阅",
           "systemImage": "key.horizontal",
-          "order": 20
+          "order": 10
         }
       },
       "permissions": [
         {
           "kind": "local.codexRuntime",
           "reason": "校验官方签名后只读调用本机 ChatGPT.app 内置 codex 组件读取额度，不发起模型推理"
-        }
-      ]
-    },
-    {
-      "id": "com.aibro.plugin.api-quota",
-      "name": "API 额度监控",
-      "version": "1.0.0",
-      "minHostVersion": "2026.12.5",
-      "summary": "输入自定义 API URL 与多把加密 Key，监控 OpenAI / DeepSeek / OpenCode Go / MiniMax / New API / Sub2API 等服务额度与模型调用。",
-      "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.0.0/api-quota-1.0.0-darwin-arm64.tar.gz",
-      "sha256": "7a97fc95ce2b3d86beb71cf9d8c61efa4ca4fe0710244bb6bd8380e6798239ce",
-      "sizeBytes": 6375933,
-      "capabilities": [
-        "quota.provider",
-        "provider.catalog",
-        "provider.invocation"
-      ],
-      "slots": {
-        "menuBarMetrics": true,
-        "overviewCard": true,
-        "sidebarPage": {
-          "id": "services",
-          "title": "服务",
-          "systemImage": "key.horizontal",
-          "order": 20
-        }
-      },
-      "permissions": [
+        },
         {
           "kind": "network.userConfiguredOrigins",
           "reason": "仅向用户主动录入的 API 地址读取模型目录、查询余额/周期额度或执行显式调用诊断"
         },
         {
-          "kind": "credentials.hostManaged",
-          "reason": "仅通过基座私有管道单次传入当前 Key，插件不持久化任何密钥，不开放监听端口"
+          "kind": "secrets.pluginVault",
+          "reason": "通过基座 AES-GCM 加密凭据仓安全保管用户录入的 API Key，插件绝不落盘明文密钥"
+        },
+        {
+          "kind": "storage.pluginKV",
+          "reason": "在插件专属隔离目录保存自定义 API 名称、地址、模型选择与最近一次额度缓存"
         }
       ]
     },
