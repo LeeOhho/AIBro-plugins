@@ -482,6 +482,7 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 	fiveH := 82.0
 	sevenD := 76.0
 	eng := NewEngine(host, nil, nil)
+	eng.EnsureLoaded(context.Background())
 	eng.mu.Lock()
 	eng.state.Codex = store.CodexSnapshot{
 		Status:          "available",
@@ -523,27 +524,35 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 	}
 	eng.mu.Unlock()
 
-	// 1. Default host (no ui.rings): ZERO hero blocks, ZERO rings field, money card has Progress == nil, >= 3 Bento cards.
+	// 1. Default host (no ui.rings): ZERO hero blocks, ZERO list blocks, money card has Progress == nil,
+	//    multi-period API renders as compact vertical bars card (no single-line text truncation!).
 	page := eng.RenderPage()
 	pop := eng.RenderPopover()
+	var barsFound bool
 	for _, b := range append(page.Blocks, pop.Blocks...) {
 		if b.Type == "hero" {
 			t.Fatalf("found forbidden hero wide bar block: %s", b.ID)
 		}
 		if b.Type == "list" {
-			for _, row := range b.Rows {
-				if row.Progress != nil {
-					t.Fatalf("list row %s must not emit wide progress bar", row.ID)
-				}
+			t.Fatalf("found forbidden full-width list block in card-only layout: %s", b.ID)
+		}
+		if b.Type == "bars" && b.ID == "card-bars-p-period" {
+			barsFound = true
+			barItems := b.Items.([]UIBarItem)
+			if len(barItems) != 4 {
+				t.Fatalf("expected 4 period bars (5H, 日, 周, 月), got %d", len(barItems))
 			}
 		}
+	}
+	if !barsFound {
+		t.Fatal("expected multi-period API service to render as compact vertical bars card on non-ring host")
 	}
 	if len(page.Blocks) == 0 || page.Blocks[0].Type != "metrics" {
 		t.Fatalf("expected leading Bento metrics block, got %+v", page.Blocks)
 	}
 	items := page.Blocks[0].Items.([]UIMetricItem)
 	if len(items) < 3 {
-		t.Fatalf("expected >= 3 Bento small cards on main page, got %d", len(items))
+		t.Fatalf("expected >= 3 Bento small cards on main page (Codex 5H, Codex 周, Iiiiitoken), got %d", len(items))
 	}
 	var moneyCardFound bool
 	for _, item := range items {
@@ -564,7 +573,7 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 		t.Fatal("expected monetary API service small card in Bento overview")
 	}
 
-	// 2. Host advertising ui.rings: Codex emits 2 rings (5H/周) and MiniMax emits 4 rings (5H/日/周/月), money still pure metric!
+	// 2. Host advertising ui.rings: Codex emits 2 rings (5H/周) and MiniMax emits 4 rings (5H/日/周/月) in Bento cards!
 	eng.ApplyHostCapabilities([]string{"ui.rings"})
 	ringPage := eng.RenderPage()
 	ringItems := ringPage.Blocks[0].Items.([]UIMetricItem)
@@ -592,6 +601,24 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 	}
 	if minimaxRings != 4 {
 		t.Fatalf("expected 4 periodic rings (5H, 日, 周, 月), got %d", minimaxRings)
+	}
+
+	// 3. Unified header manage & focus.next actions work cleanly without any list rows.
+	_ = eng.HandleAction(context.Background(), "focus.next", nil)
+	if eng.state.Focus.Kind != "credential" || eng.state.Focus.ProviderID != "p-money" {
+		t.Fatalf("expected focus.next to cycle to first enabled API key, got %+v", eng.state.Focus)
+	}
+	renamePayload, _ := json.Marshal(map[string]any{
+		"values": map[string]any{
+			"target":         "cred:p-money:c-m1",
+			"operation":      "save",
+			"enabled":        true,
+			"renameProvider": "主站中转",
+		},
+	})
+	_ = eng.HandleAction(context.Background(), "subscription.manage", renamePayload)
+	if eng.state.Providers[0].Name != "主站中转" {
+		t.Fatalf("expected unified manage rename to update provider name, got %q", eng.state.Providers[0].Name)
 	}
 }
 

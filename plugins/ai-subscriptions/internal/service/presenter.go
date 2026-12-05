@@ -2,13 +2,14 @@ package service
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
-// MARK: - Declarative Main Page (`page.render`) — Bento Small Cards Only (Zero Wide Hero Bars)
+// MARK: - Declarative Main Page (`page.render`) — 100% Pure Card Components (Zero Hero, Zero Lists)
 
 func (e *Engine) RenderPage() PageDocument {
 	e.mu.RLock()
@@ -24,7 +25,7 @@ func (e *Engine) RenderPage() PageDocument {
 	lastUpdated := e.lastUpdated
 	e.mu.RUnlock()
 
-	blocks := make([]UIBlock, 0, 16)
+	blocks := make([]UIBlock, 0, 12)
 
 	if bannerCopy != nil {
 		blocks = append(blocks, UIBlock{
@@ -41,37 +42,59 @@ func (e *Engine) RenderPage() PageDocument {
 		})
 	}
 
-	// Block 1: 3-Column Bento Small-Card Grid (Codex + All API Services, zero full-width hero bars!)
-	overviewCards := buildPageOverviewSmallCards(st, opts, supportsRings)
-	blocks = append(blocks, chunkMetricsBlocks("overview-cards", overviewCards, 6)...)
+	// 1. Primary Bento Small-Card Grid (Codex + monetary/points/single-window/ring API cards)
+	//    Multi-period APIs (e.g. openkodo 5H/7D/Monthly) render as dedicated compact bar-matrix cards
+	//    when the host does not yet support ui.rings, preventing single-line text truncation.
+	topCards, periodBarCards := buildSubscriptionCards(st, opts, supportsRings, false)
 
-	// Compact Codex action bar (keeps Codex refresh & focus switch 1-click without any wide banner)
-	if opts.EnableCodex {
-		codexActions := []UIAction{
-			{
-				ID:          "codex.refresh",
-				Title:       "刷新 Codex",
-				SystemImage: "arrow.clockwise",
-				Style:       "quiet",
+	// Avoid stretching a lone card across the entire window width when no APIs are configured yet.
+	if len(topCards) == 1 && len(st.Providers) == 0 {
+		topCards = append(topCards,
+			UIMetricItem{
+				ID:     "card-api-empty-hint",
+				Label:  "自定义 API",
+				Value:  "0 个服务",
+				Detail: "点击右上角「添加 API」录入",
+				Tone:   "neutral",
 			},
-		}
-		if st.Codex.Status == "available" && st.Focus.Kind != "codex" {
-			codexActions = append(codexActions, UIAction{
-				ID:          "focus.set",
-				Title:       "Codex 设为菜单栏",
-				SystemImage: "menubar.rectangle",
-				Style:       "secondary",
-				Payload:     map[string]any{"focusKind": "codex"},
-			})
-		}
-		blocks = append(blocks, UIBlock{
-			Type:  "actions",
-			ID:    "codex-quick-actions",
-			Items: codexActions,
-		})
+			buildMenuBarFocusSmallCard(st, opts),
+		)
 	}
 
-	// Section 2: Custom API Services (user-named URLs + per-key small cards & management rows)
+	if len(topCards) > 0 {
+		blocks = append(blocks, chunkMetricsBlocks("sub-cards", "订阅额度", topCards, 6)...)
+	}
+
+	// 2. Multi-Period Compact Bar Cards (e.g. openkodo: 5H / 周 / 月 side-by-side vertical mini-bars)
+	blocks = append(blocks, periodBarCards...)
+
+	// 3. Multi-Key Per-Key Small-Card Grids (ONLY for URLs with >= 2 keys — single-key URLs are never duplicated!)
+	multiKeyGridCount := 0
+	for _, p := range st.Providers {
+		if len(p.Credentials) < 2 {
+			continue
+		}
+		if multiKeyGridCount >= 6 {
+			break
+		}
+		keyCards := make([]UIMetricItem, 0, min(len(p.Credentials), 8))
+		for i, c := range p.Credentials {
+			if i >= 8 {
+				break
+			}
+			keyCards = append(keyCards, buildCredentialSmallCard(p, c, st.Focus, supportsRings))
+		}
+		blocks = append(blocks, UIBlock{
+			Type:  "metrics",
+			ID:    "provider-key-cards-" + p.ID,
+			Title: fmt.Sprintf("%s · %d 把 Key", p.Name, len(p.Credentials)),
+			Style: "bento",
+			Items: keyCards,
+		})
+		multiKeyGridCount++
+	}
+
+	// 4. Empty onboarding card when user has not added any custom API services yet
 	if len(st.Providers) == 0 {
 		blocks = append(blocks, UIBlock{
 			Type:        "empty",
@@ -81,20 +104,24 @@ func (e *Engine) RenderPage() PageDocument {
 			Message:     "为每个 API 地址命名，支持同一地址一次录入或追加多把 Key，全部经基座 AES-GCM 加密保管。",
 			Action:      addProviderAction("添加 API 服务", "primary"),
 		})
-	} else if len(st.Providers) <= 6 {
-		for _, p := range st.Providers {
-			blocks = append(blocks, buildProviderPageBlocks(p, st.Focus, supportsRings)...)
-		}
-	} else {
-		// Compact mode when >6 providers so all URLs stay cleanly inside host's 24-block limit.
-		blocks = append(blocks, buildCompactProvidersListBlock(st.Providers))
-		for _, p := range st.Providers {
-			if p.Expanded {
-				blocks = append(blocks, buildProviderPageBlocks(p, st.Focus, supportsRings)...)
-				break
-			}
-		}
 	}
+
+	// Header Actions (max 4): all CRUD & key management cleanly lives in native modal sheets!
+	headerActions := []UIAction{
+		*addProviderAction("添加 API", "primary"),
+	}
+	if len(st.Providers) > 0 {
+		headerActions = append(headerActions,
+			*headerAddKeysAction(st.Providers),
+			*headerManageSubscriptionAction(st, opts),
+		)
+	}
+	headerActions = append(headerActions, UIAction{
+		ID:          "refresh.all",
+		Title:       "刷新",
+		SystemImage: "arrow.clockwise",
+		Style:       "secondary",
+	})
 
 	refreshedISO := ""
 	if !lastUpdated.IsZero() {
@@ -102,75 +129,59 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	return PageDocument{
-		Title:    PluginName,
-		Subtitle: buildPageSubtitle(st, opts, isRefreshing),
-		HeaderActions: []UIAction{
-			*addProviderAction("添加 API", "primary"),
-			{
-				ID:          "refresh.all",
-				Title:       "全部刷新",
-				SystemImage: "arrow.clockwise",
-				Style:       "secondary",
-			},
-		},
-		Blocks:      blocks,
-		RefreshedAt: refreshedISO,
+		Title:         PluginName,
+		Subtitle:      buildPageSubtitle(st, opts, isRefreshing),
+		HeaderActions: headerActions,
+		Blocks:        blocks,
+		RefreshedAt:   refreshedISO,
 	}
 }
 
-// buildPageOverviewSmallCards builds the top Bento small-card grid.
-// Ensures >= 3 compact cards whenever possible so PluginDeclarativeViews renders 3 columns
-// instead of stretching 1 card into a wide horizontal bar.
-func buildPageOverviewSmallCards(st store.State, opts Options, supportsRings bool) []UIMetricItem {
-	cards := make([]UIMetricItem, 0, 9)
+// buildSubscriptionCards splits subscriptions cleanly into:
+// - metricCards: 3-column (page) / 2-column (popover) Bento small metric cards (money/points/single-window/rings)
+// - barCards: compact vertical bar-matrix cards for multi-period subscriptions (5H/日/周/月) on hosts without ui.rings
+func buildSubscriptionCards(
+	st store.State,
+	opts Options,
+	supportsRings bool,
+	compact bool,
+) ([]UIMetricItem, []UIBlock) {
+	metricCards := make([]UIMetricItem, 0, 8)
+	barCards := make([]UIBlock, 0, 4)
 
-	// 1. Codex periodic quota small card(s)
 	if opts.EnableCodex {
-		cards = append(cards, buildCodexSmallCards(st, supportsRings, false)...)
+		metricCards = append(metricCards, buildCodexSmallCards(st, supportsRings, compact)...)
 	}
 
-	// 2. Custom API service small cards (monetary = pure metric card; periodic = multi-ring/compact card)
 	for _, p := range st.Providers {
-		cards = append(cards, buildProviderSummarySmallCard(p, st.Focus, supportsRings, false)...)
+		mItems, barBlock := buildProviderCardRepresentation(p, st.Focus, supportsRings, compact)
+		metricCards = append(metricCards, mItems...)
+		if barBlock != nil {
+			barCards = append(barCards, *barBlock)
+		}
 	}
 
-	// 3. Guarantee at least 3 compact cards in main window so single/double items never stretch wide.
-	if len(st.Providers) == 0 {
-		cards = append(cards, UIMetricItem{
-			ID:     "card-api-summary",
-			Label:  "自定义 API",
-			Value:  "0 个服务",
-			Detail: "点击右上角「添加 API」录入",
-			Tone:   "neutral",
-		})
-	}
-	if len(cards) < 3 {
-		cards = append(cards, buildMenuBarFocusSmallCard(st, opts))
-	}
-	return cards
+	return metricCards, barCards
 }
 
 func buildCodexSmallCards(st store.State, supportsRings bool, compact bool) []UIMetricItem {
 	cx := st.Codex
 	isFocused := st.Focus.Kind == "codex"
-	focusTag := ""
-	if isFocused {
-		focusTag = " · 盯盘"
-	}
 
 	if cx.Status != "available" {
-		val := codexHeroValue(cx)
-		detail := codexPopoverSubtitle(cx)
 		tone := "neutral"
 		if cx.Status == "signedOut" || cx.Status == "unavailable" {
 			tone = "warning"
 		}
 		return []UIMetricItem{{
-			ID:     "card-codex-status",
-			Label:  "Codex 官方订阅" + focusTag,
-			Value:  val,
-			Detail: detail,
-			Tone:   tone,
+			ID:        "card-codex-status",
+			Label:     "Codex",
+			Value:     codexHeroValue(cx),
+			Detail:    codexPopoverSubtitle(cx),
+			Tone:      tone,
+			Symbol:    "chevron.left.forwardslash.chevron.right",
+			Badge:     codexBadgeText(isFocused, cx.Status),
+			BadgeTone: tone,
 		}}
 	}
 
@@ -187,72 +198,118 @@ func buildCodexSmallCards(st store.State, supportsRings bool, compact bool) []UI
 		if cx.MaskedEmail != "" {
 			detailParts = append(detailParts, cx.MaskedEmail)
 		}
-		if t := formatShortClock(cx.LastCheckedAt); t != "" {
-			detailParts = append(detailParts, "更新于 "+t)
+		if r := formatResetClock(cx.SevenDayResetAt); r != "" {
+			detailParts = append(detailParts, r)
 		}
 		return []UIMetricItem{{
-			ID:     "card-codex-rings",
-			Label:  "Codex 官方订阅" + focusTag,
-			Value:  primaryVal,
-			Detail: strings.Join(detailParts, " · "),
-			Tone:   uiToneForFraction(primaryFrac),
-			Rings:  buildRingsForQuotas("codex", codexQuotas),
+			ID:        "card-codex-rings",
+			Label:     "Codex",
+			Value:     primaryVal,
+			Detail:    strings.Join(detailParts, " · "),
+			Tone:      uiToneForFraction(primaryFrac),
+			Symbol:    "chevron.left.forwardslash.chevron.right",
+			Badge:     codexFocusBadge(isFocused),
+			BadgeTone: "accent",
+			Rings:     buildRingsForQuotas("codex", codexQuotas),
 		}}
 	}
 
-	// Host without ui.rings: render each available window as its own compact small card
-	// (never a wide hero banner!), plus a compact account metric card if only 1 window exists.
 	var out []UIMetricItem
 	if cx.FiveHourPercent != nil {
 		f := floatPtr(*cx.FiveHourPercent / 100.0)
-		detail := emptyFallback(formatResetClock(cx.FiveHourResetAt), "5 小时滚动窗口")
-		out = append(out, UIMetricItem{
-			ID:        "card-codex-5h",
-			Label:     "Codex · 5H 剩余",
-			Value:     formatPercent(*cx.FiveHourPercent),
-			Detail:    detail,
-			Progress:  f,
-			Tone:      uiToneForFraction(f),
-			Sparkline: cx.HistoryFiveHour,
-		})
+		detail := emptyFallback(formatResetClock(cx.FiveHourResetAt), emptyFallback(cx.MaskedEmail, "5 小时滚动窗口"))
+		item := UIMetricItem{
+			ID:       "card-codex-5h",
+			Label:    "Codex · 5H",
+			Value:    formatPercent(*cx.FiveHourPercent),
+			Detail:   detail,
+			Progress: f,
+			Tone:     uiToneForFraction(f),
+			Symbol:   "chevron.left.forwardslash.chevron.right",
+		}
+		if hasSparklineVariation(cx.HistoryFiveHour) {
+			item.Sparkline = cx.HistoryFiveHour
+		}
+		out = append(out, item)
 	}
 	if cx.SevenDayPercent != nil {
 		f := floatPtr(*cx.SevenDayPercent / 100.0)
-		detail := emptyFallback(formatResetClock(cx.SevenDayResetAt), "每周滚动窗口")
-		out = append(out, UIMetricItem{
+		var detailParts []string
+		if !compact && cx.MaskedEmail != "" {
+			detailParts = append(detailParts, cx.MaskedEmail)
+		}
+		if r := formatResetClock(cx.SevenDayResetAt); r != "" {
+			detailParts = append(detailParts, r)
+		}
+		if len(detailParts) == 0 {
+			detailParts = append(detailParts, "每周滚动窗口")
+		}
+		item := UIMetricItem{
 			ID:        "card-codex-7d",
-			Label:     "Codex · 周剩余" + focusTag,
+			Label:     "Codex · 周剩",
 			Value:     formatPercent(*cx.SevenDayPercent),
-			Detail:    detail,
+			Detail:    strings.Join(detailParts, " · "),
 			Progress:  f,
 			Tone:      uiToneForFraction(f),
-			Sparkline: cx.HistorySevenDay,
-		})
+			Symbol:    "chevron.left.forwardslash.chevron.right",
+			Badge:     codexFocusBadge(isFocused),
+			BadgeTone: "accent",
+		}
+		if hasSparklineVariation(cx.HistorySevenDay) {
+			item.Sparkline = cx.HistorySevenDay
+		}
+		out = append(out, item)
 	}
 	if len(out) == 0 {
 		out = append(out, UIMetricItem{
-			ID:     "card-codex-empty",
-			Label:  "Codex 官方订阅",
-			Value:  "已连接",
-			Detail: emptyFallback(cx.MaskedEmail, "暂无周期读数"),
-			Tone:   "success",
-		})
-	} else if len(out) == 1 && !compact {
-		// Add compact account status card beside single window so it stays 1/3 width instead of stretching.
-		acctVal := emptyFallback(cx.MaskedEmail, "官方账号")
-		acctDetail := "官方只读"
-		if t := formatShortClock(cx.LastCheckedAt); t != "" {
-			acctDetail += " · " + t
-		}
-		out = append(out, UIMetricItem{
-			ID:     "card-codex-account",
-			Label:  "Codex 账号",
-			Value:  truncateRunes(acctVal, 16),
-			Detail: acctDetail,
-			Tone:   "neutral",
+			ID:        "card-codex-empty",
+			Label:     "Codex",
+			Value:     "已连接",
+			Detail:    emptyFallback(cx.MaskedEmail, "暂无周期读数"),
+			Tone:      "success",
+			Symbol:    "chevron.left.forwardslash.chevron.right",
+			Badge:     codexFocusBadge(isFocused),
+			BadgeTone: "accent",
 		})
 	}
 	return out
+}
+
+func codexFocusBadge(isFocused bool) string {
+	if isFocused {
+		return "盯盘"
+	}
+	return ""
+}
+
+func codexBadgeText(isFocused bool, status string) string {
+	if isFocused {
+		return "盯盘"
+	}
+	switch status {
+	case "signedOut":
+		return "未登录"
+	case "applicationMissing":
+		return "未安装"
+	default:
+		return ""
+	}
+}
+
+func hasSparklineVariation(vals []float64) bool {
+	if len(vals) < 2 {
+		return false
+	}
+	minV, maxV := vals[0], vals[0]
+	for _, v := range vals[1:] {
+		if v < minV {
+			minV = v
+		}
+		if v > maxV {
+			maxV = v
+		}
+	}
+	return maxV-minV >= 0.005
 }
 
 func codexQuotaItems(cx store.CodexSnapshot) []store.QuotaItem {
@@ -276,15 +333,18 @@ func codexQuotaItems(cx store.CodexSnapshot) []store.QuotaItem {
 	return out
 }
 
-// buildProviderSummarySmallCard renders one API URL as a compact small card:
-// - Money / points / quantity -> pure numeric small metric card (Progress: nil, zero bar!)
-// - Periodic (5H / 日 / 周 / 月) -> multi-ring small card when supportsRings, else compact metric card
-func buildProviderSummarySmallCard(
+// buildProviderCardRepresentation maps one API URL cleanly to pure card component(s):
+// - Money / points / quantity -> pure numeric small metric card (Progress: nil, ZERO bars!)
+// - Single periodic window -> single compact metric card (e.g. "76%" + thin fill)
+// - Multi-period windows (5H / 日 / 周 / 月):
+//   - When host supports ui.rings -> single Bento small card with multiple rings inside!
+//   - On v1.2.2–v1.2.4 host -> compact vertical bar-matrix card (`type: "bars"`) so every window is crisp and never truncated!
+func buildProviderCardRepresentation(
 	p store.ProviderRecord,
 	focus store.FocusTarget,
 	supportsRings bool,
 	compact bool,
-) []UIMetricItem {
+) ([]UIMetricItem, *UIBlock) {
 	agg := AggregateProvider(p)
 	isFocused := focus.Kind == "credential" && focus.ProviderID == p.ID
 	label := p.Name
@@ -292,97 +352,210 @@ func buildProviderSummarySmallCard(
 		label += " · 盯盘"
 	}
 
-	detail := fmt.Sprintf("%d/%d Key 启用", agg.EnabledCount, len(p.Credentials))
-	if !compact {
-		detail += " · " + hostDisplayName(p.BaseURL)
-	}
-
+	detail := buildProviderCardDetail(p, agg, compact)
 	periodic := extractPeriodicQuotas(agg.CombinedQuotas)
 	numeric := extractNumericQuotas(agg.CombinedQuotas)
 
-	// Pure periodic quotas (5H / daily / weekly / monthly): multi-ring small card!
-	if len(periodic) > 0 && len(numeric) == 0 {
-		frac := agg.Fraction
-		tone := uiToneForFraction(frac)
+	// Case 1: Multi-period windows (>= 2 windows like openkodo 5H / 周 / 月)
+	if len(periodic) >= 2 {
+		if supportsRings {
+			val := formatPercent(mostConstrainedPercent(periodic))
+			if len(numeric) > 0 {
+				val = formatQuotaList(numeric)
+			}
+			tone := uiToneForFraction(agg.Fraction)
+			if agg.HasAttention && tone != "critical" {
+				tone = "warning"
+			}
+			badge, badgeTone := providerCardBadge(p, agg, isFocused)
+			return []UIMetricItem{{
+				ID:        "card-provider-" + p.ID,
+				Label:     p.Name,
+				Value:     val,
+				Detail:    detail,
+				Tone:      tone,
+				Symbol:    "gauge.with.dots.needle.67percent",
+				Badge:     badge,
+				BadgeTone: badgeTone,
+				Rings:     buildRingsForQuotas("p-"+p.ID, periodic),
+			}}, nil
+		}
+
+		// Host without ui.rings: render multi-period windows as a clean vertical mini-bar card (`bars`)!
+		barItems := make([]UIBarItem, 0, len(periodic))
+		for _, q := range periodic {
+			frac := math.Max(0, math.Min(1, q.Amount/100.0))
+			fCopy := frac
+			barItems = append(barItems, UIBarItem{
+				ID:        fmt.Sprintf("bar-%s-%s", p.ID, emptyWindowID(q.Window)),
+				Label:     windowShortLabel(q.Window),
+				Fraction:  frac,
+				ValueText: formatPercent(q.Amount),
+				Tone:      uiToneForFraction(&fCopy),
+			})
+		}
+		barCard := &UIBlock{
+			Type:     "bars",
+			ID:       "card-bars-" + p.ID,
+			Title:    label,
+			Subtitle: detail,
+			Items:    barItems,
+		}
+		// If the service ALSO has a monetary/points balance alongside periodic windows, keep its pure numeric card too!
+		if len(numeric) > 0 {
+			badge, badgeTone := providerCardBadge(p, agg, isFocused)
+			return []UIMetricItem{{
+				ID:        "card-provider-money-" + p.ID,
+				Label:     p.Name,
+				Value:     formatQuotaList(numeric),
+				Detail:    detail,
+				Tone:      "success",
+				Symbol:    providerNumericSymbol(numeric),
+				Badge:     badge,
+				BadgeTone: badgeTone,
+			}}, barCard
+		}
+		return nil, barCard
+	}
+
+	// Case 2: Single periodic window (e.g. only 5H or only 周)
+	if len(periodic) == 1 && len(numeric) == 0 {
+		q := periodic[0]
+		f := floatPtr(q.Amount / 100.0)
+		tone := uiToneForFraction(f)
 		if agg.HasAttention && tone != "critical" {
 			tone = "warning"
 		}
+		badge, badgeTone := providerCardBadge(p, agg, isFocused)
 		item := UIMetricItem{
-			ID:     "card-provider-" + p.ID,
-			Label:  label,
-			Value:  agg.Summary,
-			Detail: detail,
-			Tone:   tone,
+			ID:        "card-provider-" + p.ID,
+			Label:     fmt.Sprintf("%s · %s", p.Name, windowShortLabel(q.Window)),
+			Value:     formatPercent(q.Amount),
+			Detail:    detail,
+			Tone:      tone,
+			Symbol:    "gauge.with.dots.needle.67percent",
+			Badge:     badge,
+			BadgeTone: badgeTone,
 		}
 		if supportsRings {
 			item.Rings = buildRingsForQuotas("p-"+p.ID, periodic)
 		} else {
-			item.Progress = frac
+			item.Progress = f
 		}
-		return []UIMetricItem{item}
+		return []UIMetricItem{item}, nil
 	}
 
-	// Mixed (money + periodic windows, e.g. Sub2API):
-	if len(periodic) > 0 && len(numeric) > 0 {
-		moneyText := formatQuotaList(numeric)
-		tone := uiToneForFraction(agg.Fraction)
-		if agg.HasAttention && tone != "critical" {
-			tone = "warning"
-		}
-		if supportsRings {
-			return []UIMetricItem{{
-				ID:     "card-provider-" + p.ID,
-				Label:  label,
-				Value:  moneyText,
-				Detail: detail,
-				Tone:   tone,
-				Rings:  buildRingsForQuotas("p-"+p.ID, periodic),
-			}}
-		}
-		// Without ui.rings: pure numeric money card + compact periodic card
-		if compact {
-			return []UIMetricItem{{
-				ID:       "card-provider-" + p.ID,
-				Label:    label,
-				Value:    moneyText,
-				Detail:   formatQuotaList(periodic),
-				Progress: agg.Fraction,
-				Tone:     tone,
-			}}
-		}
-		return []UIMetricItem{
-			{
-				ID:     "card-provider-money-" + p.ID,
-				Label:  label + " · 余额",
-				Value:  moneyText,
-				Detail: detail,
-				Tone:   "accent",
-			},
-			{
-				ID:       "card-provider-period-" + p.ID,
-				Label:    label + " · 周期",
-				Value:    formatQuotaList(periodic),
-				Detail:   detail,
-				Progress: agg.Fraction,
-				Tone:     tone,
-			},
-		}
-	}
-
-	// Monetary / points / quantity / status-only: pure small metric card (ZERO horizontal bar!)
+	// Case 3: Monetary / points / quantity / status -> pure numeric small metric card (ZERO horizontal bar!)
 	tone := "neutral"
 	if agg.HasAttention {
 		tone = "warning"
 	} else if len(numeric) > 0 {
 		tone = "success"
 	}
+	badge, badgeTone := providerCardBadge(p, agg, isFocused)
 	return []UIMetricItem{{
-		ID:     "card-provider-" + p.ID,
-		Label:  label,
-		Value:  agg.Summary,
-		Detail: detail,
-		Tone:   tone,
-	}}
+		ID:        "card-provider-" + p.ID,
+		Label:     p.Name,
+		Value:     agg.Summary,
+		Detail:    detail,
+		Tone:      tone,
+		Symbol:    providerNumericSymbol(numeric),
+		Badge:     badge,
+		BadgeTone: badgeTone,
+	}}, nil
+}
+
+func providerNumericSymbol(numeric []store.QuotaItem) string {
+	for _, q := range numeric {
+		switch q.Kind {
+		case store.QuotaKindMoney:
+			return "creditcard"
+		case store.QuotaKindPoints:
+			return "sparkles"
+		}
+	}
+	return "key.horizontal"
+}
+
+func providerCardBadge(p store.ProviderRecord, agg ProviderAggregation, isFocused bool) (string, string) {
+	if isFocused {
+		return "盯盘", "accent"
+	}
+	if len(p.Credentials) >= 2 {
+		if agg.EnabledCount == 0 {
+			return "已停用", "neutral"
+		}
+		if agg.HasAttention {
+			return "需关注", "warning"
+		}
+		return fmt.Sprintf("%d 把 Key", len(p.Credentials)), "neutral"
+	}
+	if len(p.Credentials) == 1 {
+		c := p.Credentials[0]
+		if !c.Enabled {
+			return "已停用", "neutral"
+		}
+		if c.ConnectionState == "failed" || c.QuotaError != "" {
+			return "异常", "warning"
+		}
+		if c.ConnectionState == "connected" {
+			return "正常", "success"
+		}
+	}
+	return "", ""
+}
+
+func buildProviderCardDetail(p store.ProviderRecord, agg ProviderAggregation, compact bool) string {
+	if len(p.Credentials) == 1 {
+		c := p.Credentials[0]
+		var parts []string
+		if !compact && c.MaskedHint != "" {
+			parts = append(parts, c.MaskedHint)
+		}
+		if c.SelectedModel != "" {
+			parts = append(parts, c.SelectedModel)
+		}
+		if c.ConnectionError != "" {
+			parts = append(parts, c.ConnectionError)
+		} else if c.QuotaError != "" {
+			parts = append(parts, c.QuotaError)
+		} else if c.ConnectionState == "connected" {
+			parts = append(parts, "正常")
+		}
+		if !compact {
+			if t := formatShortClock(c.LastCheckedAt); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, " · ")
+		}
+		return hostDisplayName(p.BaseURL)
+	}
+
+	status := "正常"
+	if agg.EnabledCount == 0 {
+		status = "已停用"
+	} else if agg.HasAttention {
+		status = "需关注"
+	}
+	if compact {
+		return fmt.Sprintf("%d 把 Key · %s", len(p.Credentials), status)
+	}
+	return fmt.Sprintf("%d/%d Key · %s · %s", agg.EnabledCount, len(p.Credentials), status, hostDisplayName(p.BaseURL))
+}
+
+func mostConstrainedPercent(periodic []store.QuotaItem) float64 {
+	if len(periodic) == 0 {
+		return 0
+	}
+	best := periodic[0].Amount
+	for _, q := range periodic[1:] {
+		if q.Amount < best {
+			best = q.Amount
+		}
+	}
+	return best
 }
 
 func buildMenuBarFocusSmallCard(st store.State, opts Options) UIMetricItem {
@@ -402,7 +575,7 @@ func buildMenuBarFocusSmallCard(st store.State, opts Options) UIMetricItem {
 			ID:     "card-focus-info",
 			Label:  "菜单栏盯盘",
 			Value:  "Codex",
-			Detail: "可在各 Key「管理」切换来源",
+			Detail: "可在右上角「管理」切换",
 			Tone:   "accent",
 		}
 	}
@@ -417,43 +590,64 @@ func buildMenuBarFocusSmallCard(st store.State, opts Options) UIMetricItem {
 
 func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, focus store.FocusTarget, supportsRings bool) UIMetricItem {
 	isFocused := focus.Kind == "credential" && focus.ProviderID == p.ID && focus.CredentialID == c.ID
-	label := fmt.Sprintf("%s · %s", c.Label, c.MaskedHint)
-	if isFocused {
-		label += " · 盯盘"
-	}
 
 	periodic := extractPeriodicQuotas(c.Quotas)
 	numeric := extractNumericQuotas(c.Quotas)
 	frac := fractionFromQuota(c.Quotas)
-	_, badgeTone := credentialStatusBadge(c, frac)
+	badgeText, badgeTone := credentialStatusBadge(c, frac)
 
-	detail := emptyFallback(c.SelectedModel, "未选模型")
-	if c.ConnectionError != "" {
-		detail = c.ConnectionError
-	} else if c.QuotaError != "" {
-		detail = c.QuotaError
-	} else if t := formatShortClock(c.LastCheckedAt); t != "" {
-		detail += " · " + t
+	var detailParts []string
+	if c.MaskedHint != "" {
+		detailParts = append(detailParts, c.MaskedHint)
 	}
+	if c.ConnectionError != "" {
+		detailParts = append(detailParts, c.ConnectionError)
+	} else if c.QuotaError != "" {
+		detailParts = append(detailParts, c.QuotaError)
+	} else if c.InvocationState == "verified" {
+		detailParts = append(detailParts, "已验证")
+	} else {
+		detailParts = append(detailParts, badgeText)
+	}
+	if t := formatShortClock(c.LastCheckedAt); t != "" {
+		detailParts = append(detailParts, t)
+	}
+	detail := strings.Join(detailParts, " · ")
 
-	// Periodic percentage quotas -> multi-ring small card (or compact progress card on v1.2.2/v1.2.3)
+	if isFocused {
+		badgeText = "盯盘"
+		badgeTone = "accent"
+	}
+	// Periodic percentage quotas -> multi-ring small card (or short constrained % on v1.2.2–v1.2.4)
 	if len(periodic) > 0 {
-		val := formatQuotaList(periodic)
+		val := formatPercent(mostConstrainedPercent(periodic))
 		if len(numeric) > 0 {
 			val = formatQuotaList(numeric)
+		} else if len(periodic) == 1 {
+			val = formatPercent(periodic[0].Amount)
+		}
+		if len(periodic) >= 2 && !supportsRings {
+			var wParts []string
+			for _, q := range periodic {
+				wParts = append(wParts, fmt.Sprintf("%s %s", windowShortLabel(q.Window), formatPercent(q.Amount)))
+			}
+			detail = strings.Join(wParts, " · ")
 		}
 		item := UIMetricItem{
-			ID:     "kcard-" + c.ID,
-			Label:  label,
-			Value:  val,
-			Detail: detail,
-			Tone:   badgeTone,
+			ID:        "kcard-" + c.ID,
+			Label:     c.Label,
+			Value:     val,
+			Detail:    detail,
+			Tone:      badgeTone,
+			Symbol:    "key.horizontal",
+			Badge:     badgeText,
+			BadgeTone: badgeTone,
 		}
 		if supportsRings {
 			item.Rings = buildRingsForQuotas("c-"+c.ID, periodic)
 		} else {
 			item.Progress = frac
-			if len(c.History) >= 2 {
+			if hasSparklineVariation(c.History) {
 				item.Sparkline = c.History
 			}
 		}
@@ -477,15 +671,18 @@ func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, 
 		}
 	}
 	return UIMetricItem{
-		ID:     "kcard-" + c.ID,
-		Label:  label,
-		Value:  val,
-		Detail: detail,
-		Tone:   badgeTone,
+		ID:        "kcard-" + c.ID,
+		Label:     c.Label,
+		Value:     val,
+		Detail:    detail,
+		Tone:      badgeTone,
+		Symbol:    "key.horizontal",
+		Badge:     badgeText,
+		BadgeTone: badgeTone,
 	}
 }
 
-func chunkMetricsBlocks(idPrefix string, items []UIMetricItem, chunkSize int) []UIBlock {
+func chunkMetricsBlocks(idPrefix, title string, items []UIMetricItem, chunkSize int) []UIBlock {
 	if len(items) == 0 {
 		return nil
 	}
@@ -499,12 +696,16 @@ func chunkMetricsBlocks(idPrefix string, items []UIMetricItem, chunkSize int) []
 			end = len(items)
 		}
 		blockID := idPrefix
+		blockTitle := title
 		if i > 0 {
 			blockID = fmt.Sprintf("%s-%d", idPrefix, i/chunkSize+1)
+			blockTitle = ""
 		}
 		blocks = append(blocks, UIBlock{
 			Type:  "metrics",
 			ID:    blockID,
+			Title: blockTitle,
+			Style: "bento",
 			Items: items[i:end],
 		})
 	}
@@ -528,201 +729,6 @@ func buildPageSubtitle(st store.State, opts Options, isRefreshing bool) string {
 		parts = append(parts, "刷新中")
 	}
 	return strings.Join(parts, " · ")
-}
-
-func buildProviderPageBlocks(p store.ProviderRecord, focus store.FocusTarget, supportsRings bool) []UIBlock {
-	agg := AggregateProvider(p)
-	listTitle := fmt.Sprintf("API 服务 · %s（%s · %d 把 Key）", p.Name, hostDisplayName(p.BaseURL), len(p.Credentials))
-
-	var blocks []UIBlock
-
-	// When a URL has multiple keys and is expanded, show each Key's quota as compact small cards first!
-	if p.Expanded && len(p.Credentials) >= 2 {
-		keyCards := make([]UIMetricItem, 0, min(len(p.Credentials), 6))
-		for i, c := range p.Credentials {
-			if i >= 6 {
-				break
-			}
-			keyCards = append(keyCards, buildCredentialSmallCard(p, c, focus, supportsRings))
-		}
-		blocks = append(blocks, UIBlock{
-			Type:  "metrics",
-			ID:    "provider-key-cards-" + p.ID,
-			Items: keyCards,
-		})
-	}
-
-	rows := make([]UIRowItem, 0, len(p.Credentials)+1)
-	if len(p.Credentials) != 1 {
-		badge := fmt.Sprintf("%d/%d 启用", agg.EnabledCount, len(p.Credentials))
-		badgeTone := "success"
-		if agg.EnabledCount == 0 {
-			badge = "已停用"
-			badgeTone = "neutral"
-		} else if agg.HasAttention {
-			badge = "需关注"
-			badgeTone = "warning"
-		}
-		toggleTitle := "展开 Key"
-		if p.Expanded {
-			toggleTitle = "收起 Key"
-		}
-		rows = append(rows, UIRowItem{
-			ID:        "provider-summary-" + p.ID,
-			Title:     p.Name,
-			Subtitle:  p.BaseURL,
-			Value:     agg.Summary,
-			Badge:     badge,
-			BadgeTone: badgeTone,
-			// Progress intentionally nil: no wide horizontal progress bars inside list rows.
-			Action: &UIAction{
-				ID:      "provider.toggleExpand",
-				Title:   toggleTitle,
-				Style:   "quiet",
-				Payload: map[string]any{"providerId": p.ID},
-			},
-		})
-	}
-
-	if len(p.Credentials) == 1 || p.Expanded {
-		for _, c := range p.Credentials {
-			rows = append(rows, buildCredentialRow(p, c, focus))
-		}
-	}
-
-	actionItems := []UIAction{
-		*addKeysAction(p),
-		{
-			ID:          "provider.refresh",
-			Title:       "刷新",
-			SystemImage: "arrow.clockwise",
-			Style:       "quiet",
-			Payload:     map[string]any{"providerId": p.ID},
-		},
-		*editProviderAction(p),
-		*deleteProviderAction(p),
-	}
-
-	blocks = append(blocks,
-		UIBlock{
-			Type:  "list",
-			ID:    "provider-list-" + p.ID,
-			Title: listTitle,
-			Rows:  rows,
-		},
-		UIBlock{
-			Type:  "actions",
-			ID:    "provider-actions-" + p.ID,
-			Items: actionItems,
-		},
-	)
-	return blocks
-}
-
-func buildCompactProvidersListBlock(providers []store.ProviderRecord) UIBlock {
-	rows := make([]UIRowItem, 0, len(providers))
-	for _, p := range providers {
-		agg := AggregateProvider(p)
-		badge := fmt.Sprintf("%d 把 Key", len(p.Credentials))
-		badgeTone := "success"
-		if agg.EnabledCount == 0 {
-			badgeTone = "neutral"
-		} else if agg.HasAttention {
-			badgeTone = "warning"
-		}
-		toggleTitle := "管理"
-		if p.Expanded {
-			toggleTitle = "收起"
-		}
-		rows = append(rows, UIRowItem{
-			ID:        "compact-provider-" + p.ID,
-			Title:     p.Name,
-			Subtitle:  p.BaseURL,
-			Value:     agg.Summary,
-			Badge:     badge,
-			BadgeTone: badgeTone,
-			Action: &UIAction{
-				ID:      "provider.toggleExpand",
-				Title:   toggleTitle,
-				Style:   "secondary",
-				Payload: map[string]any{"providerId": p.ID},
-			},
-		})
-	}
-	return UIBlock{
-		Type:  "list",
-		ID:    "providers-compact-list",
-		Title: fmt.Sprintf("全部自定义 API 服务（%d 个）", len(providers)),
-		Rows:  rows,
-	}
-}
-
-func buildCredentialRow(p store.ProviderRecord, c store.CredentialRecord, focus store.FocusTarget) UIRowItem {
-	isFocused := focus.Kind == "credential" && focus.ProviderID == p.ID && focus.CredentialID == c.ID
-
-	title := fmt.Sprintf("%s · %s", c.Label, c.MaskedHint)
-	if isFocused {
-		title += " · 菜单栏"
-	}
-
-	var subParts []string
-	if c.SelectedModel != "" {
-		subParts = append(subParts, c.SelectedModel)
-	}
-	if len(c.Models) > 0 {
-		subParts = append(subParts, fmt.Sprintf("%d 个模型", len(c.Models)))
-	}
-	switch c.InvocationState {
-	case "verified":
-		subParts = append(subParts, "调用已验证")
-	case "failed":
-		subParts = append(subParts, "调用失败")
-	}
-	if c.ConnectionError != "" {
-		subParts = append(subParts, c.ConnectionError)
-	} else if c.QuotaError != "" {
-		subParts = append(subParts, c.QuotaError)
-	} else if c.QuotaNotEntitled {
-		subParts = append(subParts, "账号未开通订阅")
-	} else if c.QuotaUnsupported {
-		subParts = append(subParts, "暂不支持查额")
-	}
-	if t := formatShortClock(c.LastCheckedAt); t != "" {
-		subParts = append(subParts, "更新于 "+t)
-	}
-	if len(subParts) == 0 {
-		subParts = append(subParts, p.BaseURL)
-	}
-
-	value := formatQuotaList(c.Quotas)
-	if value == "" {
-		switch {
-		case !c.Enabled:
-			value = "已停用"
-		case c.ConnectionState == "untested":
-			value = "待刷新"
-		case c.QuotaNotEntitled:
-			value = "未开通"
-		case c.QuotaUnsupported:
-			value = "不支持查额"
-		default:
-			value = "—"
-		}
-	}
-
-	frac := fractionFromQuota(c.Quotas)
-	badge, badgeTone := credentialStatusBadge(c, frac)
-
-	return UIRowItem{
-		ID:        "cred-" + c.ID,
-		Title:     title,
-		Subtitle:  strings.Join(subParts, " · "),
-		Value:     value,
-		Badge:     badge,
-		BadgeTone: badgeTone,
-		// Progress intentionally nil: no wide horizontal progress bars inside list rows.
-		Action: manageCredentialAction(p, c),
-	}
 }
 
 func credentialStatusBadge(c store.CredentialRecord, frac *float64) (string, string) {
@@ -769,7 +775,7 @@ func addProviderAction(title, style string) *UIAction {
 					Key:         "name",
 					Label:       "服务名称（必填）",
 					Kind:        "text",
-					Placeholder: "例如 OpenAI 官方、团队中转、DeepSeek",
+					Placeholder: "例如 OpenAI 官方、团队中转、openkodo",
 					Required:    true,
 				},
 				{
@@ -805,18 +811,36 @@ func addProviderAction(title, style string) *UIAction {
 	}
 }
 
-func addKeysAction(p store.ProviderRecord) *UIAction {
+func headerAddKeysAction(providers []store.ProviderRecord) *UIAction {
+	choices := make([]OptionChoice, 0, len(providers))
+	for _, p := range providers {
+		choices = append(choices, OptionChoice{
+			Value: p.ID,
+			Label: fmt.Sprintf("%s（%s · %d 把 Key）", p.Name, hostDisplayName(p.BaseURL), len(p.Credentials)),
+		})
+	}
+	defaultPID := ""
+	if len(choices) > 0 {
+		defaultPID = choices[0].Value
+	}
 	return &UIAction{
 		ID:          "provider.addKeys",
 		Title:       "追加 Key",
-		SystemImage: "plus",
+		SystemImage: "key.fill",
 		Style:       "secondary",
-		Payload:     map[string]any{"providerId": p.ID},
 		Form: &UIFormSpec{
-			Title:       fmt.Sprintf("向「%s」追加 Key", p.Name),
-			Subtitle:    p.BaseURL + " · 支持一次追加一把或多把 Key，全部 AES-GCM 加密保管并自动去重。",
+			Title:       "向已有 URL 追加 Key",
+			Subtitle:    "选择要追加的 API 服务，支持单行加密输入或多行批量粘贴，自动去重并经基座 AES-GCM 加密保管。",
 			SubmitTitle: "追加并刷新",
 			Fields: []UIFormField{
+				{
+					Key:          "providerId",
+					Label:        "目标 API 服务",
+					Kind:         "choice",
+					DefaultValue: defaultPID,
+					Required:     true,
+					Choices:      choices,
+				},
 				{
 					Key:         "apiKey",
 					Label:       "新增 Key（加密输入）",
@@ -843,138 +867,101 @@ func addKeysAction(p store.ProviderRecord) *UIAction {
 	}
 }
 
-func editProviderAction(p store.ProviderRecord) *UIAction {
-	return &UIAction{
-		ID:          "provider.edit",
-		Title:       "重命名 / 地址",
-		SystemImage: "pencil",
-		Style:       "quiet",
-		Payload:     map[string]any{"providerId": p.ID},
-		Form: &UIFormSpec{
-			Title:       "编辑 API 服务",
-			Subtitle:    "修改该 URL 的自定义名称或接口地址；修改地址后会重新读取模型目录与额度。",
-			SubmitTitle: "保存修改",
-			Fields: []UIFormField{
-				{
-					Key:          "name",
-					Label:        "服务名称（必填）",
-					Kind:         "text",
-					Placeholder:  "请输入自定义服务名称",
-					DefaultValue: p.Name,
-					Required:     true,
-				},
-				{
-					Key:          "baseURL",
-					Label:        "API 地址（必填）",
-					Kind:         "text",
-					Placeholder:  "https://api.example.com/v1",
-					DefaultValue: p.BaseURL,
-					Required:     true,
-				},
-			},
-		},
+func headerManageSubscriptionAction(st store.State, opts Options) *UIAction {
+	targets := make([]OptionChoice, 0, st.TotalCredentialCount()+1)
+	if opts.EnableCodex {
+		targets = append(targets, OptionChoice{
+			Value: "codex",
+			Label: "Codex 官方订阅" + optionalSuffix("（", st.Codex.MaskedEmail, "）"),
+		})
 	}
-}
+	for _, p := range st.Providers {
+		if len(p.Credentials) == 0 {
+			targets = append(targets, OptionChoice{
+				Value: "provider:" + p.ID,
+				Label: fmt.Sprintf("%s（%s · 无 Key）", p.Name, hostDisplayName(p.BaseURL)),
+			})
+			continue
+		}
+		for _, c := range p.Credentials {
+			stateMark := ""
+			if !c.Enabled {
+				stateMark = " · 已停用"
+			}
+			targets = append(targets, OptionChoice{
+				Value: fmt.Sprintf("cred:%s:%s", p.ID, c.ID),
+				Label: fmt.Sprintf("%s · %s（%s%s）", p.Name, c.Label, c.MaskedHint, stateMark),
+			})
+		}
+	}
+	defaultTarget := ""
+	if len(targets) > 0 {
+		defaultTarget = targets[0].Value
+	}
 
-func deleteProviderAction(p store.ProviderRecord) *UIAction {
 	return &UIAction{
-		ID:          "provider.delete",
-		Title:       "移除服务",
-		SystemImage: "trash",
-		Style:       "destructive",
-		Payload:     map[string]any{"providerId": p.ID},
+		ID:          "subscription.manage",
+		Title:       "管理",
+		SystemImage: "slider.horizontal.3",
+		Style:       "secondary",
 		Form: &UIFormSpec{
-			Title:       fmt.Sprintf("确认移除「%s」？", p.Name),
-			Subtitle:    fmt.Sprintf("%s · 将同时从基座 AES-GCM 加密凭据仓销毁全部 %d 把 Key，此操作不可撤销。", p.BaseURL, len(p.Credentials)),
-			SubmitTitle: "确认移除",
+			Title:       "管理订阅与 API Key",
+			Subtitle:    "选择目标订阅或单把 Key，可切换菜单栏盯盘、显式验证调用、启停、修改名称/地址或移除。",
+			SubmitTitle: "确认执行",
 			Fields: []UIFormField{
 				{
-					Key:          "confirm",
-					Label:        "确认移除服务并销毁全部加密 Key",
+					Key:          "target",
+					Label:        "选择订阅 / Key",
+					Kind:         "choice",
+					DefaultValue: defaultTarget,
+					Required:     true,
+					Choices:      targets,
+				},
+				{
+					Key:          "operation",
+					Label:        "执行动作",
+					Kind:         "choice",
+					DefaultValue: "focus",
+					Required:     true,
+					Choices: []OptionChoice{
+						{Value: "focus", Label: "设为菜单栏盯盘"},
+						{Value: "refresh", Label: "立即刷新额度与目录"},
+						{Value: "verify", Label: "显式验证模型调用"},
+						{Value: "save", Label: "保存启停 / 模型 / 重命名修改"},
+						{Value: "deleteKey", Label: "删除所选这把 Key"},
+						{Value: "deleteProvider", Label: "移除整个 API 服务（销毁全部 Key）"},
+					},
+				},
+				{
+					Key:          "enabled",
+					Label:        "启用此 Key（选「保存修改」时生效）",
 					Kind:         "toggle",
 					DefaultValue: true,
 				},
+				{
+					Key:         "manualModel",
+					Label:       "指定检测模型（可选，留空不变）",
+					Kind:        "text",
+					Placeholder: "例如 gpt-5.4、claude-opus-5-5",
+				},
+				{
+					Key:         "renameProvider",
+					Label:       "重命名所属 API 服务（可选，留空不变）",
+					Kind:        "text",
+					Placeholder: "输入新的自定义名称",
+				},
+				{
+					Key:         "editBaseURL",
+					Label:       "修改所属 API 地址（可选，留空不变）",
+					Kind:        "text",
+					Placeholder: "https://api.example.com/v1",
+				},
 			},
 		},
 	}
 }
 
-func manageCredentialAction(p store.ProviderRecord, c store.CredentialRecord) *UIAction {
-	fields := []UIFormField{
-		{
-			Key:          "enabled",
-			Label:        "启用此 Key 参与监控",
-			Kind:         "toggle",
-			DefaultValue: c.Enabled,
-		},
-	}
-
-	if len(c.Models) > 0 {
-		choices := make([]OptionChoice, 0, len(c.Models)+1)
-		hasCurrent := false
-		for _, m := range c.Models {
-			if m == c.SelectedModel {
-				hasCurrent = true
-			}
-			choices = append(choices, OptionChoice{Value: m, Label: m})
-			if len(choices) >= 50 {
-				break
-			}
-		}
-		if c.SelectedModel != "" && !hasCurrent {
-			choices = append([]OptionChoice{{Value: c.SelectedModel, Label: c.SelectedModel + "（当前）"}}, choices...)
-		}
-		defaultModel := c.SelectedModel
-		if defaultModel == "" && len(choices) > 0 {
-			defaultModel = choices[0].Value
-		}
-		fields = append(fields, UIFormField{
-			Key:          "selectedModel",
-			Label:        "从目录选择检测模型",
-			Kind:         "choice",
-			DefaultValue: defaultModel,
-			Choices:      choices,
-		})
-	}
-
-	fields = append(fields,
-		UIFormField{
-			Key:          "manualModel",
-			Label:        "手动填写模型（优先于目录）",
-			Kind:         "text",
-			Placeholder:  "例如 gpt-5.4、deepseek-chat（留空保留当前选择）",
-			DefaultValue: "",
-		},
-		UIFormField{
-			Key:          "operation",
-			Label:        "执行动作",
-			Kind:         "choice",
-			DefaultValue: "save",
-			Choices: []OptionChoice{
-				{Value: "save", Label: "仅保存设置"},
-				{Value: "refresh", Label: "保存并刷新额度与目录"},
-				{Value: "verify", Label: "显式验证模型调用"},
-				{Value: "focus", Label: "设为菜单栏盯盘"},
-				{Value: "delete", Label: "删除这把 Key"},
-			},
-		},
-	)
-
-	return &UIAction{
-		ID:      "credential.manage",
-		Title:   "管理",
-		Style:   "quiet",
-		Payload: map[string]any{"providerId": p.ID, "credentialId": c.ID},
-		Form: &UIFormSpec{
-			Title:       fmt.Sprintf("%s · %s", p.Name, c.Label),
-			Subtitle:    fmt.Sprintf("凭据尾号 %s · 当前模型：%s", c.MaskedHint, emptyFallback(c.SelectedModel, "未选择")),
-			SubmitTitle: "确认执行",
-			Fields:      fields,
-		},
-	}
-}
-
-// MARK: - Declarative Menu Bar Popover (`popover.render` — Compact 2-Column Bento Small Cards, Zero Hero/Forms)
+// MARK: - Declarative Menu Bar Popover (`popover.render` — 100% Pure Cards, Max 8 Blocks, Zero Forms/Lists)
 
 func (e *Engine) RenderPopover() PopoverDocument {
 	e.mu.RLock()
@@ -983,24 +970,11 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	supportsRings := e.hostCapabilities["ui.rings"]
 	e.mu.RUnlock()
 
-	blocks := make([]UIBlock, 0, 4)
+	blocks := make([]UIBlock, 0, 5)
 
-	// Block 1: 2-Column Bento Small-Card Grid (zero wide hero bars!)
-	popCards := make([]UIMetricItem, 0, 6)
-	if opts.EnableCodex {
-		popCards = append(popCards, buildCodexSmallCards(st, supportsRings, true)...)
-	}
-	for _, p := range st.Providers {
-		if len(popCards) >= 6 {
-			break
-		}
-		popCards = append(popCards, buildProviderSummarySmallCard(p, st.Focus, supportsRings, true)...)
-	}
-	if len(popCards) > 6 {
-		popCards = popCards[:6]
-	}
+	metricCards, barCards := buildSubscriptionCards(st, opts, supportsRings, true)
 
-	if len(popCards) == 0 {
+	if len(metricCards) == 0 && len(barCards) == 0 {
 		blocks = append(blocks, UIBlock{
 			Type:        "empty",
 			ID:          "pop-empty",
@@ -1009,9 +983,11 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Message:     "打开主窗口「AI 订阅」添加 API 服务或开启 Codex 监控。",
 		})
 	} else {
-		// Ensure >= 2 items so popover always displays crisp 2-column Bento small cards!
-		if len(popCards) == 1 {
-			popCards = append(popCards, UIMetricItem{
+		if len(metricCards) > 6 {
+			metricCards = metricCards[:6]
+		}
+		if len(metricCards) == 1 && len(barCards) == 0 {
+			metricCards = append(metricCards, UIMetricItem{
 				ID:     "pop-api-count",
 				Label:  "自定义 API",
 				Value:  fmt.Sprintf("%d 个服务", len(st.Providers)),
@@ -1019,26 +995,36 @@ func (e *Engine) RenderPopover() PopoverDocument {
 				Tone:   "neutral",
 			})
 		}
-		blocks = append(blocks, UIBlock{
-			Type:  "metrics",
-			ID:    "pop-bento-cards",
-			Items: popCards,
-		})
+		if len(metricCards) > 0 {
+			blocks = append(blocks, UIBlock{
+				Type:  "metrics",
+				ID:    "pop-bento-cards",
+				Style: "bento",
+				Items: metricCards,
+			})
+		}
+		for i, bc := range barCards {
+			if i >= 2 || len(blocks) >= 6 {
+				break
+			}
+			bc.ID = "pop-" + bc.ID
+			blocks = append(blocks, bc)
+		}
 	}
 
-	// Block 2: Compact Quick Actions (refresh all / switch back to Codex)
+	// Compact quick-action bar (zero list rows, zero modal forms!)
 	quickActions := []UIAction{{
 		ID:          "refresh.all",
 		Title:       "刷新全部",
 		SystemImage: "arrow.clockwise",
 		Style:       "quiet",
 	}}
-	if opts.EnableCodex && st.Focus.Kind != "codex" {
+	if countSwitchableFocusTargets(st, opts) >= 2 {
 		quickActions = append(quickActions, UIAction{
-			ID:      "focus.set",
-			Title:   "切回 Codex 盯盘",
-			Style:   "secondary",
-			Payload: map[string]any{"focusKind": "codex"},
+			ID:          "focus.next",
+			Title:       "切换盯盘",
+			SystemImage: "menubar.rectangle",
+			Style:       "secondary",
 		})
 	}
 	blocks = append(blocks, UIBlock{
@@ -1046,51 +1032,6 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		ID:    "pop-quick-actions",
 		Items: quickActions,
 	})
-
-	// Block 3: Quick-switch menu bar focus list (no horizontal bars, no modal forms!)
-	var switchRows []UIRowItem
-	for _, p := range st.Providers {
-		for _, c := range p.Credentials {
-			if st.Focus.Kind == "credential" && st.Focus.ProviderID == p.ID && st.Focus.CredentialID == c.ID {
-				continue
-			}
-			frac := fractionFromQuota(c.Quotas)
-			val := formatQuotaList(c.Quotas)
-			if val == "" {
-				val = emptyFallback(c.ConnectionError, "—")
-			}
-			badge, badgeTone := credentialStatusBadge(c, frac)
-			switchRows = append(switchRows, UIRowItem{
-				ID:        "pop-switch-" + c.ID,
-				Title:     fmt.Sprintf("%s · %s", p.Name, c.Label),
-				Subtitle:  emptyFallback(c.SelectedModel, hostDisplayName(p.BaseURL)),
-				Value:     val,
-				Badge:     badge,
-				BadgeTone: badgeTone,
-				Action: &UIAction{
-					ID:      "focus.set",
-					Title:   "盯盘",
-					Style:   "quiet",
-					Payload: map[string]any{"focusKind": "credential", "providerId": p.ID, "credentialId": c.ID},
-				},
-			})
-			if len(switchRows) >= 8 {
-				break
-			}
-		}
-		if len(switchRows) >= 8 {
-			break
-		}
-	}
-
-	if len(switchRows) > 0 {
-		blocks = append(blocks, UIBlock{
-			Type:  "list",
-			ID:    "pop-other-subs",
-			Title: "切换菜单栏盯盘",
-			Rows:  switchRows,
-		})
-	}
 
 	badgeText := ""
 	badgeTone := "neutral"
@@ -1105,6 +1046,21 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		BadgeTone: badgeTone,
 		Blocks:    blocks,
 	}
+}
+
+func countSwitchableFocusTargets(st store.State, opts Options) int {
+	n := 0
+	if opts.EnableCodex {
+		n++
+	}
+	for _, p := range st.Providers {
+		for _, c := range p.Credentials {
+			if c.Enabled {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // MARK: - Menu Bar Payload (`menubar.render` & `host.menubar.push`)
@@ -1376,6 +1332,13 @@ func codexPopoverSubtitle(cx store.CodexSnapshot) string {
 		parts = append(parts, "更新于 "+t)
 	}
 	return strings.Join(parts, " · ")
+}
+
+func optionalSuffix(prefix, val, suffix string) string {
+	if strings.TrimSpace(val) == "" {
+		return ""
+	}
+	return prefix + val + suffix
 }
 
 func emptyFallback(val, fallback string) string {

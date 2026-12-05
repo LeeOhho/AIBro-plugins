@@ -14,7 +14,7 @@ import (
 const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
-	PluginVersion = "1.2.0"
+	PluginVersion = "1.3.0"
 )
 
 // MARK: - AI Bro v1.2.2 Declarative UI & Menu Bar Wire Models
@@ -89,6 +89,10 @@ type UIMetricItem struct {
 	Tone               string       `json:"tone"` // neutral | accent | success | warning | critical
 	Sparkline          []float64    `json:"sparkline,omitempty"`
 	SparklineSecondary []float64    `json:"sparklineSecondary,omitempty"`
+	Symbol             string       `json:"symbol,omitempty"`
+	Badge              string       `json:"badge,omitempty"`
+	BadgeTone          string       `json:"badgeTone,omitempty"`
+	MiniBars           []float64    `json:"miniBars,omitempty"`
 	Rings              []UIRingItem `json:"rings,omitempty"`
 }
 
@@ -103,22 +107,31 @@ type UIRowItem struct {
 	Action    *UIAction `json:"action,omitempty"`
 }
 
+type UIBarItem struct {
+	ID        string  `json:"id"`
+	Label     string  `json:"label"`
+	Fraction  float64 `json:"fraction"`
+	ValueText string  `json:"valueText,omitempty"`
+	Tone      string  `json:"tone"` // neutral | accent | success | warning | critical
+}
+
 type UIBlock struct {
-	Type               string         `json:"type"` // hero | metrics | list | callout | actions | empty
-	ID                 string         `json:"id"`
-	Title              string         `json:"title,omitempty"`
-	Value              string         `json:"value,omitempty"`
-	Subtitle           string         `json:"subtitle,omitempty"`
-	Message            string         `json:"message,omitempty"`
-	SystemImage        string         `json:"systemImage,omitempty"`
-	Progress           *float64       `json:"progress,omitempty"`
-	Tone               string         `json:"tone,omitempty"`
-	Sparkline          []float64      `json:"sparkline,omitempty"`
-	SparklineSecondary []float64      `json:"sparklineSecondary,omitempty"`
-	Actions            []UIAction     `json:"actions,omitempty"`
-	Action             *UIAction      `json:"action,omitempty"`
-	Items              any            `json:"items,omitempty"` // []UIMetricItem or []UIAction
-	Rows               []UIRowItem    `json:"rows,omitempty"`
+	Type               string      `json:"type"` // hero | metrics | bars | list | callout | actions | empty
+	ID                 string      `json:"id"`
+	Title              string      `json:"title,omitempty"`
+	Style              string      `json:"style,omitempty"` // metrics: "bento"
+	Value              string      `json:"value,omitempty"`
+	Subtitle           string      `json:"subtitle,omitempty"`
+	Message            string      `json:"message,omitempty"`
+	SystemImage        string      `json:"systemImage,omitempty"`
+	Progress           *float64    `json:"progress,omitempty"`
+	Tone               string      `json:"tone,omitempty"`
+	Sparkline          []float64   `json:"sparkline,omitempty"`
+	SparklineSecondary []float64   `json:"sparklineSecondary,omitempty"`
+	Actions            []UIAction  `json:"actions,omitempty"`
+	Action             *UIAction   `json:"action,omitempty"`
+	Items              any         `json:"items,omitempty"` // []UIMetricItem, []UIBarItem, or []UIAction
+	Rows               []UIRowItem `json:"rows,omitempty"`
 }
 
 type PageDocument struct {

@@ -864,11 +864,21 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 	case "focus.set":
 		e.handleFocusSet(ctx, p)
 
+	case "focus.next":
+		e.handleFocusNext(ctx)
+
+	case "subscription.manage":
+		e.handleManageSubscription(ctx, p.Values)
+
 	case "provider.add":
 		e.handleAddProvider(ctx, p.Values)
 
 	case "provider.addKeys":
-		e.handleAddKeys(ctx, p.ProviderID, p.Values)
+		pid := p.ProviderID
+		if pid == "" {
+			pid = stringField(p.Values, "providerId")
+		}
+		e.handleAddKeys(ctx, pid, p.Values)
 
 	case "provider.edit":
 		e.handleEditProvider(ctx, p.ProviderID, p.Values)
@@ -930,6 +940,158 @@ func (e *Engine) handleFocusSet(ctx context.Context, p actionPayload) {
 	e.mu.Unlock()
 	_ = store.SaveState(ctx, e.host, snapshot)
 	e.pushLiveUpdates()
+}
+
+func (e *Engine) handleFocusNext(ctx context.Context) {
+	e.mu.Lock()
+	var targets []store.FocusTarget
+	if e.options.EnableCodex {
+		targets = append(targets, store.FocusTarget{Kind: "codex"})
+	}
+	for _, p := range e.state.Providers {
+		for _, c := range p.Credentials {
+			if c.Enabled {
+				targets = append(targets, store.FocusTarget{
+					Kind:         "credential",
+					ProviderID:   p.ID,
+					CredentialID: c.ID,
+				})
+			}
+		}
+	}
+	if len(targets) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	curIdx := -1
+	for i, t := range targets {
+		if t == e.state.Focus {
+			curIdx = i
+			break
+		}
+	}
+	next := targets[(curIdx+1)%len(targets)]
+	e.state.Focus = next
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
+}
+
+func (e *Engine) handleManageSubscription(ctx context.Context, values map[string]any) {
+	target := strings.TrimSpace(stringField(values, "target"))
+	op := strings.TrimSpace(stringField(values, "operation"))
+	if op == "" {
+		op = "focus"
+	}
+
+	if target == "codex" {
+		switch op {
+		case "focus":
+			e.handleFocusSet(ctx, actionPayload{FocusKind: "codex"})
+			e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: "菜单栏现在展示 Codex 官方订阅。", Tone: "success"})
+			e.pushLiveUpdates()
+		case "refresh":
+			e.setBanner(&statusBanner{Title: "正在刷新 Codex", Message: "正在只读刷新官方 Codex 双周期额度。", Tone: "accent"})
+			e.launchBackground(func(bgCtx context.Context) {
+				e.RefreshCodex(bgCtx)
+				e.setBanner(nil)
+				e.pushLiveUpdates()
+			})
+		default:
+			e.setBanner(&statusBanner{Title: "提示", Message: "Codex 官方订阅支持「设为菜单栏盯盘」与「立即刷新」，开关请在右上角插件设置中调整。", Tone: "neutral"})
+		}
+		return
+	}
+
+	var providerID, credID string
+	if strings.HasPrefix(target, "cred:") {
+		parts := strings.SplitN(strings.TrimPrefix(target, "cred:"), ":", 2)
+		if len(parts) == 2 {
+			providerID = parts[0]
+			credID = parts[1]
+		}
+	} else if strings.HasPrefix(target, "provider:") {
+		providerID = strings.TrimPrefix(target, "provider:")
+	}
+	if providerID == "" {
+		e.setBanner(&statusBanner{Title: "未选择目标", Message: "请先选择要管理的订阅或 Key。", Tone: "warning"})
+		return
+	}
+
+	switch op {
+	case "deleteProvider":
+		e.handleDeleteProvider(ctx, providerID, nil)
+		return
+	case "deleteKey":
+		if credID == "" {
+			e.setBanner(&statusBanner{Title: "无 Key 可删", Message: "该服务下已无 Key，可选择「移除整个 API 服务」。", Tone: "warning"})
+			return
+		}
+		e.deleteSingleCredential(ctx, providerID, credID)
+		return
+	case "refresh":
+		e.setBanner(&statusBanner{Title: "正在刷新", Message: "已触发所选 API 服务的模型目录与额度刷新。", Tone: "accent"})
+		e.pushLiveUpdates()
+		e.launchBackground(func(bgCtx context.Context) {
+			e.RefreshProvider(bgCtx, providerID)
+			e.setBanner(nil)
+			e.pushLiveUpdates()
+		})
+		return
+	case "focus":
+		if credID == "" {
+			e.setBanner(&statusBanner{Title: "无法盯盘", Message: "该服务下尚无可用 Key。", Tone: "warning"})
+			return
+		}
+		e.handleManageCredential(ctx, providerID, credID, map[string]any{"operation": "focus"})
+		return
+	case "verify":
+		if credID == "" {
+			e.setBanner(&statusBanner{Title: "无法验证", Message: "该服务下尚无可用 Key。", Tone: "warning"})
+			return
+		}
+		verifyVals := map[string]any{"operation": "verify"}
+		if m := strings.TrimSpace(stringField(values, "manualModel")); m != "" {
+			verifyVals["manualModel"] = m
+		}
+		e.handleManageCredential(ctx, providerID, credID, verifyVals)
+		return
+	default:
+		rename := strings.TrimSpace(stringField(values, "renameProvider"))
+		editURL := strings.TrimSpace(stringField(values, "editBaseURL"))
+		if rename != "" || editURL != "" {
+			e.mu.RLock()
+			idx := e.state.FindProviderByID(providerID)
+			var curName, curURL string
+			if idx >= 0 {
+				curName = e.state.Providers[idx].Name
+				curURL = e.state.Providers[idx].BaseURL
+			}
+			e.mu.RUnlock()
+			if rename == "" {
+				rename = curName
+			}
+			if editURL == "" {
+				editURL = curURL
+			}
+			e.handleEditProvider(ctx, providerID, map[string]any{
+				"name":    rename,
+				"baseURL": editURL,
+			})
+		}
+		if credID != "" {
+			credVals := map[string]any{"operation": "save"}
+			if v, ok := values["enabled"].(bool); ok {
+				credVals["enabled"] = v
+			}
+			if m := strings.TrimSpace(stringField(values, "manualModel")); m != "" {
+				credVals["manualModel"] = m
+			}
+			e.handleManageCredential(ctx, providerID, credID, credVals)
+		}
+	}
 }
 
 func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {

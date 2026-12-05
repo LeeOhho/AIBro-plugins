@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "minHostVersion": "1.2.2",
   "summary": "合并监控官方 ChatGPT / Codex 双周期额度与自定义 API 服务，支持单 URL 自定义命名并录入多把 AES-GCM 加密 Key、模型目录读取与调用诊断。",
   "summaryEn": "Unified monitor for official ChatGPT / Codex quota cycles and custom API services with multi-key AES-GCM vault, model catalog discovery, and invocation diagnostics.",
