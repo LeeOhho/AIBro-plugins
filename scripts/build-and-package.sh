@@ -1,25 +1,144 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RELEASE_TAG="${1:-1.2.0}"
-ONLY_SLUG="${2:-}"
+# Build, test, sign, package, and locally verify one or more AIBro plugins.
+# IMPORTANT: This script NEVER mutates registry.json. Each plugin writes self-contained
+# artifacts to its own isolated dist/ directory:
+#   dist/<tag>/<slug>-<version>-darwin-arm64.tar.gz
+#   dist/<tag>/<slug>-<version>-darwin-arm64.tar.gz.sha256
+#   dist/<tag>/entry.json
+# To publish a release and atomically update registry.json after online verification,
+# use scripts/publish-plugin.sh <slug>.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+REGISTRY_TOOL="${SCRIPT_DIR}/lib/registry_tool.py"
+
 REPO_OWNER="${AIBRO_PLUGINS_OWNER:-LeeOhho}"
 REPO_NAME="${AIBRO_PLUGINS_REPO:-AIBro-plugins}"
 SIGN_IDENTITY="${AIBRO_PLUGIN_SIGN_IDENTITY:--}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
-DIST="${ROOT}/dist/v${RELEASE_TAG}"
-rm -rf "${DIST}"
-mkdir -p "${DIST}"
+CATALOG_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor")
+ALL_KNOWN_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "codex-quota" "api-quota")
 
-should_build() {
-  [[ -z "${ONLY_SLUG}" || "${ONLY_SLUG}" == "$1" ]]
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/build-and-package.sh <slug> [--tag <release-tag>] [--skip-tests]
+  scripts/build-and-package.sh --all [--tag <release-tag>] [--skip-tests]
+
+Active catalog plugins:
+  ai-subscriptions | local-usage | mac-monitor
+
+Legacy plugins (explicit slug only):
+  codex-quota | api-quota
+
+Notes:
+  - Default release tag is per-plugin namespaced: <slug>-v<version> (e.g. local-usage-v1.1.0).
+  - Outputs are written to isolated dist/ directories and NEVER modify registry.json.
+  - To upload a GitHub Release, verify online SHA-256, and update registry.json, run:
+      scripts/publish-plugin.sh <slug>
+EOF
 }
 
-should_build_legacy() {
-  [[ -n "${ONLY_SLUG}" && "${ONLY_SLUG}" == "$1" ]]
+is_known_slug() {
+  local needle="$1"
+  local s
+  for s in "${ALL_KNOWN_SLUGS[@]}"; do
+    if [[ "${s}" == "${needle}" ]]; then
+      return 0
+    fi
+  done
+  return 1
 }
+
+CUSTOM_TAG=""
+SKIP_TESTS=0
+BUILD_ALL=0
+TARGET_SLUGS=()
+
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 1
+fi
+
+# Support legacy positional syntax: scripts/build-and-package.sh <release_tag> [slug]
+if [[ "${1}" != -* ]] && ! is_known_slug "${1}"; then
+  legacy_tag="${1}"
+  if [[ "${legacy_tag}" != v* && "${legacy_tag}" =~ ^[0-9] ]]; then
+    legacy_tag="v${legacy_tag}"
+  fi
+  CUSTOM_TAG="${legacy_tag}"
+  shift
+  echo "[warn] Legacy positional release tag syntax is deprecated; prefer per-plugin tags via: scripts/publish-plugin.sh <slug>" >&2
+  echo "[warn] Note: build-and-package.sh no longer modifies registry.json directly." >&2
+  if [[ $# -gt 0 && "${1}" != -* ]]; then
+    if is_known_slug "${1}"; then
+      TARGET_SLUGS+=("${1}")
+      shift
+    else
+      echo "error: unknown plugin slug '${1}'" >&2
+      exit 1
+    fi
+  else
+    BUILD_ALL=1
+  fi
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --all)
+      BUILD_ALL=1
+      shift
+      ;;
+    --tag)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --tag requires a value" >&2
+        exit 1
+      fi
+      CUSTOM_TAG="$2"
+      shift 2
+      ;;
+    --skip-tests)
+      SKIP_TESTS=1
+      shift
+      ;;
+    -*)
+      echo "error: unknown option '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      if is_known_slug "$1"; then
+        TARGET_SLUGS+=("$1")
+        shift
+      else
+        echo "error: unknown plugin slug '$1'" >&2
+        usage >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+if [[ "${BUILD_ALL}" -eq 1 ]]; then
+  TARGET_SLUGS=("${CATALOG_SLUGS[@]}")
+fi
+
+if [[ "${#TARGET_SLUGS[@]}" -eq 0 ]]; then
+  echo "error: specify a plugin slug or --all" >&2
+  usage >&2
+  exit 1
+fi
+
+if [[ -n "${CUSTOM_TAG}" && "${CUSTOM_TAG}" == *"/"* ]]; then
+  echo "error: release tag '${CUSTOM_TAG}' must not contain '/' (required by host GitHub API fallback)" >&2
+  exit 1
+fi
 
 resolve_go_bin() {
   local candidate="${AIBRO_GO_BIN:-$(command -v go || true)}"
@@ -38,135 +157,105 @@ resolve_go_bin() {
   echo "${candidate}"
 }
 
-if should_build "ai-subscriptions"; then
-  GO_BIN="$(resolve_go_bin)"
-  echo "==> Building ai-subscriptions (Go arm64 Release + macOS Security.framework)"
-  (
-    cd "${ROOT}/plugins/ai-subscriptions"
-    CGO_ENABLED=1 "${GO_BIN}" test -race ./...
-    mkdir -p .build/release
-    CGO_ENABLED=1 GOARCH=arm64 GOOS=darwin "${GO_BIN}" build -trimpath -o .build/release/aibro-plugin-ai-subscriptions ./cmd/aibro-plugin-ai-subscriptions
-  )
-fi
+build_plugin_binary() {
+  local slug="$1"
+  local plugin_dir="${ROOT}/plugins/${slug}"
 
-if should_build_legacy "codex-quota"; then
-  echo "==> Building legacy codex-quota (Swift arm64 Release)"
-  (cd "${ROOT}/plugins/codex-quota" && swift build -c release)
-fi
-
-if should_build_legacy "api-quota"; then
-  GO_BIN="$(resolve_go_bin)"
-  echo "==> Building legacy api-quota (Go arm64 Release)"
-  (
-    cd "${ROOT}/plugins/api-quota"
-    "${GO_BIN}" test -race ./...
-    mkdir -p .build/release
-    GOARCH=arm64 GOOS=darwin "${GO_BIN}" build -trimpath -o .build/release/aibro-plugin-api-quota ./cmd/aibro-plugin-api-quota
-  )
-fi
-
-if should_build "local-usage"; then
-  echo "==> Building local-usage (Swift arm64 Release)"
-  (cd "${ROOT}/plugins/local-usage" && swift build -c release)
-fi
-
-if should_build "mac-monitor"; then
-  echo "==> Building mac-monitor (Swift arm64 Release)"
-  (cd "${ROOT}/plugins/mac-monitor" && swift build -c release)
-fi
+  case "${slug}" in
+    ai-subscriptions)
+      local go_bin
+      go_bin="$(resolve_go_bin)"
+      echo "==> Building ai-subscriptions (Go arm64 Release + macOS Security.framework)"
+      (
+        cd "${plugin_dir}"
+        if [[ "${SKIP_TESTS}" -eq 0 ]]; then
+          CGO_ENABLED=1 "${go_bin}" test -race ./...
+        fi
+        mkdir -p .build/release
+        CGO_ENABLED=1 GOARCH=arm64 GOOS=darwin "${go_bin}" build -trimpath -o .build/release/aibro-plugin-ai-subscriptions ./cmd/aibro-plugin-ai-subscriptions
+      )
+      ;;
+    api-quota)
+      local go_bin
+      go_bin="$(resolve_go_bin)"
+      echo "==> Building legacy api-quota (Go arm64 Release)"
+      (
+        cd "${plugin_dir}"
+        if [[ "${SKIP_TESTS}" -eq 0 ]]; then
+          "${go_bin}" test -race ./...
+        fi
+        mkdir -p .build/release
+        GOARCH=arm64 GOOS=darwin "${go_bin}" build -trimpath -o .build/release/aibro-plugin-api-quota ./cmd/aibro-plugin-api-quota
+      )
+      ;;
+    local-usage|mac-monitor|codex-quota)
+      echo "==> Building ${slug} (Swift arm64 Release)"
+      (
+        cd "${plugin_dir}"
+        if [[ "${SKIP_TESTS}" -eq 0 && -d "Tests" ]]; then
+          swift test
+        fi
+        swift build -c release
+      )
+      ;;
+    *)
+      echo "error: unsupported plugin '${slug}'" >&2
+      exit 1
+      ;;
+  esac
+}
 
 package_plugin() {
   local slug="$1"
-  local bin_name="$2"
-  local bin_src="$3"
+  local bin_name="aibro-plugin-${slug}"
+  local bin_src="${ROOT}/plugins/${slug}/.build/release/${bin_name}"
   local manifest_src="${ROOT}/plugins/${slug}/manifest.json"
-  local pkg_version
-  pkg_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${manifest_src}")"
-  local stage="${DIST}/stage-${slug}"
-  local archive="${DIST}/${slug}-${pkg_version}-darwin-arm64.tar.gz"
 
-  rm -rf "${stage}"
+  local pkg_version
+  pkg_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "${manifest_src}")"
+
+  local release_tag="${CUSTOM_TAG:-${slug}-v${pkg_version}}"
+  local out_dir
+  if [[ "${release_tag}" == "${slug}-v${pkg_version}" ]]; then
+    out_dir="${ROOT}/dist/${release_tag}"
+  else
+    out_dir="${ROOT}/dist/${release_tag}/${slug}-v${pkg_version}"
+  fi
+
+  local stage="${out_dir}/stage-${slug}"
+  local archive="${out_dir}/${slug}-${pkg_version}-darwin-arm64.tar.gz"
+  local entry_out="${out_dir}/entry.json"
+
+  rm -rf "${out_dir}"
   mkdir -p "${stage}/bin"
   cp "${manifest_src}" "${stage}/manifest.json"
   cp "${bin_src}" "${stage}/bin/${bin_name}"
   chmod 0755 "${stage}/bin/${bin_name}"
+
   /usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --options runtime "${stage}/bin/${bin_name}"
+  /usr/bin/codesign --verify --strict "${stage}/bin/${bin_name}"
 
   COPYFILE_DISABLE=1 /usr/bin/tar -czf "${archive}" -C "${stage}" manifest.json "bin/${bin_name}"
   rm -rf "${stage}"
-  echo "Packaged ${archive}"
+
+  python3 "${REGISTRY_TOOL}" build-entry \
+    --manifest "${manifest_src}" \
+    --archive "${archive}" \
+    --tag "${release_tag}" \
+    --owner "${REPO_OWNER}" \
+    --repo "${REPO_NAME}" \
+    --existing-registry "${ROOT}/registry.json" \
+    --output "${entry_out}"
+
+  echo "Packaged ${slug} v${pkg_version} -> ${out_dir}"
 }
 
-should_build "ai-subscriptions" && package_plugin "ai-subscriptions" "aibro-plugin-ai-subscriptions" "${ROOT}/plugins/ai-subscriptions/.build/release/aibro-plugin-ai-subscriptions"
-should_build_legacy "codex-quota" && package_plugin "codex-quota" "aibro-plugin-codex-quota" "${ROOT}/plugins/codex-quota/.build/release/aibro-plugin-codex-quota"
-should_build_legacy "api-quota" && package_plugin "api-quota" "aibro-plugin-api-quota" "${ROOT}/plugins/api-quota/.build/release/aibro-plugin-api-quota"
-should_build "local-usage" && package_plugin "local-usage" "aibro-plugin-local-usage" "${ROOT}/plugins/local-usage/.build/release/aibro-plugin-local-usage"
-should_build "mac-monitor" && package_plugin "mac-monitor" "aibro-plugin-mac-monitor" "${ROOT}/plugins/mac-monitor/.build/release/aibro-plugin-mac-monitor"
+for slug in "${TARGET_SLUGS[@]}"; do
+  build_plugin_binary "${slug}"
+  package_plugin "${slug}"
+done
 
-python3 - "${ROOT}" "${DIST}" "${RELEASE_TAG}" "${REPO_OWNER}" "${REPO_NAME}" "${ONLY_SLUG}" <<'PY'
-import datetime, hashlib, json, os, sys
-
-root, dist, release_tag, owner, repo, only_slug = sys.argv[1:]
-registry_path = os.path.join(root, "registry.json")
-existing_by_id = {}
-if os.path.exists(registry_path):
-    with open(registry_path, "r", encoding="utf-8") as f:
-        for item in json.load(f).get("plugins", []):
-            existing_by_id[item["id"]] = item
-
-# Store catalog promotes the merged AI Subscriptions plugin (retiring standalone codex-quota / api-quota from new discovery).
-slugs = ["ai-subscriptions", "local-usage", "mac-monitor"]
-entries = []
-for slug in slugs:
-    manifest_path = os.path.join(root, "plugins", slug, "manifest.json")
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        m = json.load(f)
-    pkg_version = m["version"]
-    archive_name = f"{slug}-{pkg_version}-darwin-arm64.tar.gz"
-    archive_path = os.path.join(dist, archive_name)
-    if only_slug and slug != only_slug:
-        if m["id"] in existing_by_id:
-            entries.append(existing_by_id[m["id"]])
-            continue
-        raise SystemExit(f"Missing existing registry entry for {m['id']}")
-    with open(archive_path, "rb") as f:
-        data = f.read()
-    sha256 = hashlib.sha256(data).hexdigest()
-    entry = {
-        "id": m["id"],
-        "name": m["name"],
-    }
-    if m.get("nameEn"):
-        entry["nameEn"] = m["nameEn"]
-    entry.update({
-        "version": pkg_version,
-        "minHostVersion": m["minHostVersion"],
-        "summary": m["summary"],
-    })
-    if m.get("summaryEn"):
-        entry["summaryEn"] = m["summaryEn"]
-    if m.get("icon"):
-        entry["icon"] = m["icon"]
-    if m.get("replaces"):
-        entry["replaces"] = m["replaces"]
-    entry.update({
-        "platform": "darwin-arm64",
-        "downloadURL": f"https://github.com/{owner}/{repo}/releases/download/v{release_tag}/{archive_name}",
-        "sha256": sha256,
-        "sizeBytes": len(data),
-        "capabilities": m["capabilities"],
-        "slots": m["slots"],
-        "permissions": m["permissions"],
-    })
-    entries.append(entry)
-
-catalog = {
-    "schemaVersion": 1,
-    "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "plugins": entries,
-}
-with open(registry_path, "w", encoding="utf-8") as f:
-    json.dump(catalog, f, ensure_ascii=False, indent=2)
-    f.write("\n")
-print("Wrote registry.json with", len(entries), "plugins")
-PY
+echo ""
+echo "Done. registry.json was NOT modified."
+echo "To release a plugin and atomically publish it to registry.json, run:"
+echo "  scripts/publish-plugin.sh <slug>"
