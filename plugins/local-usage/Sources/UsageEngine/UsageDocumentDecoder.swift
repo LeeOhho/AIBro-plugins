@@ -1,0 +1,205 @@
+import AIBroDomain
+import Foundation
+
+enum UsageDocumentDecoder {
+    static func entries(_ document: Any, source: UsageSource, cursor: inout UsageLogCursor) throws -> [[String: Any]] {
+        if let object = document as? [String: Any] {
+            if let session = UsageValue.string(object["sessionId"] ?? object["id"]) { cursor.session = usageHash(session) }
+            if let project = UsageValue.project((object["directories"] as? [String])?.first ?? object["cwd"]) { cursor.project = project }
+            switch source {
+            case .amp: return try amp(object, cursor: &cursor)
+            case .opencode: return [object]
+            case .gemini, .qwen: return object["messages"] as? [[String: Any]] ?? object["history"] as? [[String: Any]] ?? []
+            default: throw UsageReadError.incompatible
+            }
+        }
+        if [.cline, .roo].contains(source), let entries = document as? [[String: Any]] { return entries }
+        throw UsageReadError.incompatible
+    }
+
+    /// Adapt thread ledgers into accounting-only entries. Ledger events win over mirrored message usage.
+    private static func amp(_ object: [String: Any], cursor: inout UsageLogCursor) throws -> [[String: Any]] {
+        let messages = object["messages"] as? [[String: Any]] ?? []
+        var entries: [[String: Any]] = []
+        let candidate = UsageValue.at(object, "usageLedger.events") as? [[String: Any]]
+        let ledger = candidate?.isEmpty == false ? candidate : nil
+        var messageTimes: [Int: Any] = [:]
+        if let ledger {
+            for (index, event) in ledger.enumerated() {
+                let time = event["timestamp"]
+                if let to = event["toMessageId"] as? Int, let time { messageTimes[to] = time }
+                if let from = event["fromMessageId"] as? Int, let time, messageTimes[from] == nil { messageTimes[from] = time }
+                guard let tokens = event["tokens"] as? [String: Any] else { continue }
+                var usage = tokens
+                if let to = event["toMessageId"] as? Int, messages.indices.contains(to), let detail = messages[to]["usage"] as? [String: Any] {
+                    usage["cacheReadInputTokens"] = detail["cacheReadInputTokens"]
+                    usage["cacheCreationInputTokens"] = detail["cacheCreationInputTokens"]
+                }
+                entries.append(["type": "amp_usage", "id": "ledger-\(index)", "timestamp": time ?? NSNull(),
+                    "model": event["model"] ?? "未标注模型", "usage": usage])
+            }
+        }
+        for (index, message) in messages.enumerated() {
+            let time = message["timestamp"] ?? messageTimes[index] ?? object["created"] ?? NSNull()
+            let identity = UsageValue.string(message["id"]) ?? String(index)
+            entries.append(["type": "amp_message", "id": identity, "timestamp": time, "role": message["role"] ?? ""])
+            if ledger == nil, let usage = message["usage"] as? [String: Any] {
+                entries.append(["type": "amp_usage", "id": "message-\(identity)", "timestamp": time,
+                    "model": usage["model"] ?? message["model"] ?? "未标注模型", "usage": usage])
+            }
+        }
+        return entries
+    }
+
+    static func kiro(_ data: Data) throws -> UsageDecoded {
+        var result = UsageDecoded()
+        guard let line = String(data: data, encoding: .utf8), line.contains("GetUsageLimitsCommand") else { return result }
+        guard line.count >= 24, let brace = line.firstIndex(of: "{"),
+              let object = try JSONSerialization.jsonObject(with: Data(line[brace...].utf8)) as? [String: Any],
+              object["commandName"] as? String == "GetUsageLimitsCommand",
+              let output = object["output"] as? [String: Any] else { return result }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        formatter.isLenient = false
+        guard let date = formatter.date(from: String(line.prefix(23))) else { throw UsageReadError.incompatible }
+        let breakdowns = output["usageBreakdownList"] as? [[String: Any]] ?? output["usageBreakdowns"] as? [[String: Any]] ?? []
+        var periods: [String: Double] = [:]
+        for entry in breakdowns {
+            let resource = (entry["resourceType"] as? String ?? entry["type"] as? String ?? "").uppercased()
+            let unit = (entry["unit"] as? String ?? "").uppercased()
+            guard resource == "CREDIT", unit == "INVOCATIONS" else { continue }
+            let values = ["currentUsageWithPrecision", "currentUsage", "freeTrialInfo.currentUsageWithPrecision",
+                          "freeTrialInfo.currentUsage", "freeTrialUsage.currentUsage"].compactMap { UsageValue.at(entry, $0) as? NSNumber }
+            guard let cumulative = values.map(\.doubleValue).filter({ $0.isFinite && $0 >= 0 }).max(),
+                  let period = UsageValue.string(entry["nextDateReset"] ?? entry["resetDate"] ?? output["nextDateReset"] ?? output["resetDate"]) else {
+                throw UsageReadError.incompatible
+            }
+            periods[period] = max(periods[period] ?? 0, cumulative)
+        }
+        for (period, cumulative) in periods {
+            result.credits.append(UsageCredit(id: usageHash("\(period)|\(date.timeIntervalSince1970)|\(cumulative)"),
+                date: date, period: period, cumulative: cumulative))
+        }
+        return result
+    }
+}
+
+extension UsageMonitor {
+    func readUsageDocument(_ file: URL) throws -> Any {
+        try JSONSerialization.jsonObject(with: readUsageData(file))
+    }
+
+    func readUsageData(_ file: URL) throws -> Data {
+        try UsageDatabase.checkPath(file)
+        let handle = try UsageDatabase.inputHandle(file)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: 32 * 1_024 * 1_024 + 1) ?? Data()
+        guard data.count <= 32 * 1_024 * 1_024 else { throw UsageReadError.budget }
+        return data
+    }
+
+    func collectDocument(_ file: URL, source: UsageSource) throws -> UsageReadBatch {
+        let fingerprint = try usageFingerprint(file) + companionFingerprint(file, source: source)
+        let key = usageHash("document-v2|" + source.rawValue + file.path)
+        var cursor = try database.readCursor(key) ?? UsageLogCursor()
+        if cursor.signature == fingerprint, cursor.offset == 0 { return UsageReadBatch(incomplete: cursor.incomplete) }
+        if cursor.boundaryHash != fingerprint {
+            cursor = UsageLogCursor()
+            cursor.session = UsageSourcePaths.sessionIdentity(file, source: source)
+            cursor.generation = UUID().uuidString
+            cursor.boundaryHash = fingerprint
+        }
+        try applyCompanion(file, source: source, cursor: &cursor)
+        let data = try readUsageData(file)
+        let entries = try UsageDocumentDecoder.entries(JSONSerialization.jsonObject(with: data), source: source, cursor: &cursor)
+        var decoded = UsageDecoded()
+        let start = Int(cursor.offset)
+        let end = min(entries.count, start + 2000)
+        guard start <= entries.count else { throw UsageReadError.incompatible }
+        for index in start..<end {
+            try Task.checkCancellation()
+            cursor.position = index
+            do { decoded.merge(try UsageAdditionalLogs.decode(entries[index], source: source, cursor: &cursor)) }
+            catch { cursor.incomplete = true }
+        }
+        let finished = end == entries.count
+        cursor.offset = finished ? 0 : UInt64(end)
+        if finished { cursor.signature = fingerprint }
+        try database.commit(decoded.records, cursor: cursor, id: key, replace: true, activities: decoded.activities, speed: decoded.speed,
+                            sweep: finished && !cursor.incomplete)
+        return UsageReadBatch(bytes: data.count, incomplete: cursor.incomplete, pending: !finished, didRead: true)
+    }
+
+    func usageFingerprint(_ file: URL) throws -> String {
+        try UsageDatabase.checkPath(file)
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        return "\(attributes[.systemFileNumber] ?? 0)|\(attributes[.size] ?? 0)|\((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+    }
+
+    private func companionFiles(_ file: URL, source: UsageSource) -> [URL] {
+        let folder = file.deletingLastPathComponent()
+        switch source {
+        case .grok: return [folder.appendingPathComponent("summary.json")]
+        case .trae: return [folder.appendingPathComponent("session.json"), folder.appendingPathComponent("traces.jsonl")]
+        case .droid: return [file.deletingPathExtension().appendingPathExtension("settings.json")]
+        case .cline:
+            return [folder.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("state/taskHistory.json")]
+        case .roo:
+            return [folder.appendingPathComponent("history_item.json"), folder.deletingLastPathComponent().appendingPathComponent("_index.json")]
+        default: return []
+        }
+    }
+
+    func companionFingerprint(_ file: URL, source: UsageSource) throws -> String {
+        try companionFiles(file, source: source).filter { FileManager.default.fileExists(atPath: $0.path) }
+            .map { try usageFingerprint($0) }.joined(separator: "|")
+    }
+
+    func applyCompanion(_ file: URL, source: UsageSource, cursor: inout UsageLogCursor) throws {
+        for companion in companionFiles(file, source: source) where FileManager.default.fileExists(atPath: companion.path) {
+            if companion.pathExtension == "jsonl" {
+                let data = try readUsageData(companion)
+                var categories = Set<String>()
+                for raw in data.split(separator: 10) {
+                    try Task.checkCancellation()
+                    guard let entry = try? JSONSerialization.jsonObject(with: Data(raw)) as? [String: Any],
+                          let tags = entry["tags"] as? [[String: Any]],
+                          let category = tags.first(where: { $0["key"] as? String == "span.category" })?["value"] as? String,
+                          tags.contains(where: { ($0["key"] as? String)?.hasPrefix("usage.") == true }) else { continue }
+                    categories.insert(category)
+                }
+                cursor.traceCategory = !categories.isDisjoint(with: ["model.stream.eino", "model.generate"]) ? "primary" :
+                    categories.contains("model.real_call") ? "model.real_call" : "model.call"
+                continue
+            }
+            let document = try readUsageDocument(companion)
+            let object: [String: Any]
+            if let entries = document as? [[String: Any]] {
+                object = entries.first { UsageValue.string($0["id"]) == file.deletingLastPathComponent().lastPathComponent } ?? [:]
+            } else if let entry = document as? [String: Any] {
+                if let tasks = entry["tasks"] as? [[String: Any]] {
+                    object = tasks.first { UsageValue.string($0["id"]) == file.deletingLastPathComponent().lastPathComponent } ?? [:]
+                } else { object = entry }
+            } else { throw UsageReadError.incompatible }
+            let metadata = object["metadata"] as? [String: Any] ?? [:]
+            let project = UsageValue.at(object, "info.cwd") ?? UsageValue.at(object, "info.git_root_dir") ??
+                metadata["cwd"] ?? object["cwdOnTaskInitialization"] ?? object["shadowGitConfigWorkTree"] ?? object["workspace"] ?? object["cwd"]
+            if let project = UsageValue.project(project) { cursor.project = project }
+            if let model = UsageValue.string(object["current_model_id"] ?? metadata["model_name"] ?? object["modelId"] ?? object["model"]) {
+                cursor.model = String(model.prefix(160))
+            }
+        }
+    }
+
+    func appendDroidUsage(_ file: URL, cursor: UsageLogCursor, result: inout UsageDecoded) throws {
+        let settings = file.deletingPathExtension().appendingPathExtension("settings.json")
+        guard FileManager.default.fileExists(atPath: settings.path), let date = cursor.firstTime else { return }
+        guard let object = try readUsageDocument(settings) as? [String: Any], let usage = object["tokenUsage"] as? [String: Any] else { return }
+        let tokens = try UsageValue.tokens(usage, input: "inputTokens", output: "outputTokens", read: "cacheReadTokens",
+                                          reasoning: "thinkingTokens", inputIncludesCache: true)
+        if tokens.total > 0 {
+            result.records.append(UsageRecord(source: .droid, eventID: usageHash(cursor.session + "|summary"), date: date,
+                model: cursor.model, tokens: tokens, project: cursor.project, session: cursor.session))
+        }
+    }
+}

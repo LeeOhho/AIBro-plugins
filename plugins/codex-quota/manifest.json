@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.plugin.codex-quota",
+  "name": "Codex 额度监控",
+  "version": "1.0.0",
+  "minHostVersion": "2026.12.5",
+  "summary": "只读检测本机官方 ChatGPT / Codex 客户端的 5 小时与每周剩余额度及重置时间。",
+  "runtime": {
+    "kind": "executable",
+    "entry": "bin/aibro-plugin-codex-quota",
+    "transport": "stdio-jsonrpc"
+  },
+  "capabilities": [
+    "quota.provider"
+  ],
+  "slots": {
+    "menuBarMetrics": true,
+    "overviewCard": true,
+    "sidebarPage": {
+      "id": "services",
+      "title": "服务",
+      "systemImage": "key.horizontal",
+      "order": 20
+    }
+  },
+  "permissions": [
+    {
+      "kind": "local.codexRuntime",
+      "reason": "校验官方签名后只读调用本机 ChatGPT.app 内置 codex 组件读取额度，不发起模型推理"
+    }
+  ]
+}

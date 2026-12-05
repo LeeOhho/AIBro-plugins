@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.plugin.api-quota",
+  "name": "API 额度监控",
+  "version": "1.0.0",
+  "minHostVersion": "2026.12.5",
+  "summary": "输入自定义 API URL 与多把加密 Key，监控 OpenAI / DeepSeek / OpenCode Go / MiniMax / New API / Sub2API 等服务额度与模型调用。",
+  "runtime": {
+    "kind": "executable",
+    "entry": "bin/aibro-plugin-api-quota",
+    "transport": "stdio-jsonrpc"
+  },
+  "capabilities": [
+    "quota.provider",
+    "provider.catalog",
+    "provider.invocation"
+  ],
+  "slots": {
+    "menuBarMetrics": true,
+    "overviewCard": true,
+    "sidebarPage": {
+      "id": "services",
+      "title": "服务",
+      "systemImage": "key.horizontal",
+      "order": 20
+    }
+  },
+  "permissions": [
+    {
+      "kind": "network.userConfiguredOrigins",
+      "reason": "仅向用户主动录入的 API 地址读取模型目录、查询余额/周期额度或执行显式调用诊断"
+    },
+    {
+      "kind": "credentials.hostManaged",
+      "reason": "仅通过基座私有管道单次传入当前 Key，插件不持久化任何密钥，不开放监听端口"
+    }
+  ]
+}

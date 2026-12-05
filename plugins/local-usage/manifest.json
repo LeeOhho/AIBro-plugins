@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.plugin.local-usage",
+  "name": "本机用量统计",
+  "version": "1.0.0",
+  "minHostVersion": "2026.12.5",
+  "summary": "离线增量统计 30 个本机 AI 开发工具的 Token 用量、缓存命中率、趋势明细与真实调用速度，不读正文、不上传。",
+  "runtime": {
+    "kind": "executable",
+    "entry": "bin/aibro-plugin-local-usage",
+    "transport": "stdio-jsonrpc"
+  },
+  "capabilities": [
+    "local.usage"
+  ],
+  "slots": {
+    "menuBarMetrics": false,
+    "overviewCard": true,
+    "sidebarPage": {
+      "id": "usage",
+      "title": "用量",
+      "systemImage": "chart.bar",
+      "order": 30
+    }
+  },
+  "permissions": [
+    {
+      "kind": "filesystem.localUsageLogs",
+      "reason": "只读增量采集已支持的 30 个本机 AI 工具用量元数据目录及用户主动添加的目录，不读取对话正文或项目源码"
+    }
+  ]
+}

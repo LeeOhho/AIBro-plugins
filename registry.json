@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-05T10:02:15Z",
+  "plugins": [
+    {
+      "id": "com.aibro.plugin.codex-quota",
+      "name": "Codex 额度监控",
+      "version": "1.0.0",
+      "minHostVersion": "2026.12.5",
+      "summary": "只读检测本机官方 ChatGPT / Codex 客户端的 5 小时与每周剩余额度及重置时间。",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.0.0/codex-quota-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "32c751601266f1ced898babb05021de6229d3e8ea61a6aa6812bb098685ecc0c",
+      "sizeBytes": 80318,
+      "capabilities": [
+        "quota.provider"
+      ],
+      "slots": {
+        "menuBarMetrics": true,
+        "overviewCard": true,
+        "sidebarPage": {
+          "id": "services",
+          "title": "服务",
+          "systemImage": "key.horizontal",
+          "order": 20
+        }
+      },
+      "permissions": [
+        {
+          "kind": "local.codexRuntime",
+          "reason": "校验官方签名后只读调用本机 ChatGPT.app 内置 codex 组件读取额度，不发起模型推理"
+        }
+      ]
+    },
+    {
+      "id": "com.aibro.plugin.api-quota",
+      "name": "API 额度监控",
+      "version": "1.0.0",
+      "minHostVersion": "2026.12.5",
+      "summary": "输入自定义 API URL 与多把加密 Key，监控 OpenAI / DeepSeek / OpenCode Go / MiniMax / New API / Sub2API 等服务额度与模型调用。",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.0.0/api-quota-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "7a97fc95ce2b3d86beb71cf9d8c61efa4ca4fe0710244bb6bd8380e6798239ce",
+      "sizeBytes": 6375933,
+      "capabilities": [
+        "quota.provider",
+        "provider.catalog",
+        "provider.invocation"
+      ],
+      "slots": {
+        "menuBarMetrics": true,
+        "overviewCard": true,
+        "sidebarPage": {
+          "id": "services",
+          "title": "服务",
+          "systemImage": "key.horizontal",
+          "order": 20
+        }
+      },
+      "permissions": [
+        {
+          "kind": "network.userConfiguredOrigins",
+          "reason": "仅向用户主动录入的 API 地址读取模型目录、查询余额/周期额度或执行显式调用诊断"
+        },
+        {
+          "kind": "credentials.hostManaged",
+          "reason": "仅通过基座私有管道单次传入当前 Key，插件不持久化任何密钥，不开放监听端口"
+        }
+      ]
+    },
+    {
+      "id": "com.aibro.plugin.local-usage",
+      "name": "本机用量统计",
+      "version": "1.0.0",
+      "minHostVersion": "2026.12.5",
+      "summary": "离线增量统计 30 个本机 AI 开发工具的 Token 用量、缓存命中率、趋势明细与真实调用速度，不读正文、不上传。",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/ysq3058301557-a11y/AIBro-plugins/releases/download/v1.0.0/local-usage-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "6a589f0b8974e286ff5954ce971c6264cedd9c12d74efec43d5034776b0b4512",
+      "sizeBytes": 628560,
+      "capabilities": [
+        "local.usage"
+      ],
+      "slots": {
+        "menuBarMetrics": false,
+        "overviewCard": true,
+        "sidebarPage": {
+          "id": "usage",
+          "title": "用量",
+          "systemImage": "chart.bar",
+          "order": 30
+        }
+      },
+      "permissions": [
+        {
+          "kind": "filesystem.localUsageLogs",
+          "reason": "只读增量采集已支持的 30 个本机 AI 工具用量元数据目录及用户主动添加的目录，不读取对话正文或项目源码"
+        }
+      ]
+    }
+  ]
+}
