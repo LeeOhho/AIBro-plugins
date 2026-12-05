@@ -1,0 +1,528 @@
+import Foundation
+import Testing
+@testable import MacMonitorCore
+
+// MARK: - CPU Parked-Core Algorithm Tests
+
+@Test("Apple Silicon parked cores are not inflated to 100% busy")
+func parkedCoreCPUUsageDoesNotInflate() {
+    // 2 active P-cores + 2 parked E-cores over a 3.0s window (300 ticks @ 100 Hz)
+    let prev = [
+        CPUCoreTicks(user: 1000, system: 200, idle: 5000, nice: 0),
+        CPUCoreTicks(user: 1000, system: 200, idle: 5000, nice: 0),
+        CPUCoreTicks(user: 500, system: 100, idle: 8000, nice: 0), // parked E-core
+        CPUCoreTicks(user: 500, system: 100, idle: 8000, nice: 0), // parked E-core
+    ]
+    let cur = [
+        CPUCoreTicks(user: 1120, system: 230, idle: 5150, nice: 0), // 150 busy + 150 idle = 50%
+        CPUCoreTicks(user: 1090, system: 200, idle: 5210, nice: 0), // 90 busy + 210 idle = 30%
+        CPUCoreTicks(user: 509, system: 100, idle: 8000, nice: 0),  // 9 busy, 0 idle ticks (parked!) -> 9/300 = 3%
+        CPUCoreTicks(user: 500, system: 100, idle: 8000, nice: 0),  // 0 busy, 0 idle ticks (parked!) -> 0%
+    ]
+
+    let result = TelemetryAlgorithms.computeParkedAwareCPUUsage(
+        previousCores: prev,
+        currentCores: cur,
+        elapsedSeconds: 3.0,
+        ticksPerSecond: 100.0
+    )
+
+    #expect(result != nil)
+    if let res = result {
+        #expect(abs(res.perCorePercent[0] - 50.0) < 0.01)
+        #expect(abs(res.perCorePercent[1] - 30.0) < 0.01)
+        #expect(abs(res.perCorePercent[2] - 3.0) < 0.01)
+        #expect(abs(res.perCorePercent[3] - 0.0) < 0.01)
+        // Total = (150 + 90 + 9 + 0) / (4 * 300) = 249 / 1200 = 20.75%
+        #expect(abs(res.totalPercent - 20.75) < 0.01)
+    }
+}
+
+@Test("Dynamic CPU tier topology formats M1-M4, M5, and 3-tier M6 cleanly")
+func cpuTierTopologyFormatting() {
+    let m6 = CPUSnapshot(
+        usagePercent: 18,
+        load1: 1.5, load5: 1.2, load15: 1.0,
+        logicalCores: 12,
+        tiers: [
+            CPUCoreTier(name: "Super", shortCode: TelemetryAlgorithms.shortCode(forPerfLevelName: "Super", index: 0), count: 2),
+            CPUCoreTier(name: "Performance", shortCode: TelemetryAlgorithms.shortCode(forPerfLevelName: "Performance", index: 1), count: 4),
+            CPUCoreTier(name: "Efficiency", shortCode: TelemetryAlgorithms.shortCode(forPerfLevelName: "Efficiency", index: 2), count: 6),
+        ]
+    )
+    #expect(m6.topologySummary == "12 核 (2S+4P+6E)")
+
+    let m5 = CPUSnapshot(
+        usagePercent: 18,
+        load1: 1.0, load5: 1.0, load15: 1.0,
+        logicalCores: 18,
+        tiers: [
+            CPUCoreTier(name: "Super", shortCode: TelemetryAlgorithms.shortCode(forPerfLevelName: "Super", index: 0), count: 6),
+            CPUCoreTier(name: "Performance", shortCode: TelemetryAlgorithms.shortCode(forPerfLevelName: "Performance", index: 1), count: 12),
+        ]
+    )
+    #expect(m5.topologySummary == "18 核 (6S+12P)")
+}
+
+// MARK: - 64-Bit Network, Tunnel Dedupe & Proxy Tests
+
+@Test("64-bit counter delta returns zero on interface counter reset instead of spiking")
+func u64CounterResetSafe() {
+    #expect(TelemetryAlgorithms.u64CounterDelta(5_000_000_000, 4_500_000_000) == 500_000_000)
+    #expect(TelemetryAlgorithms.u64CounterDelta(128, 9_000_000_000) == 0)
+}
+
+@Test("Routed VPN tunnel traffic is not double-counted with physical carrier")
+func vpnTunnelDoesNotDoubleCount() {
+    let rates = [
+        NetworkInterfaceRate(name: "en1", ipAddress: "192.168.1.10", rxBytesPerSec: 10_000_000, txBytesPerSec: 2_000_000, isDefaultRoute: false, isTunnel: false),
+        NetworkInterfaceRate(name: "utun4", ipAddress: "198.18.0.1", rxBytesPerSec: 9_800_000, txBytesPerSec: 1_900_000, isDefaultRoute: true, isTunnel: true),
+    ]
+    let proxy = TelemetryAlgorithms.parseSystemProxyDictionary(nil, activeTunnelInterface: "utun4")
+    let snap = TelemetryAlgorithms.summarizeNetwork(interfaces: rates, defaultRouteInterface: "utun4", proxy: proxy)
+
+    #expect(snap.interfaceName == "utun4")
+    #expect(snap.isTunnel == true)
+    #expect(snap.rxBytesPerSec == 9_800_000)
+    #expect(snap.txBytesPerSec == 1_900_000)
+    #expect(snap.proxy.enabled == true)
+    #expect(snap.proxy.isTunnel == true)
+    #expect(snap.proxy.shortLabel == "VPN (utun4)")
+}
+
+@Test("System proxy dictionary distinguishes explicit SOCKS/HTTP proxy from VPN tunnel")
+func systemProxyClassification() {
+    let scDict: [String: Any] = [
+        "HTTPEnable": 1,
+        "HTTPProxy": "127.0.0.1",
+        "HTTPPort": 17890,
+        "SOCKSEnable": 1,
+        "SOCKSProxy": "127.0.0.1",
+        "SOCKSPort": 17890,
+    ]
+    let proxy = TelemetryAlgorithms.parseSystemProxyDictionary(scDict, activeTunnelInterface: "utun4")
+    #expect(proxy.enabled == true)
+    #expect(proxy.isTunnel == false)
+    #expect(proxy.kind == "SOCKS")
+    #expect(proxy.host == "127.0.0.1:17890")
+    #expect(proxy.shortLabel == "代理 SOCKS 127.0.0.1:17890")
+
+    let direct = TelemetryAlgorithms.parseSystemProxyDictionary(["HTTPEnable": 0], activeTunnelInterface: nil)
+    #expect(direct.enabled == false)
+    #expect(direct.shortLabel == "直连")
+}
+
+// MARK: - Disk Threshold & SMART Parsing Tests
+
+@Test("Disk critical threshold requires BOTH >=90% used AND <30GB free")
+func diskCriticalDualCondition() {
+    // 2 TB SSD at 91% used still has 180 GB free -> NOT critical
+    #expect(TelemetryAlgorithms.isDiskCriticallyLow(usedFraction: 0.91, availableBytes: 180_000_000_000) == false)
+    // 512 GB SSD at 95% used with 25 GB free -> critical
+    #expect(TelemetryAlgorithms.isDiskCriticallyLow(usedFraction: 0.95, availableBytes: 25_000_000_000) == true)
+    // Small volume at 80% used with 20 GB free -> NOT critical
+    #expect(TelemetryAlgorithms.isDiskCriticallyLow(usedFraction: 0.80, availableBytes: 20_000_000_000) == false)
+}
+
+@Test("Diskutil plist parser extracts Internal and SMARTStatus accurately")
+func diskutilPlistParsing() throws {
+    let plist: [String: Any] = [
+        "Internal": true,
+        "SMARTStatus": "Failing",
+        "ParentWholeDisk": "disk0",
+    ]
+    let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    let parsed = TelemetryAlgorithms.parseDiskutilPlist(data)
+    #expect(parsed.isExternal == false)
+    #expect(parsed.smartStatus == .failing)
+    #expect(parsed.baseDevice == "disk0")
+}
+
+// MARK: - Power, Battery & Desktop SMC Tests
+
+@Test("AppleSmartBattery parser handles Apple Silicon desktop PowerTelemetryData and SMC fallback")
+func desktopPowerParsing() {
+    let desktopDict: [String: Any] = [
+        "BatteryInstalled": false,
+        "MaxCapacity": 0,
+        "CycleCount": 0,
+        "PowerTelemetryData": [
+            "SystemPowerIn": 4772,
+            "SystemVoltageIn": 12672,
+            "SystemCurrentIn": 376,
+        ],
+    ]
+    let power = TelemetryAlgorithms.parseAppleSmartBatteryProperties(desktopDict)
+    #expect(power.hasBattery == false)
+    #expect(power.batteryPercent == nil)
+    #expect(power.systemPowerWatts != nil)
+    #expect(abs((power.systemPowerWatts ?? 0) - 4.772) < 0.001)
+
+    // SMC fallback when PowerTelemetryData lacks SystemPowerIn
+    let smcWatts = AppleSMCReader.resolveDesktopWatts { key in
+        switch key {
+        case "PSTR": nil
+        case "VD0R": 12.0
+        case "ID0R": 2.5
+        default: nil
+        }
+    }
+    #expect(smcWatts == 30.0)
+}
+
+@Test("AppleSmartBattery parser handles MacBook health, temperature, and adapter power")
+func laptopBatteryParsing() {
+    let laptopDict: [String: Any] = [
+        "BatteryInstalled": true,
+        "IsCharging": false,
+        "ExternalConnected": false,
+        "CurrentCapacity": 76,
+        "MaxCapacity": 100, // Apple Silicon reports 100 here; must NOT use as health!
+        "DesignCapacity": 6000,
+        "AppleRawMaxCapacity": 5520, // 92% health
+        "CycleCount": 148,
+        "TimeRemaining": 245,
+        "Temperature": 3180, // 31.8°C
+        "Voltage": 11500,
+        "InstantAmperage": -1200, // discharging 13.8W
+        "AdapterDetails": ["Watts": 70],
+    ]
+    let power = TelemetryAlgorithms.parseAppleSmartBatteryProperties(laptopDict)
+    #expect(power.hasBattery == true)
+    #expect(power.batteryPercent == 76)
+    #expect(power.healthPercent == 92)
+    #expect(power.cycleCount == 148)
+    #expect(power.timeRemainingMinutes == 245)
+    #expect(abs((power.batteryTempCelsius ?? 0) - 31.8) < 0.01)
+    #expect(power.adapterWatts == 70)
+    #expect(abs((power.batteryPowerWatts ?? 0) - 13.8) < 0.01)
+}
+
+// MARK: - Process Parser, Zombie Attribution & Sustained ProcessWatcher Tests
+
+@Test("Strict ps parser handles Darwin states and attributes zombies to parents")
+func processParserAndZombies() {
+    let sample = """
+      100     1 S    12.5  1.2  204800 /Applications/Safari.app/Contents/MacOS/Safari
+      200   100 Z     0.0  0.0       0 <defunct>
+      201   100 Z+    0.0  0.0       0 <defunct>
+      300     1 ?    42.0  3.4  512000 /usr/local/bin/node
+      999   300 R     0.1  0.1    1024 /bin/ps
+    """
+    let parsed = TelemetryAlgorithms.parseProcessTable(sample, selfPID: 555)
+    #expect(parsed.count == 4)
+    #expect(parsed[0].name == "Safari")
+    #expect(parsed[3].name == "node")
+
+    let (zCount, zParents) = TelemetryAlgorithms.summarizeZombies(processes: parsed, limit: 3)
+    #expect(zCount == 2)
+    #expect(zParents.count == 1)
+    #expect(zParents[0].pid == 100)
+    #expect(zParents[0].name == "Safari")
+    #expect(zParents[0].count == 2)
+}
+
+@Test("ProcessWatcher ignores brief spikes and triggers only on sustained high CPU")
+func processWatcherSustainedWindow() {
+    let watcher = ProcessWatcher(cpuThreshold: 100.0, windowSeconds: 30.0)
+    let t0 = Date(timeIntervalSince1970: 1_000)
+    let hotProc = ProcessSnapshot(pid: 42, ppid: 1, state: "R", name: "clang", command: "/usr/bin/clang", cpuPercent: 145.0, memoryPercent: 2.0, rssBytes: 100_000_000)
+
+    // t=0s: starts tracking, no alert yet
+    #expect(watcher.update(now: t0, processes: [hotProc]).isEmpty)
+    // t=20s: still under 30s window, no alert
+    #expect(watcher.update(now: t0.addingTimeInterval(20), processes: [hotProc]).isEmpty)
+    // t=31s: sustained past 30s -> triggers!
+    let alerts = watcher.update(now: t0.addingTimeInterval(31), processes: [hotProc])
+    #expect(alerts.count == 1)
+    #expect(alerts[0].pid == 42)
+    #expect(alerts[0].sustainedSeconds == 31)
+
+    // Drops below threshold -> clears immediately
+    let coolProc = ProcessSnapshot(pid: 42, ppid: 1, state: "S", name: "clang", command: "/usr/bin/clang", cpuPercent: 12.0, memoryPercent: 2.0, rssBytes: 100_000_000)
+    #expect(watcher.update(now: t0.addingTimeInterval(35), processes: [coolProc]).isEmpty)
+}
+
+// MARK: - Server Anti-Double-Collection & Host Contract Verification
+
+private final class MockCollector: TelemetryCollecting, @unchecked Sendable {
+    private let lock = NSLock()
+    var fastCount = 0
+    var processCount = 0
+    var sortCachedCount = 0
+    var simulatedProcessAge: TimeInterval = 0
+    var hasLiveDeltaSample: Bool = true
+    var snapshotTemplate: MacSystemSnapshot
+
+    init(snapshot: MacSystemSnapshot) {
+        self.snapshotTemplate = snapshot
+    }
+
+    func collect(mode: TelemetryCollectionMode, processSort: String) -> MacSystemSnapshot {
+        lock.withLock {
+            switch mode {
+            case .fast: fastCount += 1
+            case .withProcesses:
+                processCount += 1
+                simulatedProcessAge = 0
+            }
+            return snapshotTemplate
+        }
+    }
+
+    func processSnapshotAge(now: Date) -> TimeInterval {
+        lock.withLock { simulatedProcessAge }
+    }
+
+    func sortCachedProcesses(sortBy: String, limit: Int) -> [ProcessSnapshot] {
+        lock.withLock {
+            sortCachedCount += 1
+            return snapshotTemplate.topProcesses
+        }
+    }
+}
+
+private func makeFixtureSnapshot(now: Date = .now) -> MacSystemSnapshot {
+    MacSystemSnapshot(
+        timestamp: now,
+        hardware: HardwareSnapshot(modelName: "Mac mini", chipName: "Apple M6", osVersion: "macOS 27.0.1", refreshRateHz: 120, uptimeSeconds: 90_000),
+        cpu: CPUSnapshot(
+            usagePercent: 24.0,
+            load1: 1.85, load5: 1.60, load15: 1.40,
+            logicalCores: 12,
+            tiers: [
+                CPUCoreTier(name: "Super", shortCode: "S", count: 2),
+                CPUCoreTier(name: "Performance", shortCode: "P", count: 4),
+                CPUCoreTier(name: "Efficiency", shortCode: "E", count: 6),
+            ],
+            thermalState: .nominal
+        ),
+        memory: MemorySnapshot(
+            usedBytes: 10_000_000_000,
+            totalBytes: 17_179_869_184,
+            usedFraction: 0.58,
+            appBytes: 5_000_000_000,
+            wiredBytes: 2_500_000_000,
+            compressedBytes: 2_500_000_000,
+            cachedBytes: 4_000_000_000,
+            swapUsedBytes: 2_147_483_648,
+            swapTotalBytes: 4_294_967_296,
+            pressureLabel: "正常",
+            pressureLevel: 1
+        ),
+        gpu: GPUSnapshot(modelName: "Apple M6", deviceUtilization: 8.0, rendererUtilization: 6.0, tilerUtilization: 2.0, inUseMemoryBytes: 536_870_912, allocatedMemoryBytes: 1_073_741_824),
+        network: NetworkSnapshot(
+            interfaceName: "en1",
+            ipAddress: "192.168.31.10",
+            rxBytesPerSec: 2_500_000,
+            txBytesPerSec: 400_000,
+            isTunnel: false,
+            proxy: ProxySnapshot(enabled: true, kind: "SOCKS", host: "127.0.0.1:17890", isTunnel: false),
+            interfaces: [
+                NetworkInterfaceRate(name: "en1", ipAddress: "192.168.31.10", rxBytesPerSec: 2_500_000, txBytesPerSec: 400_000, isDefaultRoute: true, isTunnel: false),
+            ]
+        ),
+        diskIO: DiskIOSnapshot(readBytesPerSec: 12_000_000, writeBytesPerSec: 3_500_000),
+        disks: [
+            DiskSnapshot(name: "Macintosh HD", mountPath: "/", totalBytes: 2_000_000_000_000, availableBytes: 1_750_000_000_000, purgeableBytes: 45_000_000_000, isExternal: false, smartStatus: .verified),
+        ],
+        power: PowerSnapshot(hasBattery: false, batteryPercent: nil, isCharging: false, isPluggedIn: true, timeRemainingMinutes: nil, cycleCount: nil, healthPercent: nil, condition: nil, batteryTempCelsius: nil, adapterWatts: nil, systemPowerWatts: 4.8, batteryPowerWatts: nil),
+        bluetoothDevices: [
+            BluetoothDeviceSnapshot(name: "Mi DMMS2", typeLabel: "鼠标", batteryPercent: 82, batteryDetail: nil, rssi: -55),
+        ],
+        topProcesses: [
+            ProcessSnapshot(pid: 101, ppid: 1, state: "S", name: "WindowServer", cpuPercent: 18.2, memoryPercent: 3.1, rssBytes: 536_870_912),
+        ],
+        processCollectedAt: now,
+        processAlerts: [],
+        zombieCount: 0,
+        zombieParents: []
+    )
+}
+
+private final class CapturedMessages: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [[String: Any]] = []
+
+    func append(_ obj: [String: Any]) {
+        lock.withLock { items.append(obj) }
+    }
+
+    func all() -> [[String: Any]] {
+        lock.withLock { items }
+    }
+}
+
+@Test("Server eliminates double collection on host.ui.invalidate -> page.render and avoids subjective health score")
+func serverAvoidsDoubleCollectionAndConformsToHostSchema() throws {
+    let baseTime = Date(timeIntervalSince1970: 2_000_000)
+    let mock = MockCollector(snapshot: makeFixtureSnapshot(now: baseTime))
+    let captured = CapturedMessages()
+
+    let server = MacMonitorServer(
+        collector: mock,
+        writer: { obj in captured.append(obj) },
+        enableTimer: false
+    )
+    // Initial init runs 1 fast collect
+    #expect(mock.fastCount == 1)
+    #expect(mock.processCount == 0)
+
+    // Handshake runs 1 push (fast because simulatedProcessAge == 0)
+    server.handleMessageSync(["id": "1", "method": "plugin.handshake", "params": [:]], now: baseTime)
+    let afterHandshakeFast = mock.fastCount
+    let afterHandshakeProc = mock.processCount
+
+    // Host immediately reacts to `host.ui.invalidate` and calls `page.render` 50ms later -> MUST hit cache!
+    server.handleMessageSync(["id": "2", "method": "page.render", "params": [:]], now: baseTime.addingTimeInterval(0.05))
+    #expect(mock.fastCount == afterHandshakeFast)
+    #expect(mock.processCount == afterHandshakeProc)
+
+    // Popover render immediately after also hits cache
+    server.handleMessageSync(["id": "2b", "method": "popover.render", "params": [:]], now: baseTime.addingTimeInterval(0.06))
+    #expect(mock.fastCount == afterHandshakeFast)
+    #expect(mock.processCount == afterHandshakeProc)
+
+    // Menu bar render with `power` option
+    server.handleMessageSync(["id": "2c", "method": "menubar.render", "params": [:]], now: baseTime.addingTimeInterval(0.07))
+
+    // Toggling sort with fresh process cache re-sorts in-memory with zero extra `ps` spawn
+    server.handleMessageSync(["id": "3", "method": "page.action", "params": ["actionId": "toggle-sort"]], now: baseTime.addingTimeInterval(0.1))
+    #expect(mock.processCount == afterHandshakeProc)
+    #expect(mock.sortCachedCount == 1)
+
+    let allMessages = captured.all()
+
+    // Verify JSON output serialization and absence of any health score
+    let pageReply = allMessages.first { ($0["id"] as? String) == "2" }?["result"] as? [String: Any]
+    #expect(pageReply != nil)
+    let serialized = try JSONSerialization.data(withJSONObject: pageReply ?? [:], options: [])
+    let jsonText = String(decoding: serialized, as: UTF8.self)
+    #expect(!jsonText.contains("健康度"))
+    #expect(!jsonText.contains("健康评分"))
+    #expect(jsonText.contains("Apple M6"))
+    #expect(jsonText.contains("Swap"))
+    #expect(jsonText.contains("SMART 正常"))
+    #expect(jsonText.contains("代理 SOCKS 127.0.0.1:17890"))
+
+    // Verify every block uses only host-supported PluginUIBlock types and valid tones
+    let allowedBlockTypes: Set<String> = ["hero", "metrics", "list", "callout", "actions", "empty"]
+    let allowedUITones: Set<String> = ["neutral", "accent", "success", "warning", "critical"]
+    let pageBlocks = try #require(pageReply?["blocks"] as? [[String: Any]])
+    #expect(pageBlocks.count <= 24)
+    for block in pageBlocks {
+        let bType = try #require(block["type"] as? String)
+        #expect(allowedBlockTypes.contains(bType))
+        if let items = block["items"] as? [[String: Any]] {
+            #expect(items.count <= 8)
+            for item in items {
+                if let tone = item["tone"] as? String { #expect(allowedUITones.contains(tone)) }
+            }
+        }
+        if let rows = block["rows"] as? [[String: Any]] {
+            #expect(rows.count <= 100)
+            for row in rows {
+                if let tone = row["badgeTone"] as? String { #expect(allowedUITones.contains(tone)) }
+            }
+        }
+    }
+
+    // Verify popover document structure
+    let popReply = try #require(allMessages.first { ($0["id"] as? String) == "2b" }?["result"] as? [String: Any])
+    #expect(popReply["title"] as? String == "Mac 状态监控")
+    let popBlocks = try #require(popReply["blocks"] as? [[String: Any]])
+    #expect(!popBlocks.isEmpty)
+    for block in popBlocks {
+        let bType = try #require(block["type"] as? String)
+        #expect(allowedBlockTypes.contains(bType))
+    }
+
+    // Verify menubar payload tones match host PluginMenuBarTone enum
+    let allowedMenuBarTones: Set<String> = ["neutral", "healthy", "warning", "critical"]
+    let menuReply = try #require(allMessages.first { ($0["id"] as? String) == "2c" }?["result"] as? [String: Any])
+    let mbTone = try #require(menuReply["tone"] as? String)
+    #expect(allowedMenuBarTones.contains(mbTone))
+    #expect((menuReply["compactText"] as? String)?.isEmpty == false)
+    #expect((menuReply["standardText"] as? String)?.isEmpty == false)
+}
+
+@Test("Power menuBarMetric renders both desktop watts and laptop battery accurately")
+func powerMenuBarMetricRendering() {
+    var opts = MonitorOptions()
+    opts.menuBarMetric = "power"
+
+    let desktopSnap = makeFixtureSnapshot()
+    let desktopPayload = MacMonitorPresenter.menuBarPayload(snapshot: desktopSnap, options: opts)
+    #expect(desktopPayload["compactText"] as? String == "4.8W")
+    #expect(desktopPayload["standardText"] as? String == "功耗 4.8 W")
+
+    let laptopPower = PowerSnapshot(
+        hasBattery: true,
+        batteryPercent: 78,
+        isCharging: true,
+        isPluggedIn: true,
+        timeRemainingMinutes: 45,
+        cycleCount: 120,
+        healthPercent: 95,
+        condition: "正常",
+        batteryTempCelsius: 32.4,
+        adapterWatts: 70,
+        systemPowerWatts: 22.5,
+        batteryPowerWatts: -18.0
+    )
+    let laptopSnap = MacSystemSnapshot(
+        timestamp: desktopSnap.timestamp,
+        hardware: desktopSnap.hardware,
+        cpu: desktopSnap.cpu,
+        memory: desktopSnap.memory,
+        gpu: desktopSnap.gpu,
+        network: desktopSnap.network,
+        diskIO: desktopSnap.diskIO,
+        disks: desktopSnap.disks,
+        power: laptopPower,
+        bluetoothDevices: desktopSnap.bluetoothDevices,
+        topProcesses: desktopSnap.topProcesses
+    )
+    let laptopPayload = MacMonitorPresenter.menuBarPayload(snapshot: laptopSnap, options: opts)
+    #expect(laptopPayload["compactText"] as? String == "78%")
+    #expect(laptopPayload["standardText"] as? String == "78% · 22.5 W")
+    #expect(laptopPayload["symbol"] as? String == "battery.100percent.bolt")
+}
+
+@Test("Idle background tick skips process collection when runawayProcessAlert is disabled")
+func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
+    let t0 = Date(timeIntervalSince1970: 3_000_000)
+    let mock = MockCollector(snapshot: makeFixtureSnapshot(now: t0))
+    mock.simulatedProcessAge = 30.0
+    let server = MacMonitorServer(collector: mock, writer: { _ in }, enableTimer: false)
+
+    server.handleMessageSync([
+        "id": "1",
+        "method": "plugin.handshake",
+        "params": ["options": ["runawayProcessAlert": false]],
+    ], now: t0)
+    #expect(mock.processCount == 0)
+
+    server.refreshAndPush(now: t0.addingTimeInterval(15), forceProcesses: false)
+    #expect(mock.processCount == 0)
+}
+
+@Test("manifest.json is valid JSON with updated v1.1.0 schema")
+func manifestJSONValid() throws {
+    let manifestURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("manifest.json")
+    let data = try Data(contentsOf: manifestURL)
+    let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
+    #expect(obj["version"] as? String == "1.1.0")
+    #expect(obj["schemaVersion"] as? Int == 1)
+    let options = try #require(obj["optionsSchema"] as? [[String: Any]])
+    let keys = Set(options.compactMap { $0["key"] as? String })
+    #expect(keys.contains("menuBarMetric"))
+    #expect(keys.contains("runawayProcessAlert"))
+    #expect(keys.contains("lowBatteryAlert"))
+    #expect(keys.contains("lowDiskAlert"))
+}

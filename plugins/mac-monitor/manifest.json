@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "com.aibro.plugin.mac-monitor",
   "name": "Mac 状态监控",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minHostVersion": "1.1.0",
-  "summary": "实时监控 Mac 网速、CPU、GPU、内存、磁盘存储、已连接蓝牙外设电量与高占用进程，纯只读不执行任何清理。",
+  "summary": "实时监控 Mac 网速、代理/VPN、CPU/GPU、内存与 Swap、磁盘读写与 SMART、本机电源/功耗、蓝牙外设电量与失控进程，纯只读不执行任何清理。",
   "runtime": {
     "kind": "executable",
     "entry": "bin/aibro-plugin-mac-monitor",
@@ -31,11 +31,11 @@
   "permissions": [
     {
       "kind": "system.telemetry",
-      "reason": "只读读取本机 CPU、GPU、内存、网卡流量、磁盘容量、蓝牙设备电量与进程占用，不执行任何清理或文件修改"
+      "reason": "只读读取本机 CPU、GPU、内存/Swap、网卡流量与代理状态、磁盘容量/读写/SMART、本机电源/SMC 功耗、蓝牙外设电量与进程占用，不执行任何清理或文件修改"
     },
     {
       "kind": "host.notifications",
-      "reason": "当已连接蓝牙设备电量低于 20% 或系统盘空间不足 10% 时发送低频桌面提醒"
+      "reason": "当磁盘 SMART 异常、系统盘空间严重不足、进程持续高 CPU 或蓝牙外设电量低于 20% 时发送低频桌面提醒"
     }
   ],
   "optionsSchema": [
@@ -50,6 +50,7 @@
         { "value": "cpu", "label": "CPU 与内存" },
         { "value": "cpu_gpu", "label": "CPU 与 GPU" },
         { "value": "disk", "label": "磁盘剩余空间" },
+        { "value": "power", "label": "本机电源 / 功耗" },
         { "value": "bluetooth", "label": "蓝牙最低电量" }
       ]
     },
@@ -69,6 +70,7 @@
     {
       "key": "processSort",
       "title": "高占用进程排序",
+      "description": "默认高占用进程列表排序方式",
       "kind": "choice",
       "defaultValue": "cpu",
       "choices": [
@@ -77,16 +79,23 @@
       ]
     },
     {
+      "key": "runawayProcessAlert",
+      "title": "失控进程提醒",
+      "description": "单进程持续高 CPU（≥100% 且超过 30 秒）时推送低频提醒",
+      "kind": "toggle",
+      "defaultValue": true
+    },
+    {
       "key": "lowBatteryAlert",
       "title": "蓝牙低电提醒",
-      "description": "外设电量低于 20% 时推送提醒",
+      "description": "已连接蓝牙外设电量低于 20% 时推送提醒",
       "kind": "toggle",
       "defaultValue": true
     },
     {
       "key": "lowDiskAlert",
       "title": "存储不足提醒",
-      "description": "系统盘可用空间低于 10% 时推送提醒",
+      "description": "系统盘已用 ≥90% 且可用空间低于 30 GB 或 SMART 异常时推送提醒",
       "kind": "toggle",
       "defaultValue": true
     }

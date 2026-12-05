@@ -1,0 +1,537 @@
+import Foundation
+
+// MARK: - Telemetry Snapshot Models
+
+public enum ThermalPressureLevel: String, Sendable, Equatable {
+    case nominal
+    case fair
+    case serious
+    case critical
+
+    public var label: String {
+        switch self {
+        case .nominal: "正常"
+        case .fair: "温热"
+        case .serious: "较热"
+        case .critical: "过热限频"
+        }
+    }
+
+    public var tone: String {
+        switch self {
+        case .nominal: "success"
+        case .fair: "accent"
+        case .serious: "warning"
+        case .critical: "critical"
+        }
+    }
+
+    public static func from(_ state: ProcessInfo.ThermalState) -> ThermalPressureLevel {
+        switch state {
+        case .nominal: .nominal
+        case .fair: .fair
+        case .serious: .serious
+        case .critical: .critical
+        @unknown default: .nominal
+        }
+    }
+}
+
+public struct CPUCoreTier: Sendable, Equatable {
+    public let name: String
+    public let shortCode: String
+    public let count: Int
+
+    public init(name: String, shortCode: String, count: Int) {
+        self.name = name
+        self.shortCode = shortCode
+        self.count = count
+    }
+}
+
+public struct CPUCoreTicks: Sendable, Equatable {
+    public let user: UInt64
+    public let system: UInt64
+    public let idle: UInt64
+    public let nice: UInt64
+
+    public init(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64) {
+        self.user = user
+        self.system = system
+        self.idle = idle
+        self.nice = nice
+    }
+}
+
+public struct CPUSnapshot: Sendable, Equatable {
+    public let usagePercent: Double
+    public let perCoreUsage: [Double]
+    public let load1: Double
+    public let load5: Double
+    public let load15: Double
+    public let logicalCores: Int
+    public let tiers: [CPUCoreTier]
+    public let thermalState: ThermalPressureLevel
+
+    public init(
+        usagePercent: Double,
+        perCoreUsage: [Double] = [],
+        load1: Double,
+        load5: Double,
+        load15: Double,
+        logicalCores: Int,
+        tiers: [CPUCoreTier] = [],
+        thermalState: ThermalPressureLevel = .nominal
+    ) {
+        self.usagePercent = usagePercent
+        self.perCoreUsage = perCoreUsage
+        self.load1 = load1
+        self.load5 = load5
+        self.load15 = load15
+        self.logicalCores = logicalCores
+        self.tiers = tiers
+        self.thermalState = thermalState
+    }
+
+    public var topologySummary: String {
+        let tierSum = tiers.reduce(0) { $0 + $1.count }
+        if !tiers.isEmpty && tierSum == logicalCores {
+            let parts = tiers.map { "\($0.count)\($0.shortCode)" }.joined(separator: "+")
+            return "\(logicalCores) 核 (\(parts))"
+        }
+        return "\(logicalCores) 核"
+    }
+}
+
+public struct MemorySnapshot: Sendable, Equatable {
+    public let usedBytes: UInt64
+    public let totalBytes: UInt64
+    public let usedFraction: Double
+    public let appBytes: UInt64
+    public let wiredBytes: UInt64
+    public let compressedBytes: UInt64
+    public let cachedBytes: UInt64
+    public let swapUsedBytes: UInt64
+    public let swapTotalBytes: UInt64
+    public let pressureLabel: String
+    public let pressureLevel: Int // 1 normal, 2 warn, 4 critical
+
+    public init(
+        usedBytes: UInt64,
+        totalBytes: UInt64,
+        usedFraction: Double,
+        appBytes: UInt64 = 0,
+        wiredBytes: UInt64 = 0,
+        compressedBytes: UInt64 = 0,
+        cachedBytes: UInt64 = 0,
+        swapUsedBytes: UInt64 = 0,
+        swapTotalBytes: UInt64 = 0,
+        pressureLabel: String,
+        pressureLevel: Int
+    ) {
+        self.usedBytes = usedBytes
+        self.totalBytes = totalBytes
+        self.usedFraction = usedFraction
+        self.appBytes = appBytes
+        self.wiredBytes = wiredBytes
+        self.compressedBytes = compressedBytes
+        self.cachedBytes = cachedBytes
+        self.swapUsedBytes = swapUsedBytes
+        self.swapTotalBytes = swapTotalBytes
+        self.pressureLabel = pressureLabel
+        self.pressureLevel = pressureLevel
+    }
+
+    public var swapUsedFraction: Double {
+        guard swapTotalBytes > 0 else { return 0 }
+        return min(1, max(0, Double(swapUsedBytes) / Double(swapTotalBytes)))
+    }
+}
+
+public struct GPUSnapshot: Sendable, Equatable {
+    public let modelName: String
+    public let deviceUtilization: Double? // 0...100
+    public let rendererUtilization: Double?
+    public let tilerUtilization: Double?
+    public let inUseMemoryBytes: UInt64?
+    public let allocatedMemoryBytes: UInt64?
+
+    public init(
+        modelName: String,
+        deviceUtilization: Double?,
+        rendererUtilization: Double?,
+        tilerUtilization: Double?,
+        inUseMemoryBytes: UInt64?,
+        allocatedMemoryBytes: UInt64?
+    ) {
+        self.modelName = modelName
+        self.deviceUtilization = deviceUtilization
+        self.rendererUtilization = rendererUtilization
+        self.tilerUtilization = tilerUtilization
+        self.inUseMemoryBytes = inUseMemoryBytes
+        self.allocatedMemoryBytes = allocatedMemoryBytes
+    }
+}
+
+public struct ProxySnapshot: Sendable, Equatable {
+    public let enabled: Bool
+    public let kind: String // HTTP | HTTPS | SOCKS | PAC | TUN
+    public let host: String
+    public let isTunnel: Bool
+
+    public static let direct = ProxySnapshot(enabled: false, kind: "", host: "", isTunnel: false)
+
+    public init(enabled: Bool, kind: String, host: String, isTunnel: Bool) {
+        self.enabled = enabled
+        self.kind = kind
+        self.host = host
+        self.isTunnel = isTunnel
+    }
+
+    public var shortLabel: String {
+        guard enabled else { return "直连" }
+        if isTunnel {
+            return host.isEmpty ? "VPN 隧道" : "VPN (\(host))"
+        }
+        if host.isEmpty {
+            return "代理 \(kind)"
+        }
+        return "代理 \(kind) \(host)"
+    }
+}
+
+public struct NetworkInterfaceRate: Sendable, Equatable {
+    public let name: String
+    public let ipAddress: String?
+    public let rxBytesPerSec: Double
+    public let txBytesPerSec: Double
+    public let isDefaultRoute: Bool
+    public let isTunnel: Bool
+
+    public init(
+        name: String,
+        ipAddress: String?,
+        rxBytesPerSec: Double,
+        txBytesPerSec: Double,
+        isDefaultRoute: Bool,
+        isTunnel: Bool
+    ) {
+        self.name = name
+        self.ipAddress = ipAddress
+        self.rxBytesPerSec = rxBytesPerSec
+        self.txBytesPerSec = txBytesPerSec
+        self.isDefaultRoute = isDefaultRoute
+        self.isTunnel = isTunnel
+    }
+}
+
+public struct NetworkSnapshot: Sendable, Equatable {
+    public let interfaceName: String
+    public let ipAddress: String?
+    public let rxBytesPerSec: Double
+    public let txBytesPerSec: Double
+    public let isTunnel: Bool
+    public let proxy: ProxySnapshot
+    public let interfaces: [NetworkInterfaceRate]
+
+    public init(
+        interfaceName: String,
+        ipAddress: String?,
+        rxBytesPerSec: Double,
+        txBytesPerSec: Double,
+        isTunnel: Bool = false,
+        proxy: ProxySnapshot = .direct,
+        interfaces: [NetworkInterfaceRate] = []
+    ) {
+        self.interfaceName = interfaceName
+        self.ipAddress = ipAddress
+        self.rxBytesPerSec = rxBytesPerSec
+        self.txBytesPerSec = txBytesPerSec
+        self.isTunnel = isTunnel
+        self.proxy = proxy
+        self.interfaces = interfaces
+    }
+}
+
+public struct DiskIOSnapshot: Sendable, Equatable {
+    public let readBytesPerSec: Double
+    public let writeBytesPerSec: Double
+
+    public static let zero = DiskIOSnapshot(readBytesPerSec: 0, writeBytesPerSec: 0)
+
+    public init(readBytesPerSec: Double, writeBytesPerSec: Double) {
+        self.readBytesPerSec = readBytesPerSec
+        self.writeBytesPerSec = writeBytesPerSec
+    }
+}
+
+public enum DiskSmartStatus: String, Sendable, Equatable {
+    case verified
+    case failing
+    case unsupported
+    case unknown
+
+    public var label: String? {
+        switch self {
+        case .verified: "SMART 正常"
+        case .failing: "SMART 异常"
+        case .unsupported: nil
+        case .unknown: nil
+        }
+    }
+}
+
+public struct DiskSnapshot: Sendable, Equatable {
+    public let name: String
+    public let mountPath: String
+    public let totalBytes: UInt64
+    public let availableBytes: UInt64
+    public let purgeableBytes: UInt64
+    public let isExternal: Bool
+    public let smartStatus: DiskSmartStatus
+
+    public init(
+        name: String,
+        mountPath: String,
+        totalBytes: UInt64,
+        availableBytes: UInt64,
+        purgeableBytes: UInt64 = 0,
+        isExternal: Bool = false,
+        smartStatus: DiskSmartStatus = .unknown
+    ) {
+        self.name = name
+        self.mountPath = mountPath
+        self.totalBytes = totalBytes
+        self.availableBytes = availableBytes
+        self.purgeableBytes = purgeableBytes
+        self.isExternal = isExternal
+        self.smartStatus = smartStatus
+    }
+
+    public var usedBytes: UInt64 { totalBytes >= availableBytes ? totalBytes - availableBytes : 0 }
+    public var usedFraction: Double { totalBytes > 0 ? min(1, max(0, Double(usedBytes) / Double(totalBytes))) : 0 }
+    public var freeFraction: Double { 1.0 - usedFraction }
+    public var isCriticalLowSpace: Bool {
+        TelemetryAlgorithms.isDiskCriticallyLow(usedFraction: usedFraction, availableBytes: availableBytes)
+    }
+    public var isWarningLowSpace: Bool {
+        !isCriticalLowSpace && usedFraction >= 0.85 && availableBytes < 60_000_000_000
+    }
+}
+
+public struct PowerSnapshot: Sendable, Equatable {
+    public let hasBattery: Bool
+    public let batteryPercent: Int?
+    public let isCharging: Bool
+    public let isPluggedIn: Bool
+    public let timeRemainingMinutes: Int?
+    public let cycleCount: Int?
+    public let healthPercent: Int?
+    public let condition: String?
+    public let batteryTempCelsius: Double?
+    public let adapterWatts: Double?
+    public let systemPowerWatts: Double?
+    public let batteryPowerWatts: Double? // positive = discharging, negative = charging
+
+    public static let empty = PowerSnapshot(
+        hasBattery: false,
+        batteryPercent: nil,
+        isCharging: false,
+        isPluggedIn: true,
+        timeRemainingMinutes: nil,
+        cycleCount: nil,
+        healthPercent: nil,
+        condition: nil,
+        batteryTempCelsius: nil,
+        adapterWatts: nil,
+        systemPowerWatts: nil,
+        batteryPowerWatts: nil
+    )
+
+    public init(
+        hasBattery: Bool,
+        batteryPercent: Int?,
+        isCharging: Bool,
+        isPluggedIn: Bool,
+        timeRemainingMinutes: Int?,
+        cycleCount: Int?,
+        healthPercent: Int?,
+        condition: String?,
+        batteryTempCelsius: Double?,
+        adapterWatts: Double?,
+        systemPowerWatts: Double?,
+        batteryPowerWatts: Double?
+    ) {
+        self.hasBattery = hasBattery
+        self.batteryPercent = batteryPercent
+        self.isCharging = isCharging
+        self.isPluggedIn = isPluggedIn
+        self.timeRemainingMinutes = timeRemainingMinutes
+        self.cycleCount = cycleCount
+        self.healthPercent = healthPercent
+        self.condition = condition
+        self.batteryTempCelsius = batteryTempCelsius
+        self.adapterWatts = adapterWatts
+        self.systemPowerWatts = systemPowerWatts
+        self.batteryPowerWatts = batteryPowerWatts
+    }
+
+    public var batteryStateLabel: String {
+        guard hasBattery else { return "外接电源" }
+        if isCharging { return "充电中" }
+        if isPluggedIn {
+            if let pct = batteryPercent, pct >= 99 { return "已充满" }
+            return "电源供电"
+        }
+        return "使用电池"
+    }
+}
+
+public struct HardwareSnapshot: Sendable, Equatable {
+    public let modelName: String
+    public let chipName: String
+    public let osVersion: String
+    public let refreshRateHz: Int?
+    public let uptimeSeconds: UInt64
+
+    public init(
+        modelName: String = "Mac",
+        chipName: String = "Apple Silicon",
+        osVersion: String = "macOS",
+        refreshRateHz: Int? = nil,
+        uptimeSeconds: UInt64 = 0
+    ) {
+        self.modelName = modelName
+        self.chipName = chipName
+        self.osVersion = osVersion
+        self.refreshRateHz = refreshRateHz
+        self.uptimeSeconds = uptimeSeconds
+    }
+}
+
+public struct BluetoothDeviceSnapshot: Sendable, Equatable {
+    public let name: String
+    public let typeLabel: String
+    public let batteryPercent: Int?
+    public let batteryDetail: String?
+    public let rssi: Int?
+
+    public init(name: String, typeLabel: String, batteryPercent: Int?, batteryDetail: String?, rssi: Int?) {
+        self.name = name
+        self.typeLabel = typeLabel
+        self.batteryPercent = batteryPercent
+        self.batteryDetail = batteryDetail
+        self.rssi = rssi
+    }
+}
+
+public struct ProcessSnapshot: Sendable, Equatable {
+    public let pid: Int32
+    public let ppid: Int32
+    public let state: String
+    public let name: String
+    public let command: String
+    public let cpuPercent: Double
+    public let memoryPercent: Double
+    public let rssBytes: UInt64
+
+    public init(
+        pid: Int32,
+        ppid: Int32 = 0,
+        state: String = "S",
+        name: String,
+        command: String = "",
+        cpuPercent: Double,
+        memoryPercent: Double,
+        rssBytes: UInt64
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.state = state
+        self.name = name
+        self.command = command.isEmpty ? name : command
+        self.cpuPercent = cpuPercent
+        self.memoryPercent = memoryPercent
+        self.rssBytes = rssBytes
+    }
+}
+
+public struct ProcessAlertSnapshot: Sendable, Equatable {
+    public let pid: Int32
+    public let name: String
+    public let cpuPercent: Double
+    public let threshold: Double
+    public let sustainedSeconds: Int
+
+    public init(pid: Int32, name: String, cpuPercent: Double, threshold: Double, sustainedSeconds: Int) {
+        self.pid = pid
+        self.name = name
+        self.cpuPercent = cpuPercent
+        self.threshold = threshold
+        self.sustainedSeconds = sustainedSeconds
+    }
+}
+
+public struct ZombieParentSnapshot: Sendable, Equatable {
+    public let pid: Int32
+    public let name: String
+    public let count: Int
+
+    public init(pid: Int32, name: String, count: Int) {
+        self.pid = pid
+        self.name = name
+        self.count = count
+    }
+}
+
+public struct MacSystemSnapshot: Sendable, Equatable {
+    public let timestamp: Date
+    public let hardware: HardwareSnapshot
+    public let cpu: CPUSnapshot
+    public let memory: MemorySnapshot
+    public let gpu: GPUSnapshot
+    public let network: NetworkSnapshot
+    public let diskIO: DiskIOSnapshot
+    public let disks: [DiskSnapshot]
+    public let power: PowerSnapshot
+    public let bluetoothDevices: [BluetoothDeviceSnapshot]
+    public let topProcesses: [ProcessSnapshot]
+    public let processCollectedAt: Date?
+    public let processAlerts: [ProcessAlertSnapshot]
+    public let zombieCount: Int
+    public let zombieParents: [ZombieParentSnapshot]
+
+    public init(
+        timestamp: Date,
+        hardware: HardwareSnapshot = HardwareSnapshot(),
+        cpu: CPUSnapshot,
+        memory: MemorySnapshot,
+        gpu: GPUSnapshot,
+        network: NetworkSnapshot,
+        diskIO: DiskIOSnapshot = .zero,
+        disks: [DiskSnapshot],
+        power: PowerSnapshot = .empty,
+        bluetoothDevices: [BluetoothDeviceSnapshot],
+        topProcesses: [ProcessSnapshot],
+        processCollectedAt: Date? = nil,
+        processAlerts: [ProcessAlertSnapshot] = [],
+        zombieCount: Int = 0,
+        zombieParents: [ZombieParentSnapshot] = []
+    ) {
+        self.timestamp = timestamp
+        self.hardware = hardware
+        self.cpu = cpu
+        self.memory = memory
+        self.gpu = gpu
+        self.network = network
+        self.diskIO = diskIO
+        self.disks = disks
+        self.power = power
+        self.bluetoothDevices = bluetoothDevices
+        self.topProcesses = topProcesses
+        self.processCollectedAt = processCollectedAt
+        self.processAlerts = processAlerts
+        self.zombieCount = zombieCount
+        self.zombieParents = zombieParents
+    }
+}

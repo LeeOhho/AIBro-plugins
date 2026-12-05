@@ -1,0 +1,626 @@
+import Foundation
+
+// MARK: - Pure, Deterministic Telemetry Algorithms & Parsers
+
+public enum TelemetryAlgorithms {
+    // Disk critical threshold: >= 90% used AND < 30 GB available.
+    // Avoids false alarms on large SSDs (e.g. a 2 TB drive at 90% still has 200 GB free).
+    public static let diskCriticalUsedFraction: Double = 0.90
+    public static let diskCriticalFreeBytes: UInt64 = 30_000_000_000
+
+    public static let noiseInterfacePrefixes: [String] = [
+        "lo", "awdl", "llw", "bridge", "gif", "stf", "xhc", "anpi", "ap",
+    ]
+    public static let tunnelInterfacePrefixes: [String] = [
+        "utun", "tun", "ipsec", "ppp",
+    ]
+
+    // MARK: 1. Apple Silicon Parked-Core Aware CPU Calculation
+
+    /// Computes per-core and tick-weighted total CPU usage across two `host_processor_info` snapshots.
+    ///
+    /// On Apple Silicon, parked efficiency/performance cores stop accumulating idle ticks.
+    /// Dividing `busy / (busy + idle)` over raw deltas misreports a mostly-sleeping core as 90-100% busy.
+    /// Flooring each core's denominator to the wall-clock window (`elapsedSeconds * ticksPerSecond`)
+    /// accounts for parked time as idle, and computing total usage as `sum(busy) / sum(window)`
+    /// prevents a briefly woken core from inflating the system total.
+    public static func computeParkedAwareCPUUsage(
+        previousCores: [CPUCoreTicks],
+        currentCores: [CPUCoreTicks],
+        elapsedSeconds: Double,
+        ticksPerSecond: Double = 100.0
+    ) -> (totalPercent: Double, perCorePercent: [Double])? {
+        guard !previousCores.isEmpty,
+              previousCores.count == currentCores.count,
+              elapsedSeconds > 0,
+              ticksPerSecond > 0 else {
+            return nil
+        }
+
+        let wallTicks = elapsedSeconds * ticksPerSecond
+        var perCore: [Double] = []
+        perCore.reserveCapacity(currentCores.count)
+        var busySum: Double = 0
+        var windowSum: Double = 0
+
+        for idx in 0..<currentCores.count {
+            let prev = previousCores[idx]
+            let cur = currentCores[idx]
+            let dUser = u32TickDelta(cur.user, prev.user)
+            let dSys = u32TickDelta(cur.system, prev.system)
+            let dIdle = u32TickDelta(cur.idle, prev.idle)
+            let dNice = u32TickDelta(cur.nice, prev.nice)
+
+            let busy = Double(dUser + dSys + dNice)
+            let rawTotal = busy + Double(dIdle)
+            let window = max(rawTotal, wallTicks)
+            let pct = window > 0 ? min(100.0, max(0.0, (busy / window) * 100.0)) : 0.0
+            perCore.append(pct)
+            busySum += busy
+            windowSum += window
+        }
+
+        guard windowSum > 0 else { return nil }
+        let total = min(100.0, max(0.0, (busySum / windowSum) * 100.0))
+        return (total, perCore)
+    }
+
+    /// Computes delta for Mach 32-bit `natural_t` CPU tick counters.
+    public static func u32TickDelta(_ current: UInt64, _ previous: UInt64) -> UInt64 {
+        if current >= previous { return current - previous }
+        // Natural 32-bit wrap-around only if previous was near UInt32.max
+        let wrapped = (UInt64(UInt32.max) - previous) + current + 1
+        // Guard against unexpected counter reset
+        return wrapped <= 100_000 ? wrapped : 0
+    }
+
+    // MARK: 2. 64-Bit Counter Delta & Tunnel-Aware Network Totals
+
+    /// Computes delta for 64-bit byte counters (`if_data64`, `IOBlockStorageDriver`).
+    /// On interface/device reset (`current < previous`), returns 0 instead of synthesizing a multi-GB spike.
+    public static func u64CounterDelta(_ current: UInt64, _ previous: UInt64) -> UInt64 {
+        guard current >= previous else { return 0 }
+        return current - previous
+    }
+
+    public static func isNoiseInterface(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return noiseInterfacePrefixes.contains { lower.hasPrefix($0) }
+    }
+
+    public static func isTunnelInterface(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return tunnelInterfacePrefixes.contains { lower.hasPrefix($0) }
+    }
+
+    /// Selects primary interface and computes de-duplicated RX/TX totals.
+    /// When the default route is a VPN/TUN interface (`utun*`), tunnel and physical carrier counters
+    /// overlap; we keep both visible in `interfaces`, but report the routed tunnel's rate as the total
+    /// instead of double-counting traffic.
+    public static func summarizeNetwork(
+        interfaces: [NetworkInterfaceRate],
+        defaultRouteInterface: String?,
+        proxy: ProxySnapshot
+    ) -> NetworkSnapshot {
+        // Filter out idle, IP-less secondary ports (e.g. unplugged Thunderbolt ports) unless default route
+        let meaningful = interfaces.filter { iface in
+            iface.isDefaultRoute || iface.ipAddress != nil || (iface.rxBytesPerSec + iface.txBytesPerSec) > 0
+        }
+        let candidates = meaningful.isEmpty ? interfaces : meaningful
+
+        let sorted = candidates.sorted { lhs, rhs in
+            let lhsDefaultTunnel = lhs.isDefaultRoute && lhs.isTunnel
+            let rhsDefaultTunnel = rhs.isDefaultRoute && rhs.isTunnel
+            if lhsDefaultTunnel != rhsDefaultTunnel { return lhsDefaultTunnel }
+            if lhs.isDefaultRoute != rhs.isDefaultRoute {
+                let lhsTotal = lhs.rxBytesPerSec + lhs.txBytesPerSec
+                let rhsTotal = rhs.rxBytesPerSec + rhs.txBytesPerSec
+                if lhsTotal == rhsTotal { return lhs.isDefaultRoute }
+            }
+            let lhsActivity = lhs.rxBytesPerSec + lhs.txBytesPerSec
+            let rhsActivity = rhs.rxBytesPerSec + rhs.txBytesPerSec
+            if lhsActivity != rhsActivity { return lhsActivity > rhsActivity }
+            return lhs.name < rhs.name
+        }
+
+        // Preserve default route interface in the top 3 even when idle
+        var visible = Array(sorted.prefix(3))
+        if let defName = defaultRouteInterface,
+           !visible.contains(where: { $0.name == defName }),
+           let defItem = sorted.first(where: { $0.name == defName }) {
+            if visible.count == 3 {
+                visible[2] = defItem
+            } else {
+                visible.append(defItem)
+            }
+        }
+
+        // Determine totals without double-counting tunnel + carrier
+        let totalRx: Double
+        let totalTx: Double
+        let primary: NetworkInterfaceRate?
+
+        if let routedTunnel = visible.first(where: { $0.isDefaultRoute && $0.isTunnel }) {
+            totalRx = routedTunnel.rxBytesPerSec
+            totalTx = routedTunnel.txBytesPerSec
+            primary = routedTunnel
+        } else {
+            let physicalOnly = visible.filter { !$0.isTunnel }
+            totalRx = physicalOnly.reduce(0) { $0 + $1.rxBytesPerSec }
+            totalTx = physicalOnly.reduce(0) { $0 + $1.txBytesPerSec }
+            primary = physicalOnly.first(where: { $0.isDefaultRoute })
+                ?? physicalOnly.first
+                ?? visible.first
+        }
+
+        return NetworkSnapshot(
+            interfaceName: primary?.name ?? defaultRouteInterface ?? "en0",
+            ipAddress: primary?.ipAddress,
+            rxBytesPerSec: totalRx,
+            txBytesPerSec: totalTx,
+            isTunnel: primary?.isTunnel ?? false,
+            proxy: proxy,
+            interfaces: visible
+        )
+    }
+
+    // MARK: 3. System Proxy & VPN Tunnel Classification
+
+    /// Parses `SCDynamicStoreCopyProxies` dictionary into a `ProxySnapshot`.
+    /// Distinguishes explicit HTTP/HTTPS/SOCKS/PAC proxies from routed VPN tunnels
+    /// so iCloud Private Relay or VPN tunnels are never mislabeled as an HTTP proxy.
+    public static func parseSystemProxyDictionary(
+        _ dict: [String: Any]?,
+        activeTunnelInterface: String?
+    ) -> ProxySnapshot {
+        if let dict {
+            if isEnabledFlag(dict["SOCKSEnable"]) {
+                let host = joinHostPort(dict["SOCKSProxy"] as? String, dict["SOCKSPort"])
+                return ProxySnapshot(enabled: true, kind: "SOCKS", host: host, isTunnel: false)
+            }
+            if isEnabledFlag(dict["HTTPSEnable"]) {
+                let host = joinHostPort(dict["HTTPSProxy"] as? String, dict["HTTPSPort"])
+                return ProxySnapshot(enabled: true, kind: "HTTPS", host: host, isTunnel: false)
+            }
+            if isEnabledFlag(dict["HTTPEnable"]) {
+                let host = joinHostPort(dict["HTTPProxy"] as? String, dict["HTTPPort"])
+                return ProxySnapshot(enabled: true, kind: "HTTP", host: host, isTunnel: false)
+            }
+            if isEnabledFlag(dict["ProxyAutoConfigEnable"]) {
+                let pacRaw = (dict["ProxyAutoConfigURLString"] as? String) ?? ""
+                let pacHost = URL(string: pacRaw)?.host ?? ""
+                return ProxySnapshot(enabled: true, kind: "PAC", host: pacHost, isTunnel: false)
+            }
+        }
+
+        if let tun = activeTunnelInterface, !tun.isEmpty {
+            return ProxySnapshot(enabled: true, kind: "TUN", host: tun, isTunnel: true)
+        }
+        return .direct
+    }
+
+    private static func isEnabledFlag(_ raw: Any?) -> Bool {
+        if let num = raw as? NSNumber { return num.intValue != 0 }
+        if let str = raw as? String { return str == "1" || str.lowercased() == "true" }
+        return false
+    }
+
+    private static func joinHostPort(_ host: String?, _ portRaw: Any?) -> String {
+        let trimmedHost = (host ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else { return "" }
+        if let portNum = portRaw as? NSNumber, portNum.intValue > 0 {
+            return "\(trimmedHost):\(portNum.intValue)"
+        }
+        if let portStr = portRaw as? String, let portInt = Int(portStr.trimmingCharacters(in: .whitespacesAndNewlines)), portInt > 0 {
+            return "\(trimmedHost):\(portInt)"
+        }
+        return trimmedHost
+    }
+
+    // MARK: 4. Disk Critical Threshold & Plist Parsing
+
+    public static func isDiskCriticallyLow(usedFraction: Double, availableBytes: UInt64) -> Bool {
+        usedFraction >= diskCriticalUsedFraction && availableBytes < diskCriticalFreeBytes
+    }
+
+    public static func normalizeSmartStatus(_ raw: String?) -> DiskSmartStatus {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "verified": .verified
+        case "failing", "failed": .failing
+        case "not supported", "unsupported": .unsupported
+        default: .unknown
+        }
+    }
+
+    public static func parseDiskutilPlist(_ data: Data) -> (isExternal: Bool?, smartStatus: DiskSmartStatus, baseDevice: String?) {
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return (nil, .unknown, nil)
+        }
+        let isInternal = plist["Internal"] as? Bool
+        let smartRaw = plist["SMARTStatus"] as? String
+        let parentWhole = plist["ParentWholeDisk"] as? String
+        return (isInternal.map { !$0 }, normalizeSmartStatus(smartRaw), parentWhole)
+    }
+
+    // MARK: 5. Battery & Power Dictionary Parsing (`AppleSmartBattery` / `SPPowerDataType`)
+
+    /// Parses raw `IORegistryEntryCreateCFProperties` dictionary from `AppleSmartBattery`.
+    /// Handles both MacBooks (with battery) and Apple Silicon desktop Macs (`BatteryInstalled = false`,
+    /// reading `PowerTelemetryData["SystemPowerIn"]`).
+    public static func parseAppleSmartBatteryProperties(
+        _ dict: [String: Any],
+        packTempCelsius: Double? = nil,
+        smcDesktopWatts: Double? = nil,
+        systemCondition: String? = nil,
+        systemMaxCapacityPercent: Int? = nil
+    ) -> PowerSnapshot {
+        let installed = (dict["BatteryInstalled"] as? Bool)
+            ?? ((dict["BatteryInstalled"] as? NSNumber)?.boolValue ?? false)
+        let isCharging = (dict["IsCharging"] as? Bool)
+            ?? ((dict["IsCharging"] as? NSNumber)?.boolValue ?? false)
+        let externalConnected = (dict["ExternalConnected"] as? Bool)
+            ?? ((dict["ExternalConnected"] as? NSNumber)?.boolValue ?? !installed)
+
+        let currentCap = (dict["CurrentCapacity"] as? NSNumber)?.intValue
+        let maxCap = (dict["MaxCapacity"] as? NSNumber)?.intValue
+        var batteryPercent: Int?
+        if installed, let cur = currentCap {
+            if let maxC = maxCap, maxC > 0 && maxC != 100 {
+                batteryPercent = min(100, max(0, Int(round(Double(cur) / Double(maxC) * 100.0))))
+            } else {
+                batteryPercent = min(100, max(0, cur))
+            }
+        }
+
+        let rawTimeRem = (dict["TimeRemaining"] as? NSNumber)?.intValue
+        let timeRemainingMinutes: Int? = if installed, let t = rawTimeRem, t > 0 && t < 6000 {
+            t
+        } else {
+            nil
+        }
+
+        let rawCycle = (dict["CycleCount"] as? NSNumber)?.intValue
+        let cycleCount: Int? = (installed && (rawCycle ?? 0) > 0) ? rawCycle : nil
+
+        // Health percent: prefer Apple's SPPowerDataType Maximum Capacity when available;
+        // otherwise compute AppleRawMaxCapacity / DesignCapacity (never MaxCapacity, which is 100 on Apple Silicon).
+        let designCap = (dict["DesignCapacity"] as? NSNumber)?.intValue ?? 0
+        let rawMaxCap = (dict["AppleRawMaxCapacity"] as? NSNumber)?.intValue ?? 0
+        let nominalCap = (dict["NominalChargeCapacity"] as? NSNumber)?.intValue ?? 0
+        let computedHealth: Int? = {
+            guard installed, designCap > 0 else { return nil }
+            let cap = rawMaxCap > 0 ? rawMaxCap : nominalCap
+            guard cap > 0 else { return nil }
+            return min(100, max(0, Int(round(Double(cap) * 100.0 / Double(designCap)))))
+        }()
+        let healthPercent = (systemMaxCapacityPercent ?? 0) > 0 ? systemMaxCapacityPercent : computedHealth
+
+        // Temperature: AppleSmartBattery reports centi-degrees Celsius (e.g. 3120 -> 31.2°C).
+        var batteryTemp: Double? = packTempCelsius
+        if batteryTemp == nil, let tempRaw = (dict["Temperature"] as? NSNumber)?.doubleValue, tempRaw > 0 {
+            let celsius = tempRaw >= 1000 ? (tempRaw / 100.0) : tempRaw
+            if celsius > 0 && celsius < 100 {
+                batteryTemp = celsius
+            }
+        }
+
+        // Adapter wattage from normalized AdapterDetails
+        var adapterWatts: Double?
+        if let adapter = dict["AdapterDetails"] as? [String: Any],
+           let watts = (adapter["Watts"] as? NSNumber)?.doubleValue,
+           watts > 0 {
+            adapterWatts = watts
+        }
+
+        // System power & battery power from PowerTelemetryData or top-level keys
+        let telemetry = dict["PowerTelemetryData"] as? [String: Any]
+        var systemPowerWatts: Double?
+        if let sysMW = (telemetry?["SystemPowerIn"] as? NSNumber)?.doubleValue
+            ?? (dict["SystemPowerIn"] as? NSNumber)?.doubleValue
+            ?? (telemetry?["SystemLoad"] as? NSNumber)?.doubleValue,
+           sysMW > 0 && sysMW < 1_000_000 {
+            systemPowerWatts = sysMW / 1000.0
+        } else if let vIn = (telemetry?["SystemVoltageIn"] as? NSNumber)?.doubleValue,
+                  let iIn = (telemetry?["SystemCurrentIn"] as? NSNumber)?.doubleValue,
+                  vIn > 0 && iIn > 0 {
+            let watts = (vIn * iIn) / 1_000_000.0
+            if watts > 0 && watts < 1000 {
+                systemPowerWatts = watts
+            }
+        }
+        if !installed, (systemPowerWatts == nil || systemPowerWatts == 0),
+           let smcW = smcDesktopWatts, smcW > 0 && smcW < 1000 {
+            systemPowerWatts = smcW
+        }
+
+        var batteryPowerWatts: Double?
+        if installed {
+            if let bpMW = signedDouble(telemetry?["BatteryPower"]) ?? signedDouble(dict["BatteryPower"]),
+               bpMW > -200_000 && bpMW < 200_000, bpMW != 0 {
+                batteryPowerWatts = bpMW / 1000.0
+            } else if let voltageMV = (dict["AppleRawBatteryVoltage"] as? NSNumber)?.doubleValue
+                        ?? (dict["Voltage"] as? NSNumber)?.doubleValue,
+                      let amperageMA = signedDouble(dict["InstantAmperage"]) ?? signedDouble(dict["Amperage"]),
+                      voltageMV > 0 && amperageMA != 0 {
+                // Negative amperage = discharging -> report positive batteryPowerWatts for discharge
+                let watts = -(voltageMV * amperageMA) / 1_000_000.0
+                if watts > -200 && watts < 200 {
+                    batteryPowerWatts = watts
+                }
+            }
+        }
+
+        return PowerSnapshot(
+            hasBattery: installed,
+            batteryPercent: batteryPercent,
+            isCharging: isCharging,
+            isPluggedIn: externalConnected,
+            timeRemainingMinutes: timeRemainingMinutes,
+            cycleCount: cycleCount,
+            healthPercent: healthPercent,
+            condition: systemCondition,
+            batteryTempCelsius: batteryTemp,
+            adapterWatts: adapterWatts,
+            systemPowerWatts: systemPowerWatts,
+            batteryPowerWatts: batteryPowerWatts
+        )
+    }
+
+    private static func signedDouble(_ raw: Any?) -> Double? {
+        guard let num = raw as? NSNumber else { return nil }
+        let signed = num.int64Value
+        return Double(signed)
+    }
+
+    /// Parses `system_profiler SPPowerDataType -json` for macOS-reported Battery Condition & Maximum Capacity.
+    public static func parseSPPowerJSON(_ data: Data) -> (condition: String?, maxCapacityPercent: Int?, cycleCount: Int?) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["SPPowerDataType"] as? [[String: Any]] else {
+            return (nil, nil, nil)
+        }
+        for item in items {
+            guard let healthInfo = item["sppower_battery_health_info"] as? [String: Any] else { continue }
+            let rawCond = healthInfo["sppower_battery_health"] as? String
+            let condition = rawCond.map(localizedBatteryCondition)
+            let cycles = (healthInfo["sppower_battery_cycle_count"] as? NSNumber)?.intValue
+                ?? (healthInfo["sppower_battery_cycle_count"] as? String).flatMap(Int.init)
+            let maxCapStr = healthInfo["sppower_battery_health_maximum_capacity"] as? String
+            let maxCap = parsePercent(maxCapStr)
+            return (condition, maxCap, cycles)
+        }
+        return (nil, nil, nil)
+    }
+
+    public static func localizedBatteryCondition(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "good", "normal": "正常"
+        case "fair", "replace soon": "一般"
+        case "poor", "service recommended", "replace now", "check battery": "建议维修"
+        default: raw
+        }
+    }
+
+    public static func parsePercent(_ value: Any?) -> Int? {
+        if let num = value as? NSNumber {
+            return min(100, max(0, num.intValue))
+        }
+        if let str = value as? String {
+            let digits = str.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "%", with: "")
+            if let v = Int(digits) { return min(100, max(0, v)) }
+        }
+        return nil
+    }
+
+    // MARK: 6. Strict `ps` Parsing & Zombie Attribution
+
+    /// Parses output from `/bin/ps -Aceo pid=,ppid=,state=,pcpu=,pmem=,rss=,comm=`.
+    public static func parseProcessTable(_ text: String, selfPID: Int32) -> [ProcessSnapshot] {
+        var list: [ProcessSnapshot] = []
+        list.reserveCapacity(128)
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(maxSplits: 6, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+            guard parts.count == 7,
+                  let pid = Int32(parts[0]),
+                  let ppid = Int32(parts[1]),
+                  pid > 0, ppid >= 0, pid != selfPID,
+                  isValidProcessState(String(parts[2])),
+                  let cpu = Double(parts[3]),
+                  let mem = Double(parts[4]),
+                  let rssKB = UInt64(parts[5]) else {
+                continue
+            }
+            let command = String(parts[6]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let shortName = command.split(separator: "/").last.map(String.init) ?? command
+            if shortName == "ps" || shortName.isEmpty { continue }
+            list.append(ProcessSnapshot(
+                pid: pid,
+                ppid: ppid,
+                state: String(parts[2]),
+                name: shortName,
+                command: command,
+                cpuPercent: cpu,
+                memoryPercent: mem,
+                rssBytes: rssKB * 1024
+            ))
+        }
+        return list
+    }
+
+    public static func isValidProcessState(_ state: String) -> Bool {
+        guard let first = state.first else { return false }
+        let validLead: Set<Character> = ["?", "D", "I", "R", "S", "T", "U", "W", "Z"]
+        return validLead.contains(first)
+    }
+
+    public static func summarizeZombies(processes: [ProcessSnapshot], limit: Int = 3) -> (count: Int, parents: [ZombieParentSnapshot]) {
+        var zombieCount = 0
+        var byParent: [Int32: Int] = [:]
+        var namesByPID: [Int32: String]?
+
+        for proc in processes {
+            guard proc.state.hasPrefix("Z") else { continue }
+            zombieCount += 1
+            guard proc.ppid > 0 else { continue }
+            if namesByPID == nil {
+                var index: [Int32: String] = [:]
+                index.reserveCapacity(processes.count)
+                for p in processes { index[p.pid] = p.name }
+                namesByPID = index
+            }
+            byParent[proc.ppid, default: 0] += 1
+        }
+
+        let parents = byParent.map { ppid, count in
+            ZombieParentSnapshot(pid: ppid, name: namesByPID?[ppid] ?? "PID \(ppid)", count: count)
+        }
+        .sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return lhs.pid < rhs.pid
+        }
+        return (zombieCount, Array(parents.prefix(max(0, limit))))
+    }
+
+    // MARK: 7. Bluetooth `pmset -g accps` Parser
+
+    public static func parsePmsetAccps(_ text: String) -> [String: Int] {
+        var result: [String: Int] = [:]
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard let dashIdx = line.firstIndex(of: "-"),
+                  let tabIdx = line.firstIndex(of: "\t"),
+                  dashIdx < tabIdx else {
+                continue
+            }
+            let rawHeader = String(line[line.index(after: dashIdx)..<tabIdx])
+            let name: String
+            if let idRange = rawHeader.range(of: " (id=") {
+                name = String(rawHeader[..<idRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                name = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !name.isEmpty, !name.hasPrefix("InternalBattery") else { continue }
+            let valuePart = String(line[line.index(after: tabIdx)...])
+            if let pctIdx = valuePart.firstIndex(of: "%") {
+                let numStr = String(valuePart[..<pctIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let pct = Int(numStr) {
+                    result[name] = min(100, max(0, pct))
+                }
+            }
+        }
+        return result
+    }
+
+    // MARK: 8. Tier Label Normalization
+
+    public static func shortCode(forPerfLevelName name: String, index: Int) -> String {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("super") { return "S" }
+        if lower.contains("perf") { return "P" }
+        if lower.contains("eff") { return "E" }
+        return index == 0 ? "P" : "E"
+    }
+
+    // MARK: 9. Formatting Helpers
+
+    public static func formatUptime(_ seconds: UInt64) -> String {
+        let days = seconds / 86_400
+        let hours = (seconds % 86_400) / 3_600
+        let mins = (seconds % 3_600) / 60
+        if days > 0 {
+            return "\(days)天 \(hours)小时"
+        }
+        if hours > 0 {
+            return "\(hours)小时 \(mins)分"
+        }
+        return "\(max(1, mins))分钟"
+    }
+
+    public static func formatDurationMinutes(_ minutes: Int) -> String {
+        let h = minutes / 60
+        let m = minutes % 60
+        if h > 0 {
+            return "\(h)小时 \(m)分"
+        }
+        return "\(m)分钟"
+    }
+}
+
+// MARK: - Sustained Runaway Process Watcher
+
+/// Tracks processes by `(pid, ppid, command)` across samples and only raises an alert
+/// when a process stays at or above `cpuThreshold` continuously for at least `windowSeconds`.
+public final class ProcessWatcher: @unchecked Sendable {
+    private struct Identity: Hashable {
+        let pid: Int32
+        let ppid: Int32
+        let command: String
+    }
+
+    private struct Track {
+        var proc: ProcessSnapshot
+        var firstAbove: Date?
+        var triggeredAt: Date?
+    }
+
+    public let cpuThreshold: Double
+    public let windowSeconds: TimeInterval
+    private var tracks: [Identity: Track] = [:]
+
+    public init(cpuThreshold: Double = 100.0, windowSeconds: TimeInterval = 30.0) {
+        self.cpuThreshold = cpuThreshold
+        self.windowSeconds = windowSeconds
+    }
+
+    public func update(now: Date, processes: [ProcessSnapshot]) -> [ProcessAlertSnapshot] {
+        var seen: Set<Identity> = []
+        seen.reserveCapacity(processes.count)
+
+        for proc in processes where proc.pid > 0 {
+            let key = Identity(pid: proc.pid, ppid: proc.ppid, command: proc.command)
+            seen.insert(key)
+
+            var track = tracks[key] ?? Track(proc: proc, firstAbove: nil, triggeredAt: nil)
+            track.proc = proc
+
+            if proc.cpuPercent >= cpuThreshold {
+                if track.firstAbove == nil {
+                    track.firstAbove = now
+                }
+                if let first = track.firstAbove, now.timeIntervalSince(first) >= windowSeconds {
+                    if track.triggeredAt == nil {
+                        track.triggeredAt = now
+                    }
+                }
+            } else {
+                track.firstAbove = nil
+                track.triggeredAt = nil
+            }
+            tracks[key] = track
+        }
+
+        tracks = tracks.filter { seen.contains($0.key) }
+        return activeAlerts(now: now)
+    }
+
+    public func activeAlerts(now: Date) -> [ProcessAlertSnapshot] {
+        tracks.values
+            .compactMap { track -> ProcessAlertSnapshot? in
+                guard let first = track.firstAbove, track.triggeredAt != nil else { return nil }
+                let sustained = max(Int(windowSeconds), Int(now.timeIntervalSince(first).rounded()))
+                return ProcessAlertSnapshot(
+                    pid: track.proc.pid,
+                    name: track.proc.name,
+                    cpuPercent: track.proc.cpuPercent,
+                    threshold: cpuThreshold,
+                    sustainedSeconds: sustained
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
+                return lhs.pid < rhs.pid
+            }
+    }
+}

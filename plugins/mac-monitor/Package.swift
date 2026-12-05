@@ -9,12 +9,22 @@ let package = Package(
         .executable(name: "aibro-plugin-mac-monitor", targets: ["MacMonitorPlugin"]),
     ],
     targets: [
-        .executableTarget(
-            name: "MacMonitorPlugin",
+        .target(
+            name: "MacMonitorCore",
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreFoundation"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("CoreGraphics"),
             ]
+        ),
+        .executableTarget(
+            name: "MacMonitorPlugin",
+            dependencies: ["MacMonitorCore"]
+        ),
+        .testTarget(
+            name: "MacMonitorPluginTests",
+            dependencies: ["MacMonitorCore"]
         ),
     ],
     swiftLanguageModes: [.v6]
