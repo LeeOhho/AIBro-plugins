@@ -3,20 +3,47 @@ import CryptoKit
 import Foundation
 
 enum UsageReadError: Error, LocalizedError {
-    case incompatible, unsafePath, storage, budget, compression
+    case incompatible, unsafePath, storage, budget, compression, interrupted
     var errorDescription: String? {
         switch self {
         case .incompatible: "记录格式不兼容，未计入无法核验的部分"
         case .unsafePath: "数据目录含链接或访问受限，未读取"
         case .storage: "本机统计未能保存，请重试"
-        case .budget: "正在分批索引，统计尚不完整"
+        case .budget, .interrupted: "正在分批索引，统计尚不完整"
         case .compression: "压缩 DSH 记录需要本机 zstd；安装后重新索引即可，不会读取正文估算 Token"
         }
     }
 }
 
+private let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+@inline(__always)
+func usageHex(_ digest: SHA256Digest) -> String {
+    String(unsafeUninitializedCapacity: 64) { buffer in
+        var index = 0
+        for byte in digest {
+            buffer[index] = hexDigits[Int(byte >> 4)]
+            buffer[index + 1] = hexDigits[Int(byte & 0x0F)]
+            index += 2
+        }
+        return 64
+    }
+}
+
 func usageHash(_ value: String) -> String {
-    SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    var hasher = SHA256()
+    if let hash = value.utf8.withContiguousStorageIfAvailable({ ptr -> SHA256Digest in
+        hasher.update(bufferPointer: UnsafeRawBufferPointer(ptr))
+        return hasher.finalize()
+    }) {
+        return usageHex(hash)
+    }
+    hasher.update(data: Data(value.utf8))
+    return usageHex(hasher.finalize())
+}
+
+func usageHashData(_ data: Data) -> String {
+    usageHex(SHA256.hash(data: data))
 }
 
 struct UsageLogCursor: Codable, Sendable {
@@ -76,10 +103,91 @@ enum UsageLogParser {
 
     static func date(_ value: Any?) throws -> Date {
         if let string = value as? String {
+            if let fast = parseISO8601Fast(string) { return fast }
             let format = string.contains(".") ? fractionalSeconds : wholeSeconds
             if let date = try? format.parse(string) { return date }
         }
         throw UsageReadError.incompatible
+    }
+
+    /// Fast zero-allocation RFC3339 / ISO-8601 UTC & offset timestamp parser.
+    /// Matches Foundation ISO8601FormatStyle precision; returns nil to fall back on uncommon forms.
+    static func parseISO8601Fast(_ string: String) -> Date? {
+        string.utf8.withContiguousStorageIfAvailable { buf -> Date? in
+            let n = buf.count
+            guard n >= 20 else { return nil }
+            // YYYY-MM-DDTHH:MM:SS
+            guard buf[4] == 45, buf[7] == 45, (buf[10] == 84 || buf[10] == 116 || buf[10] == 32),
+                  buf[13] == 58, buf[16] == 58 else { return nil }
+            @inline(__always) func digit(_ i: Int) -> Int? {
+                let c = buf[i]
+                return (c >= 48 && c <= 57) ? Int(c - 48) : nil
+            }
+            @inline(__always) func two(_ i: Int) -> Int? {
+                guard let a = digit(i), let b = digit(i + 1) else { return nil }
+                return a * 10 + b
+            }
+            @inline(__always) func four(_ i: Int) -> Int? {
+                guard let a = two(i), let b = two(i + 2) else { return nil }
+                return a * 100 + b
+            }
+            guard let year = four(0), let month = two(5), let day = two(8),
+                  let hour = two(11), let minute = two(14), let second = two(17),
+                  month >= 1, month <= 12, day >= 1, day <= 31,
+                  hour <= 23, minute <= 59, second <= 59 else { return nil }
+            // Validate calendar day-of-month strictly (no Feb 30 / Apr 31)
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            let maxDay: Int
+            switch month {
+            case 2: maxDay = isLeap ? 29 : 28
+            case 4, 6, 9, 11: maxDay = 30
+            default: maxDay = 31
+            }
+            guard day <= maxDay else { return nil }
+            var idx = 19
+            var frac = 0.0
+            if idx < n && buf[idx] == 46 { // '.'
+                idx += 1
+                var scale = 0.1
+                var digits = 0
+                while idx < n, let d = digit(idx) {
+                    if digits < 9 { frac += Double(d) * scale; scale *= 0.1 }
+                    digits += 1
+                    idx += 1
+                }
+                guard digits > 0 else { return nil }
+            }
+            guard idx < n else { return nil }
+            var tzOffsetSeconds = 0
+            let tz = buf[idx]
+            if tz == 90 || tz == 122 { // 'Z' or 'z'
+                guard idx + 1 == n else { return nil }
+            } else if tz == 43 || tz == 45 { // '+' or '-'
+                let sign = tz == 43 ? 1 : -1
+                if idx + 6 == n && buf[idx + 3] == 58,
+                   let tzH = two(idx + 1), let tzM = two(idx + 4),
+                   tzH <= 23, tzM <= 59 {
+                    tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+                } else if idx + 5 == n,
+                          let tzH = two(idx + 1), let tzM = two(idx + 3),
+                          tzH <= 23, tzM <= 59 {
+                    tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+                } else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+            // Howard Hinnant's exact Gregorian civil-to-days since 1970-01-01
+            let y = year - (month <= 2 ? 1 : 0)
+            let era = (y >= 0 ? y : y - 399) / 400
+            let yoe = y - era * 400
+            let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = Int64(era * 146097 + doe - 719468)
+            let secs = days * 86400 + Int64(hour * 3600 + minute * 60 + second - tzOffsetSeconds)
+            return Date(timeIntervalSince1970: Double(secs) + frac)
+        } ?? nil
     }
 
     static func parse(_ data: Data, source: UsageSource, cursor: inout UsageLogCursor) throws -> UsageRecord? {

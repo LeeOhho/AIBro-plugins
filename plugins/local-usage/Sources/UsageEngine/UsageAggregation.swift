@@ -8,46 +8,84 @@ extension UsageDatabase {
     func flushAggregates() throws {
         let changes = try scalar("SELECT (SELECT COUNT(*) FROM usage_dirty_events)+(SELECT COUNT(*) FROM usage_dirty_activity)")
         guard changes > 0 else { return }
-        try applyContributions(sign: -1)
-        try execute("DELETE FROM usage_contributions WHERE (source,id) IN (SELECT source,id FROM usage_dirty_events)")
-        try execute("""
-            INSERT INTO usage_contributions
-            SELECT source,id,CAST(ts/900 AS INTEGER)*900,model,project,input,output,cache_read,cache_write,
-                   COALESCE(reasoning,0),reasoning IS NOT NULL,1
-            FROM usage_selected_events WHERE (source,id) IN (SELECT source,id FROM usage_dirty_events)
-            """)
-        try applyContributions(sign: 1)
-        try execute("DELETE FROM usage_rollups WHERE n=0")
-        guard try scalar("SELECT COUNT(*) FROM usage_rollups WHERE n<0 OR known<0 OR known>n OR input<0 OR output<0 OR cache_read<0 OR cache_write<0") == 0 else {
-            throw UsageReadError.storage
+        let dirtyEvents = try scalar("SELECT COUNT(*) FROM usage_dirty_events")
+        if dirtyEvents > 0 {
+            try applyContributions(sign: -1)
+            try execute("DELETE FROM usage_contributions WHERE (source,id) IN (SELECT source,id FROM usage_dirty_events)")
+            try execute("""
+                INSERT INTO usage_contributions
+                SELECT source,id,CAST(ts/900 AS INTEGER)*900,model,project,input,output,cache_read,cache_write,
+                       COALESCE(reasoning,0),reasoning IS NOT NULL,1
+                FROM usage_selected_events WHERE (source,id) IN (SELECT source,id FROM usage_dirty_events)
+                """)
+            try applyContributions(sign: 1)
+            try execute("DELETE FROM usage_rollups WHERE n=0")
+            guard try scalar("SELECT COUNT(*) FROM usage_rollups WHERE n<0 OR known<0 OR known>n OR input<0 OR output<0 OR cache_read<0 OR cache_write<0") == 0 else {
+                throw UsageReadError.storage
+            }
+            try execute("DELETE FROM usage_dirty_events")
         }
+
         let dirty = try prepare("SELECT source,session,bucket FROM usage_dirty_activity")
         defer { sqlite3_finalize(dirty) }
+        var deleteActivityRollup: OpaquePointer?
+        var selectActivityRows: OpaquePointer?
+        var insertActivityRollup: OpaquePointer?
+        defer {
+            if let s = deleteActivityRollup { sqlite3_finalize(s) }
+            if let s = selectActivityRows { sqlite3_finalize(s) }
+            if let s = insertActivityRollup { sqlite3_finalize(s) }
+        }
+        var hadDirtyActivity = false
         while true {
             let code = sqlite3_step(dirty)
             if code == SQLITE_DONE { break }
             guard code == SQLITE_ROW else { throw UsageReadError.storage }
             try Task.checkCancellation()
+            hadDirtyActivity = true
             let source = text(dirty, 0), session = text(dirty, 1), bucket = sqlite3_column_double(dirty, 2)
-            let arguments = [source, session, String(bucket)]
-            try execute("DELETE FROM usage_activity_rollups WHERE source=? AND session=? AND bucket=?", arguments)
-            let statement = try prepare("SELECT state FROM usage_selected_activity WHERE source=? AND session=? AND ts>=? AND ts<? ORDER BY ts,id",
-                                        arguments + [String(bucket + 900)])
-            defer { sqlite3_finalize(statement) }
+
+            if deleteActivityRollup == nil {
+                deleteActivityRollup = try prepare("DELETE FROM usage_activity_rollups WHERE source=? AND session=? AND bucket=?")
+                selectActivityRows = try prepare("SELECT state FROM usage_selected_activity WHERE source=? AND session=? AND ts>=? AND ts<? ORDER BY ts,id")
+                insertActivityRollup = try prepare("INSERT INTO usage_activity_rollups VALUES(?,?,?,?)")
+            }
+
+            sqlite3_reset(deleteActivityRollup!)
+            sqlite3_clear_bindings(deleteActivityRollup!)
+            bindText(deleteActivityRollup!, 1, source)
+            bindText(deleteActivityRollup!, 2, session)
+            bindDouble(deleteActivityRollup!, 3, bucket)
+            try stepDone(deleteActivityRollup!, operation: "DELETE usage_activity_rollups")
+
+            sqlite3_reset(selectActivityRows!)
+            sqlite3_clear_bindings(selectActivityRows!)
+            bindText(selectActivityRows!, 1, source)
+            bindText(selectActivityRows!, 2, session)
+            bindDouble(selectActivityRows!, 3, bucket)
+            bindDouble(selectActivityRows!, 4, bucket + 900)
             var segment: UsageActivitySegment?
             while true {
-                let code = sqlite3_step(statement)
-                if code == SQLITE_DONE { break }
-                guard code == SQLITE_ROW else { throw UsageReadError.storage }
-                let event = try JSONDecoder().decode(UsageActivity.self, from: Data(text(statement, 0).utf8))
+                let rowCode = sqlite3_step(selectActivityRows!)
+                if rowCode == SQLITE_DONE { break }
+                guard rowCode == SQLITE_ROW else { throw UsageReadError.storage }
+                let event = try jsonDecoder.decode(UsageActivity.self, from: Data(text(selectActivityRows!, 0).utf8))
                 segment = segment.map { $0.appending(UsageActivitySegment(event)) } ?? UsageActivitySegment(event)
             }
             if let segment {
-                try execute("INSERT INTO usage_activity_rollups VALUES(?,?,?,?)", arguments + [String(decoding: try JSONEncoder().encode(segment), as: UTF8.self)])
+                let encoded = String(decoding: try jsonEncoder.encode(segment), as: UTF8.self)
+                sqlite3_reset(insertActivityRollup!)
+                sqlite3_clear_bindings(insertActivityRollup!)
+                bindText(insertActivityRollup!, 1, source)
+                bindText(insertActivityRollup!, 2, session)
+                bindDouble(insertActivityRollup!, 3, bucket)
+                bindText(insertActivityRollup!, 4, encoded)
+                try stepDone(insertActivityRollup!, operation: "INSERT usage_activity_rollups")
             }
         }
-        try execute("DELETE FROM usage_dirty_events")
-        try execute("DELETE FROM usage_dirty_activity")
+        if hadDirtyActivity {
+            try execute("DELETE FROM usage_dirty_activity")
+        }
         try execute("UPDATE usage_control SET revision=revision+1 WHERE id=1")
     }
 
@@ -78,7 +116,7 @@ extension UsageDatabase {
             let code = sqlite3_step(statement)
             if code == SQLITE_DONE { break }
             guard code == SQLITE_ROW else { throw UsageReadError.storage }
-            values.append(try JSONDecoder().decode(type, from: Data(text(statement, 0).utf8)))
+            values.append(try jsonDecoder.decode(type, from: Data(text(statement, 0).utf8)))
         }
         return values
     }

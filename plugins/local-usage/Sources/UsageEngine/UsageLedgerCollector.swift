@@ -53,15 +53,18 @@ extension UsageMonitor {
         return rows
     }
 
-    func collectLedger(_ file: URL, source: UsageSource) throws -> UsageReadBatch {
+    func collectLedger(_ file: URL, source: UsageSource, deadline: UInt64 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000) throws -> UsageReadBatch {
         try UsageDatabase.checkPath(file)
         var fingerprint = ""
+        var maxModified: Double = 0
         for suffix in ["", "-wal", "-shm"] {
             let part = URL(fileURLWithPath: file.path + suffix)
             try UsageDatabase.checkPath(part, allowMissing: !suffix.isEmpty)
             if FileManager.default.fileExists(atPath: part.path), suffix != "-shm" {
                 let info = try FileManager.default.attributesOfItem(atPath: part.path)
-                fingerprint += "\(info[.systemFileNumber] ?? 0)|\(info[.size] ?? 0)|\((info[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+                let mod = (info[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                maxModified = max(maxModified, mod)
+                fingerprint += "\(info[.systemFileNumber] ?? 0)|\(info[.size] ?? 0)|\(mod)"
             }
         }
         let key = usageHash("ledger-v2|" + source.rawValue + file.path)
@@ -81,75 +84,121 @@ extension UsageMonitor {
         }
         cursor.ledgerIdentity = identity; cursor.ledgerSize = size
         if cursor.signature == fingerprint, cursor.offset == 0 { return UsageReadBatch(incomplete: cursor.incomplete) }
-        let reader = try UsageReadOnlySQLite(file: file, deadline: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
-        let incremental = try [.zcode, .opencode, .mimocode].contains(source) && reader.columns("message").contains("time_updated")
-        if cursor.offset == 0 {
-            cursor.boundaryHash = fingerprint
-            if !incremental { cursor.incomplete = false }
+        if let horizonCutoff = horizonFastSkipCutoff(), maxModified > 0, maxModified < horizonCutoff, !cursor.incomplete {
+            cursor.offset = 0; cursor.signature = fingerprint; cursor.boundaryHash = ""
+            try database.commit([], cursor: cursor, id: key, replace: true)
+            return UsageReadBatch(incomplete: false, pending: false, didRead: false)
         }
-        let sql = try UsageLedgerSchema.query(source, reader: reader, incremental: incremental)
-        let statement = try reader.prepare(sql + (incremental ? " LIMIT 1001" : " LIMIT 1001 OFFSET ?"))
+        if DispatchTime.now().uptimeNanoseconds >= deadline {
+            return UsageReadBatch(incomplete: cursor.incomplete, pending: true, didRead: false)
+        }
+        let queryDeadline = max(deadline, DispatchTime.now().uptimeNanoseconds + 600_000_000)
+        let reader = try UsageReadOnlySQLite(file: file, deadline: queryDeadline)
+        let incremental: Bool
+        let sql: String
+        let statement: OpaquePointer
+        do {
+            incremental = try [.zcode, .opencode, .mimocode].contains(source) && reader.columns("message").contains("time_updated")
+            if cursor.offset == 0 {
+                cursor.boundaryHash = fingerprint
+                if !incremental { cursor.incomplete = false }
+            }
+            sql = try UsageLedgerSchema.query(source, reader: reader, incremental: incremental)
+            let pageLimit = 8_000
+            statement = try reader.prepare(sql + (incremental ? " LIMIT \(pageLimit + 1)" : " LIMIT \(pageLimit + 1) OFFSET ?"))
+        } catch UsageReadError.interrupted {
+            return UsageReadBatch(incomplete: cursor.incomplete, pending: true, didRead: false)
+        }
         defer { sqlite3_finalize(statement) }
-        if incremental {
-            sqlite3_bind_double(statement, 1, cursor.modified)
-            sqlite3_bind_double(statement, 2, cursor.modified)
-            sqlite3_bind_int64(statement, 3, Int64(cursor.offset))
-        } else { sqlite3_bind_int64(statement, 1, Int64(cursor.offset)) }
+        let pageLimit = 8_000
+        let cindyFormatter: DateFormatter? = source == .cindy ? {
+            let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd"; f.isLenient = false
+            return f
+        }() : nil
+
         var records: [UsageRecord] = []
         var activities: [UsageActivity] = []
-        var rows = 0, bytes = 0
-        var finished = true
+        var totalBytes = 0
+        var finished = false
+
+        // Drain pages continuously up to the slice deadline instead of stopping at 1,000 rows per RPC round.
         while true {
             try Task.checkCancellation()
-            let code = sqlite3_step(statement)
-            if code == SQLITE_DONE { break }
-            guard code == SQLITE_ROW else { throw UsageReadError.incompatible }
-            if rows == 1000 { finished = false; break }
-            rows += 1
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
             if incremental {
-                cursor.modified = sqlite3_column_double(statement, 7)
-                cursor.offset = UInt64(sqlite3_column_int64(statement, 8))
+                sqlite3_bind_double(statement, 1, cursor.modified)
+                sqlite3_bind_double(statement, 2, cursor.modified)
+                sqlite3_bind_int64(statement, 3, Int64(cursor.offset))
+            } else {
+                sqlite3_bind_int64(statement, 1, Int64(cursor.offset))
             }
-            do {
-                func text(_ column: Int32) -> String? {
-                    guard sqlite3_column_type(statement, column) != SQLITE_NULL else { return nil }
-                    return database.text(statement, column)
+            var pageRows = 0
+            var pageFinished = true
+            var interrupted = false
+            while true {
+                try Task.checkCancellation()
+                let code = sqlite3_step(statement)
+                if code == SQLITE_DONE { break }
+                if code == SQLITE_INTERRUPT {
+                    pageFinished = false
+                    interrupted = true
+                    break
                 }
-                guard let identifier = text(0), let stamp = text(1) else { throw UsageReadError.incompatible }
-                let timestamp: Date
-                if source == .cindy {
-                    let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
-                    formatter.dateFormat = "yyyy-MM-dd"; formatter.isLenient = false
-                    guard let date = formatter.date(from: stamp) else { throw UsageReadError.incompatible }
-                    timestamp = date
-                } else if let number = Double(stamp) { timestamp = try UsageValue.date(number, scale: source == .hermes ? 1 : nil) }
-                else { timestamp = try UsageValue.date(stamp) }
-                let rawModel = text(2) ?? "未标注模型"
-                let model: String
-                if source == .cindy { model = "\(text(6) ?? "") / \(rawModel)" }
-                else if [.qoder, .qoderCn].contains(source) { model = UsageLedgerSchema.qoderModel(rawModel) }
-                else { model = rawModel }
-                let project = [.qoder, .qoderCn].contains(source) ? UsageLedgerSchema.qoderProject(text(4)) : UsageValue.project(text(4))
-                let session = text(5).map(usageHash)
-                let role = text(6)
-                let namespace: String
-                if [.hermes, .alma, .mcode, .qoder, .qoderCn].contains(source) { namespace = session ?? usageHash(file.path) }
-                else { namespace = source == .cindy ? file.lastPathComponent : "" }
-                let id = usageHash(source == .zcode ? identifier : source.rawValue + "|" + namespace + "|" + identifier)
-                if let session, let role, let activityRole = UsageActivity.Role(rawValue: role), [.user, .assistant].contains(activityRole) {
-                    activities.append(UsageActivity(source: source, id: id, session: session, project: project, date: timestamp, role: activityRole))
+                guard code == SQLITE_ROW else { throw UsageReadError.incompatible }
+                if pageRows == pageLimit { pageFinished = false; break }
+                pageRows += 1
+                if incremental {
+                    cursor.modified = sqlite3_column_double(statement, 7)
+                    cursor.offset = UInt64(sqlite3_column_int64(statement, 8))
                 }
-                guard role == nil || role == "assistant" || source == .cindy else { continue }
-                guard let raw = text(3) else { continue }
-                bytes += raw.utf8.count
-                guard let usage = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else { throw UsageReadError.incompatible }
-                let tokens = try UsageLedgerSchema.tokens(usage, source: source)
-                guard tokens.total > 0 else { continue }
-                records.append(UsageRecord(source: source, eventID: id, date: timestamp, model: String(model.prefix(160)),
-                    tokens: tokens, project: project, session: session))
-            } catch { cursor.incomplete = true }
+                do {
+                    func text(_ column: Int32) -> String? {
+                        guard sqlite3_column_type(statement, column) != SQLITE_NULL else { return nil }
+                        return database.text(statement, column)
+                    }
+                    guard let identifier = text(0), let stamp = text(1) else { throw UsageReadError.incompatible }
+                    let timestamp: Date
+                    if let cindyFormatter {
+                        guard let date = cindyFormatter.date(from: stamp) else { throw UsageReadError.incompatible }
+                        timestamp = date
+                    } else if let number = Double(stamp) { timestamp = try UsageValue.date(number, scale: source == .hermes ? 1 : nil) }
+                    else { timestamp = try UsageValue.date(stamp) }
+                    let rawModel = text(2) ?? "未标注模型"
+                    let model: String
+                    if source == .cindy { model = "\(text(6) ?? "") / \(rawModel)" }
+                    else if [.qoder, .qoderCn].contains(source) { model = UsageLedgerSchema.qoderModel(rawModel) }
+                    else { model = rawModel }
+                    let project = [.qoder, .qoderCn].contains(source) ? UsageLedgerSchema.qoderProject(text(4)) : UsageValue.project(text(4))
+                    let session = text(5).map(usageHash)
+                    let role = text(6)
+                    let namespace: String
+                    if [.hermes, .alma, .mcode, .qoder, .qoderCn].contains(source) { namespace = session ?? usageHash(file.path) }
+                    else { namespace = source == .cindy ? file.lastPathComponent : "" }
+                    let id = usageHash(source == .zcode ? identifier : source.rawValue + "|" + namespace + "|" + identifier)
+                    if let session, let role, let activityRole = UsageActivity.Role(rawValue: role), [.user, .assistant].contains(activityRole) {
+                        activities.append(UsageActivity(source: source, id: id, session: session, project: project, date: timestamp, role: activityRole))
+                    }
+                    guard role == nil || role == "assistant" || source == .cindy else { continue }
+                    guard let raw = text(3) else { continue }
+                    totalBytes += raw.utf8.count
+                    guard let usage = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else { throw UsageReadError.incompatible }
+                    let tokens = try UsageLedgerSchema.tokens(usage, source: source)
+                    guard tokens.total > 0 else { continue }
+                    records.append(UsageRecord(source: source, eventID: id, date: timestamp, model: String(model.prefix(160)),
+                        tokens: tokens, project: project, session: session))
+                } catch { cursor.incomplete = true }
+            }
+            if !incremental { cursor.offset += UInt64(pageRows) }
+            if pageFinished {
+                finished = true
+                break
+            }
+            if interrupted || DispatchTime.now().uptimeNanoseconds >= deadline || records.count + activities.count >= 16_000 {
+                break
+            }
         }
-        if !incremental { cursor.offset += UInt64(rows) }
         if finished {
             cursor.offset = 0; cursor.signature = cursor.boundaryHash; cursor.boundaryHash = ""
             if incremental { cursor.modified = max(0, cursor.modified - 1) }
@@ -160,10 +209,12 @@ extension UsageMonitor {
             // 只读取 `status='completed'`、证明输出与首 token 时刻的行；仍在运行或降级的请求不计入。
             do {
                 speedRows = try collectZCodeSpeed(reader, file: file)
+            } catch UsageReadError.interrupted {
+                finished = false
             } catch { cursor.incomplete = true }
         }
         try database.commit(records, cursor: cursor, id: key, replace: true, activities: activities, speed: speedRows)
-        return UsageReadBatch(bytes: bytes, incomplete: cursor.incomplete, pending: !finished, didRead: true)
+        return UsageReadBatch(bytes: totalBytes, incomplete: cursor.incomplete, pending: !finished, didRead: true)
     }
 }
 

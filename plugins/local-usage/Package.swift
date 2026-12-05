@@ -19,6 +19,10 @@ let package = Package(
             name: "LocalUsagePlugin",
             dependencies: ["AIBroDomain", "UsageEngine"]
         ),
+        .testTarget(
+            name: "UsageEngineTests",
+            dependencies: ["AIBroDomain", "UsageEngine"]
+        ),
     ],
     swiftLanguageModes: [.v6]
 )

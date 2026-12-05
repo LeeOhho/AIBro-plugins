@@ -2,9 +2,10 @@
   "schemaVersion": 1,
   "id": "com.aibro.plugin.local-usage",
   "name": "本机用量统计",
-  "version": "1.0.0",
-  "minHostVersion": "2026.12.5",
+  "version": "1.1.0",
+  "minHostVersion": "1.0.0",
   "summary": "离线增量统计 30 个本机 AI 开发工具的 Token 用量、缓存命中率、趋势明细与真实调用速度，不读正文、不上传。",
+  "icon": "chart.bar",
   "runtime": {
     "kind": "executable",
     "entry": "bin/aibro-plugin-local-usage",

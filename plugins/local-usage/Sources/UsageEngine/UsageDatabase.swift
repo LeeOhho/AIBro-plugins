@@ -9,6 +9,22 @@ struct UsageDatabaseError: Error, LocalizedError {
     var errorDescription: String? { "本机统计未能保存，请重试" }
 }
 
+struct UsageCommitItem: Sendable {
+    var records: [UsageRecord] = []
+    var cursor: UsageLogCursor
+    var id: String
+    var replace: Bool = true
+    var activities: [UsageActivity] = []
+    var credits: [UsageCredit] = []
+    var speed: [UsageSpeedRow] = []
+    var sweep: Bool = false
+    /// Optional observation metadata so batch commits can also update cursor status in one pass.
+    var observeSource: UsageSource?
+    var observeComplete: Bool = false
+    var observeChanged: Bool = false
+    var observePending: Bool = false
+}
+
 /// Only used by UsageMonitor's actor. V2 is a bounded accounting store, separate from product facts.
 final class UsageDatabase {
     let connection: OpaquePointer
@@ -18,6 +34,8 @@ final class UsageDatabase {
     var rejectedFutureDates = false
     var queryCache: [UsageReadQuery: UsageQueryCacheEntry] = [:]
     var queryMetrics = UsageQueryMetrics()
+    let jsonEncoder = JSONEncoder()
+    let jsonDecoder = JSONDecoder()
     // Completed files without retained accounting references need no persistent cursor.
     // A bounded FIFO avoids rereading common cold files; eviction only costs a safe replay.
     static let maximumColdCursors = 1024
@@ -57,6 +75,9 @@ final class UsageDatabase {
             guard supported else { throw UsageReadError.incompatible }
             try execute("PRAGMA auto_vacuum=INCREMENTAL")
             try execute("PRAGMA journal_mode=WAL")
+            try execute("PRAGMA synchronous=NORMAL")
+            try execute("PRAGMA temp_store=MEMORY")
+            try execute("PRAGMA cache_size=-16000")
             try execute("PRAGMA journal_size_limit=8388608")
             try execute("PRAGMA wal_autocheckpoint=1000")
             try execute("PRAGMA busy_timeout=1000")
@@ -142,8 +163,8 @@ final class UsageDatabase {
             throw UsageDatabaseError(code: sqlite3_extended_errcode(connection), operation: sql.split(whereSeparator: \.isWhitespace).prefix(2).joined(separator: " "))
         }
     }
-    static func inputHandle(_ url: URL) throws -> FileHandle {
-        try checkPath(url)
+    static func inputHandle(_ url: URL, pathChecked: Bool = false) throws -> FileHandle {
+        if !pathChecked { try checkPath(url) }
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard descriptor >= 0 else { throw UsageReadError.unsafePath }
         var info = stat()
@@ -164,6 +185,41 @@ final class UsageDatabase {
         }
         return statement
     }
+    @inline(__always)
+    func bindText(_ statement: OpaquePointer, _ index: Int32, _ value: String) {
+        sqlite3_bind_text(statement, index, value, -1, transient)
+    }
+    @inline(__always)
+    func bindOptionalText(_ statement: OpaquePointer, _ index: Int32, _ value: String?) {
+        if let value, !value.isEmpty {
+            sqlite3_bind_text(statement, index, value, -1, transient)
+        } else {
+            sqlite3_bind_null(statement, index)
+        }
+    }
+    @inline(__always)
+    func bindInt64(_ statement: OpaquePointer, _ index: Int32, _ value: Int64) {
+        sqlite3_bind_int64(statement, index, value)
+    }
+    @inline(__always)
+    func bindOptionalInt64(_ statement: OpaquePointer, _ index: Int32, _ value: Int64?) {
+        if let value {
+            sqlite3_bind_int64(statement, index, value)
+        } else {
+            sqlite3_bind_null(statement, index)
+        }
+    }
+    @inline(__always)
+    func bindDouble(_ statement: OpaquePointer, _ index: Int32, _ value: Double) {
+        sqlite3_bind_double(statement, index, value)
+    }
+    @inline(__always)
+    func stepDone(_ statement: OpaquePointer, operation: String) throws {
+        let code = sqlite3_step(statement)
+        guard code == SQLITE_DONE || code == SQLITE_ROW else {
+            throw UsageDatabaseError(code: sqlite3_extended_errcode(connection), operation: operation)
+        }
+    }
     func text(_ statement: OpaquePointer, _ column: Int32) -> String {
         guard let value = sqlite3_column_text(statement, column) else { return "" }
         return String(cString: value)
@@ -175,11 +231,11 @@ final class UsageDatabase {
         let result = sqlite3_step(statement)
         if result == SQLITE_DONE { return nil }
         guard result == SQLITE_ROW else { throw UsageReadError.storage }
-        return try JSONDecoder().decode(type, from: Data(text(statement, 0).utf8))
+        return try jsonDecoder.decode(type, from: Data(text(statement, 0).utf8))
     }
     func save<T: Encodable>(_ value: T, table: String, id: String) throws {
         let column = table == "usage_config" ? "source" : "id"
-        let encoded = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        let encoded = String(decoding: try jsonEncoder.encode(value), as: UTF8.self)
         try execute("INSERT INTO \(table)(\(column),state) VALUES(?,?) ON CONFLICT(\(column)) DO UPDATE SET state=excluded.state", [id, encoded])
     }
     func readCursor(_ id: String) throws -> UsageLogCursor? {
@@ -201,85 +257,271 @@ final class UsageDatabase {
 
     func commit(_ records: [UsageRecord], cursor: UsageLogCursor, id: String, replace: Bool = false,
                 activities: [UsageActivity] = [], credits: [UsageCredit] = [], speed: [UsageSpeedRow] = [], sweep: Bool = false) throws {
+        try commitBatch([UsageCommitItem(
+            records: records, cursor: cursor, id: id, replace: replace,
+            activities: activities, credits: credits, speed: speed, sweep: sweep
+        )])
+    }
+
+    /// Commits one or more parsed files/chunks inside a single SQLite transaction using reused
+    /// prepared statements and a single aggregate flush at the end.
+    func commitBatch(_ items: [UsageCommitItem]) throws {
+        guard !items.isEmpty else { return }
         try execute("BEGIN IMMEDIATE")
         do {
             var cutoffs: [UsageSource: Double] = [:]
-            let ceiling = clock().timeIntervalSince1970 + 2 * 86_400
-            func plausible(_ date: Date) -> Bool { date.timeIntervalSince1970.isFinite && date.timeIntervalSince1970 <= ceiling }
-            let invalidDates = records.contains { !plausible($0.date) } || activities.contains { !plausible($0.date) } || credits.contains { !plausible($0.date) } || speed.contains { !plausible($0.date) }
-            rejectedFutureDates = rejectedFutureDates || invalidDates
-            for source in Set(records.map(\.source) + activities.map(\.source) + speed.map(\.source)) { cutoffs[source] = try acceptedStart(source) }
-            for record in records where plausible(record.date) && record.date.timeIntervalSince1970 >= cutoffs[record.source, default: 0] {
-                // A parser/date repair must not resurrect an ID whose earlier contribution is sealed.
-                // A verified history rebuild will move that contribution across the boundary atomically.
-                guard try scalar("SELECT COUNT(*) FROM usage_archived_ids WHERE source=? AND id=?", [record.source.rawValue, record.eventID]) == 0 else { continue }
-                let update: String
-                if replace, [.antigravity, .claudeCode, .pi, .omp, .craftAgent, .openclaw, .workbuddy].contains(record.source) {
-                    // App/CLI histories can contain the same response. A stale copy must not shrink its final usage.
-                    update = """
-                        DO UPDATE SET ts=excluded.ts,model=excluded.model,input=excluded.input,output=excluded.output,
-                        cache_read=excluded.cache_read,cache_write=excluded.cache_write,reasoning=excluded.reasoning
-                        WHERE excluded.input+excluded.output>input+output OR
-                        (excluded.input+excluded.output=input+output AND (reasoning IS NULL OR excluded.reasoning IS NOT NULL))
-                        """
-                } else {
-                    update = replace ? "DO UPDATE SET ts=excluded.ts,model=excluded.model,input=excluded.input,output=excluded.output,cache_read=excluded.cache_read,cache_write=excluded.cache_write,reasoning=excluded.reasoning" : "DO NOTHING"
+            let nowTS = clock().timeIntervalSince1970
+            let ceiling = nowTS + 2 * 86_400
+            let historyFloor = Self.historyStart(clock())
+            @inline(__always) func plausible(_ date: Date) -> Bool {
+                let t = date.timeIntervalSince1970
+                return t.isFinite && t <= ceiling
+            }
+
+            var neededSources = Set<UsageSource>()
+            for item in items {
+                for r in item.records { neededSources.insert(r.source) }
+                for a in item.activities { neededSources.insert(a.source) }
+                for s in item.speed { neededSources.insert(s.source) }
+            }
+            for source in neededSources { cutoffs[source] = try acceptedStart(source) }
+
+            let hasRecords = items.contains { !$0.records.isEmpty }
+            let hasActivities = items.contains { !$0.activities.isEmpty }
+            let hasSpeed = items.contains { !$0.speed.isEmpty }
+            let hasCredits = items.contains { !$0.credits.isEmpty }
+
+            // Pre-prepare statements once for the entire transaction
+            let checkArchivedEvent = hasRecords ? try prepare("SELECT 1 FROM usage_archived_ids WHERE source=? AND id=? LIMIT 1") : nil
+            let insertEventMax = hasRecords ? try prepare("""
+                INSERT INTO usage_events VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(source,id) DO UPDATE SET ts=excluded.ts,model=excluded.model,input=excluded.input,output=excluded.output,
+                cache_read=excluded.cache_read,cache_write=excluded.cache_write,reasoning=excluded.reasoning
+                WHERE excluded.input+excluded.output>input+output OR
+                (excluded.input+excluded.output=input+output AND (reasoning IS NULL OR excluded.reasoning IS NOT NULL))
+                """) : nil
+            let insertEventReplace = hasRecords ? try prepare("""
+                INSERT INTO usage_events VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(source,id) DO UPDATE SET ts=excluded.ts,model=excluded.model,input=excluded.input,output=excluded.output,
+                cache_read=excluded.cache_read,cache_write=excluded.cache_write,reasoning=excluded.reasoning
+                """) : nil
+            let insertEventKeep = hasRecords ? try prepare("""
+                INSERT INTO usage_events VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(source,id) DO NOTHING
+                """) : nil
+            let insertAnnotation = hasRecords ? try prepare("""
+                INSERT INTO usage_annotations VALUES(?,?,?,?)
+                ON CONFLICT(source,id) DO UPDATE SET project=excluded.project,session=excluded.session
+                """) : nil
+            let insertMembership = hasRecords ? try prepare("""
+                INSERT INTO usage_membership VALUES(?,?,?,?)
+                ON CONFLICT(cursor,source,event) DO UPDATE SET generation=excluded.generation
+                """) : nil
+
+            let checkArchivedActivity = hasActivities ? try prepare("SELECT 1 FROM usage_archived_activity_ids WHERE id=? LIMIT 1") : nil
+            let insertActivity = hasActivities ? try prepare("""
+                INSERT INTO usage_activity(id,ts,state,source,session) VALUES(?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET ts=excluded.ts,state=excluded.state,source=excluded.source,session=excluded.session
+                """) : nil
+            let insertActivityMembership = hasActivities ? try prepare("""
+                INSERT INTO usage_activity_membership VALUES(?,?,?)
+                ON CONFLICT(cursor,event) DO UPDATE SET generation=excluded.generation
+                """) : nil
+
+            let insertSpeed = hasSpeed ? try prepare("""
+                INSERT INTO usage_speed VALUES(?,?,?,?)
+                ON CONFLICT(source,id) DO UPDATE SET ts=excluded.ts,state=excluded.state
+                """) : nil
+            let insertCredit = hasCredits ? try prepare("""
+                INSERT INTO usage_credits VALUES(?,?,?)
+                ON CONFLICT(id) DO UPDATE SET ts=excluded.ts,state=excluded.state WHERE ts<>excluded.ts OR state<>excluded.state
+                """) : nil
+            let saveCursorStmt = try prepare("INSERT INTO usage_cursors(id,state) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state")
+
+            defer {
+                if let s = checkArchivedEvent { sqlite3_finalize(s) }
+                if let s = insertEventMax { sqlite3_finalize(s) }
+                if let s = insertEventReplace { sqlite3_finalize(s) }
+                if let s = insertEventKeep { sqlite3_finalize(s) }
+                if let s = insertAnnotation { sqlite3_finalize(s) }
+                if let s = insertMembership { sqlite3_finalize(s) }
+                if let s = checkArchivedActivity { sqlite3_finalize(s) }
+                if let s = insertActivity { sqlite3_finalize(s) }
+                if let s = insertActivityMembership { sqlite3_finalize(s) }
+                if let s = insertSpeed { sqlite3_finalize(s) }
+                if let s = insertCredit { sqlite3_finalize(s) }
+                sqlite3_finalize(saveCursorStmt)
+            }
+
+            var creditChanged = false
+            for item in items {
+                let invalidDates = item.records.contains { !plausible($0.date) }
+                    || item.activities.contains { !plausible($0.date) }
+                    || item.credits.contains { !plausible($0.date) }
+                    || item.speed.contains { !plausible($0.date) }
+                rejectedFutureDates = rejectedFutureDates || invalidDates
+                let generation = item.cursor.generation ?? "ledger"
+
+                if let checkArchivedEvent, let insertEventMax, let insertEventReplace, let insertEventKeep,
+                   let insertAnnotation, let insertMembership {
+                    for record in item.records {
+                        let ts = record.date.timeIntervalSince1970
+                        guard plausible(record.date), ts >= cutoffs[record.source, default: 0] else { continue }
+                        sqlite3_reset(checkArchivedEvent)
+                        sqlite3_clear_bindings(checkArchivedEvent)
+                        bindText(checkArchivedEvent, 1, record.source.rawValue)
+                        bindText(checkArchivedEvent, 2, record.eventID)
+                        let archivedCode = sqlite3_step(checkArchivedEvent)
+                        if archivedCode == SQLITE_ROW { continue }
+                        guard archivedCode == SQLITE_DONE else { throw UsageReadError.storage }
+
+                        let eventStmt: OpaquePointer
+                        if item.replace && Self.usesMaxEventUpsert(record.source) {
+                            eventStmt = insertEventMax
+                        } else {
+                            eventStmt = item.replace ? insertEventReplace : insertEventKeep
+                        }
+                        sqlite3_reset(eventStmt)
+                        sqlite3_clear_bindings(eventStmt)
+                        bindText(eventStmt, 1, record.source.rawValue)
+                        bindText(eventStmt, 2, record.eventID)
+                        bindDouble(eventStmt, 3, ts)
+                        bindText(eventStmt, 4, record.model)
+                        bindInt64(eventStmt, 5, record.tokens.input)
+                        bindInt64(eventStmt, 6, record.tokens.output)
+                        bindInt64(eventStmt, 7, record.tokens.cacheRead)
+                        bindInt64(eventStmt, 8, record.tokens.cacheWrite)
+                        bindOptionalInt64(eventStmt, 9, record.tokens.reasoning)
+                        try stepDone(eventStmt, operation: "INSERT usage_events")
+
+                        sqlite3_reset(insertAnnotation)
+                        sqlite3_clear_bindings(insertAnnotation)
+                        bindText(insertAnnotation, 1, record.source.rawValue)
+                        bindText(insertAnnotation, 2, record.eventID)
+                        bindOptionalText(insertAnnotation, 3, record.project)
+                        bindOptionalText(insertAnnotation, 4, record.session)
+                        try stepDone(insertAnnotation, operation: "INSERT usage_annotations")
+
+                        sqlite3_reset(insertMembership)
+                        sqlite3_clear_bindings(insertMembership)
+                        bindText(insertMembership, 1, item.id)
+                        bindText(insertMembership, 2, record.source.rawValue)
+                        bindText(insertMembership, 3, record.eventID)
+                        bindText(insertMembership, 4, generation)
+                        try stepDone(insertMembership, operation: "INSERT usage_membership")
+                    }
                 }
-                try execute("""
-                    INSERT INTO usage_events VALUES(?,?,?,?,?,?,?,?,NULLIF(?,''))
-                    ON CONFLICT(source,id) \(update)
-                    """, [record.source.rawValue, record.eventID, String(record.date.timeIntervalSince1970), record.model,
-                          String(record.tokens.input), String(record.tokens.output), String(record.tokens.cacheRead),
-                          String(record.tokens.cacheWrite), record.tokens.reasoning.map(String.init) ?? ""])
-                try execute("INSERT INTO usage_annotations VALUES(?,?,NULLIF(?,''),NULLIF(?,'')) ON CONFLICT(source,id) DO UPDATE SET project=excluded.project,session=excluded.session",
-                    [record.source.rawValue, record.eventID, record.project ?? "", record.session ?? ""])
-                try execute("INSERT INTO usage_membership VALUES(?,?,?,?) ON CONFLICT(cursor,source,event) DO UPDATE SET generation=excluded.generation",
-                    [id, record.source.rawValue, record.eventID, cursor.generation ?? "ledger"])
+
+                if let checkArchivedActivity, let insertActivity, let insertActivityMembership {
+                    for activity in item.activities {
+                        let ts = activity.date.timeIntervalSince1970
+                        guard plausible(activity.date), ts >= cutoffs[activity.source, default: 0] else { continue }
+                        let key = activity.source.rawValue + "|" + activity.id
+                        sqlite3_reset(checkArchivedActivity)
+                        sqlite3_clear_bindings(checkArchivedActivity)
+                        bindText(checkArchivedActivity, 1, key)
+                        let archivedCode = sqlite3_step(checkArchivedActivity)
+                        if archivedCode == SQLITE_ROW { continue }
+                        guard archivedCode == SQLITE_DONE else { throw UsageReadError.storage }
+
+                        let data = String(decoding: try jsonEncoder.encode(activity), as: UTF8.self)
+                        sqlite3_reset(insertActivity)
+                        sqlite3_clear_bindings(insertActivity)
+                        bindText(insertActivity, 1, key)
+                        bindDouble(insertActivity, 2, ts)
+                        bindText(insertActivity, 3, data)
+                        bindText(insertActivity, 4, activity.source.rawValue)
+                        bindText(insertActivity, 5, activity.session)
+                        try stepDone(insertActivity, operation: "INSERT usage_activity")
+
+                        sqlite3_reset(insertActivityMembership)
+                        sqlite3_clear_bindings(insertActivityMembership)
+                        bindText(insertActivityMembership, 1, item.id)
+                        bindText(insertActivityMembership, 2, key)
+                        bindText(insertActivityMembership, 3, generation)
+                        try stepDone(insertActivityMembership, operation: "INSERT usage_activity_membership")
+                    }
+                }
+
+                if item.sweep, let gen = item.cursor.generation {
+                    // Only reconcile records previously owned by this file after a complete, successful replay.
+                    let stale = """
+                        SELECT m.source,m.event FROM usage_membership m WHERE m.cursor=? AND m.generation<>?
+                        AND NOT EXISTS(SELECT 1 FROM usage_membership other WHERE other.source=m.source AND other.event=m.event
+                        AND (other.cursor<>m.cursor OR other.generation=?))
+                        """
+                    try execute("DELETE FROM usage_annotations WHERE (source,id) IN (\(stale))", [item.id, gen, gen])
+                    try execute("DELETE FROM usage_events WHERE (source,id) IN (\(stale))", [item.id, gen, gen])
+                    try execute("DELETE FROM usage_membership WHERE cursor=? AND generation<>?", [item.id, gen])
+                    try execute("""
+                        DELETE FROM usage_activity WHERE id IN(SELECT m.event FROM usage_activity_membership m
+                        WHERE m.cursor=? AND m.generation<>? AND NOT EXISTS(SELECT 1 FROM usage_activity_membership other
+                        WHERE other.event=m.event AND (other.cursor<>m.cursor OR other.generation=?)))
+                        """, [item.id, gen, gen])
+                    try execute("DELETE FROM usage_activity_membership WHERE cursor=? AND generation<>?", [item.id, gen])
+                }
+
+                if let insertSpeed {
+                    for row in item.speed {
+                        let ts = row.date.timeIntervalSince1970
+                        guard plausible(row.date), ts >= cutoffs[row.source, default: 0] else { continue }
+                        let data = String(decoding: try jsonEncoder.encode(row), as: UTF8.self)
+                        sqlite3_reset(insertSpeed)
+                        sqlite3_clear_bindings(insertSpeed)
+                        bindText(insertSpeed, 1, row.source.rawValue)
+                        bindText(insertSpeed, 2, row.id)
+                        bindDouble(insertSpeed, 3, ts)
+                        bindText(insertSpeed, 4, data)
+                        try stepDone(insertSpeed, operation: "INSERT usage_speed")
+                    }
+                }
+
+                if let insertCredit {
+                    for credit in item.credits {
+                        let ts = credit.date.timeIntervalSince1970
+                        guard plausible(credit.date), ts >= historyFloor else { continue }
+                        let data = String(decoding: try jsonEncoder.encode(credit), as: UTF8.self)
+                        sqlite3_reset(insertCredit)
+                        sqlite3_clear_bindings(insertCredit)
+                        bindText(insertCredit, 1, credit.id)
+                        bindDouble(insertCredit, 2, ts)
+                        bindText(insertCredit, 3, data)
+                        try stepDone(insertCredit, operation: "INSERT usage_credits")
+                        if sqlite3_changes(connection) > 0 { creditChanged = true }
+                    }
+                }
+
+                var savedCursor = item.cursor
+                savedCursor.incomplete = savedCursor.incomplete || invalidDates
+                let encodedCursor = String(decoding: try jsonEncoder.encode(savedCursor), as: UTF8.self)
+                sqlite3_reset(saveCursorStmt)
+                sqlite3_clear_bindings(saveCursorStmt)
+                bindText(saveCursorStmt, 1, item.id)
+                bindText(saveCursorStmt, 2, encodedCursor)
+                try stepDone(saveCursorStmt, operation: "INSERT usage_cursors")
+                coldCursors[item.id] = nil
+
+                if let observeSource = item.observeSource {
+                    try observeCursor(item.id, source: observeSource, complete: item.observeComplete,
+                                      changed: item.observeChanged, pending: item.observePending)
+                }
             }
-            for activity in activities where plausible(activity.date) && activity.date.timeIntervalSince1970 >= cutoffs[activity.source, default: 0] {
-                guard try scalar("SELECT COUNT(*) FROM usage_archived_activity_ids WHERE id=?", [activity.source.rawValue + "|" + activity.id]) == 0 else { continue }
-                let data = String(decoding: try JSONEncoder().encode(activity), as: UTF8.self)
-                try execute("INSERT INTO usage_activity(id,ts,state,source,session) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET ts=excluded.ts,state=excluded.state,source=excluded.source,session=excluded.session",
-                    [activity.source.rawValue + "|" + activity.id, String(activity.date.timeIntervalSince1970), data, activity.source.rawValue, activity.session])
-                try execute("INSERT INTO usage_activity_membership VALUES(?,?,?) ON CONFLICT(cursor,event) DO UPDATE SET generation=excluded.generation",
-                    [id, activity.source.rawValue + "|" + activity.id, cursor.generation ?? "ledger"])
+
+            if creditChanged {
+                try execute("UPDATE usage_control SET revision=revision+1 WHERE id=1")
             }
-            if sweep, let generation = cursor.generation {
-                // Only reconcile records previously owned by this file after a complete, successful replay.
-                // A copied record that is still referenced by another file remains present.
-                let stale = """
-                    SELECT m.source,m.event FROM usage_membership m WHERE m.cursor=? AND m.generation<>?
-                    AND NOT EXISTS(SELECT 1 FROM usage_membership other WHERE other.source=m.source AND other.event=m.event
-                    AND (other.cursor<>m.cursor OR other.generation=?))
-                    """
-                try execute("DELETE FROM usage_annotations WHERE (source,id) IN (\(stale))", [id, generation, generation])
-                try execute("DELETE FROM usage_events WHERE (source,id) IN (\(stale))", [id, generation, generation])
-                try execute("DELETE FROM usage_membership WHERE cursor=? AND generation<>?", [id, generation])
-                try execute("""
-                    DELETE FROM usage_activity WHERE id IN(SELECT m.event FROM usage_activity_membership m
-                    WHERE m.cursor=? AND m.generation<>? AND NOT EXISTS(SELECT 1 FROM usage_activity_membership other
-                    WHERE other.event=m.event AND (other.cursor<>m.cursor OR other.generation=?)))
-                    """, [id, generation, generation])
-                try execute("DELETE FROM usage_activity_membership WHERE cursor=? AND generation<>?", [id, generation])
-            }
-            for row in speed where plausible(row.date) && row.date.timeIntervalSince1970 >= cutoffs[row.source, default: 0] {
-                let data = String(decoding: try JSONEncoder().encode(row), as: UTF8.self)
-                try execute("INSERT INTO usage_speed VALUES(?,?,?,?) ON CONFLICT(source,id) DO UPDATE SET ts=excluded.ts,state=excluded.state",
-                    [row.source.rawValue, row.id, String(row.date.timeIntervalSince1970), data])
-            }
-            for credit in credits where plausible(credit.date) && credit.date.timeIntervalSince1970 >= Self.historyStart(clock()) {
-                try execute("INSERT INTO usage_credits VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET ts=excluded.ts,state=excluded.state WHERE ts<>excluded.ts OR state<>excluded.state",
-                    [credit.id, String(credit.date.timeIntervalSince1970), String(decoding: try JSONEncoder().encode(credit), as: UTF8.self)])
-                if sqlite3_changes(connection) > 0 { try execute("UPDATE usage_control SET revision=revision+1 WHERE id=1") }
-            }
-            var savedCursor = cursor
-            savedCursor.incomplete = savedCursor.incomplete || invalidDates
-            try save(savedCursor, table: "usage_cursors", id: id)
-            coldCursors[id] = nil
             try flushAggregates()
             try execute("COMMIT")
         } catch { try? execute("ROLLBACK"); throw error }
     }
+
+    @inline(__always)
+    private static func usesMaxEventUpsert(_ source: UsageSource) -> Bool {
+        switch source {
+        case .antigravity, .claudeCode, .pi, .omp, .craftAgent, .openclaw, .workbuddy: return true
+        default: return false
+        }
+    }
+
     func snapshot(now: Date? = nil, query: UsageReadQuery? = nil) throws -> UsageSnapshot {
         try aggregateSnapshot(now: now ?? clock(), query: query)
     }

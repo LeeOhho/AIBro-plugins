@@ -3,7 +3,7 @@ import Foundation
 import UsageEngine
 
 private let kPluginID = "com.aibro.plugin.local-usage"
-private let kPluginVersion = "1.0.0"
+private let kPluginVersion = "1.1.0"
 
 private struct IncomingEnvelope: Decodable {
     let id: String?

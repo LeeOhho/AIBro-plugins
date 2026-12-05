@@ -191,7 +191,7 @@ public struct UsageSnapshot: Codable, Sendable {
     public var roots: [UsageRootProjection] = []
     public var creditSnapshots: [UsageCredit] = []
     public var pendingSources: [UsageSource] { sources.filter { $0.enabled && ($0.pending == true || $0.rebuildingHistory == true) }.map(\.source) }
-    public var collectionInterval: TimeInterval { pendingSources.isEmpty ? 60 : 0.5 }
+    public var collectionInterval: TimeInterval { pendingSources.isEmpty ? 60 : 0.05 }
     public init() {}
     public func summary(days: Int, now: Date = .now, calendar: Calendar = .current) -> UsageSummary {
         let today = calendar.startOfDay(for: now)

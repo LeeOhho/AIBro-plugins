@@ -58,18 +58,23 @@ extension UsageDatabase {
                 """, [source.rawValue, entry.day, entry.model, String(entry.values.output), String(entry.values.decode),
                       String(entry.values.ttft), String(entry.values.ttftCount), String(entry.values.samples)])
         }
+        let deleteStmt = try prepare("DELETE FROM usage_speed WHERE source=? AND id=?")
+        defer { sqlite3_finalize(deleteStmt) }
         for id in deletable {
-            try execute("DELETE FROM usage_speed WHERE source=? AND id=?", [source.rawValue, id])
+            sqlite3_reset(deleteStmt)
+            sqlite3_clear_bindings(deleteStmt)
+            bindText(deleteStmt, 1, source.rawValue)
+            bindText(deleteStmt, 2, id)
+            guard sqlite3_step(deleteStmt) == SQLITE_DONE else { throw UsageReadError.storage }
         }
         if damaged { rejectedFutureDates = true }
     }
 
     /// 与用量日桶一致的本机日键（如 2026-10-12）。
     static func speedDayKey(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        let components = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let y = components.year ?? 1970, m = components.month ?? 1, d = components.day ?? 1
+        return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
     /// 窗口速度汇总：明细 + 封存 rollup 合并，按“来源+模型”导出 token 加权结果。

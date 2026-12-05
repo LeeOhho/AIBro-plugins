@@ -105,6 +105,48 @@ enum UsageSourcePaths {
         }
     }
 
+    /// Sources whose usage files only ever reside directly in the root directory (no recursive subdir crawl).
+    static func isFlatRoot(_ source: UsageSource) -> Bool {
+        switch source {
+        case .antigravity, .zcode, .mcode, .mimocode, .dimagent, .alma, .cindy, .qoder, .qoderCn:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static let universalSkipDirectories: Set<String> = [
+        "node_modules", ".git", "Cache", "Code Cache", "GPUCache", "DawnCache",
+        "Crashpad", "blob_storage", "IndexedDB", "Local Storage", "Session Storage", "WebStorage",
+    ]
+
+    /// Prunes irrelevant high-cardinality subdirectories (e.g. `~/.hermes/tools/node-*/lib/node_modules`)
+    /// during file discovery so sources with bundled runtimes or Electron caches do not walk tens of
+    /// thousands of unrelated files or trigger false symlink incompleteness.
+    static func shouldSkipSubdirectory(_ directory: URL, under root: URL, source: UsageSource) -> Bool {
+        let name = directory.lastPathComponent
+        if universalSkipDirectories.contains(name) { return true }
+        let rootPath = root.standardizedFileURL.path
+        let dirPath = directory.standardizedFileURL.path
+        let rel = dirPath.hasPrefix(rootPath + "/") ? String(dirPath.dropFirst(rootPath.count + 1)) : name
+        let components = rel.split(separator: "/")
+        switch source {
+        case .hermes:
+            // Hermes only stores `state.db` at root or `profiles/<name>/state.db`.
+            guard let first = components.first else { return false }
+            if first != "profiles" { return true }
+            return components.count > 2
+        case .opencode:
+            // OpenCode stores `opencode.db` at root and legacy JSON under `storage/message/...` (or `message/...`).
+            guard let first = components.first else { return false }
+            return ["bin", "snapshot", "tool-output", "log", "logs", "cache", "tmp", "dist"].contains(String(first))
+        case .cline, .roo:
+            return ["checkpoints", "puppeteer", "mcp", "logs", "cache", "downloads"].contains(name)
+        default:
+            return false
+        }
+    }
+
     static func sessionIdentity(_ file: URL, source: UsageSource) -> String {
         switch source {
         case .grok, .copilot, .dsh, .trae, .cline, .roo:

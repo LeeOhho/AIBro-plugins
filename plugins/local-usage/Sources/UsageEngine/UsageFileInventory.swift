@@ -9,6 +9,7 @@ struct UsageFileInventory: Sendable {
     var pending = false
     var latest: URL?
     var revision = UUID()
+    var fileStamps: [URL: String] = [:]
 }
 
 /// Actor-owned continuation. A budget boundary does not discard the directory cursor.
@@ -17,6 +18,7 @@ final class UsageDiscoveryPass {
     var rootIndex = 0
     var iterator: FileManager.DirectoryEnumerator?
     var files = Set<URL>()
+    var fileStamps: [URL: String] = [:]
     var found = false
     var incomplete = false
     var latest: URL?
@@ -56,6 +58,13 @@ extension UsageMonitor {
         }
     }
 
+    private static func hasCompanionFiles(_ source: UsageSource) -> Bool {
+        switch source {
+        case .grok, .trae, .droid, .cline, .roo: return true
+        default: return false
+        }
+    }
+
     func discoverFiles(_ source: UsageSource, deadline: UInt64 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000,
                        entryBudget: Int = 20_000) throws -> UsageFileInventory {
         let interval = InfrastructurePerformance.begin("UsageDiscovery")
@@ -68,15 +77,18 @@ extension UsageMonitor {
                     let file = URL(fileURLWithPath: path)
                     if !FileManager.default.fileExists(atPath: path) {
                         if files.remove(file) == nil { full = true }
+                        cached.fileStamps[file] = nil
                         continue
                     }
                     do {
                         try UsageDatabase.checkPath(file)
-                        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+                        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
                         if values.isDirectory == true { full = true; continue }
                         if values.isSymbolicLink == true { full = true; continue }
                         if values.isRegularFile == true, source == .antigravity ? file.pathExtension == "db" : UsageSourcePaths.accepts(file, source: source) {
                             files.insert(file); cached.latest = file
+                            let mod = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+                            cached.fileStamps[file] = "\(values.fileSize ?? 0)|\(mod)"
                             remainingFiles[source]?.insert(file)
                             replayChangedFiles[source, default: []].insert(file)
                         } else {
@@ -104,19 +116,23 @@ extension UsageMonitor {
             watchDiscovery(roots.filter { FileManager.default.fileExists(atPath: $0.path) }, source: source)
         }
         let antiGravity = source == .antigravity
+        let flatRoot = UsageSourcePaths.isFlatRoot(source)
         var visited = 0
         while pass.rootIndex < pass.roots.count {
             try Task.checkCancellation()
             if visited >= entryBudget || DispatchTime.now().uptimeNanoseconds >= deadline { break }
+            let currentRoot = pass.roots[pass.rootIndex]
             if pass.iterator == nil {
-                let root = pass.roots[pass.rootIndex]
-                guard FileManager.default.fileExists(atPath: root.path) else { pass.rootIndex += 1; continue }
+                guard FileManager.default.fileExists(atPath: currentRoot.path) else { pass.rootIndex += 1; continue }
                 do {
-                    try UsageDatabase.checkPath(root)
+                    try UsageDatabase.checkPath(currentRoot)
                     pass.found = true
-                    pass.iterator = FileManager.default.enumerator(at: root,
-                        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey],
-                        options: antiGravity ? [.skipsSubdirectoryDescendants, .skipsHiddenFiles] : [],
+                    let options: FileManager.DirectoryEnumerationOptions = flatRoot
+                        ? (antiGravity ? [.skipsSubdirectoryDescendants, .skipsHiddenFiles] : [.skipsSubdirectoryDescendants])
+                        : []
+                    pass.iterator = FileManager.default.enumerator(at: currentRoot,
+                        includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey],
+                        options: options,
                         errorHandler: { [weak pass] _, _ in pass?.incomplete = true; return true })
                 } catch { pass.incomplete = true }
                 guard pass.iterator != nil else { pass.incomplete = true; pass.rootIndex += 1; continue }
@@ -124,12 +140,33 @@ extension UsageMonitor {
             guard let file = pass.iterator?.nextObject() as? URL else { pass.iterator = nil; pass.rootIndex += 1; continue }
             visited += 1; discoveryEntries += 1
             do {
-                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey])
-                if values.isSymbolicLink == true { pass.iterator?.skipDescendants(); pass.incomplete = true; continue }
+                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey])
+                if values.isDirectory == true && !flatRoot && UsageSourcePaths.shouldSkipSubdirectory(file, under: currentRoot, source: source) {
+                    pass.iterator?.skipDescendants()
+                    continue
+                }
+                if values.isSymbolicLink == true {
+                    pass.iterator?.skipDescendants()
+                    // Ignore symlinks inside flat roots whose name isn't an accepted usage file
+                    if !flatRoot || (antiGravity ? (file.pathExtension == "db" || file.pathExtension == "pb") : UsageSourcePaths.accepts(file, source: source)) {
+                        pass.incomplete = true
+                    }
+                    continue
+                }
                 if antiGravity, file.pathExtension == "pb" { pass.incomplete = true; continue }
                 if values.isRegularFile == true, antiGravity ? file.pathExtension == "db" : UsageSourcePaths.accepts(file, source: source) {
                     pass.files.insert(file)
                     let modified = values.contentModificationDate ?? .distantPast
+                    var stamp = "\(values.fileSize ?? 0)|\(modified.timeIntervalSince1970)"
+                    if antiGravity || file.pathExtension == "db" || file.pathExtension == "sqlite" {
+                        // Include -wal mtime/size so live SQLite WAL writes are always detected during reconciliation.
+                        if let walAttrs = try? FileManager.default.attributesOfItem(atPath: file.path + "-wal") {
+                            let walSize = (walAttrs[.size] as? NSNumber)?.uint64Value ?? 0
+                            let walMod = (walAttrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                            stamp += "|w:\(walSize):\(walMod)"
+                        }
+                    }
+                    pass.fileStamps[file] = stamp
                     if pass.latest == nil || modified > pass.latestDate { pass.latest = file; pass.latestDate = modified }
                 }
             } catch { pass.incomplete = true }
@@ -141,18 +178,49 @@ extension UsageMonitor {
             var result = fileInventory[source] ?? UsageFileInventory(files: [], found: pass.found, incomplete: pass.incomplete, checked: .distantPast)
             result.pending = true; return result
         }
-        let result = UsageFileInventory(files: pass.files.sorted { $0.path < $1.path }, found: pass.found,
-            incomplete: pass.incomplete, checked: .now, latest: pass.latest)
-        // A complete reconciliation must also detect missed edits to existing headers
-        // when new files appeared. An unfinished preparation keeps its forward progress.
-        if replayPreparation[source]?.ready == true {
-            replayChangedFiles[source, default: []].formUnion(pass.files)
+        let sortedFiles = pass.files.sorted { $0.path < $1.path }
+        let previous = fileInventory[source]
+        let sameMembership = previous?.files == sortedFiles
+        let result = UsageFileInventory(
+            files: sortedFiles,
+            found: pass.found,
+            incomplete: pass.incomplete,
+            checked: .now,
+            latest: pass.latest,
+            revision: sameMembership ? (previous?.revision ?? UUID()) : UUID(),
+            fileStamps: pass.fileStamps
+        )
+        // Only queue files that actually changed or appeared (instead of forcing a full rescan of all
+        // unchanged files every 5 minutes). Companion-file sources still recheck on explicit manual refresh.
+        var changedFiles = Set<URL>()
+        let now = Date.now
+        if let old = previous {
+            for file in pass.files {
+                let stamp = pass.fileStamps[file]
+                if old.fileStamps[file] != stamp {
+                    changedFiles.insert(file)
+                } else if forceDiscovery {
+                    // Guard against coarse filesystem timestamps on rapid test/live writes within the racy window.
+                    if let modStr = stamp?.split(separator: "|").dropFirst().first,
+                       let mod = Double(modStr),
+                       abs(now.timeIntervalSince1970 - mod) < 3.0 || abs(old.checked.timeIntervalSince1970 - mod) < 2.0 {
+                        changedFiles.insert(file)
+                    }
+                }
+            }
+        } else {
+            changedFiles = pass.files
         }
-        if let old = fileInventory[source], let remaining = remainingFiles[source] {
-            // A completed periodic reconciliation checks every retained file once;
-            // ordinary polls afterwards visit only changed/pending files and the latest log.
-            remainingFiles[source] = remaining.isEmpty ? pass.files :
-                remaining.union(pass.files.subtracting(old.files)).intersection(pass.files)
+        if replayPreparation[source]?.ready == true, !changedFiles.isEmpty {
+            replayChangedFiles[source, default: []].formUnion(changedFiles)
+        }
+        if let old = previous, let remaining = remainingFiles[source] {
+            if forceDiscovery && Self.hasCompanionFiles(source) {
+                remainingFiles[source] = pass.files
+            } else {
+                let updated = remaining.union(changedFiles).union(pass.files.subtracting(old.files)).intersection(pass.files)
+                remainingFiles[source] = updated
+            }
         }
         discoveryPasses[source] = nil; fileInventory[source] = result
         return result

@@ -85,24 +85,41 @@ enum UsageDocumentDecoder {
 }
 
 extension UsageMonitor {
-    func readUsageDocument(_ file: URL) throws -> Any {
-        try JSONSerialization.jsonObject(with: readUsageData(file))
+    nonisolated static func readUsageDocumentStatic(_ file: URL) throws -> Any {
+        try JSONSerialization.jsonObject(with: readUsageDataStatic(file))
     }
 
-    func readUsageData(_ file: URL) throws -> Data {
+    nonisolated static func readUsageDataStatic(_ file: URL) throws -> Data {
         try UsageDatabase.checkPath(file)
-        let handle = try UsageDatabase.inputHandle(file)
+        let handle = try UsageDatabase.inputHandle(file, pathChecked: true)
         defer { try? handle.close() }
         let data = try handle.read(upToCount: 32 * 1_024 * 1_024 + 1) ?? Data()
         guard data.count <= 32 * 1_024 * 1_024 else { throw UsageReadError.budget }
         return data
     }
 
-    func collectDocument(_ file: URL, source: UsageSource) throws -> UsageReadBatch {
-        let fingerprint = try usageFingerprint(file) + companionFingerprint(file, source: source)
+    func readUsageDocument(_ file: URL) throws -> Any {
+        try Self.readUsageDocumentStatic(file)
+    }
+
+    func readUsageData(_ file: URL) throws -> Data {
+        try Self.readUsageDataStatic(file)
+    }
+
+    func collectDocument(_ file: URL, source: UsageSource, deadline: UInt64 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000) throws -> UsageReadBatch {
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let fileFingerprint = "\(attributes[.systemFileNumber] ?? 0)|\(attributes[.size] ?? 0)|\(modified)"
+        try UsageDatabase.checkPath(file)
+        let fingerprint = fileFingerprint + (try companionFingerprint(file, source: source))
         let key = usageHash("document-v2|" + source.rawValue + file.path)
         var cursor = try database.readCursor(key) ?? UsageLogCursor()
         if cursor.signature == fingerprint, cursor.offset == 0 { return UsageReadBatch(incomplete: cursor.incomplete) }
+        if let horizonCutoff = horizonFastSkipCutoff(), modified > 0, modified < horizonCutoff, !cursor.incomplete {
+            cursor.offset = 0; cursor.signature = fingerprint; cursor.boundaryHash = ""
+            try database.commit([], cursor: cursor, id: key, replace: true)
+            return UsageReadBatch(incomplete: false, pending: false, didRead: false)
+        }
         if cursor.boundaryHash != fingerprint {
             cursor = UsageLogCursor()
             cursor.session = UsageSourcePaths.sessionIdentity(file, source: source)
@@ -114,13 +131,15 @@ extension UsageMonitor {
         let entries = try UsageDocumentDecoder.entries(JSONSerialization.jsonObject(with: data), source: source, cursor: &cursor)
         var decoded = UsageDecoded()
         let start = Int(cursor.offset)
-        let end = min(entries.count, start + 2000)
         guard start <= entries.count else { throw UsageReadError.incompatible }
-        for index in start..<end {
+        var end = start
+        while end < entries.count {
             try Task.checkCancellation()
-            cursor.position = index
-            do { decoded.merge(try UsageAdditionalLogs.decode(entries[index], source: source, cursor: &cursor)) }
+            if end > start && ((end - start) & 255) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline { break }
+            cursor.position = end
+            do { decoded.merge(try UsageAdditionalLogs.decode(entries[end], source: source, cursor: &cursor)) }
             catch { cursor.incomplete = true }
+            end += 1
         }
         let finished = end == entries.count
         cursor.offset = finished ? 0 : UInt64(end)
@@ -136,7 +155,7 @@ extension UsageMonitor {
         return "\(attributes[.systemFileNumber] ?? 0)|\(attributes[.size] ?? 0)|\((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
     }
 
-    private func companionFiles(_ file: URL, source: UsageSource) -> [URL] {
+    nonisolated private static func companionFilesStatic(_ file: URL, source: UsageSource) -> [URL] {
         let folder = file.deletingLastPathComponent()
         switch source {
         case .grok: return [folder.appendingPathComponent("summary.json")]
@@ -151,14 +170,18 @@ extension UsageMonitor {
     }
 
     func companionFingerprint(_ file: URL, source: UsageSource) throws -> String {
-        try companionFiles(file, source: source).filter { FileManager.default.fileExists(atPath: $0.path) }
+        try Self.companionFilesStatic(file, source: source).filter { FileManager.default.fileExists(atPath: $0.path) }
             .map { try usageFingerprint($0) }.joined(separator: "|")
     }
 
     func applyCompanion(_ file: URL, source: UsageSource, cursor: inout UsageLogCursor) throws {
-        for companion in companionFiles(file, source: source) where FileManager.default.fileExists(atPath: companion.path) {
+        try Self.applyCompanionStatic(file, source: source, cursor: &cursor)
+    }
+
+    nonisolated static func applyCompanionStatic(_ file: URL, source: UsageSource, cursor: inout UsageLogCursor) throws {
+        for companion in companionFilesStatic(file, source: source) where FileManager.default.fileExists(atPath: companion.path) {
             if companion.pathExtension == "jsonl" {
-                let data = try readUsageData(companion)
+                let data = try readUsageDataStatic(companion)
                 var categories = Set<String>()
                 for raw in data.split(separator: 10) {
                     try Task.checkCancellation()
@@ -172,7 +195,7 @@ extension UsageMonitor {
                     categories.contains("model.real_call") ? "model.real_call" : "model.call"
                 continue
             }
-            let document = try readUsageDocument(companion)
+            let document = try readUsageDocumentStatic(companion)
             let object: [String: Any]
             if let entries = document as? [[String: Any]] {
                 object = entries.first { UsageValue.string($0["id"]) == file.deletingLastPathComponent().lastPathComponent } ?? [:]
@@ -192,9 +215,13 @@ extension UsageMonitor {
     }
 
     func appendDroidUsage(_ file: URL, cursor: UsageLogCursor, result: inout UsageDecoded) throws {
+        try Self.appendDroidUsageStatic(file, cursor: cursor, result: &result)
+    }
+
+    nonisolated static func appendDroidUsageStatic(_ file: URL, cursor: UsageLogCursor, result: inout UsageDecoded) throws {
         let settings = file.deletingPathExtension().appendingPathExtension("settings.json")
         guard FileManager.default.fileExists(atPath: settings.path), let date = cursor.firstTime else { return }
-        guard let object = try readUsageDocument(settings) as? [String: Any], let usage = object["tokenUsage"] as? [String: Any] else { return }
+        guard let object = try readUsageDocumentStatic(settings) as? [String: Any], let usage = object["tokenUsage"] as? [String: Any] else { return }
         let tokens = try UsageValue.tokens(usage, input: "inputTokens", output: "outputTokens", read: "cacheReadTokens",
                                           reasoning: "thinkingTokens", inputIncludesCache: true)
         if tokens.total > 0 {

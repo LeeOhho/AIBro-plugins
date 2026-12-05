@@ -74,6 +74,8 @@ extension UsageMonitor {
             historySources = rebuildSources; historyRebuild = rebuild
         }
         replayIndexes = [:]; replayHeaders = [:]; codexCopySelections = [:]
+        persistedReplayHeaders = [:]; replayHeadersDirty = false
+        try database.execute("DELETE FROM usage_settings WHERE id='replay-headers-v1'")
         try database.execute("DELETE FROM usage_cursors")
         database.clearColdCursors()
         return try snapshot()

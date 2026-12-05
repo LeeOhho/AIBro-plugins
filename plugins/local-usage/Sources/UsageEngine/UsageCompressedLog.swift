@@ -16,22 +16,21 @@ extension UsageMonitor {
             cursor.generation = UUID().uuidString
             cursor.session = UsageSourcePaths.sessionIdentity(file, source: source)
         }
+        // Once decompressed into memory (<= 32 MiB hard bound), decode the entire buffer in one pass
+        // instead of discarding the decompressed bytes after 8 MiB and re-spawning zstd repeatedly.
         let data = try UsageZstandard.decode(file)
         guard cursor.offset <= data.count else { throw UsageReadError.incompatible }
         let start = Int(cursor.offset)
-        var end = min(data.count, start + 8 * 1_024 * 1_024)
-        // The decompressed input already has a hard 32 MiB bound. Complete the
-        // boundary record; decodeLines projects oversized bodies before decoding.
-        if end < data.count { end = data[end...].firstIndex(of: 10).map { $0 + 1 } ?? data.count }
+        let slice = start == 0 ? data : data.subdata(in: start..<data.count)
         var decoded = UsageDecoded()
-        let consumed = try decodeLines(data.subdata(in: start..<end), source: source, cursor: &cursor, result: &decoded)
+        let consumed = try decodeLines(slice, source: source, cursor: &cursor, result: &decoded)
         cursor.offset += UInt64(consumed)
         let finished = cursor.offset == data.count
         if finished { cursor.offset = 0; cursor.signature = fingerprint }
         try database.commit(decoded.records, cursor: cursor, id: key, replace: true, activities: decoded.activities, speed: decoded.speed,
                             sweep: finished && !cursor.incomplete)
-        return UsageReadBatch(bytes: data.count, incomplete: cursor.incomplete || consumed < end - start,
-                             pending: !finished && end < data.count, didRead: true)
+        return UsageReadBatch(bytes: data.count, incomplete: cursor.incomplete || !finished,
+                             pending: false, didRead: true)
     }
 }
 

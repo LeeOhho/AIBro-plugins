@@ -2,7 +2,7 @@ import AIBroDomain
 import CryptoKit
 import Foundation
 
-struct UsageReplayPlan {
+struct UsageReplayPlan: Sendable {
     var skip: Int?
     var fingerprint: String
 }
@@ -28,6 +28,42 @@ struct UsageReplayCache {
 struct UsageReplayHeader {
     var fingerprint: String
     var metadata: [String: Any]
+}
+
+/// Compact Codable projection of `UsageReplayHeader` persisted across plugin restarts
+/// so unchanged Codex/DSH files do not need to be re-opened or decompressed on every launch.
+struct PersistedReplayHeader: Codable, Sendable {
+    var fingerprint: String
+    var id: String
+    var timestamp: String?
+    var forkedFromID: String?
+    var parentThreadID: String?
+    var parentSession: String?
+    var seedLength: Int?
+    var pageStart: Int64?
+
+    init?(fingerprint: String, metadata: [String: Any]) {
+        guard let id = UsageValue.string(metadata["id"]) else { return nil }
+        self.fingerprint = fingerprint
+        self.id = id
+        self.timestamp = UsageValue.string(metadata["timestamp"])
+        self.forkedFromID = UsageValue.string(metadata["forked_from_id"])
+        self.parentThreadID = UsageValue.string(metadata["parent_thread_id"])
+        self.parentSession = UsageValue.string(metadata["parentSession"])
+        self.seedLength = metadata["seedLength"] as? Int
+        self.pageStart = (metadata["page_start"] as? NSNumber)?.int64Value
+    }
+
+    func toMetadata() -> [String: Any] {
+        var out: [String: Any] = ["id": id]
+        if let timestamp { out["timestamp"] = timestamp }
+        if let forkedFromID { out["forked_from_id"] = forkedFromID }
+        if let parentThreadID { out["parent_thread_id"] = parentThreadID }
+        if let parentSession { out["parentSession"] = parentSession }
+        if let seedLength { out["seedLength"] = seedLength }
+        if let pageStart { out["page_start"] = pageStart }
+        return out
+    }
 }
 
 final class UsageReplayPreparation {
@@ -67,10 +103,28 @@ enum UsageReplay {
 }
 
 extension UsageMonitor {
+    private func loadPersistedReplayHeadersIfNeeded() {
+        guard !loadedPersistedReplayHeaders else { return }
+        loadedPersistedReplayHeaders = true
+        persistedReplayHeaders = (try? database.read([String: PersistedReplayHeader].self, table: "usage_settings", id: "replay-headers-v1")) ?? [:]
+    }
+
+    private func savePersistedReplayHeadersIfDirty() {
+        guard replayHeadersDirty else { return }
+        replayHeadersDirty = false
+        // Bound persisted cache size to keep SQLite compact even on huge historical workspaces.
+        if persistedReplayHeaders.count > 8_192 {
+            persistedReplayHeaders = Dictionary(uniqueKeysWithValues: persistedReplayHeaders.prefix(4_096).map { ($0.key, $0.value) })
+        }
+        try? database.save(persistedReplayHeaders, table: "usage_settings", id: "replay-headers-v1")
+    }
+
     func prepareReplay(_ files: [URL], source: UsageSource, deadline: UInt64 = .max, inventoryRevision: UUID? = nil, entryBudget: Int = .max) throws -> Bool {
         guard source == .codex || source == .dsh else { return true }
         let interval = InfrastructurePerformance.begin("UsageReplayPrepare")
         defer { InfrastructurePerformance.end("UsageReplayPrepare", interval) }
+        loadPersistedReplayHeadersIfNeeded()
+
         let preparation: UsageReplayPreparation
         let present = Set(files)
         let changed = replayChangedFiles.removeValue(forKey: source) ?? []
@@ -83,6 +137,8 @@ extension UsageMonitor {
             for file in removed {
                 existing.headers[file] = nil; replayHeaders[file] = nil; replayIndexes[file] = nil
                 dshUnreadable.remove(file)
+                let pKey = usageHash("rh|" + source.rawValue + "|" + file.path)
+                if persistedReplayHeaders.removeValue(forKey: pKey) != nil { replayHeadersDirty = true }
             }
             for file in refresh.sorted(by: { $0.path < $1.path }) where !existing.queued.contains(file) {
                 existing.files.append(file); existing.queued.insert(file)
@@ -96,7 +152,11 @@ extension UsageMonitor {
             replayPreparation[source] = preparation
         }
         var headers = preparation.headers, identities = preparation.identities
-        defer { preparation.headers = headers; preparation.identities = identities }
+        defer {
+            preparation.headers = headers
+            preparation.identities = identities
+            savePersistedReplayHeadersIfDirty()
+        }
         var visited = 0
         while preparation.index < preparation.files.count {
             try Task.checkCancellation()
@@ -119,6 +179,16 @@ extension UsageMonitor {
                     }
                     continue
                 }
+                let pKey = usageHash("rh|" + source.rawValue + "|" + file.path)
+                if let saved = persistedReplayHeaders[pKey], saved.fingerprint == fingerprint {
+                    let metadata = saved.toMetadata()
+                    replayHeaders[file] = UsageReplayHeader(fingerprint: fingerprint, metadata: metadata)
+                    headers[file] = metadata; identities[saved.id] = file
+                    if source == .dsh, let parent = saved.parentSession, let seed = saved.seedLength, seed >= 0 {
+                        dshParents[usageHash(saved.id)] = (usageHash(parent), seed)
+                    }
+                    continue
+                }
                 var object: [String: Any]
                 var decoded: Data?
                 if file.pathExtension == "zstd" {
@@ -129,7 +199,7 @@ extension UsageMonitor {
                     object = value
                 } else {
                     try UsageDatabase.checkPath(file)
-                    let handle = try UsageDatabase.inputHandle(file)
+                    let handle = try UsageDatabase.inputHandle(file, pathChecked: true)
                     defer { try? handle.close() }
                     let first = (try handle.read(upToCount: 65_536) ?? Data()).split(separator: 10).first ?? Data.SubSequence()
                     guard let value = try JSONSerialization.jsonObject(with: Data(first)) as? [String: Any] else { continue }
@@ -150,6 +220,10 @@ extension UsageMonitor {
                 }
                 metadata = safe
                 replayHeaders[file] = UsageReplayHeader(fingerprint: fingerprint, metadata: metadata)
+                if let persisted = PersistedReplayHeader(fingerprint: fingerprint, metadata: metadata) {
+                    persistedReplayHeaders[pKey] = persisted
+                    replayHeadersDirty = true
+                }
                 headers[file] = metadata; identities[id] = file
                 if source == .dsh, let parent = UsageValue.string(metadata["parentSession"]), let seed = metadata["seedLength"] as? Int, seed >= 0 {
                     dshParents[usageHash(id)] = (usageHash(parent), seed)
@@ -253,49 +327,56 @@ extension UsageMonitor {
         let size = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.uint64Value ?? 0
         if let cached = replayIndexes[file], cached.fingerprint == fingerprint, cached.offset == size { return cached.tokens }
         try UsageDatabase.checkPath(file)
-        let handle = try UsageDatabase.inputHandle(file)
+        let handle = try UsageDatabase.inputHandle(file, pathChecked: true)
         defer { try? handle.close() }
         var cache = replayIndexes[file] ?? UsageReplayCache()
         func boundary(_ offset: UInt64) throws -> String {
             let length = min(offset, 256)
             try handle.seek(toOffset: offset - length)
-            return SHA256.hash(data: try handle.read(upToCount: Int(length)) ?? Data()).map { String(format: "%02x", $0) }.joined()
+            return usageHashData(try handle.read(upToCount: Int(length)) ?? Data())
         }
         if cache.offset > 0, try (cache.offset > size || cache.fingerprint.split(separator: "|").first != fingerprint.split(separator: "|").first ||
             boundary(cache.offset) != cache.boundary) { cache = UsageReplayCache() }
         try handle.seek(toOffset: cache.offset)
         var pending = Data(), result = cache.tokens
-        while budget > 0, let block = try handle.read(upToCount: min(budget, 1_048_576)), !block.isEmpty {
+        let allowlistedFields: Set<String> = [
+            "input_tokens", "output_tokens", "cached_input_tokens",
+            "cache_write_input_tokens", "reasoning_output_tokens", "total_tokens",
+        ]
+        while budget > 0, let block = try handle.read(upToCount: min(budget, 4 * 1_024 * 1_024)), !block.isEmpty {
             try Task.checkCancellation()
             budget -= block.count
-            pending.append(block)
-            var start = pending.startIndex
-            for range in UsageJSONLines.ranges(pending) {
-                let data = pending.subdata(in: range)
-                start = range.upperBound + 1
-                if !data.isEmpty || cache.skippingLine { cache.recordCount += 1 }
-                if cache.skippingLine { cache.skippingLine = false; continue }
-                guard let object = try? UsageCodexMetadata.decode(data),
-                      object["type"] as? String == "event_msg",
-                      let payload = object["payload"] as? [String: Any], payload["type"] as? String == "token_count",
+            if pending.isEmpty { pending = block } else { pending.append(block) }
+            var start = UsageJSONLines.forEachLine(in: pending) { lineBytes in
+                if lineBytes.count > 0 || cache.skippingLine { cache.recordCount += 1 }
+                if cache.skippingLine { cache.skippingLine = false; return }
+                guard let object = UsageCodexMetadata.decodeReplayTokenCount(lineBytes),
+                      let payload = object["payload"] as? [String: Any],
                       let info = payload["info"] as? [String: Any],
                       info["total_token_usage"] is [String: Any],
-                      let time = try? UsageValue.date(object["timestamp"]) else { continue }
+                      let time = try? UsageValue.date(object["timestamp"]) else { return }
                 // Only allowlisted counter fields participate. Outer timestamps can change when replayed.
                 var accounting: [String: Any] = [:]
                 for key in ["total_token_usage", "last_token_usage"] {
                     if let raw = info[key] as? [String: Any] {
-                        accounting[key] = raw.filter { ["input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens", "total_tokens"].contains($0.key) }
+                        accounting[key] = raw.filter { allowlistedFields.contains($0.key) }
                     }
                 }
-                let bytes = try JSONSerialization.data(withJSONObject: accounting, options: [.sortedKeys])
-                result.append(UsageReplayToken(fingerprint: usageHash(String(decoding: bytes, as: UTF8.self)), time: time))
+                if let bytes = try? JSONSerialization.data(withJSONObject: accounting, options: [.sortedKeys]) {
+                    result.append(UsageReplayToken(fingerprint: usageHashData(bytes), time: time))
+                }
             }
-            if start < pending.count, cache.skippingLine || UsageCodexMetadata.ignores(pending.subdata(in: start..<pending.count)) {
-                cache.skippingLine = true
-                start = pending.count
+            if start < pending.count {
+                let tailSkip = pending.withUnsafeBytes { buf -> Bool in
+                    let tail = UnsafeRawBufferPointer(rebasing: buf[start..<buf.count])
+                    return cache.skippingLine || UsageCodexMetadata.ignores(tail)
+                }
+                if tailSkip {
+                    cache.skippingLine = true
+                    start = pending.count
+                }
             }
-            pending = pending.subdata(in: start..<pending.endIndex)
+            pending = start == pending.count ? Data() : pending.subdata(in: start..<pending.endIndex)
             cache.offset += UInt64(start)
             guard pending.count <= 8 * 1_024 * 1_024 else { throw UsageReadError.budget }
         }
@@ -304,7 +385,7 @@ extension UsageMonitor {
         return cache.offset == size ? result : nil
     }
 
-    func canonicalizeDSH(_ object: [String: Any], cursor: UsageLogCursor, result: inout UsageDecoded) throws {
+    nonisolated static func canonicalizeDSH(_ object: [String: Any], cursor: UsageLogCursor, dshParents: [String: (String, Int)], result: inout UsageDecoded) throws {
         guard let sequence = object["seq"] as? Int, sequence >= 0 else { return }
         var owner = cursor.session, seen = Set<String>()
         while let (parent, seed) = dshParents[owner], sequence < seed {
@@ -322,5 +403,9 @@ extension UsageMonitor {
             result.activities[index].id = usageHash("\(owner)|\(sequence)|\(result.activities[index].role.rawValue)|\(result.activities[index].date.timeIntervalSince1970)")
             result.activities[index].session = owner
         }
+    }
+
+    func canonicalizeDSH(_ object: [String: Any], cursor: UsageLogCursor, result: inout UsageDecoded) throws {
+        try Self.canonicalizeDSH(object, cursor: cursor, dshParents: dshParents, result: &result)
     }
 }

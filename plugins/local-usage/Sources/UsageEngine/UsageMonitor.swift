@@ -2,14 +2,14 @@ import AIBroDomain
 import CryptoKit
 import Foundation
 
-struct UsageReadBatch {
+struct UsageReadBatch: Sendable {
     var bytes = 0
     var incomplete = false
     var pending = false
     var didRead = false
 }
 
-struct UsageCollectionState {
+struct UsageCollectionState: Sendable {
     var message: String
     var pending = false
     var incomplete = false
@@ -18,6 +18,29 @@ struct UsageCollectionState {
             ? (incomplete ? "正在补齐历史记录；另有部分格式不支持或读取受限" : "正在补齐历史记录，当前统计尚不完整")
             : (incomplete ? "可读取记录已检查；部分格式不支持或读取受限，统计不完整" : success), pending: pending, incomplete: incomplete)
     }
+}
+
+private struct LogFileWorkItem: Sendable {
+    var file: URL
+    var key: String
+    var cursor: UsageLogCursor
+    var partial: UsagePartialLog?
+    var companion: String
+    var replaySkip: Int?
+    var isReplayParent: Bool
+    var size: UInt64
+}
+
+private struct LogFileWorkResult: Sendable {
+    var file: URL
+    var key: String
+    var commitItem: UsageCommitItem?
+    var partial: UsagePartialLog?
+    var bytes: Int = 0
+    var incomplete: Bool = false
+    var pending: Bool = false
+    var didRead: Bool = false
+    var failed: Bool = false
 }
 
 public actor UsageMonitor {
@@ -35,6 +58,9 @@ public actor UsageMonitor {
     var dshIgnored = Set<URL>()
     var dshUnreadable = Set<URL>()
     var replayHeaders: [URL: UsageReplayHeader] = [:]
+    var persistedReplayHeaders: [String: PersistedReplayHeader] = [:]
+    var loadedPersistedReplayHeaders = false
+    var replayHeadersDirty = false
     var historyRebuild: UsageMonitor?
     var historySources: [UsageSource] = []
     var forceDiscovery = true
@@ -46,7 +72,15 @@ public actor UsageMonitor {
     var replayPreparation: [UsageSource: UsageReplayPreparation] = [:]
     var replayChangedFiles: [UsageSource: Set<URL>] = [:]
     private var collectionInProgress = false
-    static let collectionSliceNanoseconds: UInt64 = 150_000_000
+    /// Bounded parallel file-parsing concurrency (Magpie scanReaders strategy: half of cores, capped at 6).
+    static let parallelReaderLimit = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount / 2))
+    /// Overall wall-clock budget per `collect()` RPC so catch-up drains gigabytes rapidly while staying responsive.
+    static let totalCollectBudgetNanoseconds: UInt64 = 2_500_000_000
+    /// Per-source slice budget inside a multi-source pass.
+    static let collectionSliceNanoseconds: UInt64 = 1_500_000_000
+    static let logReadChunkBytes = 4 * 1_024 * 1_024
+    static let logCheckpointByteLimit = 256 * 1_024 * 1_024
+    static let logCheckpointRecordLimit = 16_000
     var fileInventory: [UsageSource: UsageFileInventory] = [:]
     var remainingFiles: [UsageSource: Set<URL>] = [:]
     var roundIncomplete: [UsageSource: Bool] = [:]
@@ -84,6 +118,15 @@ public actor UsageMonitor {
         return result
     }
 
+    /// Files with filesystem mtime strictly older than BOTH the database clock horizon and real wall-clock
+    /// horizon (minus 2 days margin) cannot contribute events within the 92-day online retention window.
+    func horizonFastSkipCutoff() -> Double? {
+        guard !database.isRebuilding else { return nil }
+        let clockHorizon = UsageDatabase.historyStart(database.clock())
+        let wallHorizon = UsageDatabase.historyStart(Date.now)
+        return min(clockHorizon, wallHorizon) - 2 * 86_400
+    }
+
     /// 窗口速度汇总：token 加权 decode TPS 与 TTFT 均值；合并明细与封存 rollup。
     public func speedSummaries(source: UsageSource?, since start: Date) throws -> [UsageSpeedSummary] {
         try database.speedReport(source: source, start: start)
@@ -118,16 +161,20 @@ public actor UsageMonitor {
         if historyRebuild == nil, !database.isRebuilding {
             try UsageStorageMigration.removeCandidate(database.url.appendingPathExtension("rebuild"))
         }
-        for source in UsageSource.allCases {
-            try Task.checkCancellation()
+
+        let overallDeadline = DispatchTime.now().uptimeNanoseconds + Self.totalCollectBudgetNanoseconds
+        var pendingQueue: [UsageSource] = []
+
+        func runSource(_ source: UsageSource, sliceDeadline: UInt64) async throws -> Bool {
             var status = try database.read(UsageSourceStatus.self, table: "usage_config", id: source.rawValue) ?? UsageSourceStatus(source: source)
-            guard status.enabled else { continue }
-            if scheduled, status.pending != true, let checked = status.lastCheckedAt, Date.now.timeIntervalSince(checked) < 60 { continue }
+            guard status.enabled else { return false }
             status.pending = false
             status.incomplete = false
             database.rejectedFutureDates = false
             do {
-                let result = try source == .antigravity ? collectAntiGravity() : collectSource(source)
+                let result = source == .antigravity
+                    ? try await collectAntiGravity(deadline: sliceDeadline)
+                    : try await collectSource(source, deadline: sliceDeadline)
                 status.message = result.message
                 status.pending = result.pending
                 status.incomplete = result.incomplete || database.rejectedFutureDates
@@ -136,21 +183,57 @@ public actor UsageMonitor {
             catch let error as UsageReadError { status.message = error.localizedDescription; status.incomplete = true }
             catch { status.message = "读取受阻，统计可能不完整；请检查工具数据目录权限后重试"; status.incomplete = true }
             // Freeze the correction boundary while its isolated historical rebuild is running.
-            // Otherwise a long rebuild could overwrite a day sealed after the rebuild began.
             if status.pending != true, !historySources.contains(source) { try database.sealHistory(source: source) }
             status.lastCheckedAt = .now
             try database.save(status, table: "usage_config", id: source.rawValue)
-            // Each source has committed its batch. Let visible reads enter the owner
-            // before starting another source; no SQLite transaction crosses this await.
             await Task.yield()
+            return status.pending == true
         }
+
+        // Pass 1 gives every enabled source a fair 500ms first slice so fast sources complete immediately,
+        // then the catch-up drain loop hands the remaining budget to any heavy pending source (e.g. Codex).
+        let firstPassSliceNanoseconds: UInt64 = 500_000_000
+        for source in UsageSource.allCases {
+            try Task.checkCancellation()
+            let status = try database.read(UsageSourceStatus.self, table: "usage_config", id: source.rawValue) ?? UsageSourceStatus(source: source)
+            guard status.enabled else { continue }
+            if scheduled, status.pending != true, let checked = status.lastCheckedAt, Date.now.timeIntervalSince(checked) < 60 { continue }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let slice = now < overallDeadline
+                ? min(overallDeadline, now + firstPassSliceNanoseconds)
+                : now + 200_000_000
+            let stillPending = try await runSource(source, sliceDeadline: slice)
+            if stillPending { pendingQueue.append(source) }
+        }
+
+        // Drain any still-pending sources within the remaining overall catch-up budget instead of
+        // returning early and sleeping between tiny chunks.
+        forceDiscovery = false
+        while !pendingQueue.isEmpty && DispatchTime.now().uptimeNanoseconds < overallDeadline {
+            try Task.checkCancellation()
+            var nextPending: [UsageSource] = []
+            let count = pendingQueue.count
+            for source in pendingQueue {
+                try Task.checkCancellation()
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard now < overallDeadline else {
+                    nextPending.append(source)
+                    continue
+                }
+                let share = count == 1 ? (overallDeadline - now) : min(overallDeadline - now, Self.collectionSliceNanoseconds)
+                if try await runSource(source, sliceDeadline: now + share) {
+                    nextPending.append(source)
+                }
+            }
+            pendingQueue = nextPending
+        }
+
         try await advanceHistoryRebuild()
         try database.maintain()
         return try snapshot()
     }
 
-    private func collectSource(_ source: UsageSource) throws -> UsageCollectionState {
-        let deadline = DispatchTime.now().uptimeNanoseconds + Self.collectionSliceNanoseconds
+    private func collectSource(_ source: UsageSource, deadline: UInt64) async throws -> UsageCollectionState {
         let inventory = try discoverFiles(source, deadline: deadline)
         if inventory.pending { return .completed(incomplete: inventory.incomplete, pending: true, success: "") }
         guard inventory.found else { return UsageCollectionState(message: "未找到数据目录；可添加此工具的自定义记录目录") }
@@ -165,36 +248,257 @@ public actor UsageMonitor {
         let rotationKey = "rotation-v2|" + source.rawValue
         var rotation = try database.read(UsageLogCursor.self, table: "usage_cursors", id: rotationKey) ?? UsageLogCursor()
         let start = Int(rotation.offset % UInt64(ordered.count))
-        var remaining = 16 * 1_024 * 1_024
         let latest = inventory.latest.flatMap { ordered.firstIndex(of: $0) } ?? start
         let active = ordered.indices.filter { partialLogs[usageHash("logs-v2|" + source.rawValue + ordered[$0].path)] != nil }
         let preferred = [latest] + active.filter { $0 != latest }
-        let indices = preferred + (0..<ordered.count).map { (start + $0) % ordered.count }.filter { !preferred.contains($0) && outstanding.contains(ordered[$0]) }
+        var restIndices = (0..<ordered.count).map { (start + $0) % ordered.count }.filter { !preferred.contains($0) && outstanding.contains(ordered[$0]) }
+        // Sort remaining pending files largest-first (Magpie strategy) so huge rollouts run concurrently first.
+        if restIndices.count > 1 {
+            var sizes: [Int: UInt64] = [:]
+            sizes.reserveCapacity(restIndices.count)
+            for idx in restIndices {
+                sizes[idx] = (try? FileManager.default.attributesOfItem(atPath: ordered[idx].path)[.size] as? NSNumber)?.uint64Value ?? 0
+            }
+            restIndices.sort { (sizes[$0] ?? 0) > (sizes[$1] ?? 0) }
+        }
+        let indices = preferred + restIndices
+
+        // Partition files into non-log files (SQLite ledgers, JSON documents, zstd) and plain JSONL/log files.
+        var logQueue: [URL] = []
+        var replayParentSet = Set<URL>()
+        if source == .codex {
+            for dep in replayParents.values {
+                replayParentSet.formUnion(dep.parents)
+            }
+        }
+
         for (position, index) in indices.enumerated() {
             try Task.checkCancellation()
-            if remaining <= 0 || DispatchTime.now().uptimeNanoseconds > deadline { break }
+            if DispatchTime.now().uptimeNanoseconds > deadline, position > 0 { break }
             let file = ordered[index]
-            do {
-                if source == .dsh {
-                    if dshUnreadable.contains(file) { throw UsageReadError.incompatible }
-                    if dshIgnored.contains(file) { outstanding.remove(file); continue }
+            if source == .dsh {
+                if dshUnreadable.contains(file) {
+                    incomplete = true
+                    outstanding.remove(file)
+                    try database.observeCursor(usageCursorID(file, source: source), source: source, complete: false, changed: false)
+                    continue
                 }
-                let result: UsageReadBatch
-                switch file.pathExtension {
-                case "db", "sqlite": result = try collectLedger(file, source: source)
-                case "json": result = try collectDocument(file, source: source)
-                case "zstd": result = try collectCompressedLog(file, source: source)
-                default: result = try collectLog(file, source: source, budget: min(remaining, (position == 0 ? 4 : 8) * 1_024 * 1_024))
-                }
-                remaining -= result.bytes
-                incomplete = incomplete || result.incomplete
-                if result.pending { outstanding.insert(file) } else { outstanding.remove(file) }
-                try database.observeCursor(usageCursorID(file, source: source), source: source, complete: !result.pending && !result.incomplete, changed: result.didRead, pending: result.pending)
-            } catch is CancellationError { throw CancellationError() }
-            catch UsageReadError.compression { throw UsageReadError.compression }
-            catch { incomplete = true; outstanding.remove(file); try database.observeCursor(usageCursorID(file, source: source), source: source, complete: false, changed: false) }
-            if position > 0 || ordered.count == 1 { rotation.offset = UInt64((index + 1) % ordered.count) }
+                if dshIgnored.contains(file) { outstanding.remove(file); continue }
+            }
+            switch file.pathExtension {
+            case "db", "sqlite":
+                do {
+                    let result = try collectLedger(file, source: source, deadline: deadline)
+                    incomplete = incomplete || result.incomplete
+                    if result.pending { outstanding.insert(file) } else { outstanding.remove(file) }
+                    try database.observeCursor(usageCursorID(file, source: source), source: source, complete: !result.pending && !result.incomplete, changed: result.didRead, pending: result.pending)
+                } catch is CancellationError { throw CancellationError() }
+                catch { incomplete = true; outstanding.remove(file); try database.observeCursor(usageCursorID(file, source: source), source: source, complete: false, changed: false) }
+                if position > 0 || ordered.count == 1 { rotation.offset = UInt64((index + 1) % ordered.count) }
+            case "json":
+                do {
+                    let result = try collectDocument(file, source: source, deadline: deadline)
+                    incomplete = incomplete || result.incomplete
+                    if result.pending { outstanding.insert(file) } else { outstanding.remove(file) }
+                    try database.observeCursor(usageCursorID(file, source: source), source: source, complete: !result.pending && !result.incomplete, changed: result.didRead, pending: result.pending)
+                } catch is CancellationError { throw CancellationError() }
+                catch { incomplete = true; outstanding.remove(file); try database.observeCursor(usageCursorID(file, source: source), source: source, complete: false, changed: false) }
+                if position > 0 || ordered.count == 1 { rotation.offset = UInt64((index + 1) % ordered.count) }
+            case "zstd":
+                do {
+                    let result = try collectCompressedLog(file, source: source)
+                    incomplete = incomplete || result.incomplete
+                    if result.pending { outstanding.insert(file) } else { outstanding.remove(file) }
+                    try database.observeCursor(usageCursorID(file, source: source), source: source, complete: !result.pending && !result.incomplete, changed: result.didRead, pending: result.pending)
+                } catch is CancellationError { throw CancellationError() }
+                catch UsageReadError.compression { throw UsageReadError.compression }
+                catch { incomplete = true; outstanding.remove(file); try database.observeCursor(usageCursorID(file, source: source), source: source, complete: false, changed: false) }
+                if position > 0 || ordered.count == 1 { rotation.offset = UInt64((index + 1) % ordered.count) }
+            default:
+                logQueue.append(file)
+            }
         }
+
+        // Process JSONL / plain log files with continuous draining & bounded parallel workers!
+        if !logQueue.isEmpty {
+            let horizonCutoff = horizonFastSkipCutoff()
+            let dshParentsSnapshot = source == .dsh ? dshParents : [:]
+            var readyItems: [LogFileWorkItem] = []
+            readyItems.reserveCapacity(logQueue.count)
+
+            // Resolve Codex replay dependencies & load cursors on the actor before fanning out pure file parsing.
+            var replayBudget = 64 * 1_024 * 1_024
+            for file in logQueue {
+                try Task.checkCancellation()
+                if source == .codex {
+                    do {
+                        let ready = try resolveReplay(file, budget: &replayBudget)
+                        if !ready {
+                            outstanding.insert(file)
+                            continue
+                        }
+                        if codexIgnored.contains(file) {
+                            outstanding.remove(file)
+                            try database.observeCursor(usageCursorID(file, source: source), source: source, complete: true, changed: false, pending: false)
+                            continue
+                        }
+                    } catch is CancellationError { throw CancellationError() }
+                    catch {
+                        incomplete = true
+                        outstanding.remove(file)
+                        try database.observeCursor(usageCursorID(file, source: source), source: source, complete: false, changed: false)
+                        continue
+                    }
+                }
+                let key = usageHash("logs-v2|" + source.rawValue + file.path)
+                let cursor = try database.readCursor(key) ?? UsageLogCursor()
+                let partial = partialLogs.removeValue(forKey: key)
+                let companion: String
+                do {
+                    companion = try companionFingerprint(file, source: source)
+                        + (source == .codex ? "canonical-v4-pages|cruise-v1|" : "")
+                        + (source == .dsh ? "speed-v1|" : "")
+                        + (codexReplay[file]?.fingerprint ?? "")
+                } catch {
+                    incomplete = true
+                    outstanding.remove(file)
+                    try database.observeCursor(key, source: source, complete: false, changed: false)
+                    continue
+                }
+                let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                readyItems.append(LogFileWorkItem(
+                    file: file,
+                    key: key,
+                    cursor: cursor,
+                    partial: partial,
+                    companion: companion,
+                    replaySkip: codexReplay[file]?.skip,
+                    isReplayParent: replayParentSet.contains(file),
+                    size: size
+                ))
+            }
+
+            // Drain ready log files in parallel waves (and keep draining any large file that hit a checkpoint!)
+            var pendingItems = readyItems
+            var didAnyRound = false
+            while !pendingItems.isEmpty {
+                try Task.checkCancellation()
+                if didAnyRound && DispatchTime.now().uptimeNanoseconds >= deadline { break }
+                didAnyRound = true
+
+                let waveCount = min(pendingItems.count, Self.parallelReaderLimit * 4)
+                let wave = Array(pendingItems.prefix(waveCount))
+                pendingItems.removeFirst(waveCount)
+
+                let workerCount = min(Self.parallelReaderLimit, wave.count)
+                let waveResults: [LogFileWorkResult]
+                if wave.count == 1 || workerCount == 1 {
+                    waveResults = wave.map { item in
+                        Self.readLogFile(
+                            item, source: source, dshParents: dshParentsSnapshot,
+                            horizonCutoff: horizonCutoff, deadline: deadline
+                        )
+                    }
+                } else {
+                    waveResults = await withTaskGroup(of: (Int, LogFileWorkResult).self, returning: [LogFileWorkResult].self) { group in
+                        var launched = 0
+                        var results = Array<LogFileWorkResult?>(repeating: nil, count: wave.count)
+                        while launched < min(workerCount, wave.count) {
+                            let idx = launched
+                            let item = wave[idx]
+                            group.addTask(priority: .utility) {
+                                let res = Self.readLogFile(
+                                    item, source: source, dshParents: dshParentsSnapshot,
+                                    horizonCutoff: horizonCutoff, deadline: deadline
+                                )
+                                return (idx, res)
+                            }
+                            launched += 1
+                        }
+                        while let (idx, res) = await group.next() {
+                            results[idx] = res
+                            if launched < wave.count && DispatchTime.now().uptimeNanoseconds < deadline {
+                                let nextIdx = launched
+                                let item = wave[nextIdx]
+                                group.addTask(priority: .utility) {
+                                    let r = Self.readLogFile(
+                                        item, source: source, dshParents: dshParentsSnapshot,
+                                        horizonCutoff: horizonCutoff, deadline: deadline
+                                    )
+                                    return (nextIdx, r)
+                                }
+                                launched += 1
+                            }
+                        }
+                        return results.compactMap { $0 }
+                    }
+                }
+
+                var batchCommits: [UsageCommitItem] = []
+                batchCommits.reserveCapacity(waveResults.count)
+                var nonCommitObs: [(String, Bool, Bool, Bool)] = []
+                var requeued: [LogFileWorkItem] = []
+
+                for (pos, res) in waveResults.enumerated() {
+                    if let partial = res.partial {
+                        if partialLogs.count >= 64,
+                           let idle = partialLogs.first(where: { $0.value.waitingForAppend })?.key {
+                            partialLogs[idle] = nil
+                        }
+                        if partialLogs.count < 64 {
+                            partialLogs[res.key] = partial
+                        }
+                    }
+                    if res.failed {
+                        incomplete = true
+                        outstanding.remove(res.file)
+                        nonCommitObs.append((res.key, false, false, false))
+                        continue
+                    }
+                    incomplete = incomplete || res.incomplete
+                    if res.pending {
+                        outstanding.insert(res.file)
+                    } else {
+                        outstanding.remove(res.file)
+                    }
+                    if var commitItem = res.commitItem {
+                        commitItem.observeSource = source
+                        commitItem.observeComplete = !res.pending && !res.incomplete
+                        commitItem.observeChanged = res.didRead
+                        commitItem.observePending = res.pending
+                        batchCommits.append(commitItem)
+                        // If a giant file hit its checkpoint (64 MiB / 8,000 records) and we still have
+                        // budget left in this slice, immediately re-queue it to keep draining!
+                        if res.pending && DispatchTime.now().uptimeNanoseconds < deadline {
+                            var nextItem = wave[pos]
+                            nextItem.cursor = commitItem.cursor
+                            nextItem.partial = partialLogs.removeValue(forKey: res.key)
+                            requeued.append(nextItem)
+                        }
+                    } else {
+                        nonCommitObs.append((res.key, !res.pending && !res.incomplete, res.didRead, res.pending))
+                    }
+                }
+
+                if !batchCommits.isEmpty {
+                    try database.commitBatch(batchCommits)
+                }
+                for obs in nonCommitObs {
+                    try database.observeCursor(obs.0, source: source, complete: obs.1, changed: obs.2, pending: obs.3)
+                }
+                if !requeued.isEmpty {
+                    pendingItems.insert(contentsOf: requeued, at: 0)
+                }
+            }
+
+            // Put back any untouched partialLogs for items that weren't reached before deadline
+            for item in pendingItems {
+                if let partial = item.partial, partialLogs.count < 64 {
+                    partialLogs[item.key] = partial
+                }
+            }
+        }
+
         try database.save(rotation, table: "usage_cursors", id: rotationKey)
         remainingFiles[source] = outstanding
         roundIncomplete[source] = outstanding.isEmpty ? nil : incomplete
@@ -202,150 +506,234 @@ public actor UsageMonitor {
             success: "增量检查完成；仅统计日志明确提供的用量与时间")
     }
 
-    private func collectLog(_ file: URL, source: UsageSource, budget: Int) throws -> UsageReadBatch {
-        var replayBytes = 0
-        if source == .codex {
-            var remaining = budget
-            let ready = try resolveReplay(file, budget: &remaining)
-            replayBytes = budget - remaining
-            if !ready { return UsageReadBatch(bytes: replayBytes, pending: true) }
-            if codexIgnored.contains(file) { return UsageReadBatch(bytes: replayBytes) }
-        }
-        let logBudget = budget - replayBytes
-        guard logBudget > 0 else { return UsageReadBatch(bytes: replayBytes, pending: true) }
-        try UsageDatabase.checkPath(file)
-        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-        let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let signature = "\(attributes[.systemNumber] ?? 0)-\(attributes[.systemFileNumber] ?? 0)"
-        let key = usageHash("logs-v2|" + source.rawValue + file.path)
-        var cursor = try database.readCursor(key) ?? UsageLogCursor()
-        // 定向重放碰撞：新落地量纲把该来源的 layer 撞一次，触发已读完文件的一次性完整重放；
-        // 记录与速度行均以 ID 幂等覆盖，任何已读文件不会因此双计。
-        let companion = try companionFingerprint(file, source: source)
-            + (source == .codex ? "canonical-v4-pages|cruise-v1|" : "")
-            + (source == .dsh ? "speed-v1|" : "")
-            + (codexReplay[file]?.fingerprint ?? "")
-        if cursor.signature == signature, cursor.offset == size, cursor.modified == modified, cursor.layer == companion {
-            return UsageReadBatch(bytes: replayBytes, incomplete: cursor.incomplete)
-        }
-        let handle = try UsageDatabase.inputHandle(file)
-        defer { try? handle.close() }
-        func boundary(at offset: UInt64) throws -> String {
-            let length = min(offset, 256)
-            try handle.seek(toOffset: offset - length)
-            return SHA256.hash(data: try handle.read(upToCount: Int(length)) ?? Data()).map { String(format: "%02x", $0) }.joined()
-        }
-        if cursor.offset > 0, try (cursor.signature != signature || size < cursor.offset ||
-            boundary(at: cursor.offset) != cursor.boundaryHash || cursor.layer != companion) {
-            cursor = UsageLogCursor()
-        }
-        if cursor.offset == 0 {
-            cursor.generation = UUID().uuidString
-            cursor.session = UsageSourcePaths.sessionIdentity(file, source: source)
-            cursor.replaySkip = codexReplay[file]?.skip
-            try applyCompanion(file, source: source, cursor: &cursor)
-        }
-        cursor.signature = signature
-        cursor.layer = companion
-        var partial = partialLogs.removeValue(forKey: key)
-        if let saved = partial, try (saved.start != cursor.offset || saved.signature != signature || saved.layer != companion ||
-            saved.readOffset > size || boundary(at: saved.readOffset) != saved.boundary) { partial = nil }
-        let readStart = partial?.readOffset ?? cursor.offset
-        try handle.seek(toOffset: readStart)
-        let data = try handle.read(upToCount: logBudget) ?? Data()
-        var decoded = UsageDecoded()
-        var start = 0
-        if var saved = partial {
-            if let newline = data.firstIndex(of: 10) {
-                saved.projection.append(data.subdata(in: 0..<newline))
-                do {
-                    var line = saved.prefix
-                    line.append(try saved.projection.finish()); line.append(10)
-                    _ = try decodeLines(line, source: source, cursor: &cursor, result: &decoded)
-                } catch { cursor.incomplete = true; cursor.position = (cursor.position ?? 0) + 1 }
-                start = newline + 1
-                cursor.offset = readStart + UInt64(start)
+    private nonisolated static func readLogFile(
+        _ item: LogFileWorkItem,
+        source: UsageSource,
+        dshParents: [String: (String, Int)],
+        horizonCutoff: Double?,
+        deadline: UInt64
+    ) -> LogFileWorkResult {
+        let file = item.file
+        let key = item.key
+        do {
+            try UsageDatabase.checkPath(file)
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+            let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let signature = "\(attributes[.systemNumber] ?? 0)-\(attributes[.systemFileNumber] ?? 0)"
+            var cursor = item.cursor
+            let companion = item.companion
+
+            if cursor.signature == signature, cursor.offset == size, cursor.modified == modified, cursor.layer == companion {
+                return LogFileWorkResult(file: file, key: key, incomplete: cursor.incomplete, pending: false, didRead: false)
+            }
+
+            // Fast-skip untouched files strictly older than the 92-day retention horizon (except Kiro baselines & replay parents).
+            if let horizonCutoff, source != .kiro, !item.isReplayParent, modified > 0, modified < horizonCutoff, !cursor.incomplete {
+                cursor.offset = size
+                cursor.signature = signature
+                cursor.modified = modified
+                cursor.layer = companion
+                return LogFileWorkResult(
+                    file: file, key: key,
+                    commitItem: UsageCommitItem(cursor: cursor, id: key, replace: true),
+                    incomplete: false, pending: false, didRead: false
+                )
+            }
+
+            let handle = try UsageDatabase.inputHandle(file, pathChecked: true)
+            defer { try? handle.close() }
+            func boundary(at offset: UInt64) throws -> String {
+                let length = min(offset, 256)
+                try handle.seek(toOffset: offset - length)
+                return usageHashData(try handle.read(upToCount: Int(length)) ?? Data())
+            }
+
+            if cursor.offset > 0, try (cursor.signature != signature || size < cursor.offset ||
+                boundary(at: cursor.offset) != cursor.boundaryHash || cursor.layer != companion) {
+                cursor = UsageLogCursor()
+            }
+            if cursor.offset == 0 {
+                cursor.generation = UUID().uuidString
+                cursor.session = UsageSourcePaths.sessionIdentity(file, source: source)
+                cursor.replaySkip = item.replaySkip
+                try Self.applyCompanionStatic(file, source: source, cursor: &cursor)
+            }
+            cursor.signature = signature
+            cursor.layer = companion
+
+            var partial = item.partial
+            if let saved = partial, try (saved.start != cursor.offset || saved.signature != signature || saved.layer != companion ||
+                saved.readOffset > size || boundary(at: saved.readOffset) != saved.boundary) {
                 partial = nil
-            } else {
-                saved.projection.append(data)
-                saved.readOffset += UInt64(data.count)
+            }
+
+            var decoded = UsageDecoded()
+            var totalBytesRead = 0
+            var readStart = partial?.readOffset ?? cursor.offset
+            try handle.seek(toOffset: readStart)
+
+            // Stream continuously in 4 MiB chunks until EOF, checkpoint budget, or slice deadline!
+            while readStart < size {
+                if Task.isCancelled { break }
+                if totalBytesRead > 0 {
+                    if totalBytesRead >= Self.logCheckpointByteLimit
+                        || decoded.records.count + decoded.activities.count >= Self.logCheckpointRecordLimit
+                        || DispatchTime.now().uptimeNanoseconds >= deadline {
+                        break
+                    }
+                }
+                let toRead = Int(min(UInt64(Self.logReadChunkBytes), size - readStart))
+                guard toRead > 0, let data = try handle.read(upToCount: toRead), !data.isEmpty else { break }
+                totalBytesRead += data.count
+                var start = 0
+
+                if var saved = partial {
+                    if let newline = data.firstIndex(of: 10) {
+                        saved.projection.append(data.subdata(in: 0..<newline))
+                        do {
+                            var line = saved.prefix
+                            line.append(try saved.projection.finish()); line.append(10)
+                            _ = try Self.decodeLinesStatic(line, source: source, dshParents: dshParents, cursor: &cursor, result: &decoded)
+                        } catch { cursor.incomplete = true; cursor.position = (cursor.position ?? 0) + 1 }
+                        start = newline + 1
+                        cursor.offset = readStart + UInt64(start)
+                        partial = nil
+                    } else {
+                        saved.projection.append(data)
+                        saved.readOffset += UInt64(data.count)
+                        partial = saved
+                        start = data.count
+                    }
+                }
+                if start < data.count {
+                    let rest = start == 0 ? data : data.subdata(in: start..<data.count)
+                    let consumed = try Self.decodeLinesStatic(rest, source: source, dshParents: dshParents, cursor: &cursor, result: &decoded)
+                    cursor.offset += UInt64(consumed)
+                    if consumed < rest.count {
+                        let tail = rest.subdata(in: consumed..<rest.count)
+                        var projection = UsageJSONProjection(retainText: [.cline, .roo].contains(source))
+                        var prefix = Data()
+                        if source == .kiro, let brace = tail.firstIndex(of: 123), brace < 4096 {
+                            prefix = tail.subdata(in: 0..<brace)
+                            projection.append(tail.subdata(in: brace..<tail.count))
+                        } else {
+                            projection.append(tail)
+                        }
+                        partial = UsagePartialLog(projection: projection, prefix: prefix, start: cursor.offset,
+                            readOffset: readStart + UInt64(data.count), boundary: "", signature: signature, layer: companion)
+                    }
+                }
+                readStart += UInt64(data.count)
+            }
+
+            if var saved = partial {
+                saved.boundary = try boundary(at: saved.readOffset)
+                saved.waitingForAppend = saved.readOffset == size
                 partial = saved
-                start = data.count
             }
-        }
-        if start < data.count {
-            let rest = data.subdata(in: start..<data.count)
-            let consumed = try decodeLines(rest, source: source, cursor: &cursor, result: &decoded)
-            cursor.offset += UInt64(consumed)
-            if consumed < rest.count, partialLogs.count >= 64,
-               let idle = partialLogs.first(where: { $0.value.waitingForAppend })?.key { partialLogs[idle] = nil }
-            if consumed < rest.count, partialLogs.count < 64 {
-                let tail = rest.subdata(in: consumed..<rest.count)
-                var projection = UsageJSONProjection(retainText: [.cline, .roo].contains(source))
-                var prefix = Data()
-                if source == .kiro, let brace = tail.firstIndex(of: 123), brace < 4096 {
-                    prefix = tail.subdata(in: 0..<brace)
-                    projection.append(tail.subdata(in: brace..<tail.count))
-                } else { projection.append(tail) }
-                partial = UsagePartialLog(projection: projection, prefix: prefix, start: cursor.offset,
-                    readOffset: readStart + UInt64(data.count), boundary: "", signature: signature, layer: companion)
+            cursor.boundaryHash = try boundary(at: cursor.offset)
+            cursor.modified = modified
+            let readEnd = partial?.readOffset ?? cursor.offset
+            let finished = readEnd >= size
+            if source == .droid, finished {
+                try Self.appendDroidUsageStatic(file, cursor: cursor, result: &decoded)
             }
+            let commitItem = UsageCommitItem(
+                records: decoded.records,
+                cursor: cursor,
+                id: key,
+                replace: true,
+                activities: decoded.activities,
+                credits: decoded.credits,
+                speed: decoded.speed,
+                sweep: cursor.offset == size && !cursor.incomplete
+            )
+            return LogFileWorkResult(
+                file: file,
+                key: key,
+                commitItem: commitItem,
+                partial: partial,
+                bytes: totalBytesRead,
+                incomplete: cursor.incomplete || (cursor.offset < size && readEnd == size),
+                pending: !finished,
+                didRead: totalBytesRead > 0
+            )
+        } catch {
+            return LogFileWorkResult(file: file, key: key, incomplete: true, pending: false, didRead: false, failed: true)
         }
-        if var saved = partial {
-            saved.boundary = try boundary(at: saved.readOffset)
-            saved.waitingForAppend = saved.readOffset == size
-            partialLogs[key] = saved
-        }
-        cursor.boundaryHash = try boundary(at: cursor.offset)
-        cursor.modified = modified
-        if source == .droid { try appendDroidUsage(file, cursor: cursor, result: &decoded) }
-        try database.commit(decoded.records, cursor: cursor, id: key, replace: true, activities: decoded.activities,
-                            credits: decoded.credits, speed: decoded.speed, sweep: cursor.offset == size && !cursor.incomplete)
-        let readEnd = partial?.readOffset ?? cursor.offset
-        return UsageReadBatch(bytes: data.count + replayBytes,
-                              incomplete: cursor.incomplete || (cursor.offset < size && readEnd == size),
-                              pending: readEnd < size, didRead: !data.isEmpty)
     }
 
     func decodeLines(_ data: Data, source: UsageSource, cursor: inout UsageLogCursor, result: inout UsageDecoded) throws -> Int {
-        var start = data.startIndex
-        for range in UsageJSONLines.ranges(data) {
+        try Self.decodeLinesStatic(data, source: source, dshParents: dshParents, cursor: &cursor, result: &result)
+    }
+
+    nonisolated static func decodeLinesStatic(
+        _ data: Data,
+        source: UsageSource,
+        dshParents: [String: (String, Int)],
+        cursor: inout UsageLogCursor,
+        result: inout UsageDecoded
+    ) throws -> Int {
+        let projectSmallThreshold: Int
+        switch source {
+        case .claudeCode, .pi, .omp, .craftAgent, .openclaw, .droid, .workbuddy:
+            projectSmallThreshold = 16_384
+        default:
+            projectSmallThreshold = 1_048_576
+        }
+
+        let start = try UsageJSONLines.forEachLine(in: data) { lineBytes in
             try Task.checkCancellation()
-            let line = data.subdata(in: range)
-            start = range.upperBound + 1
             cursor.position = (cursor.position ?? 0) + 1
-            if cursor.skippingLine == true { cursor.skippingLine = false; continue }
-            if !line.isEmpty {
-                do {
-                    var item: UsageDecoded
-                    if source == .kiro { item = try UsageDocumentDecoder.kiro(line) }
-                    else {
-                        let object: [String: Any]
-                        if source == .codex {
-                            guard let metadata = try UsageCodexMetadata.decode(line) else { continue }
-                            object = metadata
-                        } else {
-                            let payload: Data
-                            if line.count > 1_048_576 {
-                                var projection = UsageJSONProjection(retainText: [.cline, .roo].contains(source))
-                                projection.append(line)
-                                payload = try projection.finish()
-                            } else { payload = line }
-                            guard let value = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else { throw UsageReadError.incompatible }
-                            object = value
+            if cursor.skippingLine == true { cursor.skippingLine = false; return }
+            guard lineBytes.count > 0 else { return }
+
+            do {
+                var item: UsageDecoded
+                if source == .kiro {
+                    if UsageLineFilter.canSkip(lineBytes, source: .kiro) { return }
+                    let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: lineBytes.baseAddress!),
+                                     count: lineBytes.count, deallocator: .none)
+                    item = try UsageDocumentDecoder.kiro(slice)
+                } else if source == .codex {
+                    guard let metadata = try UsageCodexMetadata.decode(lineBytes) else { return }
+                    item = try UsageAdditionalLogs.decode(metadata, source: .codex, cursor: &cursor)
+                } else {
+                    if UsageLineFilter.canSkip(lineBytes, source: source) { return }
+                    let object: [String: Any]
+                    if lineBytes.count > projectSmallThreshold {
+                        var projection = UsageJSONProjection(retainText: [.cline, .roo].contains(source))
+                        projection.append(lineBytes)
+                        let payload = try projection.finish()
+                        guard let value = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+                            throw UsageReadError.incompatible
                         }
-                        item = try UsageAdditionalLogs.decode(object, source: source, cursor: &cursor)
-                        if source == .dsh { try canonicalizeDSH(object, cursor: cursor, result: &item) }
+                        object = value
+                    } else {
+                        let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: lineBytes.baseAddress!),
+                                         count: lineBytes.count, deallocator: .none)
+                        guard let value = try JSONSerialization.jsonObject(with: slice) as? [String: Any] else {
+                            throw UsageReadError.incompatible
+                        }
+                        object = value
                     }
-                    result.merge(item)
-                } catch { cursor.incomplete = true }
+                    item = try UsageAdditionalLogs.decode(object, source: source, cursor: &cursor)
+                    if source == .dsh { try Self.canonicalizeDSH(object, cursor: cursor, dshParents: dshParents, result: &item) }
+                }
+                result.merge(item)
+            } catch {
+                cursor.incomplete = true
             }
         }
-        if start < data.count, cursor.skippingLine == true ||
-            (source == .codex && UsageCodexMetadata.ignores(data.subdata(in: start..<data.count))) {
-            cursor.skippingLine = true
-            return data.count
+        if start < data.count {
+            let canSkipTail = cursor.skippingLine == true || (source == .codex && data.withUnsafeBytes { buf in
+                UsageCodexMetadata.ignores(UnsafeRawBufferPointer(rebasing: buf[start..<buf.count]))
+            })
+            if canSkipTail {
+                cursor.skippingLine = true
+                return data.count
+            }
         }
         return start
     }
