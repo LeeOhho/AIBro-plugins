@@ -33,6 +33,7 @@ var genericQuotaCandidates = []quotaCandidate{
 	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_NEW_API_TOKEN_USAGE, endpoint: "/api/token/usage", parse: parseNewAPIQuota},
 	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_NEW_API_TOKEN_USAGE, endpoint: "/api/user/self", parse: parseNewAPIQuota},
 	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_DEEPSEEK_OFFICIAL, endpoint: "/user/balance", parse: parseDeepSeekQuota},
+	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_OPENAI_COMPATIBLE_USAGE, endpoint: "/api/plugin/usage", parse: parseOpenKodoQuota},
 }
 
 var hintedQuotaCandidates = append(append([]quotaCandidate{}, genericQuotaCandidates...),
@@ -60,6 +61,12 @@ func (service *Service) readQuota(
 			gatewayv1.QuotaBackend_QUOTA_BACKEND_OPENCODE_GO_USAGE,
 			"/zen/go/v1/usage",
 			err,
+		)
+	}
+	if isOfficialOpenKodo(source.BaseURL) {
+		return service.readQuotaCandidate(ctx, source,
+			&url.URL{Scheme: "https", Host: "api.openkodo.dev", Path: "/api/plugin/usage"},
+			quotaCandidate{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_OPENAI_COMPATIBLE_USAGE, endpoint: "/api/plugin/usage", parse: parseOpenKodoQuota},
 		)
 	}
 	if source.Protocol != config.ProtocolOpenAI {
@@ -223,6 +230,14 @@ func isOfficialOpenAI(baseURL *url.URL) bool {
 		strings.EqualFold(baseURL.Hostname(), "api.openai.com")
 }
 
+func isOfficialOpenKodo(baseURL *url.URL) bool {
+	if baseURL == nil || baseURL.Scheme != "https" || baseURL.Port() != "" {
+		return false
+	}
+	host := strings.ToLower(baseURL.Hostname())
+	return host == "api.openkodo.dev" || host == "openkodo.dev"
+}
+
 func isOfficialMiniMax(baseURL *url.URL) bool {
 	if baseURL == nil || baseURL.Scheme != "https" || baseURL.Port() != "" {
 		return false
@@ -234,6 +249,73 @@ func isOfficialMiniMax(baseURL *url.URL) bool {
 		strings.HasSuffix(host, ".minimax.chat") || strings.HasSuffix(host, ".minimaxi.chat") ||
 		strings.HasSuffix(host, ".minimaxi.com") ||
 		strings.HasSuffix(host, ".minimax.cn") || strings.HasSuffix(host, ".minimaxi.cn")
+}
+
+func parseOpenKodoQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
+	root, err := decodeQuotaObject(body)
+	if err != nil || isQuotaErrorEnvelope(root) {
+		return nil, probeError{code: "invalid_quota_response"}
+	}
+	fields := quotaPayloadFields(root)
+
+	microsToCredits := func(micros float64) float64 {
+		return math.Round(micros/10_000) / 100
+	}
+
+	metrics := make([]*gatewayv1.QuotaMetric, 0, 4)
+	has5h := false
+
+	// 1. 5-hour rolling credit spend window
+	if cap5h, ok := firstQuotaNumber(fields, "credits_per_5h_micros"); ok && cap5h.value > 0 {
+		used5h, _ := firstQuotaNumber(fields, "cost_5h_micros")
+		remPct := math.Round(math.Max(0, math.Min(100, 100*(1-used5h.value/cap5h.value)))*100) / 100
+		metrics = append(metrics, percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR, remPct))
+		has5h = true
+	}
+
+	// 2. 7-day rolling credit spend window
+	if cap7d, ok := firstQuotaNumber(fields, "credits_per_week_micros"); ok && cap7d.value > 0 {
+		used7d, _ := firstQuotaNumber(fields, "cost_7d_micros")
+		remPct := math.Round(math.Max(0, math.Min(100, 100*(1-used7d.value/cap7d.value)))*100) / 100
+		metrics = append(metrics, percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY, remPct))
+	}
+
+	// 3. Monthly plan pool vs welcome/wallet credit balance
+	included, hasIncluded := firstQuotaNumber(fields, "credits_included_micros")
+	remaining, hasRemaining := firstQuotaNumber(fields, "credits_remaining_micros")
+	if hasIncluded && included.value > 0 && hasRemaining {
+		remPct := math.Round(math.Max(0, math.Min(100, 100*(remaining.value/included.value)))*100) / 100
+		metrics = append(metrics, percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY, remPct))
+	} else if hasRemaining && remaining.value >= 0 {
+		credits := microsToCredits(remaining.value)
+		metrics = append(metrics, &gatewayv1.QuotaMetric{
+			Kind:          gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_POINTS,
+			AmountDecimal: quotaNumberFromFloat(credits).decimal,
+		})
+	}
+
+	// 4. Fallback 5-hour request guardrail when no 5-hour credit spend window is present
+	if !has5h {
+		var reqUsed, reqLimit quotaNumber
+		var hasLimit bool
+		if mw, ok := firstQuotaObject(root, fields, "model_window"); ok {
+			reqLimit, hasLimit = firstQuotaNumber(mw, "limit")
+			reqUsed, _ = firstQuotaNumber(mw, "used")
+		}
+		if !hasLimit {
+			reqLimit, hasLimit = firstQuotaNumber(fields, "requests_limit_5h")
+			reqUsed, _ = firstQuotaNumber(fields, "requests_5h")
+		}
+		if hasLimit && reqLimit.value > 0 {
+			remPct := math.Round(math.Max(0, math.Min(100, 100*(1-reqUsed.value/reqLimit.value)))*100) / 100
+			metrics = append(metrics, percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR, remPct))
+		}
+	}
+
+	if len(metrics) == 0 {
+		return nil, probeError{code: "invalid_quota_response"}
+	}
+	return metrics, nil
 }
 
 func parseDeepSeekQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {

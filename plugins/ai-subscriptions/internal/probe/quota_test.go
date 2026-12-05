@@ -353,3 +353,97 @@ func TestQuotaTargetsPreserveRequiredTrailingSlash(t *testing.T) {
 		t.Fatalf("targets = %#v", got)
 	}
 }
+
+func TestProbeReadsOfficialOpenKodoPlanWindows(t *testing.T) {
+	t.Parallel()
+	var seenUsageURL string
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/v1/models" {
+			return jsonResponse(`{"data":[{"id":"claude-opus-5-5"},{"id":"claude-sonnet-5-5"}]}`), nil
+		}
+		if request.URL.Path == "/api/plugin/usage" {
+			seenUsageURL = request.URL.String()
+			return jsonResponse(`{
+				"plan": "pro",
+				"credits_included_micros": 250000000,
+				"credits_remaining_micros": 200000000,
+				"credits_per_5h_micros": 50000000,
+				"cost_5h_micros": 10000000,
+				"credits_per_week_micros": 100000000,
+				"cost_7d_micros": 25000000
+			}`), nil
+		}
+		return statusJSONResponse(http.StatusNotFound, `{}`), nil
+	})}
+	service := NewServiceWithClient(client, time.Now)
+
+	result := service.Probe(context.Background(), protocolSource(t, config.ProtocolOpenAI, "https://api.openkodo.dev/v1"), true)
+	if !result.GetReachable() || result.GetQuotaErrorCode() != "" {
+		t.Fatalf("unexpected openkodo probe result: %#v", result)
+	}
+	if seenUsageURL != "https://api.openkodo.dev/api/plugin/usage" {
+		t.Fatalf("expected official openkodo usage URL, got %q", seenUsageURL)
+	}
+	if len(result.GetQuota()) != 3 {
+		t.Fatalf("expected 3 rolling windows (5h, 7d, monthly), got %#v", result.GetQuota())
+	}
+	if result.GetQuota()[0].GetWindow() != gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR || result.GetQuota()[0].GetAmountDecimal() != "80" {
+		t.Fatalf("unexpected 5h window: %#v", result.GetQuota()[0])
+	}
+	if result.GetQuota()[1].GetWindow() != gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY || result.GetQuota()[1].GetAmountDecimal() != "75" {
+		t.Fatalf("unexpected 7d window: %#v", result.GetQuota()[1])
+	}
+	if result.GetQuota()[2].GetWindow() != gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY || result.GetQuota()[2].GetAmountDecimal() != "80" {
+		t.Fatalf("unexpected monthly window: %#v", result.GetQuota()[2])
+	}
+}
+
+func TestProbeReadsOpenKodoWelcomeCreditsAndRequestWindow(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/v1/models" {
+			return jsonResponse(`{"data":[{"id":"deepseek-v4.1-flash-1017"}]}`), nil
+		}
+		if request.URL.Path == "/api/plugin/usage" {
+			return jsonResponse(`{
+				"plan": "free",
+				"credits_included_micros": 0,
+				"credits_remaining_micros": 10000000,
+				"credits_per_5h_micros": 0,
+				"credits_per_week_micros": 0,
+				"requests_5h": 10,
+				"requests_limit_5h": 100
+			}`), nil
+		}
+		return statusJSONResponse(http.StatusNotFound, `{}`), nil
+	})}
+	service := NewServiceWithClient(client, time.Now)
+
+	result := service.Probe(context.Background(), protocolSource(t, config.ProtocolOpenAI, "https://api.openkodo.dev/v1"), true)
+	if !result.GetReachable() || result.GetQuotaErrorCode() != "" {
+		t.Fatalf("unexpected openkodo free-tier probe result: %#v", result)
+	}
+	if len(result.GetQuota()) != 2 {
+		t.Fatalf("expected remaining credits + 5h request window, got %#v", result.GetQuota())
+	}
+	if result.GetQuota()[0].GetKind() != gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_POINTS || result.GetQuota()[0].GetAmountDecimal() != "10" {
+		t.Fatalf("unexpected welcome credits metric: %#v", result.GetQuota()[0])
+	}
+	if result.GetQuota()[1].GetWindow() != gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR || result.GetQuota()[1].GetAmountDecimal() != "90" {
+		t.Fatalf("unexpected 5h request window metric: %#v", result.GetQuota()[1])
+	}
+}
+
+func TestIsOfficialOpenKodoRejectsLookalikes(t *testing.T) {
+	t.Parallel()
+	good, _ := url.Parse("https://api.openkodo.dev/v1")
+	goodRoot, _ := url.Parse("https://openkodo.dev/v1")
+	badHost, _ := url.Parse("https://api.openkodo.dev.evil.example/v1")
+	badScheme, _ := url.Parse("http://api.openkodo.dev/v1")
+	if !isOfficialOpenKodo(good) || !isOfficialOpenKodo(goodRoot) {
+		t.Fatal("expected official openkodo URLs to match")
+	}
+	if isOfficialOpenKodo(badHost) || isOfficialOpenKodo(badScheme) {
+		t.Fatal("expected lookalike or non-HTTPS openkodo URLs to be rejected")
+	}
+}
