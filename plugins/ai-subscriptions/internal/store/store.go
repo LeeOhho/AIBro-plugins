@@ -46,7 +46,7 @@ const (
 // QuotaItem represents one normalized quota reading.
 type QuotaItem struct {
 	Kind     string  `json:"kind"`               // percent | money | points | quantity
-	Window   string  `json:"window,omitempty"`   // fiveHour | sevenDay | monthly | overall
+	Window   string  `json:"window,omitempty"`   // fiveHour | daily | sevenDay | monthly | overall
 	Currency string  `json:"currency,omitempty"` // USD | CNY | ...
 	Unit     string  `json:"unit,omitempty"`
 	Amount   float64 `json:"amount"`
@@ -109,10 +109,11 @@ type FocusTarget struct {
 
 // State is the complete non-secret persisted state stored via host.storage.
 type State struct {
-	SchemaVersion int              `json:"schemaVersion"`
-	Codex         CodexSnapshot    `json:"codex"`
-	Providers     []ProviderRecord `json:"providers"`
-	Focus         FocusTarget      `json:"focus"`
+	SchemaVersion  int              `json:"schemaVersion"`
+	LegacyMigrated bool             `json:"legacyMigrated,omitempty"`
+	Codex          CodexSnapshot    `json:"codex"`
+	Providers      []ProviderRecord `json:"providers"`
+	Focus          FocusTarget      `json:"focus"`
 }
 
 // NewDefaultState creates an empty initial state with Codex as default focus.

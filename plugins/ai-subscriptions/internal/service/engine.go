@@ -54,10 +54,11 @@ type Engine struct {
 	prober APIProber
 	now    func() time.Time
 
-	mu          sync.RWMutex
-	state       store.State
-	options     Options
-	banner      *statusBanner
+	mu               sync.RWMutex
+	state            store.State
+	options          Options
+	hostCapabilities map[string]bool
+	banner           *statusBanner
 	loadOnce    sync.Once
 	loadedCh    chan struct{}
 	refreshing  bool
@@ -75,17 +76,40 @@ type Engine struct {
 // NewEngine creates a new AI Subscriptions plugin engine.
 func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProber) *Engine {
 	return &Engine{
-		host:        host,
-		codex:       codexReader,
-		prober:      prober,
-		now:         time.Now,
-		state:       store.NewDefaultState(),
-		options:     DefaultOptions(),
-		loadedCh:    make(chan struct{}),
-		busyCredIDs: make(map[string]bool),
-		sem:         make(chan struct{}, 4),
-		optionsCh:   make(chan struct{}, 1),
+		host:             host,
+		codex:            codexReader,
+		prober:           prober,
+		now:              time.Now,
+		state:            store.NewDefaultState(),
+		options:          DefaultOptions(),
+		hostCapabilities: make(map[string]bool),
+		loadedCh:         make(chan struct{}),
+		busyCredIDs:      make(map[string]bool),
+		sem:              make(chan struct{}, 4),
+		optionsCh:        make(chan struct{}, 1),
 	}
+}
+
+// ApplyHostCapabilities records capabilities advertised by the host during plugin.handshake
+// (e.g. "ui.rings", "host.legacyProviders") for strict backward-compatible feature gating.
+func (e *Engine) ApplyHostCapabilities(caps []string) {
+	m := make(map[string]bool, len(caps))
+	for _, c := range caps {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			m[c] = true
+		}
+	}
+	e.mu.Lock()
+	e.hostCapabilities = m
+	e.mu.Unlock()
+}
+
+func (e *Engine) hasHostCapability(cap string) bool {
+	e.mu.RLock()
+	ok := e.hostCapabilities[cap]
+	e.mu.RUnlock()
+	return ok
 }
 
 // ApplyOptions applies handshake or live option updates from the host.
@@ -153,6 +177,7 @@ func (e *Engine) Start(ctx context.Context) {
 	go func() {
 		defer e.wg.Done()
 		e.loadInitialState(runCtx)
+		e.maybeMigrateLegacyProviders(runCtx)
 		e.RefreshAll(runCtx)
 
 		for {
@@ -219,6 +244,196 @@ func (e *Engine) EnsureLoaded(ctx context.Context) {
 
 func (e *Engine) ensureLoaded(ctx context.Context) {
 	e.EnsureLoaded(ctx)
+}
+
+// maybeMigrateLegacyProviders performs a one-time controlled inheritance of legacy host API providers
+// ONLY when the host explicitly advertises "host.legacyProviders" in handshake hostCapabilities.
+// It never reads host private files directly and safely preserves any existing user-entered providers.
+func (e *Engine) maybeMigrateLegacyProviders(ctx context.Context) {
+	if e.host == nil || !e.hasHostCapability("host.legacyProviders") {
+		return
+	}
+	e.mu.RLock()
+	alreadyDone := e.state.LegacyMigrated
+	e.mu.RUnlock()
+	if alreadyDone {
+		return
+	}
+
+	exported, err := e.host.ExportLegacyProviders(ctx)
+	if err != nil {
+		e.host.Log("warning", "未能继承宿主旧版 API 配置（将保持当前插件配置）："+err.Error())
+		return
+	}
+	if exported == nil || len(exported.Providers) == 0 {
+		e.mu.Lock()
+		e.state.LegacyMigrated = true
+		snapshot := cloneState(e.state)
+		e.mu.Unlock()
+		_ = store.SaveState(ctx, e.host, snapshot)
+		return
+	}
+
+	importedProviders := 0
+	importedKeys := 0
+	nowISO := e.now().UTC().Format(time.RFC3339)
+
+	for _, lp := range exported.Providers {
+		baseURL, inferredProto, err := store.NormalizeBaseURL(lp.BaseURL)
+		if err != nil {
+			continue
+		}
+		proto := inferredProto
+		switch strings.ToLower(strings.TrimSpace(lp.Protocol)) {
+		case store.ProtocolOpenAI, store.ProtocolAnthropic, store.ProtocolGemini:
+			proto = strings.ToLower(strings.TrimSpace(lp.Protocol))
+		}
+		name, err := store.ValidateProviderName(lp.Name)
+		if err != nil {
+			name = hostDisplayName(baseURL)
+		}
+
+		// Filter valid non-empty API keys from legacy export.
+		type validCred struct {
+			rawKey   string
+			label    string
+			enabled  bool
+			model    string
+			models   []string
+		}
+		var valid []validCred
+		seenInProvider := make(map[string]struct{})
+		for idx, lc := range lp.Credentials {
+			k := strings.TrimSpace(lc.APIKey)
+			if k == "" {
+				continue
+			}
+			if _, dup := seenInProvider[k]; dup {
+				continue
+			}
+			seenInProvider[k] = struct{}{}
+			enabled := true
+			if lc.Enabled != nil {
+				enabled = *lc.Enabled
+			}
+			label := strings.TrimSpace(lc.Label)
+			if label == "" {
+				label = fmt.Sprintf("Key %d", idx+1)
+			}
+			valid = append(valid, validCred{
+				rawKey:  k,
+				label:   label,
+				enabled: enabled,
+				model:   strings.TrimSpace(lc.SelectedModel),
+				models:  append([]string(nil), lc.Models...),
+			})
+		}
+		if len(valid) == 0 {
+			continue
+		}
+
+		e.mu.RLock()
+		existingIdx := e.state.FindProviderByURL(baseURL, proto)
+		var existingID string
+		var existingCreds []store.CredentialRecord
+		if existingIdx >= 0 {
+			existingID = e.state.Providers[existingIdx].ID
+			existingCreds = append([]store.CredentialRecord(nil), e.state.Providers[existingIdx].Credentials...)
+		}
+		e.mu.RUnlock()
+
+		if existingIdx >= 0 {
+			// Merge any missing keys into existing provider's vault.
+			secrets, err := store.LoadProviderSecrets(ctx, e.host, existingID)
+			if err != nil {
+				continue
+			}
+			existingVals := make(map[string]struct{}, len(secrets))
+			for _, v := range secrets {
+				existingVals[v] = struct{}{}
+			}
+			nextNum := store.NextKeyNumber(existingCreds)
+			var added []store.CredentialRecord
+			for _, vc := range valid {
+				if _, dup := existingVals[vc.rawKey]; dup {
+					continue
+				}
+				cid := store.NewID()
+				secrets[cid] = vc.rawKey
+				added = append(added, store.CredentialRecord{
+					ID:              cid,
+					Label:           fmt.Sprintf("Key %d", nextNum+len(added)),
+					MaskedHint:      store.MaskAPIKey(vc.rawKey),
+					Enabled:         vc.enabled,
+					SelectedModel:   vc.model,
+					Models:          vc.models,
+					ConnectionState: "untested",
+				})
+			}
+			if len(added) == 0 {
+				continue
+			}
+			if err := store.SaveProviderSecrets(ctx, e.host, existingID, secrets); err != nil {
+				continue
+			}
+			e.mu.Lock()
+			if idx := e.state.FindProviderByID(existingID); idx >= 0 {
+				e.state.Providers[idx].Credentials = append(e.state.Providers[idx].Credentials, added...)
+			}
+			e.mu.Unlock()
+			importedKeys += len(added)
+			continue
+		}
+
+		pid := store.NewID()
+		secretMap := make(map[string]string, len(valid))
+		creds := make([]store.CredentialRecord, 0, len(valid))
+		for _, vc := range valid {
+			cid := store.NewID()
+			secretMap[cid] = vc.rawKey
+			creds = append(creds, store.CredentialRecord{
+				ID:              cid,
+				Label:           vc.label,
+				MaskedHint:      store.MaskAPIKey(vc.rawKey),
+				Enabled:         vc.enabled,
+				SelectedModel:   vc.model,
+				Models:          vc.models,
+				ConnectionState: "untested",
+			})
+		}
+		if err := store.SaveProviderSecrets(ctx, e.host, pid, secretMap); err != nil {
+			continue
+		}
+		e.mu.Lock()
+		e.state.Providers = append(e.state.Providers, store.ProviderRecord{
+			ID:          pid,
+			Name:        name,
+			BaseURL:     baseURL,
+			Protocol:    proto,
+			Expanded:    len(creds) > 1,
+			CreatedAt:   nowISO,
+			Credentials: creds,
+		})
+		e.mu.Unlock()
+		importedProviders++
+		importedKeys += len(creds)
+	}
+
+	e.mu.Lock()
+	e.state.LegacyMigrated = true
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+	_ = store.SaveState(ctx, e.host, snapshot)
+
+	if importedProviders > 0 || importedKeys > 0 {
+		e.host.Log("info", fmt.Sprintf("已安全继承原有 %d 个 API 服务（共 %d 把加密 Key）", importedProviders, importedKeys))
+		e.setBanner(&statusBanner{
+			Title:   "已继承原有 API 服务",
+			Message: fmt.Sprintf("已自动迁移 %d 个原有 API 服务与 %d 把加密 Key 至基座加密凭据仓。", importedProviders, importedKeys),
+			Tone:    "success",
+		})
+		e.pushLiveUpdates()
+	}
 }
 
 func (e *Engine) persistStateLocked(ctx context.Context) error {

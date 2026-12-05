@@ -135,10 +135,16 @@ for slug in slugs:
     entry = {
         "id": m["id"],
         "name": m["name"],
+    }
+    if m.get("nameEn"):
+        entry["nameEn"] = m["nameEn"]
+    entry.update({
         "version": pkg_version,
         "minHostVersion": m["minHostVersion"],
         "summary": m["summary"],
-    }
+    })
+    if m.get("summaryEn"):
+        entry["summaryEn"] = m["summaryEn"]
     if m.get("icon"):
         entry["icon"] = m["icon"]
     if m.get("replaces"):

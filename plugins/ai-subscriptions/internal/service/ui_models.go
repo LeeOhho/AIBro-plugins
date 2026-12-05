@@ -14,7 +14,7 @@ import (
 const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
-	PluginVersion = "1.0.0"
+	PluginVersion = "1.1.0"
 )
 
 // MARK: - AI Bro v1.2.2 Declarative UI & Menu Bar Wire Models
@@ -71,15 +71,25 @@ type UIAction struct {
 	Form        *UIFormSpec `json:"form,omitempty"`
 }
 
+type UIRingItem struct {
+	ID       string  `json:"id"`
+	Label    string  `json:"label"`
+	Value    string  `json:"value"`
+	Fraction float64 `json:"fraction"`
+	Tone     string  `json:"tone"` // neutral | accent | success | warning | critical
+	Detail   string  `json:"detail,omitempty"`
+}
+
 type UIMetricItem struct {
-	ID                 string    `json:"id"`
-	Label              string    `json:"label"`
-	Value              string    `json:"value"`
-	Detail             string    `json:"detail,omitempty"`
-	Progress           *float64  `json:"progress,omitempty"`
-	Tone               string    `json:"tone"` // neutral | accent | success | warning | critical
-	Sparkline          []float64 `json:"sparkline,omitempty"`
-	SparklineSecondary []float64 `json:"sparklineSecondary,omitempty"`
+	ID                 string       `json:"id"`
+	Label              string       `json:"label"`
+	Value              string       `json:"value"`
+	Detail             string       `json:"detail,omitempty"`
+	Progress           *float64     `json:"progress,omitempty"`
+	Tone               string       `json:"tone"` // neutral | accent | success | warning | critical
+	Sparkline          []float64    `json:"sparkline,omitempty"`
+	SparklineSecondary []float64    `json:"sparklineSecondary,omitempty"`
+	Rings              []UIRingItem `json:"rings,omitempty"`
 }
 
 type UIRowItem struct {
@@ -151,6 +161,8 @@ func windowShortLabel(w string) string {
 	switch w {
 	case "fiveHour":
 		return "5H"
+	case "daily":
+		return "日"
 	case "sevenDay":
 		return "周"
 	case "monthly":
@@ -164,6 +176,8 @@ func windowRemainingLabel(w string) string {
 	switch w {
 	case "fiveHour":
 		return "5H剩"
+	case "daily":
+		return "日剩"
 	case "sevenDay":
 		return "周剩"
 	case "monthly":
@@ -171,6 +185,72 @@ func windowRemainingLabel(w string) string {
 	default:
 		return "剩余"
 	}
+}
+
+func windowOrder(w string) int {
+	switch w {
+	case "fiveHour":
+		return 1
+	case "daily":
+		return 2
+	case "sevenDay":
+		return 3
+	case "monthly":
+		return 4
+	default:
+		return 5
+	}
+}
+
+func extractPeriodicQuotas(items []store.QuotaItem) []store.QuotaItem {
+	var out []store.QuotaItem
+	for _, q := range items {
+		if q.Kind == store.QuotaKindPercent {
+			out = append(out, q)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return windowOrder(out[i].Window) < windowOrder(out[j].Window)
+	})
+	return out
+}
+
+func extractNumericQuotas(items []store.QuotaItem) []store.QuotaItem {
+	var out []store.QuotaItem
+	for _, q := range items {
+		if q.Kind != store.QuotaKindPercent {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func buildRingsForQuotas(prefix string, items []store.QuotaItem) []UIRingItem {
+	periodic := extractPeriodicQuotas(items)
+	if len(periodic) == 0 {
+		return nil
+	}
+	rings := make([]UIRingItem, 0, len(periodic))
+	for _, q := range periodic {
+		frac := math.Max(0, math.Min(1, q.Amount/100.0))
+		fCopy := frac
+		rings = append(rings, UIRingItem{
+			ID:       prefix + "-" + emptyWindowID(q.Window),
+			Label:    windowShortLabel(q.Window),
+			Value:    formatPercent(q.Amount),
+			Fraction: frac,
+			Tone:     uiToneForFraction(&fCopy),
+			Detail:   formatResetClock(q.ResetAt),
+		})
+	}
+	return rings
+}
+
+func emptyWindowID(w string) string {
+	if strings.TrimSpace(w) == "" {
+		return "overall"
+	}
+	return w
 }
 
 func formatCompactNumber(v float64) string {
@@ -325,11 +405,12 @@ func formatResetClock(iso string) string {
 // ProviderAggregation strictly aggregates quotas across enabled credentials only when units are compatible
 // and never treats missing readings as zero.
 type ProviderAggregation struct {
-	Summary       string
-	Fraction      *float64
-	HasAttention  bool
-	ReadableCount int
-	EnabledCount  int
+	Summary        string
+	Fraction       *float64
+	CombinedQuotas []store.QuotaItem
+	HasAttention   bool
+	ReadableCount  int
+	EnabledCount   int
 }
 
 func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
@@ -383,6 +464,7 @@ func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 	if len(enabled) == 1 {
 		agg.Summary = formatQuotaList(withQuota[0].Quotas)
 		agg.Fraction = fractionFromQuota(withQuota[0].Quotas)
+		agg.CombinedQuotas = append([]store.QuotaItem(nil), withQuota[0].Quotas...)
 		if agg.Fraction != nil && *agg.Fraction < 0.30 {
 			agg.HasAttention = true
 		}
@@ -480,6 +562,7 @@ func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 	}
 	agg.Summary = prefix + formatQuotaList(combined)
 	agg.Fraction = fractionFromQuota(combined)
+	agg.CombinedQuotas = combined
 	if agg.Fraction != nil && *agg.Fraction < 0.30 {
 		agg.HasAttention = true
 	}

@@ -11,17 +11,20 @@ import (
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
 	"aibro.plugins/ai-subscriptions/internal/codex"
 	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/hostrpc"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
 type fakeHostClient struct {
-	mu           sync.Mutex
-	secrets      map[string]string
-	storage      map[string]json.RawMessage
-	menuBarPushes []MenuBarPayload
-	invalidates  int
-	badges       []any
-	logs         []string
+	mu                 sync.Mutex
+	secrets            map[string]string
+	storage            map[string]json.RawMessage
+	legacyExport       *hostrpc.LegacyProvidersExport
+	legacyExportCalled int
+	menuBarPushes      []MenuBarPayload
+	invalidates        int
+	badges             []any
+	logs               []string
 }
 
 func newFakeHost() *fakeHostClient {
@@ -93,6 +96,16 @@ func (f *fakeHostClient) StorageDelete(_ context.Context, key string) error {
 	delete(f.storage, key)
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeHostClient) ExportLegacyProviders(_ context.Context) (*hostrpc.LegacyProvidersExport, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.legacyExportCalled++
+	if f.legacyExport == nil {
+		return &hostrpc.LegacyProvidersExport{}, nil
+	}
+	return f.legacyExport, nil
 }
 
 func (f *fakeHostClient) PushMenuBar(payload any) {
@@ -461,5 +474,172 @@ func TestAggregateProviderNeverCombinesIncompatibleUnitsOrMissingReadings(t *tes
 	}
 	if agg := AggregateProvider(pPct); agg.Summary != "池内最低 5H剩 35%" {
 		t.Fatalf("expected '池内最低 5H剩 35%%', got %q", agg.Summary)
+	}
+}
+
+func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
+	host := newFakeHost()
+	fiveH := 82.0
+	sevenD := 76.0
+	eng := NewEngine(host, nil, nil)
+	eng.mu.Lock()
+	eng.state.Codex = store.CodexSnapshot{
+		Status:          "available",
+		MaskedEmail:     "ze***@gmail.com",
+		FiveHourPercent: &fiveH,
+		SevenDayPercent: &sevenD,
+	}
+	eng.state.Providers = []store.ProviderRecord{
+		{
+			ID:       "p-money",
+			Name:     "Iiiiitoken",
+			BaseURL:  "https://api.iiiiitoken.com/v1",
+			Protocol: store.ProtocolOpenAI,
+			Expanded: true,
+			Credentials: []store.CredentialRecord{
+				{
+					ID: "c-m1", Label: "Key 1", MaskedHint: "sk-•••1111", Enabled: true, ConnectionState: "connected",
+					Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 12.5}},
+				},
+			},
+		},
+		{
+			ID:       "p-period",
+			Name:     "MiniMax 订阅",
+			BaseURL:  "https://api.minimaxi.com/v1",
+			Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{
+				{
+					ID: "c-p1", Label: "Key 1", MaskedHint: "sk-•••2222", Enabled: true, ConnectionState: "connected",
+					Quotas: []store.QuotaItem{
+						{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 90},
+						{Kind: store.QuotaKindPercent, Window: "daily", Amount: 64},
+						{Kind: store.QuotaKindPercent, Window: "sevenDay", Amount: 52},
+						{Kind: store.QuotaKindPercent, Window: "monthly", Amount: 41},
+					},
+				},
+			},
+		},
+	}
+	eng.mu.Unlock()
+
+	// 1. Default host (no ui.rings): ZERO hero blocks, ZERO rings field, money card has Progress == nil, >= 3 Bento cards.
+	page := eng.RenderPage()
+	pop := eng.RenderPopover()
+	for _, b := range append(page.Blocks, pop.Blocks...) {
+		if b.Type == "hero" {
+			t.Fatalf("found forbidden hero wide bar block: %s", b.ID)
+		}
+		if b.Type == "list" {
+			for _, row := range b.Rows {
+				if row.Progress != nil {
+					t.Fatalf("list row %s must not emit wide progress bar", row.ID)
+				}
+			}
+		}
+	}
+	if len(page.Blocks) == 0 || page.Blocks[0].Type != "metrics" {
+		t.Fatalf("expected leading Bento metrics block, got %+v", page.Blocks)
+	}
+	items := page.Blocks[0].Items.([]UIMetricItem)
+	if len(items) < 3 {
+		t.Fatalf("expected >= 3 Bento small cards on main page, got %d", len(items))
+	}
+	var moneyCardFound bool
+	for _, item := range items {
+		if len(item.Rings) > 0 {
+			t.Fatalf("must not emit rings when host lacks ui.rings capability: %+v", item)
+		}
+		if item.ID == "card-provider-p-money" {
+			moneyCardFound = true
+			if item.Progress != nil {
+				t.Fatalf("monetary small metric card must not have progress bar: %+v", item)
+			}
+			if item.Value != "$12.5" {
+				t.Fatalf("unexpected monetary card value: %q", item.Value)
+			}
+		}
+	}
+	if !moneyCardFound {
+		t.Fatal("expected monetary API service small card in Bento overview")
+	}
+
+	// 2. Host advertising ui.rings: Codex emits 2 rings (5H/周) and MiniMax emits 4 rings (5H/日/周/月), money still pure metric!
+	eng.ApplyHostCapabilities([]string{"ui.rings"})
+	ringPage := eng.RenderPage()
+	ringItems := ringPage.Blocks[0].Items.([]UIMetricItem)
+	var codexRings, minimaxRings int
+	for _, item := range ringItems {
+		switch item.ID {
+		case "card-codex-rings":
+			codexRings = len(item.Rings)
+			if item.Progress != nil {
+				t.Fatal("ring card should not duplicate horizontal progress bar")
+			}
+		case "card-provider-p-period":
+			minimaxRings = len(item.Rings)
+			if item.Progress != nil {
+				t.Fatal("periodic ring card should not duplicate horizontal progress bar")
+			}
+		case "card-provider-p-money":
+			if len(item.Rings) != 0 || item.Progress != nil {
+				t.Fatalf("monetary card must stay pure small metric card even with ui.rings: %+v", item)
+			}
+		}
+	}
+	if codexRings != 2 {
+		t.Fatalf("expected 2 Codex rings (5H, 周), got %d", codexRings)
+	}
+	if minimaxRings != 4 {
+		t.Fatalf("expected 4 periodic rings (5H, 日, 周, 月), got %d", minimaxRings)
+	}
+}
+
+func TestLegacyProviderMigrationGatedByHostCapability(t *testing.T) {
+	host := newFakeHost()
+	enabled := true
+	host.legacyExport = &hostrpc.LegacyProvidersExport{
+		Providers: []hostrpc.LegacyProviderExport{
+			{
+				Name:     "Iiiiitoken",
+				BaseURL:  "https://api.iiiiitoken.com/v1",
+				Protocol: "openai",
+				Credentials: []hostrpc.LegacyCredentialExport{
+					{Label: "Key 1", APIKey: "sk-legacy-secret-0001", Enabled: &enabled, SelectedModel: "gpt-5.4"},
+					{Label: "Key 2", APIKey: "sk-legacy-secret-0002", Enabled: &enabled, SelectedModel: "gpt-5.4"},
+				},
+			},
+		},
+	}
+
+	eng := NewEngine(host, nil, nil)
+	// Without host.legacyProviders capability -> strict no-op, never calls host RPC.
+	eng.maybeMigrateLegacyProviders(context.Background())
+	if host.legacyExportCalled != 0 || len(eng.state.Providers) != 0 {
+		t.Fatalf("expected no migration without host capability, called=%d providers=%d", host.legacyExportCalled, len(eng.state.Providers))
+	}
+
+	// With host.legacyProviders capability -> migrates once into AES-GCM secrets vault, zero plaintext in storage.
+	eng.ApplyHostCapabilities([]string{"host.legacyProviders"})
+	eng.maybeMigrateLegacyProviders(context.Background())
+	if host.legacyExportCalled != 1 || len(eng.state.Providers) != 1 || len(eng.state.Providers[0].Credentials) != 2 {
+		t.Fatalf("expected 1 migrated provider with 2 keys, called=%d providers=%+v", host.legacyExportCalled, eng.state.Providers)
+	}
+	if !eng.state.LegacyMigrated {
+		t.Fatal("expected LegacyMigrated flag persisted")
+	}
+	storageRaw := string(host.storage[store.StateStorageKey])
+	if strings.Contains(storageRaw, "sk-legacy-secret-0001") {
+		t.Fatal("plaintext legacy key leaked into host.storage!")
+	}
+	pid := eng.state.Providers[0].ID
+	if !strings.Contains(host.secrets[store.ProviderVaultKey(pid)], "sk-legacy-secret-0002") {
+		t.Fatal("expected legacy keys persisted in encrypted host secrets vault")
+	}
+
+	// Second call is idempotent no-op.
+	eng.maybeMigrateLegacyProviders(context.Background())
+	if host.legacyExportCalled != 1 {
+		t.Fatalf("expected one-time migration only, got called=%d", host.legacyExportCalled)
 	}
 }

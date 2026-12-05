@@ -162,6 +162,9 @@ func main() {
 		case "plugin.handshake":
 			var hp handshakeParams
 			_ = json.Unmarshal(msg.Params, &hp)
+			if len(hp.HostCapabilities) > 0 {
+				engine.ApplyHostCapabilities(hp.HostCapabilities)
+			}
 			if len(hp.Options) > 0 {
 				engine.ApplyOptions(hp.Options)
 			}

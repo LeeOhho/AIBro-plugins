@@ -40,6 +40,30 @@ type RequestEnvelope struct {
 	Params  any    `json:"params,omitempty"`
 }
 
+// LegacyCredentialExport represents one legacy host API credential returned by host.legacyProviders.export.
+type LegacyCredentialExport struct {
+	ID            string   `json:"id,omitempty"`
+	Label         string   `json:"label,omitempty"`
+	APIKey        string   `json:"apiKey"`
+	Enabled       *bool    `json:"enabled,omitempty"`
+	SelectedModel string   `json:"selectedModel,omitempty"`
+	Models        []string `json:"models,omitempty"`
+}
+
+// LegacyProviderExport represents one legacy host API provider returned by host.legacyProviders.export.
+type LegacyProviderExport struct {
+	ID          string                   `json:"id,omitempty"`
+	Name        string                   `json:"name"`
+	BaseURL     string                   `json:"baseURL"`
+	Protocol    string                   `json:"protocol,omitempty"`
+	Credentials []LegacyCredentialExport `json:"credentials"`
+}
+
+// LegacyProvidersExport is the response payload of host.legacyProviders.export.
+type LegacyProvidersExport struct {
+	Providers []LegacyProviderExport `json:"providers"`
+}
+
 // HostClient abstracts all Plugin -> Host reverse RPC calls and push notifications.
 type HostClient interface {
 	SecretGet(ctx context.Context, key string) (string, bool, error)
@@ -50,6 +74,8 @@ type HostClient interface {
 	StorageGet(ctx context.Context, key string, dst any) (bool, error)
 	StorageSet(ctx context.Context, key string, value any) error
 	StorageDelete(ctx context.Context, key string) error
+
+	ExportLegacyProviders(ctx context.Context) (*LegacyProvidersExport, error)
 
 	PushMenuBar(payload any)
 	InvalidateUI(target string)
@@ -272,6 +298,22 @@ func (c *StdioClient) StorageSet(ctx context.Context, key string, value any) err
 func (c *StdioClient) StorageDelete(ctx context.Context, key string) error {
 	_, err := c.Call(ctx, "host.storage.delete", map[string]any{"key": key})
 	return err
+}
+
+// ExportLegacyProviders invokes the permission-gated host migration RPC when advertised in hostCapabilities.
+func (c *StdioClient) ExportLegacyProviders(ctx context.Context) (*LegacyProvidersExport, error) {
+	raw, err := c.Call(ctx, "host.legacyProviders.export", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return &LegacyProvidersExport{}, nil
+	}
+	var resp LegacyProvidersExport
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 func (c *StdioClient) PushMenuBar(payload any) {

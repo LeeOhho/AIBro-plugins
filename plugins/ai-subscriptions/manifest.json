@@ -2,9 +2,11 @@
   "schemaVersion": 1,
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
-  "version": "1.0.0",
+  "nameEn": "AI Subscriptions",
+  "version": "1.1.0",
   "minHostVersion": "1.2.2",
   "summary": "合并监控官方 ChatGPT / Codex 双周期额度与自定义 API 服务，支持单 URL 自定义命名并录入多把 AES-GCM 加密 Key、模型目录读取与调用诊断。",
+  "summaryEn": "Unified monitor for official ChatGPT / Codex quota cycles and custom API services with multi-key AES-GCM vault, model catalog discovery, and invocation diagnostics.",
   "icon": "key.horizontal",
   "replaces": [
     "com.aibro.plugin.codex-quota",
@@ -33,6 +35,7 @@
     "sidebarPage": {
       "id": "ai-subscriptions",
       "title": "AI 订阅",
+      "titleEn": "AI Subscriptions",
       "systemImage": "key.horizontal",
       "order": 10
     }
@@ -53,6 +56,10 @@
     {
       "kind": "storage.pluginKV",
       "reason": "在插件专属隔离目录保存自定义 API 名称、地址、模型选择与最近一次额度缓存"
+    },
+    {
+      "kind": "migration.legacyApiProviders",
+      "reason": "首次升级时通过宿主受控只读接口继承旧版 API 服务名称、地址与加密 Key（仅执行一次，绝不绕过宿主沙盒）"
     }
   ],
   "optionsSchema": [
