@@ -484,6 +484,36 @@ public struct ZombieParentSnapshot: Sendable, Equatable {
     }
 }
 
+public struct TelemetryHistorySnapshot: Sendable, Equatable {
+    public let netRx: [Double]
+    public let netTx: [Double]
+    public let cpu: [Double]
+    public let gpu: [Double]
+    public let powerWatts: [Double]
+
+    public static let empty = TelemetryHistorySnapshot(
+        netRx: [],
+        netTx: [],
+        cpu: [],
+        gpu: [],
+        powerWatts: []
+    )
+
+    public init(
+        netRx: [Double],
+        netTx: [Double],
+        cpu: [Double],
+        gpu: [Double],
+        powerWatts: [Double]
+    ) {
+        self.netRx = netRx
+        self.netTx = netTx
+        self.cpu = cpu
+        self.gpu = gpu
+        self.powerWatts = powerWatts
+    }
+}
+
 public struct MacSystemSnapshot: Sendable, Equatable {
     public let timestamp: Date
     public let hardware: HardwareSnapshot
@@ -500,6 +530,7 @@ public struct MacSystemSnapshot: Sendable, Equatable {
     public let processAlerts: [ProcessAlertSnapshot]
     public let zombieCount: Int
     public let zombieParents: [ZombieParentSnapshot]
+    public let history: TelemetryHistorySnapshot
 
     public init(
         timestamp: Date,
@@ -516,7 +547,8 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         processCollectedAt: Date? = nil,
         processAlerts: [ProcessAlertSnapshot] = [],
         zombieCount: Int = 0,
-        zombieParents: [ZombieParentSnapshot] = []
+        zombieParents: [ZombieParentSnapshot] = [],
+        history: TelemetryHistorySnapshot = .empty
     ) {
         self.timestamp = timestamp
         self.hardware = hardware
@@ -533,5 +565,6 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         self.processAlerts = processAlerts
         self.zombieCount = zombieCount
         self.zombieParents = zombieParents
+        self.history = history
     }
 }

@@ -288,6 +288,7 @@ private func makeFixtureSnapshot(now: Date = .now) -> MacSystemSnapshot {
         hardware: HardwareSnapshot(modelName: "Mac mini", chipName: "Apple M6", osVersion: "macOS 27.0.1", refreshRateHz: 120, uptimeSeconds: 90_000),
         cpu: CPUSnapshot(
             usagePercent: 24.0,
+            perCoreUsage: [42.0, 38.0, 28.0, 22.0, 18.0, 15.0, 12.0, 10.0, 8.0, 6.0, 5.0, 4.0],
             load1: 1.85, load5: 1.60, load15: 1.40,
             logicalCores: 12,
             tiers: [
@@ -336,7 +337,14 @@ private func makeFixtureSnapshot(now: Date = .now) -> MacSystemSnapshot {
         processCollectedAt: now,
         processAlerts: [],
         zombieCount: 0,
-        zombieParents: []
+        zombieParents: [],
+        history: TelemetryHistorySnapshot(
+            netRx: [0.10, 0.45, 0.80, 0.62],
+            netTx: [0.05, 0.12, 0.18, 0.14],
+            cpu: [0.15, 0.20, 0.30, 0.24],
+            gpu: [0.05, 0.10, 0.12, 0.08],
+            powerWatts: [0.18, 0.22, 0.20, 0.19]
+        )
     )
 }
 
@@ -406,7 +414,7 @@ func serverAvoidsDoubleCollectionAndConformsToHostSchema() throws {
     #expect(jsonText.contains("代理 SOCKS 127.0.0.1:17890"))
 
     // Verify every block uses only host-supported PluginUIBlock types and valid tones
-    let allowedBlockTypes: Set<String> = ["hero", "metrics", "list", "callout", "actions", "empty"]
+    let allowedBlockTypes: Set<String> = ["hero", "metrics", "bars", "list", "callout", "actions", "empty"]
     let allowedUITones: Set<String> = ["neutral", "accent", "success", "warning", "critical"]
     let pageBlocks = try #require(pageReply?["blocks"] as? [[String: Any]])
     #expect(pageBlocks.count <= 24)
@@ -507,7 +515,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.1.0 schema")
+@Test("manifest.json is valid JSON with updated v1.2.0 schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -517,7 +525,8 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.1.0")
+    #expect(obj["version"] as? String == "1.2.0")
+    #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     let options = try #require(obj["optionsSchema"] as? [[String: Any]])
     let keys = Set(options.compactMap { $0["key"] as? String })
@@ -525,4 +534,101 @@ func manifestJSONValid() throws {
     #expect(keys.contains("runawayProcessAlert"))
     #expect(keys.contains("lowBatteryAlert"))
     #expect(keys.contains("lowDiskAlert"))
+}
+
+// MARK: - Ring Buffer, Sparkline Normalization & v1.2.2 Bars Gating Tests
+
+@Test("TelemetryRingBuffer preserves chronological order across wrap-around")
+func ringBufferChronologicalWrap() {
+    var ring = TelemetryRingBuffer(capacity: 4)
+    #expect(ring.values().isEmpty)
+    ring.append(1)
+    ring.append(2)
+    #expect(ring.values() == [1, 2])
+    ring.append(3)
+    ring.append(4)
+    ring.append(5)
+    ring.append(6)
+    #expect(ring.values() == [3, 4, 5, 6])
+}
+
+@Test("Sparkline rate normalization applies shared peak and quiet noise floor")
+func sparklineNormalizationFloorAndPeak() {
+    // Below 64 KB/s floor -> small values stay low instead of falsely hitting 1.0
+    let quiet = TelemetryAlgorithms.normalizeRatePair(primary: [1_024, 2_048], secondary: [512, 1_024], floor: 65_536)
+    #expect(quiet.primary[1] < 0.05)
+    #expect(quiet.secondary[1] < 0.02)
+
+    // Above floor -> shared peak scales both primary and secondary cleanly to 0...1
+    let active = TelemetryAlgorithms.normalizeRatePair(primary: [500_000, 1_000_000], secondary: [250_000, 500_000], floor: 65_536)
+    #expect(abs(active.primary[0] - 0.5) < 0.001)
+    #expect(abs(active.primary[1] - 1.0) < 0.001)
+    #expect(abs(active.secondary[1] - 0.5) < 0.001)
+}
+
+@Test("Host version gate enables type=bars strictly on AI Bro >= 1.2.2 or dev builds")
+func hostSupportsBarsVersionGate() {
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: nil) == false)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "") == false)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "1.1.0") == false)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "1.2.0") == false)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "1.2.1") == false)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "2026.12.5") == false)
+
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "1.2.2") == true)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "v1.2.2") == true)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "1.2.3") == true)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "1.3.0") == true)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "2.0.0") == true)
+    #expect(TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: "dev") == true)
+}
+
+@Test("Server gates bars block by hostVersion while always emitting safe sparklines")
+func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
+    let t0 = Date(timeIntervalSince1970: 4_000_000)
+
+    // Case 1: Older host v1.2.1 -> sparklines present, NO `bars` block
+    let oldMock = MockCollector(snapshot: makeFixtureSnapshot(now: t0))
+    let oldCaptured = CapturedMessages()
+    let oldServer = MacMonitorServer(collector: oldMock, writer: { oldCaptured.append($0) }, enableTimer: false)
+    oldServer.handleMessageSync(["id": "h1", "method": "plugin.handshake", "params": ["hostVersion": "1.2.1"]], now: t0)
+    oldServer.handleMessageSync(["id": "p1", "method": "page.render", "params": [:]], now: t0.addingTimeInterval(0.05))
+
+    let oldPage = try #require(oldCaptured.all().first { ($0["id"] as? String) == "p1" }?["result"] as? [String: Any])
+    let oldBlocks = try #require(oldPage["blocks"] as? [[String: Any]])
+    #expect(oldBlocks.contains { ($0["type"] as? String) == "bars" } == false)
+
+    // Case 2: AI Bro v1.2.2 -> sparklines present AND `page-cpu-cores` (`type: "bars"`) emitted with 12 cores
+    let newMock = MockCollector(snapshot: makeFixtureSnapshot(now: t0))
+    let newCaptured = CapturedMessages()
+    let newServer = MacMonitorServer(collector: newMock, writer: { newCaptured.append($0) }, enableTimer: false)
+    newServer.handleMessageSync(["id": "h1", "method": "plugin.handshake", "params": ["hostVersion": "1.2.2"]], now: t0)
+    newServer.handleMessageSync(["id": "p1", "method": "page.render", "params": [:]], now: t0.addingTimeInterval(0.05))
+    newServer.handleMessageSync(["id": "pop1", "method": "popover.render", "params": [:]], now: t0.addingTimeInterval(0.06))
+
+    let newPage = try #require(newCaptured.all().first { ($0["id"] as? String) == "p1" }?["result"] as? [String: Any])
+    let newBlocks = try #require(newPage["blocks"] as? [[String: Any]])
+    let barsBlock = try #require(newBlocks.first { ($0["type"] as? String) == "bars" })
+    #expect(barsBlock["id"] as? String == "page-cpu-cores")
+    let barItems = try #require(barsBlock["items"] as? [[String: Any]])
+    #expect(barItems.count == 12)
+    #expect(barItems[0]["label"] as? String == "C1")
+    #expect(barItems[0]["valueText"] as? String == "42%")
+
+    // Sparklines emitted on main page metrics (m-net, m-cpu, m-gpu, m-power) and popover hero
+    let metricsBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-metrics" })
+    let metricItems = try #require(metricsBlock["items"] as? [[String: Any]])
+    let netMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-net" })
+    #expect((netMetric["sparkline"] as? [Double])?.count == 4)
+    #expect((netMetric["sparklineSecondary"] as? [Double])?.count == 4)
+    let cpuMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-cpu" })
+    #expect((cpuMetric["sparkline"] as? [Double])?.count == 4)
+    let powerMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-power" })
+    #expect((powerMetric["sparkline"] as? [Double])?.count == 4)
+
+    let popDoc = try #require(newCaptured.all().first { ($0["id"] as? String) == "pop1" }?["result"] as? [String: Any])
+    let popBlocks = try #require(popDoc["blocks"] as? [[String: Any]])
+    let popHero = try #require(popBlocks.first { ($0["id"] as? String) == "pop-network" })
+    #expect((popHero["sparkline"] as? [Double])?.count == 4)
+    #expect((popHero["sparklineSecondary"] as? [Double])?.count == 4)
 }

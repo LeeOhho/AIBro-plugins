@@ -30,6 +30,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private let enableTimer: Bool
 
     private var options = MonitorOptions()
+    private var hostVersion: String?
     private var latestSnapshot: MacSystemSnapshot
     private var latestSnapshotAt: Date = .distantPast
     private var lastUIRequestAt: Date = .distantPast
@@ -90,8 +91,12 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         switch method {
         case "plugin.handshake":
-            if let opts = params["options"] as? [String: Any] {
-                stateLock.withLock { options.apply(raw: opts) }
+            let incomingHostVersion = params["hostVersion"] as? String
+            stateLock.withLock {
+                hostVersion = incomingHostVersion
+                if let opts = params["options"] as? [String: Any] {
+                    options.apply(raw: opts)
+                }
             }
             let result: [String: Any] = [
                 "protocolVersion": 1,
@@ -100,7 +105,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                 "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
             ]
             sendResponse(id: reqID, result: result)
-            sendLog(level: "info", message: "Mac 状态监控 v\(MacMonitorPresenter.pluginVersion) 已就绪（采样间隔 \(Int(currentOptions().refreshSeconds))s）")
+            let barsNote = currentSupportsBarsBlock() ? "，已启用核心柱阵与实时曲线" : ""
+            sendLog(level: "info", message: "Mac 状态监控 v\(MacMonitorPresenter.pluginVersion) 已就绪（采样间隔 \(Int(currentOptions().refreshSeconds))s\(barsNote)）")
             refreshAndPush(now: now, forceProcesses: false)
             if enableTimer {
                 // Warm-up push ~0.85s after startup so live CPU/network/disk I/O deltas & async metadata land quickly.
@@ -135,7 +141,14 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "page.render":
             let opts = currentOptions()
             let snap = snapshotForUIRequest(now: now, options: opts)
-            sendResponse(id: reqID, result: MacMonitorPresenter.pageDocument(snapshot: snap, options: opts))
+            sendResponse(
+                id: reqID,
+                result: MacMonitorPresenter.pageDocument(
+                    snapshot: snap,
+                    options: opts,
+                    supportsBarsBlock: currentSupportsBarsBlock()
+                )
+            )
 
         case "page.action":
             let actionID = params["actionId"] as? String ?? ""
@@ -166,7 +179,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                     processCollectedAt: existing.processCollectedAt,
                     processAlerts: existing.processAlerts,
                     zombieCount: existing.zombieCount,
-                    zombieParents: existing.zombieParents
+                    zombieParents: existing.zombieParents,
+                    history: existing.history
                 )
                 stateLock.withLock {
                     latestSnapshot = snap
@@ -179,7 +193,14 @@ public final class MacMonitorServer: @unchecked Sendable {
                     latestSnapshotAt = now
                 }
             }
-            sendResponse(id: reqID, result: MacMonitorPresenter.pageDocument(snapshot: snap, options: opts))
+            sendResponse(
+                id: reqID,
+                result: MacMonitorPresenter.pageDocument(
+                    snapshot: snap,
+                    options: opts,
+                    supportsBarsBlock: currentSupportsBarsBlock()
+                )
+            )
             sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
 
         case "plugin.shutdown":
@@ -292,6 +313,11 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     private func currentOptions() -> MonitorOptions {
         stateLock.withLock { options }
+    }
+
+    private func currentSupportsBarsBlock() -> Bool {
+        let ver = stateLock.withLock { hostVersion }
+        return TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: ver)
     }
 
     private func currentSnapshot() -> MacSystemSnapshot {

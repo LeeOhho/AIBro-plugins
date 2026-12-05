@@ -546,6 +546,113 @@ public enum TelemetryAlgorithms {
         }
         return "\(m)分钟"
     }
+
+    // MARK: 10. Sparkline Normalization & Host Capability Gating
+
+    /// Normalizes a fixed-scale percentage series (`0...100`) to `0.0...1.0`.
+    public static func normalizePercentSeries(_ values: [Double]) -> [Double] {
+        values.map { raw in
+            guard raw.isFinite else { return 0 }
+            return min(1.0, max(0.0, raw / 100.0))
+        }
+    }
+
+    /// Normalizes a pair of rate series (e.g. RX + TX) against their shared window peak
+    /// with a minimum noise floor so tiny idle pings do not appear as full-scale spikes.
+    public static func normalizeRatePair(
+        primary: [Double],
+        secondary: [Double],
+        floor: Double
+    ) -> (primary: [Double], secondary: [Double]) {
+        let peakPrimary = primary.filter(\.isFinite).max() ?? 0
+        let peakSecondary = secondary.filter(\.isFinite).max() ?? 0
+        let scale = max(floor, max(peakPrimary, peakSecondary))
+        guard scale > 0 else {
+            return (primary.map { _ in 0 }, secondary.map { _ in 0 })
+        }
+        let normP = primary.map { v -> Double in
+            guard v.isFinite else { return 0 }
+            return min(1.0, max(0.0, v / scale))
+        }
+        let normS = secondary.map { v -> Double in
+            guard v.isFinite else { return 0 }
+            return min(1.0, max(0.0, v / scale))
+        }
+        return (normP, normS)
+    }
+
+    /// Normalizes a single unbounded metric series (e.g. system wattage) against its peak with a floor.
+    public static func normalizePeakSeries(_ values: [Double], floor: Double) -> [Double] {
+        let peak = values.filter(\.isFinite).max() ?? 0
+        let scale = max(floor, peak)
+        guard scale > 0 else { return values.map { _ in 0 } }
+        return values.map { v in
+            guard v.isFinite else { return 0 }
+            return min(1.0, max(0.0, v / scale))
+        }
+    }
+
+    /// Checks whether the connected AI Bro host supports declarative `type: "bars"` blocks
+    /// (introduced in AI Bro v1.2.2 alongside lossy block decoding).
+    /// Non-SemVer dev strings (e.g. `"dev"`) are treated as compatible.
+    public static func hostSupportsBarsBlock(hostVersion: String?) -> Bool {
+        guard let raw = hostVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        let clean = raw.hasPrefix("v") || raw.hasPrefix("V") ? String(raw.dropFirst()) : raw
+        let core = clean.split(separator: "-", maxSplits: 1).first.map(String.init) ?? clean
+        let parts = core.split(separator: ".").compactMap { Int($0) }
+        guard parts.count >= 2 else {
+            // Non-SemVer development builds (e.g. "dev") run latest host code.
+            return true
+        }
+        let major = parts[0]
+        let minor = parts[1]
+        let patch = parts.count >= 3 ? parts[2] : 0
+        // Legacy pre-1.0 date versions (e.g. 2026.12.5) predate v1.2.2.
+        if major >= 2000 { return false }
+        if major != 1 { return major > 1 }
+        if minor != 2 { return minor > 2 }
+        return patch >= 2
+    }
+}
+
+// MARK: - Fixed-Capacity Chronological Ring Buffer
+
+public struct TelemetryRingBuffer: Sendable, Equatable {
+    private var storage: [Double]
+    private var writeIndex: Int = 0
+    private var count: Int = 0
+    public let capacity: Int
+
+    public init(capacity: Int = 60) {
+        let cap = max(2, capacity)
+        self.capacity = cap
+        self.storage = Array(repeating: 0, count: cap)
+    }
+
+    public mutating func append(_ value: Double) {
+        let safe = value.isFinite ? max(0, value) : 0
+        storage[writeIndex] = safe
+        writeIndex = (writeIndex + 1) % capacity
+        if count < capacity {
+            count += 1
+        }
+    }
+
+    /// Returns stored values in chronological order (oldest -> newest).
+    public func values() -> [Double] {
+        guard count > 0 else { return [] }
+        if count < capacity {
+            return Array(storage[0..<count])
+        }
+        var out: [Double] = []
+        out.reserveCapacity(capacity)
+        out.append(contentsOf: storage[writeIndex..<capacity])
+        out.append(contentsOf: storage[0..<writeIndex])
+        return out
+    }
 }
 
 // MARK: - Sustained Runaway Process Watcher

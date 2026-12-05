@@ -31,7 +31,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "Mac 状态监控"
-    public static let pluginVersion = "1.1.0"
+    public static let pluginVersion = "1.2.0"
 
     // MARK: Formatting Helpers
 
@@ -381,13 +381,13 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        // Block 1: Live Network Speed Hero (with interface, IP, and Proxy/VPN label)
+        // Block 1: Live Network Speed Hero (with dual-line RX/TX sparkline, interface, IP, and Proxy/VPN label)
         var netSubParts: [String] = [snapshot.network.interfaceName]
         if let ip = snapshot.network.ipAddress { netSubParts.append(ip) }
         if snapshot.network.proxy.enabled {
             netSubParts.append(snapshot.network.proxy.shortLabel)
         }
-        blocks.append([
+        var netHeroBlock: [String: Any] = [
             "type": "hero",
             "id": "pop-network",
             "title": "实时网速",
@@ -401,7 +401,14 @@ public enum MacMonitorPresenter {
                     "style": "quiet",
                 ],
             ],
-        ])
+        ]
+        if snapshot.history.netRx.count >= 2 {
+            netHeroBlock["sparkline"] = snapshot.history.netRx
+            if snapshot.history.netTx.count >= 2 {
+                netHeroBlock["sparklineSecondary"] = snapshot.history.netTx
+            }
+        }
+        blocks.append(netHeroBlock)
 
         // Block 2: 2x2 Hardware Metrics (CPU, GPU, Memory+Swap, Storage+I/O)
         let cpuDetail = snapshot.cpu.thermalState == .nominal
@@ -411,23 +418,33 @@ public enum MacMonitorPresenter {
             ? "\(formatBytes(snapshot.memory.usedBytes)) · Swap \(formatBytes(snapshot.memory.swapUsedBytes))"
             : "\(formatBytes(snapshot.memory.usedBytes)) · \(snapshot.memory.pressureLabel)"
 
+        var popCPUCard: [String: Any] = [
+            "id": "pm-cpu",
+            "label": "CPU",
+            "value": "\(cpuInt)%",
+            "detail": cpuDetail,
+            "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
+            "tone": loadTone(percent: snapshot.cpu.usagePercent),
+        ]
+        if snapshot.history.cpu.count >= 2 {
+            popCPUCard["sparkline"] = snapshot.history.cpu
+        }
+
+        var popGPUCard: [String: Any] = [
+            "id": "pm-gpu",
+            "label": "GPU",
+            "value": gpuInt.map { "\($0)%" } ?? "空闲",
+            "detail": snapshot.gpu.inUseMemoryBytes.map { "显存 \(formatBytes($0))" } ?? snapshot.gpu.modelName,
+            "progress": (snapshot.gpu.deviceUtilization ?? 0) / 100.0,
+            "tone": loadTone(percent: snapshot.gpu.deviceUtilization ?? 0),
+        ]
+        if snapshot.history.gpu.count >= 2 {
+            popGPUCard["sparkline"] = snapshot.history.gpu
+        }
+
         var metricItems: [[String: Any]] = [
-            [
-                "id": "pm-cpu",
-                "label": "CPU",
-                "value": "\(cpuInt)%",
-                "detail": cpuDetail,
-                "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
-                "tone": loadTone(percent: snapshot.cpu.usagePercent),
-            ],
-            [
-                "id": "pm-gpu",
-                "label": "GPU",
-                "value": gpuInt.map { "\($0)%" } ?? "空闲",
-                "detail": snapshot.gpu.inUseMemoryBytes.map { "显存 \(formatBytes($0))" } ?? snapshot.gpu.modelName,
-                "progress": (snapshot.gpu.deviceUtilization ?? 0) / 100.0,
-                "tone": loadTone(percent: snapshot.gpu.deviceUtilization ?? 0),
-            ],
+            popCPUCard,
+            popGPUCard,
             [
                 "id": "pm-mem",
                 "label": "内存",
@@ -558,7 +575,11 @@ public enum MacMonitorPresenter {
 
     // MARK: 3. Full Sidebar Page Document (`page.render`)
 
-    public static func pageDocument(snapshot: MacSystemSnapshot, options: MonitorOptions) -> [String: Any] {
+    public static func pageDocument(
+        snapshot: MacSystemSnapshot,
+        options: MonitorOptions,
+        supportsBarsBlock: Bool = false
+    ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
         let gpuInt = snapshot.gpu.deviceUtilization.map { Int($0.rounded()) }
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
@@ -641,30 +662,48 @@ public enum MacMonitorPresenter {
             "占用 \(memInt)% · 内存压力：\(snapshot.memory.pressureLabel)"
         }
 
+        var netCard: [String: Any] = [
+            "id": "m-net",
+            "label": "实时网速",
+            "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
+            "detail": netDetailParts.joined(separator: " · "),
+            "tone": "accent",
+        ]
+        if snapshot.history.netRx.count >= 2 {
+            netCard["sparkline"] = snapshot.history.netRx
+            if snapshot.history.netTx.count >= 2 {
+                netCard["sparklineSecondary"] = snapshot.history.netTx
+            }
+        }
+
+        var cpuCard: [String: Any] = [
+            "id": "m-cpu",
+            "label": "CPU 占用",
+            "value": "\(cpuInt)%",
+            "detail": coreDetail,
+            "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
+            "tone": loadTone(percent: snapshot.cpu.usagePercent),
+        ]
+        if snapshot.history.cpu.count >= 2 {
+            cpuCard["sparkline"] = snapshot.history.cpu
+        }
+
+        var gpuCard: [String: Any] = [
+            "id": "m-gpu",
+            "label": "GPU 占用",
+            "value": gpuInt.map { "\($0)%" } ?? "空闲",
+            "detail": gpuDetailParts.joined(separator: " · "),
+            "progress": (snapshot.gpu.deviceUtilization ?? 0) / 100.0,
+            "tone": loadTone(percent: snapshot.gpu.deviceUtilization ?? 0),
+        ]
+        if snapshot.history.gpu.count >= 2 {
+            gpuCard["sparkline"] = snapshot.history.gpu
+        }
+
         var cards: [[String: Any]] = [
-            [
-                "id": "m-net",
-                "label": "实时网速",
-                "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
-                "detail": netDetailParts.joined(separator: " · "),
-                "tone": "accent",
-            ],
-            [
-                "id": "m-cpu",
-                "label": "CPU 占用",
-                "value": "\(cpuInt)%",
-                "detail": coreDetail,
-                "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
-                "tone": loadTone(percent: snapshot.cpu.usagePercent),
-            ],
-            [
-                "id": "m-gpu",
-                "label": "GPU 占用",
-                "value": gpuInt.map { "\($0)%" } ?? "空闲",
-                "detail": gpuDetailParts.joined(separator: " · "),
-                "progress": (snapshot.gpu.deviceUtilization ?? 0) / 100.0,
-                "tone": loadTone(percent: snapshot.gpu.deviceUtilization ?? 0),
-            ],
+            netCard,
+            cpuCard,
+            gpuCard,
             [
                 "id": "m-mem",
                 "label": "内存与 Swap",
@@ -694,6 +733,27 @@ public enum MacMonitorPresenter {
             "id": "page-metrics",
             "items": cards,
         ])
+
+        // Block 1b: Per-Core CPU Utilization Matrix (AI Bro v1.2.2+ `type: "bars"`)
+        if supportsBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
+            let coreItems: [[String: Any]] = snapshot.cpu.perCoreUsage.prefix(32).enumerated().map { idx, pct in
+                let rounded = Int(pct.rounded())
+                return [
+                    "id": "core-\(idx)",
+                    "label": "C\(idx + 1)",
+                    "fraction": min(1.0, max(0.0, pct / 100.0)),
+                    "valueText": "\(rounded)%",
+                    "tone": loadTone(percent: pct),
+                ]
+            }
+            blocks.append([
+                "type": "bars",
+                "id": "page-cpu-cores",
+                "title": "CPU 各核心负载",
+                "subtitle": "\(snapshot.cpu.topologySummary) · 平均 \(cpuInt)%",
+                "items": coreItems,
+            ])
+        }
 
         // Block 2: Memory Breakdown, Power & Network Details
         var systemDetailRows: [[String: Any]] = [
@@ -890,13 +950,17 @@ public enum MacMonitorPresenter {
                let pct = lowBT.batteryPercent {
                 details.append("\(lowBT.name) \(pct)%")
             }
-            return [
+            var card: [String: Any] = [
                 "id": "m-power",
                 "label": "整机功耗",
                 "value": formatWatts(watts),
                 "detail": details.joined(separator: " · "),
                 "tone": snapshot.cpu.thermalState == .nominal ? "accent" : snapshot.cpu.thermalState.tone,
             ]
+            if snapshot.history.powerWatts.count >= 2 {
+                card["sparkline"] = snapshot.history.powerWatts
+            }
+            return card
         }
         let btBatteryList = snapshot.bluetoothDevices.filter { $0.batteryPercent != nil }
         if let lowest = btBatteryList.first, let pct = lowest.batteryPercent {

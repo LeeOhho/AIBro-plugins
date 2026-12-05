@@ -47,6 +47,14 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private var prevDiskIOTimestamp: Date?
     private var cachedDiskIO: DiskIOSnapshot = .zero
 
+    // 60-sample chronological ring buffers for native sparklines
+    private var netRxHistory = TelemetryRingBuffer(capacity: 60)
+    private var netTxHistory = TelemetryRingBuffer(capacity: 60)
+    private var cpuHistory = TelemetryRingBuffer(capacity: 60)
+    private var gpuHistory = TelemetryRingBuffer(capacity: 60)
+    private var powerWattsHistory = TelemetryRingBuffer(capacity: 60)
+    private var lastHistoryRecordedAt: Date = .distantPast
+
     // Cached process enrichment & sustained runaway process watcher
     private let processWatcher = ProcessWatcher(cpuThreshold: 100.0, windowSeconds: 30.0)
     private var cachedAllProcesses: [ProcessSnapshot] = []
@@ -162,6 +170,15 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             refreshProcessTable(now: now)
         }
 
+        let history = recordAndBuildHistory(
+            now: now,
+            cpuPercent: cpu.usagePercent,
+            gpuPercent: gpu.deviceUtilization,
+            netRxBytesPerSec: network.rxBytesPerSec,
+            netTxBytesPerSec: network.txBytesPerSec,
+            systemPowerWatts: power.systemPowerWatts
+        )
+
         let (topProcs, procTime, alerts, zombieCount, zombieParents) = lock.withLock {
             (
                 Self.sortTopProcesses(cachedAllProcesses, sortBy: processSort, limit: 8),
@@ -187,8 +204,44 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             processCollectedAt: procTime,
             processAlerts: alerts,
             zombieCount: zombieCount,
-            zombieParents: zombieParents
+            zombieParents: zombieParents,
+            history: history
         )
+    }
+
+    private func recordAndBuildHistory(
+        now: Date,
+        cpuPercent: Double,
+        gpuPercent: Double?,
+        netRxBytesPerSec: Double,
+        netTxBytesPerSec: Double,
+        systemPowerWatts: Double?
+    ) -> TelemetryHistorySnapshot {
+        lock.withLock {
+            if hasMeasuredLiveDelta && now.timeIntervalSince(lastHistoryRecordedAt) >= 0.6 {
+                netRxHistory.append(netRxBytesPerSec)
+                netTxHistory.append(netTxBytesPerSec)
+                cpuHistory.append(cpuPercent)
+                gpuHistory.append(gpuPercent ?? 0)
+                if let watts = systemPowerWatts, watts.isFinite, watts >= 0 {
+                    powerWattsHistory.append(watts)
+                }
+                lastHistoryRecordedAt = now
+            }
+
+            let netPair = TelemetryAlgorithms.normalizeRatePair(
+                primary: netRxHistory.values(),
+                secondary: netTxHistory.values(),
+                floor: 65_536.0 // 64 KB/s floor prevents tiny background pings from spiking full-height
+            )
+            return TelemetryHistorySnapshot(
+                netRx: netPair.primary,
+                netTx: netPair.secondary,
+                cpu: TelemetryAlgorithms.normalizePercentSeries(cpuHistory.values()),
+                gpu: TelemetryAlgorithms.normalizePercentSeries(gpuHistory.values()),
+                powerWatts: TelemetryAlgorithms.normalizePeakSeries(powerWattsHistory.values(), floor: 25.0)
+            )
+        }
     }
 
     /// Re-sorts cached processes immediately (e.g. when toggling CPU/memory sort) without unnecessary I/O.
