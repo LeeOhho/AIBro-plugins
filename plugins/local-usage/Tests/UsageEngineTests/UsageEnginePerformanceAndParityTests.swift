@@ -277,4 +277,111 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertLessThan(restartMs, 500, "Restart warm check should hit persisted replay header cache")
         await restarted.stopDiscovery()
     }
+
+    // MARK: - Factory / Droid Cached Token Semantics & Companion Updates
+
+    func testDroidFactoryCachedSessionsAndCompanionUpdates() async throws {
+        let root = try makeTempRoot("droid-factory"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let projectDir = home.appendingPathComponent(".factory/sessions/-Users-dev-work-AIBro", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        let nowISO = ISO8601DateFormatter().string(from: Date.now)
+        let longTitle = String(repeating: "T", count: 700)
+
+        // Session 1: Anthropic-style Factory tokenUsage where cacheReadTokens >> inputTokens,
+        // cacheCreationTokens > 0, thinkingTokens <= outputTokens, and session_start cwd > byte 512.
+        let s1Jsonl = projectDir.appendingPathComponent("sess-1.jsonl")
+        let s1Settings = projectDir.appendingPathComponent("sess-1.settings.json")
+        let s1Log = """
+            {"type":"session_start","id":"sess-1","title":"\(longTitle)","cwd":"/Users/dev/work/AIBro"}
+            {"type":"message","id":"m1","timestamp":"\(nowISO)","message":{"role":"user","content":"hi"}}
+            {"type":"message","id":"m2","timestamp":"\(nowISO)","message":{"role":"assistant","content":"ok"}}
+            """ + "\n"
+        try Data(s1Log.utf8).write(to: s1Jsonl)
+        let s1Meta = """
+            {
+              "model": "claude-opus-5-5",
+              "tokenUsage": {
+                "inputTokens": 42,
+                "outputTokens": 14867,
+                "cacheCreationTokens": 181478,
+                "cacheReadTokens": 1878468,
+                "thinkingTokens": 10411
+              }
+            }
+            """
+        try Data(s1Meta.utf8).write(to: s1Settings)
+
+        // Session 2: provider where thinkingTokens > outputTokens (must fall back gracefully instead of dropping!)
+        let s2Jsonl = projectDir.appendingPathComponent("sess-2.jsonl")
+        let s2Settings = projectDir.appendingPathComponent("sess-2.settings.json")
+        let s2Log = """
+            {"type":"session_start","id":"sess-2","title":"short","cwd":"/Users/dev/work/AIBro"}
+            {"type":"message","id":"m3","timestamp":"\(nowISO)","message":{"role":"assistant","content":"ok"}}
+            """ + "\n"
+        try Data(s2Log.utf8).write(to: s2Jsonl)
+        let s2Meta = """
+            {
+              "model": "reasoning-ext",
+              "tokenUsage": {
+                "inputTokens": 100,
+                "outputTokens": 200,
+                "cacheCreationTokens": 50,
+                "cacheReadTokens": 500,
+                "thinkingTokens": 350
+              }
+            }
+            """
+        try Data(s2Meta.utf8).write(to: s2Settings)
+
+        let dbURL = root.appendingPathComponent("usage.sqlite3")
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home)
+        for src in UsageSource.allCases where src != .droid { _ = try await monitor.setEnabled(false, source: src) }
+
+        let snap = try await monitor.collect()
+        let droidStatus = try XCTUnwrap(snap.sources.first { $0.source == .droid })
+        XCTAssertEqual(droidStatus.incomplete, false, "Cached Factory sessions must not fail with UsageReadError.incompatible")
+        XCTAssertEqual(droidStatus.pending, false)
+
+        let summary = snap.summary(days: 7)
+        // Session 1: input = 42 + 181478 + 1878468 = 2059988, output = 14867, reasoning = 10411
+        // Session 2: input = 100 + 50 + 500 = 650, output = 200 + 350 = 550, reasoning = 350
+        XCTAssertEqual(summary.tokens.input, 2_059_988 + 650)
+        XCTAssertEqual(summary.tokens.output, 14_867 + 550)
+        XCTAssertEqual(summary.tokens.cacheRead, 1_878_468 + 500)
+        XCTAssertEqual(summary.tokens.cacheWrite, 181_478 + 50)
+        XCTAssertEqual(summary.tokens.reasoning, 10_411 + 350)
+
+        XCTAssertTrue(
+            snap.records.contains { $0.source == .droid && ($0.project?.hasPrefix("AIBro") == true) },
+            "Long session_start title must not hide cwd project attribution"
+        )
+
+        // Now update ONLY sess-1.settings.json (leaving sess-1.jsonl untouched) -> must update live!
+        let s1MetaUpdated = """
+            {
+              "model": "claude-opus-5-5",
+              "tokenUsage": {
+                "inputTokens": 50,
+                "outputTokens": 15000,
+                "cacheCreationTokens": 190000,
+                "cacheReadTokens": 2000000,
+                "thinkingTokens": 10500
+              }
+            }
+            """
+        try Data(s1MetaUpdated.utf8).write(to: s1Settings)
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(2)], ofItemAtPath: s1Settings.path)
+
+        let snap2 = try await monitor.collect()
+        let summary2 = snap2.summary(days: 7)
+        // Session 1 updated: input = 50 + 190000 + 2000000 = 2190050, output = 15000
+        XCTAssertEqual(summary2.tokens.input, 2_190_050 + 650)
+        XCTAssertEqual(summary2.tokens.output, 15_000 + 550)
+        XCTAssertEqual(summary2.tokens.cacheRead, 2_000_000 + 500)
+        XCTAssertEqual(summary2.tokens.cacheWrite, 190_000 + 50)
+
+        await monitor.stopDiscovery()
+    }
 }

@@ -358,6 +358,7 @@ public actor UsageMonitor {
                     companion = try companionFingerprint(file, source: source)
                         + (source == .codex ? "canonical-v4-pages|cruise-v1|" : "")
                         + (source == .dsh ? "speed-v1|" : "")
+                        + (source == .droid ? "droid-v2|" : "")
                         + (codexReplay[file]?.fingerprint ?? "")
                 } catch {
                     incomplete = true

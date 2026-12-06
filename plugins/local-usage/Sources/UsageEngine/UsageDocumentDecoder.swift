@@ -155,7 +155,7 @@ extension UsageMonitor {
         return "\(attributes[.systemFileNumber] ?? 0)|\(attributes[.size] ?? 0)|\((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
     }
 
-    nonisolated private static func companionFilesStatic(_ file: URL, source: UsageSource) -> [URL] {
+    nonisolated static func companionFilesStatic(_ file: URL, source: UsageSource) -> [URL] {
         let folder = file.deletingLastPathComponent()
         switch source {
         case .grok: return [folder.appendingPathComponent("summary.json")]
@@ -220,10 +220,23 @@ extension UsageMonitor {
 
     nonisolated static func appendDroidUsageStatic(_ file: URL, cursor: UsageLogCursor, result: inout UsageDecoded) throws {
         let settings = file.deletingPathExtension().appendingPathExtension("settings.json")
-        guard FileManager.default.fileExists(atPath: settings.path), let date = cursor.firstTime else { return }
+        guard FileManager.default.fileExists(atPath: settings.path), let date = cursor.firstTime ?? cursor.lastTime else { return }
         guard let object = try readUsageDocumentStatic(settings) as? [String: Any], let usage = object["tokenUsage"] as? [String: Any] else { return }
-        let tokens = try UsageValue.tokens(usage, input: "inputTokens", output: "outputTokens", read: "cacheReadTokens",
-                                          reasoning: "thinkingTokens", inputIncludesCache: true)
+        let output = try UsageValue.count(usage, "outputTokens")
+        let thinking = (usage["thinkingTokens"] == nil || usage["thinkingTokens"] is NSNull)
+            ? nil
+            : try UsageValue.count(usage, "thinkingTokens")
+        let outputIncludesReasoning = (thinking ?? 0) <= output
+        let tokens = try UsageValue.tokens(
+            usage,
+            input: "inputTokens",
+            output: "outputTokens",
+            read: "cacheReadTokens",
+            write: "cacheCreationTokens",
+            reasoning: "thinkingTokens",
+            inputIncludesCache: false,
+            outputIncludesReasoning: outputIncludesReasoning
+        )
         if tokens.total > 0 {
             result.records.append(UsageRecord(source: .droid, eventID: usageHash(cursor.session + "|summary"), date: date,
                 model: cursor.model, tokens: tokens, project: cursor.project, session: cursor.session))

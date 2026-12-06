@@ -65,6 +65,28 @@ extension UsageMonitor {
         }
     }
 
+    private static func fileStamp(for file: URL, size: Int?, modified: Date?, source: UsageSource) -> String {
+        var stamp = "\(size ?? 0)|\((modified ?? .distantPast).timeIntervalSince1970)"
+        if source == .antigravity || file.pathExtension == "db" || file.pathExtension == "sqlite" {
+            // Include -wal mtime/size so live SQLite WAL writes are always detected during reconciliation.
+            if let walAttrs = try? FileManager.default.attributesOfItem(atPath: file.path + "-wal") {
+                let walSize = (walAttrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let walMod = (walAttrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                stamp += "|w:\(walSize):\(walMod)"
+            }
+        }
+        if hasCompanionFiles(source) {
+            for companion in companionFilesStatic(file, source: source) {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: companion.path) {
+                    let cSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                    let cMod = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                    stamp += "|c:\(cSize):\(cMod)"
+                }
+            }
+        }
+        return stamp
+    }
+
     func discoverFiles(_ source: UsageSource, deadline: UInt64 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000,
                        entryBudget: Int = 20_000) throws -> UsageFileInventory {
         let interval = InfrastructurePerformance.begin("UsageDiscovery")
@@ -87,8 +109,7 @@ extension UsageMonitor {
                         if values.isSymbolicLink == true { full = true; continue }
                         if values.isRegularFile == true, source == .antigravity ? file.pathExtension == "db" : UsageSourcePaths.accepts(file, source: source) {
                             files.insert(file); cached.latest = file
-                            let mod = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-                            cached.fileStamps[file] = "\(values.fileSize ?? 0)|\(mod)"
+                            cached.fileStamps[file] = Self.fileStamp(for: file, size: values.fileSize, modified: values.contentModificationDate, source: source)
                             remainingFiles[source]?.insert(file)
                             replayChangedFiles[source, default: []].insert(file)
                         } else {
@@ -157,16 +178,7 @@ extension UsageMonitor {
                 if values.isRegularFile == true, antiGravity ? file.pathExtension == "db" : UsageSourcePaths.accepts(file, source: source) {
                     pass.files.insert(file)
                     let modified = values.contentModificationDate ?? .distantPast
-                    var stamp = "\(values.fileSize ?? 0)|\(modified.timeIntervalSince1970)"
-                    if antiGravity || file.pathExtension == "db" || file.pathExtension == "sqlite" {
-                        // Include -wal mtime/size so live SQLite WAL writes are always detected during reconciliation.
-                        if let walAttrs = try? FileManager.default.attributesOfItem(atPath: file.path + "-wal") {
-                            let walSize = (walAttrs[.size] as? NSNumber)?.uint64Value ?? 0
-                            let walMod = (walAttrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                            stamp += "|w:\(walSize):\(walMod)"
-                        }
-                    }
-                    pass.fileStamps[file] = stamp
+                    pass.fileStamps[file] = Self.fileStamp(for: file, size: values.fileSize, modified: modified, source: source)
                     if pass.latest == nil || modified > pass.latestDate { pass.latest = file; pass.latestDate = modified }
                 }
             } catch { pass.incomplete = true }

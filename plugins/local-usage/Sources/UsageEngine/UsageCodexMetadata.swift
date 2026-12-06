@@ -771,7 +771,7 @@ enum UsageLineFilter {
             return true
         case .pi, .omp, .craftAgent, .openclaw, .droid:
             guard let kind = leadingTopLevelType(base: base, count: min(bytes.count, 256)) else { return false }
-            if equals(base, kind, "session") || equals(base, kind, "message") { return false }
+            if equals(base, kind, "session") || equals(base, kind, "session_start") || equals(base, kind, "message") { return false }
             // Only skip if the line doesn't carry top-level cwd/sessionId needed for cursor attribution
             if memmem(base, min(bytes.count, 512), "\"cwd\"", 5) != nil { return false }
             return true
