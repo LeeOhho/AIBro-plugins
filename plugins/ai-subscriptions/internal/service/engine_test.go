@@ -307,7 +307,7 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 		t.Fatalf("expected verified invocation state, got %q", eng.state.Providers[0].Credentials[0].InvocationState)
 	}
 
-	// Switch focus to Key 1 and verify MenuBar + Popover switch cleanly.
+	// Switch focus to provider (even via legacy focusKind="credential") and verify MenuBar displays the summed multi-key balance ($37.50).
 	focusPayload, _ := json.Marshal(map[string]any{
 		"focusKind":    "credential",
 		"providerId":   p.ID,
@@ -316,8 +316,11 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 	_ = eng.HandleAction(context.Background(), "focus.set", focusPayload)
 
 	mb := eng.RenderMenuBar()
-	if mb.PluginID != PluginID || !strings.Contains(mb.StandardText, "团队中转站") || !strings.Contains(mb.StandardText, "$12.5") {
-		t.Fatalf("unexpected focused API menu bar payload: %+v", mb)
+	if mb.PluginID != PluginID || mb.CompactText != "$50" || !strings.Contains(mb.StandardText, "团队中转站") || !strings.Contains(mb.StandardText, "$50") {
+		t.Fatalf("unexpected focused API menu bar payload (expected summed $50 across 4 keys): %+v", mb)
+	}
+	if !strings.Contains(mb.DetailedText, "4 Key") {
+		t.Fatalf("expected multi-key count in DetailedText, got %q", mb.DetailedText)
 	}
 
 	// Switch focus back to Codex and verify MenuBar shows Codex 76% + 5H 88%.
@@ -608,8 +611,8 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 
 	// 3. Unified header manage & focus.next actions work cleanly without any list rows.
 	_ = eng.HandleAction(context.Background(), "focus.next", nil)
-	if eng.state.Focus.Kind != "credential" || eng.state.Focus.ProviderID != "p-money" {
-		t.Fatalf("expected focus.next to cycle to first enabled API key, got %+v", eng.state.Focus)
+	if eng.state.Focus.Kind != "provider" || eng.state.Focus.ProviderID != "p-money" {
+		t.Fatalf("expected focus.next to cycle to first enabled API provider, got %+v", eng.state.Focus)
 	}
 	renamePayload, _ := json.Marshal(map[string]any{
 		"values": map[string]any{
@@ -788,21 +791,23 @@ func TestBentoGroupingAndCopyDeduplication(t *testing.T) {
 		t.Fatalf("unexpected balance card ordering: %+v", balItems)
 	}
 
-	// Copy deduplication checks on page cards.
-	if balItems[0].Badge != "正常" || strings.Contains(balItems[0].Detail, "正常") {
-		t.Fatalf("Hi Models page detail must not duplicate badge '正常': badge=%q detail=%q", balItems[0].Badge, balItems[0].Detail)
+	// Zero model names, zero URLs, and zero duplicate status/key-count copy on page API cards!
+	if strings.Contains(ringItems[1].Detail, "claude-opus-5-5") || strings.Contains(ringItems[1].Detail, "openkodo.dev") {
+		t.Fatalf("openkodo page card must not expose model name or URL, got %q", ringItems[1].Detail)
 	}
-	if balItems[1].Badge != "3 把 Key" || strings.Contains(balItems[1].Detail, "3 把 Key") || strings.Contains(balItems[1].Detail, "正常") {
-		t.Fatalf("WOYAO.PRO page detail must not duplicate badge or '正常': badge=%q detail=%q", balItems[1].Badge, balItems[1].Detail)
+	if balItems[0].Badge != "正常" || strings.Contains(balItems[0].Detail, "正常") ||
+		strings.Contains(balItems[0].Detail, "MiniMax-H3") || strings.Contains(balItems[0].Detail, "hi.example.com") {
+		t.Fatalf("Hi Models page detail must not show model, URL, or duplicate '正常': badge=%q detail=%q", balItems[0].Badge, balItems[0].Detail)
 	}
-	if !strings.Contains(balItems[1].Detail, "api.iiiiitoken.com") {
-		t.Fatalf("expected host in WOYAO.PRO page detail, got %q", balItems[1].Detail)
+	if balItems[1].Badge != "3 把 Key" || strings.Contains(balItems[1].Detail, "3 把 Key") ||
+		strings.Contains(balItems[1].Detail, "正常") || strings.Contains(balItems[1].Detail, "iiiiitoken.com") {
+		t.Fatalf("WOYAO.PRO page detail must not show URL or duplicate badge/'正常': badge=%q detail=%q", balItems[1].Badge, balItems[1].Detail)
 	}
 
-	// Compact popover keeps a single 2x2 Bento grid ordered [ring, ring, numeric, numeric] with crisp non-duplicate footers.
+	// Compact popover keeps a single 2x2 Bento grid ordered [ring, ring, numeric, numeric] with zero model/URL clutter.
 	pop := eng.RenderPopover()
-	if len(pop.Blocks) < 1 || pop.Blocks[0].ID != "pop-bento-cards" {
-		t.Fatalf("expected leading pop-bento-cards block, got %+v", pop.Blocks)
+	if len(pop.Blocks) < 2 || pop.Blocks[0].ID != "pop-bento-cards" {
+		t.Fatalf("expected leading pop-bento-cards block + quick actions, got %+v", pop.Blocks)
 	}
 	popItems := pop.Blocks[0].Items.([]UIMetricItem)
 	if len(popItems) != 4 {
@@ -815,10 +820,162 @@ func TestBentoGroupingAndCopyDeduplication(t *testing.T) {
 	if strings.Contains(popItems[0].Detail, "ze***@gmail.com") || !strings.Contains(popItems[0].Detail, "重置") {
 		t.Fatalf("compact Codex ring detail should prioritize reset clock over email, got %q", popItems[0].Detail)
 	}
-	if popItems[2].Detail != "MiniMax-H3" {
-		t.Fatalf("compact Hi Models detail should be clean 'MiniMax-H3' without duplicate '正常', got %q", popItems[2].Detail)
+	if popItems[1].Detail != "" {
+		t.Fatalf("compact openkodo popover card must omit model & URL for clean display, got %q", popItems[1].Detail)
 	}
-	if popItems[3].Detail != "api.iiiiitoken.com" {
-		t.Fatalf("compact WOYAO.PRO detail should be clean 'api.iiiiitoken.com' without duplicate '3 把 Key · 正常', got %q", popItems[3].Detail)
+	if popItems[2].Detail != "" {
+		t.Fatalf("compact Hi Models popover card must omit model, URL & duplicate '正常', got %q", popItems[2].Detail)
+	}
+	if popItems[3].Detail != "" {
+		t.Fatalf("compact WOYAO.PRO popover card must omit URL & duplicate '3 把 Key · 正常', got %q", popItems[3].Detail)
+	}
+
+	// Popover retains concise refresh button ("刷新"), and triggering refresh emits ZERO explanation callout banner!
+	actionItems := pop.Blocks[1].Items.([]UIAction)
+	if len(actionItems) == 0 || actionItems[0].ID != "refresh.all" || actionItems[0].Title != "刷新" || actionItems[0].SystemImage != "arrow.clockwise" {
+		t.Fatalf("expected clean refresh button in popover quick actions, got %+v", actionItems)
+	}
+	eng.EnsureLoaded(context.Background())
+	afterRefresh := eng.HandleAction(context.Background(), "refresh.all", nil)
+	for _, b := range afterRefresh.Blocks {
+		if b.Type == "callout" {
+			t.Fatalf("refresh.all must NOT emit verbose refresh explanation banner, got %+v", b)
+		}
+	}
+	if strings.Contains(afterRefresh.Subtitle, "刷新中") {
+		t.Fatalf("page subtitle must not show verbose refresh status copy, got %q", afterRefresh.Subtitle)
+	}
+}
+
+func TestMenuBarAggregatesMultiKeyProviderAndCyclesByProvider(t *testing.T) {
+	host := newFakeHost()
+	eng := NewEngine(host, nil, nil)
+	eng.EnsureLoaded(context.Background())
+	sevenDay := 76.0
+	eng.mu.Lock()
+	eng.state.Codex = store.CodexSnapshot{
+		Status:          "available",
+		SevenDayPercent: &sevenDay,
+	}
+	eng.state.Providers = []store.ProviderRecord{
+		{
+			ID:      "p-woyao",
+			Name:    "WOYAO.PRO",
+			BaseURL: "https://api.iiiiitoken.com/v1",
+			Credentials: []store.CredentialRecord{
+				{
+					ID:              "c-w1",
+					Label:           "Key 1",
+					Enabled:         true,
+					ConnectionState: "connected",
+					Quotas:          []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 31.97}},
+				},
+				{
+					ID:              "c-w2",
+					Label:           "Key 2",
+					Enabled:         true,
+					ConnectionState: "connected",
+					Quotas:          []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 278.73}},
+				},
+				{
+					ID:              "c-w3",
+					Label:           "Key 3",
+					Enabled:         true,
+					ConnectionState: "connected",
+					Quotas:          []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 500}},
+				},
+			},
+		},
+		{
+			ID:      "p-kodo",
+			Name:    "openkodo",
+			BaseURL: "https://api.openkodo.dev",
+			Credentials: []store.CredentialRecord{
+				{
+					ID:              "c-k1",
+					Label:           "Key 1",
+					Enabled:         true,
+					ConnectionState: "connected",
+					Quotas: []store.QuotaItem{
+						{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 100},
+						{Kind: store.QuotaKindPercent, Window: "sevenDay", Amount: 51.73},
+						{Kind: store.QuotaKindPercent, Window: "monthly", Amount: 80.81},
+					},
+				},
+			},
+		},
+	}
+	eng.mu.Unlock()
+
+	// Switchable targets: Codex, WOYAO.PRO (1 summed target, NOT 3!), openkodo -> total 3!
+	if got := countSwitchableFocusTargets(eng.state, eng.options); got != 3 {
+		t.Fatalf("expected 3 provider-level focus targets, got %d", got)
+	}
+
+	// Cycle 1: Codex -> WOYAO.PRO (must show summed $810.70, NOT Key 1's $31.97!)
+	_ = eng.HandleAction(context.Background(), "focus.next", nil)
+	if eng.state.Focus.Kind != "provider" || eng.state.Focus.ProviderID != "p-woyao" {
+		t.Fatalf("expected focus on p-woyao provider, got %+v", eng.state.Focus)
+	}
+	mb := eng.RenderMenuBar()
+	if mb.CompactText != "$810.70" {
+		t.Fatalf("expected compact menu bar sum '$810.70', got %q", mb.CompactText)
+	}
+	if mb.StandardText != "WOYAO.PRO $810.70" {
+		t.Fatalf("expected standard menu bar 'WOYAO.PRO $810.70', got %q", mb.StandardText)
+	}
+	if mb.DetailedText != "WOYAO.PRO $810.70 · 3 Key" {
+		t.Fatalf("expected detailed menu bar 'WOYAO.PRO $810.70 · 3 Key', got %q", mb.DetailedText)
+	}
+	if !strings.Contains(mb.Tooltip, "Key 1: $31.97") || !strings.Contains(mb.Tooltip, "Key 3: $500") {
+		t.Fatalf("expected per-key breakdown inside menu bar tooltip, got %q", mb.Tooltip)
+	}
+
+	// Cycle 2: WOYAO.PRO -> openkodo directly (never steps through Key 2 / Key 3!)
+	_ = eng.HandleAction(context.Background(), "focus.next", nil)
+	if eng.state.Focus.Kind != "provider" || eng.state.Focus.ProviderID != "p-kodo" {
+		t.Fatalf("expected focus.next to skip individual keys and move directly to p-kodo, got %+v", eng.state.Focus)
+	}
+	mbKodo := eng.RenderMenuBar()
+	if mbKodo.CompactText != "52%" || mbKodo.GaugeFraction == nil || mbKodo.SecondaryGaugeFraction == nil {
+		t.Fatalf("expected dual-gauge periodic menu bar for openkodo, got %+v", mbKodo)
+	}
+
+	// Cycle 3: openkodo -> back to Codex!
+	_ = eng.HandleAction(context.Background(), "focus.next", nil)
+	if eng.state.Focus.Kind != "codex" {
+		t.Fatalf("expected focus.next to wrap cleanly back to codex, got %+v", eng.state.Focus)
+	}
+
+	// Manage action selecting merged provider target OR any individual key focuses the summed provider.
+	managePayload, _ := json.Marshal(map[string]any{
+		"values": map[string]any{
+			"target":    "provider:p-woyao",
+			"operation": "focus",
+		},
+	})
+	_ = eng.HandleAction(context.Background(), "subscription.manage", managePayload)
+	if eng.state.Focus.Kind != "provider" || eng.state.Focus.ProviderID != "p-woyao" {
+		t.Fatalf("expected provider:p-woyao focus to succeed, got %+v", eng.state.Focus)
+	}
+
+	// Legacy persisted credential-level focus is automatically normalized to provider sum on LoadState.
+	eng.mu.Lock()
+	eng.state.Focus = store.FocusTarget{Kind: "credential", ProviderID: "p-woyao", CredentialID: "c-w1"}
+	_ = store.SaveState(context.Background(), host, cloneState(eng.state))
+	eng.mu.Unlock()
+	loaded, err := store.LoadState(context.Background(), host)
+	if err != nil {
+		t.Fatalf("LoadState failed: %v", err)
+	}
+	if loaded.Focus.Kind != "provider" || loaded.Focus.ProviderID != "p-woyao" || loaded.Focus.CredentialID != "" {
+		t.Fatalf("expected legacy credential focus upgraded to provider focus, got %+v", loaded.Focus)
+	}
+
+	// Deleting Key 1 while WOYAO.PRO is focused keeps displaying the remaining 2 keys' sum ($778.73).
+	eng.deleteSingleCredential(context.Background(), "p-woyao", "c-w1")
+	mbAfterDel := eng.RenderMenuBar()
+	if mbAfterDel.CompactText != "$778.73" || mbAfterDel.DetailedText != "WOYAO.PRO $778.73 · 2 Key" {
+		t.Fatalf("expected remaining 2-key sum '$778.73' after deleting Key 1, got %+v", mbAfterDel)
 	}
 }

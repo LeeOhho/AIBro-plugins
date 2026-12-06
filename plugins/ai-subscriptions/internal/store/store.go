@@ -101,9 +101,10 @@ type CodexSnapshot struct {
 	HistorySevenDay []float64 `json:"historySevenDay,omitempty"`
 }
 
-// FocusTarget identifies which subscription drives the menu bar and popover hero card.
+// FocusTarget identifies which subscription drives the menu bar.
+// API focus operates at the provider (URL) level so multi-key services display their aggregated sum.
 type FocusTarget struct {
-	Kind         string `json:"kind"` // codex | credential
+	Kind         string `json:"kind"` // codex | provider (legacy "credential" is upgraded to "provider")
 	ProviderID   string `json:"providerId,omitempty"`
 	CredentialID string `json:"credentialId,omitempty"`
 }
@@ -160,7 +161,12 @@ func LoadState(ctx context.Context, host hostrpc.HostClient) (State, error) {
 	if st.Codex.Status == "" {
 		st.Codex.Status = "idle"
 	}
-	if st.Focus.Kind != "codex" && st.Focus.Kind != "credential" {
+	if st.Focus.Kind == "credential" && st.Focus.ProviderID != "" {
+		st.Focus = FocusTarget{
+			Kind:       "provider",
+			ProviderID: st.Focus.ProviderID,
+		}
+	} else if st.Focus.Kind != "codex" && st.Focus.Kind != "provider" {
 		st.Focus = FocusTarget{Kind: "codex"}
 	}
 	if st.Providers == nil {

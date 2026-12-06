@@ -353,7 +353,7 @@ func buildProviderCardRepresentation(
 	compact bool,
 ) ([]UIMetricItem, *UIBlock) {
 	agg := AggregateProvider(p)
-	isFocused := focus.Kind == "credential" && focus.ProviderID == p.ID
+	isFocused := isProviderFocused(focus, p.ID)
 	label := p.Name
 	if isFocused {
 		label += " · 盯盘"
@@ -567,33 +567,25 @@ func providerCardBadge(p store.ProviderRecord, agg ProviderAggregation, isFocuse
 }
 
 func buildProviderCardDetail(p store.ProviderRecord, agg ProviderAggregation, compact bool, badge string) string {
-	host := hostDisplayName(p.BaseURL)
 	if len(p.Credentials) == 1 {
 		c := p.Credentials[0]
 		var parts []string
 		if !compact && c.MaskedHint != "" {
 			parts = append(parts, c.MaskedHint)
 		}
-		if c.SelectedModel != "" {
-			parts = append(parts, c.SelectedModel)
-		}
 		if c.ConnectionError != "" {
 			parts = append(parts, c.ConnectionError)
 		} else if c.QuotaError != "" {
 			parts = append(parts, c.QuotaError)
+		} else if r := firstPeriodicResetClock(c.Quotas); r != "" {
+			parts = append(parts, r)
 		}
 		if !compact {
 			if t := formatShortClock(c.LastCheckedAt); t != "" {
 				parts = append(parts, t)
 			}
 		}
-		if len(parts) > 0 {
-			return strings.Join(parts, " · ")
-		}
-		if c.ConnectionState == "connected" && badge != "正常" {
-			return host + " · 正常"
-		}
-		return host
+		return strings.Join(parts, " · ")
 	}
 
 	var parts []string
@@ -606,18 +598,23 @@ func buildProviderCardDetail(p store.ProviderRecord, agg ProviderAggregation, co
 	} else if keyCountBadge := fmt.Sprintf("%d 把 Key", len(p.Credentials)); badge != keyCountBadge {
 		parts = append(parts, keyCountBadge)
 	}
-	if host != "" {
-		parts = append(parts, host)
-	}
 	if !compact {
 		if t := latestCheckedClock(p.Credentials); t != "" {
 			parts = append(parts, t)
 		}
 	}
-	if len(parts) > 0 {
-		return strings.Join(parts, " · ")
+	return strings.Join(parts, " · ")
+}
+
+func firstPeriodicResetClock(quotas []store.QuotaItem) string {
+	for _, q := range quotas {
+		if q.Kind == store.QuotaKindPercent {
+			if r := formatResetClock(q.ResetAt); r != "" {
+				return r
+			}
+		}
 	}
-	return host
+	return ""
 }
 
 func latestCheckedClock(creds []store.CredentialRecord) string {
@@ -695,15 +692,18 @@ func mostConstrainedPercent(periodic []store.QuotaItem) float64 {
 }
 
 func buildMenuBarFocusSmallCard(st store.State, opts Options) UIMetricItem {
-	if st.Focus.Kind == "credential" {
-		if p, c := resolveFocusedCredential(st); p != nil && c != nil {
-			return UIMetricItem{
-				ID:     "card-focus-info",
-				Label:  "菜单栏盯盘",
-				Value:  truncateRunes(p.Name, 12),
-				Detail: c.Label + " · " + c.MaskedHint,
-				Tone:   "accent",
-			}
+	if p := resolveFocusedProvider(st); p != nil {
+		agg := AggregateProvider(*p)
+		detail := "菜单栏监控中"
+		if len(p.Credentials) >= 2 {
+			detail = fmt.Sprintf("%d 把 Key 合并", agg.EnabledCount)
+		}
+		return UIMetricItem{
+			ID:     "card-focus-info",
+			Label:  "菜单栏盯盘",
+			Value:  truncateRunes(p.Name, 12),
+			Detail: detail,
+			Tone:   "accent",
 		}
 	}
 	if opts.EnableCodex {
@@ -724,8 +724,7 @@ func buildMenuBarFocusSmallCard(st store.State, opts Options) UIMetricItem {
 	}
 }
 
-func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, focus store.FocusTarget, supportsRings bool, includeProviderPrefix bool) UIMetricItem {
-	isFocused := focus.Kind == "credential" && focus.ProviderID == p.ID && focus.CredentialID == c.ID
+func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, _ store.FocusTarget, supportsRings bool, includeProviderPrefix bool) UIMetricItem {
 	cardLabel := c.Label
 	if includeProviderPrefix {
 		cardLabel = fmt.Sprintf("%s · %s", p.Name, c.Label)
@@ -746,18 +745,11 @@ func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, 
 		detailParts = append(detailParts, c.QuotaError)
 	} else if c.InvocationState == "verified" {
 		detailParts = append(detailParts, "已验证")
-	} else if isFocused && badgeText != "" {
-		detailParts = append(detailParts, badgeText)
 	}
 	if t := formatShortClock(c.LastCheckedAt); t != "" {
 		detailParts = append(detailParts, t)
 	}
 	detail := strings.Join(detailParts, " · ")
-
-	if isFocused {
-		badgeText = "盯盘"
-		badgeTone = "accent"
-	}
 	// Periodic percentage quotas -> multi-ring small card (or short constrained % on v1.2.2–v1.2.4)
 	if len(periodic) > 0 {
 		val := formatPercent(mostConstrainedPercent(periodic))
@@ -865,9 +857,7 @@ func buildPageSubtitle(st store.State, opts Options, isRefreshing bool) string {
 	}
 	totalKeys := st.TotalCredentialCount()
 	parts = append(parts, fmt.Sprintf("%d 个 API 服务 · %d 把 Key", len(st.Providers), totalKeys))
-	if isRefreshing {
-		parts = append(parts, "刷新中")
-	}
+	_ = isRefreshing
 	return strings.Join(parts, " · ")
 }
 
@@ -956,7 +946,7 @@ func headerAddKeysAction(providers []store.ProviderRecord) *UIAction {
 	for _, p := range providers {
 		choices = append(choices, OptionChoice{
 			Value: p.ID,
-			Label: fmt.Sprintf("%s（%s · %d 把 Key）", p.Name, hostDisplayName(p.BaseURL), len(p.Credentials)),
+			Label: fmt.Sprintf("%s（%d 把 Key）", p.Name, len(p.Credentials)),
 		})
 	}
 	defaultPID := ""
@@ -1019,9 +1009,16 @@ func headerManageSubscriptionAction(st store.State, opts Options) *UIAction {
 		if len(p.Credentials) == 0 {
 			targets = append(targets, OptionChoice{
 				Value: "provider:" + p.ID,
-				Label: fmt.Sprintf("%s（%s · 无 Key）", p.Name, hostDisplayName(p.BaseURL)),
+				Label: fmt.Sprintf("%s（无 Key）", p.Name),
 			})
 			continue
+		}
+		if len(p.Credentials) >= 2 {
+			agg := AggregateProvider(p)
+			targets = append(targets, OptionChoice{
+				Value: "provider:" + p.ID,
+				Label: fmt.Sprintf("%s · 全部 %d 把 Key 合并（%s）", p.Name, len(p.Credentials), agg.Summary),
+			})
 		}
 		for _, c := range p.Credentials {
 			stateMark := ""
@@ -1069,7 +1066,7 @@ func headerManageSubscriptionAction(st store.State, opts Options) *UIAction {
 					Required:     true,
 					Choices: []OptionChoice{
 						{Value: "focus", Label: "设为菜单栏盯盘"},
-						{Value: "refresh", Label: "立即刷新额度与目录"},
+						{Value: "refresh", Label: "立即刷新"},
 						{Value: "verify", Label: "显式验证模型调用"},
 						{Value: "toggleBreakdown", Label: "展开 / 收起该服务 Key 明细卡片"},
 						{Value: "save", Label: "保存启停 / 模型 / 重命名修改"},
@@ -1160,10 +1157,10 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		}
 	}
 
-	// Compact quick-action bar (zero list rows, zero modal forms!)
+	// Compact quick-action bar (zero list rows, zero modal forms, zero refresh copy clutter!)
 	quickActions := []UIAction{{
 		ID:          "refresh.all",
-		Title:       "刷新全部",
+		Title:       "刷新",
 		SystemImage: "arrow.clockwise",
 		Style:       "quiet",
 	}}
@@ -1202,10 +1199,8 @@ func countSwitchableFocusTargets(st store.State, opts Options) int {
 		n++
 	}
 	for _, p := range st.Providers {
-		for _, c := range p.Credentials {
-			if c.Enabled {
-				n++
-			}
+		if providerHasEnabledCredential(p) {
+			n++
 		}
 	}
 	return n
@@ -1219,69 +1214,22 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 	opts := e.options
 	e.mu.RUnlock()
 
-	if st.Focus.Kind == "credential" {
-		p, c := resolveFocusedCredential(st)
-		if p == nil || c == nil {
+	if st.Focus.Kind == "provider" || st.Focus.Kind == "credential" {
+		p := resolveFocusedProvider(st)
+		if p == nil {
 			return MenuBarPayload{
 				PluginID:       PluginID,
 				PluginName:     PluginName,
 				Symbol:         "key.horizontal",
 				CompactText:    "!",
 				StandardText:   "来源已移除",
-				DetailedText:   "所选 API Key 已移除",
+				DetailedText:   "所选 API 服务已移除",
 				Tone:           "warning",
-				Tooltip:        "AI 订阅 · 所选 API Key 已移除，请在面板重新选择盯盘来源",
+				Tooltip:        "AI 订阅 · 所选 API 服务已移除，请在面板重新选择盯盘来源",
 				NeedsAttention: true,
 			}
 		}
-		shortName := truncateRunes(p.Name, 10)
-		if !c.Enabled {
-			return MenuBarPayload{
-				PluginID:       PluginID,
-				PluginName:     PluginName,
-				Symbol:         "key.horizontal",
-				CompactText:    "停用",
-				StandardText:   shortName + " 停用",
-				DetailedText:   fmt.Sprintf("%s · %s 已停用", p.Name, c.Label),
-				Tone:           "warning",
-				Tooltip:        fmt.Sprintf("%s · %s 已停用", p.Name, c.Label),
-				NeedsAttention: true,
-			}
-		}
-		frac := fractionFromQuota(c.Quotas)
-		primary := mostConstrainedMetric(c.Quotas)
-		compact := "—"
-		standard := shortName + " —"
-		detailed := fmt.Sprintf("%s · %s —", p.Name, c.Label)
-		needsAttention := c.ConnectionState == "failed" || c.QuotaError != "" || c.InvocationState == "failed"
-		if primary != nil {
-			if primary.Kind == store.QuotaKindPercent {
-				compact = formatPercent(primary.Amount)
-			} else {
-				compact = formatQuotaCompact(*primary)
-			}
-			standard = shortName + " " + formatQuotaCompact(*primary)
-			detailed = fmt.Sprintf("%s · %s %s", p.Name, c.Label, formatQuotaList(c.Quotas))
-		} else if needsAttention {
-			compact = "!"
-		}
-		tone := menuBarToneForFraction(frac)
-		if needsAttention && tone != "critical" {
-			tone = "warning"
-		}
-		tooltip := fmt.Sprintf("AI 订阅 · %s (%s)\n%s", p.Name, c.Label, emptyFallback(formatQuotaList(c.Quotas), emptyFallback(c.ConnectionError, "额度未读取")))
-		return MenuBarPayload{
-			PluginID:       PluginID,
-			PluginName:     PluginName,
-			Symbol:         "key.horizontal",
-			CompactText:    compact,
-			StandardText:   standard,
-			DetailedText:   detailed,
-			GaugeFraction:  frac,
-			Tone:           tone,
-			Tooltip:        tooltip,
-			NeedsAttention: needsAttention,
-		}
+		return renderProviderMenuBar(*p)
 	}
 
 	// Default focus: Codex
@@ -1406,21 +1354,128 @@ func (e *Engine) ComputeBadge() *BadgePayload {
 
 // MARK: - Presentation Helpers
 
-func resolveFocusedCredential(st store.State) (*store.ProviderRecord, *store.CredentialRecord) {
-	if st.Focus.Kind != "credential" {
-		return nil, nil
+func isProviderFocused(focus store.FocusTarget, providerID string) bool {
+	if providerID == "" {
+		return false
+	}
+	return (focus.Kind == "provider" || focus.Kind == "credential") && focus.ProviderID == providerID
+}
+
+func resolveFocusedProvider(st store.State) *store.ProviderRecord {
+	if st.Focus.Kind != "provider" && st.Focus.Kind != "credential" {
+		return nil
 	}
 	idx := st.FindProviderByID(st.Focus.ProviderID)
 	if idx < 0 {
-		return nil, nil
-	}
-	cIdx := findCredIndex(st.Providers[idx].Credentials, st.Focus.CredentialID)
-	if cIdx < 0 {
-		return nil, nil
+		return nil
 	}
 	p := st.Providers[idx]
-	c := p.Credentials[cIdx]
-	return &p, &c
+	return &p
+}
+
+func renderProviderMenuBar(p store.ProviderRecord) MenuBarPayload {
+	agg := AggregateProvider(p)
+	shortName := truncateRunes(p.Name, 10)
+
+	if len(p.Credentials) == 0 {
+		return MenuBarPayload{
+			PluginID:       PluginID,
+			PluginName:     PluginName,
+			Symbol:         "key.horizontal",
+			CompactText:    "—",
+			StandardText:   shortName + " 无 Key",
+			DetailedText:   p.Name + " 未添加 Key",
+			Tone:           "warning",
+			Tooltip:        fmt.Sprintf("AI 订阅 · %s\n未添加 API Key", p.Name),
+			NeedsAttention: true,
+		}
+	}
+	if agg.EnabledCount == 0 {
+		return MenuBarPayload{
+			PluginID:       PluginID,
+			PluginName:     PluginName,
+			Symbol:         "key.horizontal",
+			CompactText:    "停用",
+			StandardText:   shortName + " 停用",
+			DetailedText:   p.Name + " 已停用",
+			Tone:           "warning",
+			Tooltip:        fmt.Sprintf("AI 订阅 · %s\n全部 %d 把 Key 已停用", p.Name, len(p.Credentials)),
+			NeedsAttention: true,
+		}
+	}
+
+	primary := mostConstrainedMetric(agg.CombinedQuotas)
+	var secondaryFrac *float64
+	if primary != nil && primary.Kind == store.QuotaKindPercent && primary.Window != "fiveHour" {
+		for _, q := range agg.CombinedQuotas {
+			if q.Kind == store.QuotaKindPercent && q.Window == "fiveHour" {
+				secondaryFrac = floatPtr(q.Amount / 100.0)
+				break
+			}
+		}
+	}
+
+	compact := "—"
+	standard := shortName + " " + emptyFallback(agg.Summary, "—")
+	detailed := p.Name + " · " + emptyFallback(agg.Summary, "—")
+	if primary != nil {
+		if primary.Kind == store.QuotaKindPercent {
+			compact = formatPercent(primary.Amount)
+		} else {
+			compact = formatQuotaCompact(*primary)
+		}
+		standard = shortName + " " + formatQuotaCompact(*primary)
+		fullQuota := formatQuotaList(agg.CombinedQuotas)
+		if agg.EnabledCount >= 2 {
+			detailed = fmt.Sprintf("%s %s · %d Key", p.Name, fullQuota, agg.EnabledCount)
+		} else {
+			detailed = fmt.Sprintf("%s %s", p.Name, fullQuota)
+		}
+	} else if agg.HasAttention {
+		compact = "!"
+	}
+
+	tone := menuBarToneForFraction(agg.Fraction)
+	if agg.HasAttention && tone != "critical" {
+		tone = "warning"
+	}
+
+	var tipLines []string
+	if len(p.Credentials) >= 2 {
+		tipLines = append(tipLines, fmt.Sprintf("AI 订阅 · %s（%d 把 Key 合并）", p.Name, len(p.Credentials)))
+		tipLines = append(tipLines, emptyFallback(agg.Summary, "额度未读取"))
+		for i, c := range p.Credentials {
+			if i >= 8 {
+				tipLines = append(tipLines, fmt.Sprintf("…共 %d 把 Key", len(p.Credentials)))
+				break
+			}
+			lineVal := formatQuotaList(c.Quotas)
+			if !c.Enabled {
+				lineVal = "已停用"
+			} else if lineVal == "" {
+				lineVal = emptyFallback(c.ConnectionError, emptyFallback(c.QuotaError, "额度未读取"))
+			}
+			tipLines = append(tipLines, fmt.Sprintf("%s: %s", c.Label, lineVal))
+		}
+	} else {
+		c := p.Credentials[0]
+		tipLines = append(tipLines, fmt.Sprintf("AI 订阅 · %s", p.Name))
+		tipLines = append(tipLines, emptyFallback(formatQuotaList(c.Quotas), emptyFallback(c.ConnectionError, emptyFallback(c.QuotaError, "额度未读取"))))
+	}
+
+	return MenuBarPayload{
+		PluginID:               PluginID,
+		PluginName:             PluginName,
+		Symbol:                 "key.horizontal",
+		CompactText:            compact,
+		StandardText:           standard,
+		DetailedText:           detailed,
+		GaugeFraction:          agg.Fraction,
+		SecondaryGaugeFraction: secondaryFrac,
+		Tone:                   tone,
+		Tooltip:                strings.Join(tipLines, "\n"),
+		NeedsAttention:         agg.HasAttention,
+	}
 }
 
 func codexPrimaryFraction(cx store.CodexSnapshot) *float64 {
@@ -1469,7 +1524,7 @@ func codexPopoverSubtitle(cx store.CodexSnapshot) string {
 		case "applicationMissing":
 			return "未检测到官方 ChatGPT.app"
 		default:
-			return "点击刷新重试"
+			return "暂不可用"
 		}
 	}
 	var parts []string

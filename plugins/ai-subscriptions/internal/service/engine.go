@@ -849,10 +849,9 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		e.setBanner(nil)
 
 	case "refresh.all":
-		e.setBanner(&statusBanner{Title: "正在刷新", Message: "已触发 Codex 与全部已启用 API 的额度刷新。", Tone: "accent"})
+		e.setBanner(nil)
 		e.launchBackground(func(bgCtx context.Context) {
 			e.RefreshAll(bgCtx)
-			e.setBanner(nil)
 			e.pushLiveUpdates()
 		})
 
@@ -927,12 +926,11 @@ func (e *Engine) handleFocusSet(ctx context.Context, p actionPayload) {
 	switch p.FocusKind {
 	case "codex":
 		e.state.Focus = store.FocusTarget{Kind: "codex"}
-	case "credential":
-		if p.ProviderID != "" && p.CredentialID != "" {
+	case "provider", "credential":
+		if p.ProviderID != "" {
 			e.state.Focus = store.FocusTarget{
-				Kind:         "credential",
-				ProviderID:   p.ProviderID,
-				CredentialID: p.CredentialID,
+				Kind:       "provider",
+				ProviderID: p.ProviderID,
 			}
 		}
 	}
@@ -949,14 +947,11 @@ func (e *Engine) handleFocusNext(ctx context.Context) {
 		targets = append(targets, store.FocusTarget{Kind: "codex"})
 	}
 	for _, p := range e.state.Providers {
-		for _, c := range p.Credentials {
-			if c.Enabled {
-				targets = append(targets, store.FocusTarget{
-					Kind:         "credential",
-					ProviderID:   p.ID,
-					CredentialID: c.ID,
-				})
-			}
+		if providerHasEnabledCredential(p) {
+			targets = append(targets, store.FocusTarget{
+				Kind:       "provider",
+				ProviderID: p.ID,
+			})
 		}
 	}
 	if len(targets) == 0 {
@@ -965,7 +960,7 @@ func (e *Engine) handleFocusNext(ctx context.Context) {
 	}
 	curIdx := -1
 	for i, t := range targets {
-		if t == e.state.Focus {
+		if sameFocusTarget(t, e.state.Focus) {
 			curIdx = i
 			break
 		}
@@ -977,6 +972,55 @@ func (e *Engine) handleFocusNext(ctx context.Context) {
 
 	_ = store.SaveState(ctx, e.host, snapshot)
 	e.pushLiveUpdates()
+}
+
+func (e *Engine) focusProvider(ctx context.Context, providerID string) {
+	e.mu.Lock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	p := e.state.Providers[pIdx]
+	if len(p.Credentials) == 0 {
+		e.mu.Unlock()
+		e.setBanner(&statusBanner{Title: "无法盯盘", Message: "该服务下尚无可用 Key。", Tone: "warning"})
+		return
+	}
+	e.state.Focus = store.FocusTarget{
+		Kind:       "provider",
+		ProviderID: providerID,
+	}
+	providerName := p.Name
+	keyCount := len(p.Credentials)
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	msg := fmt.Sprintf("菜单栏现在展示 %s。", providerName)
+	if keyCount >= 2 {
+		msg = fmt.Sprintf("菜单栏现在展示 %s（%d 把 Key 合并额度）。", providerName, keyCount)
+	}
+	e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: msg, Tone: "success"})
+	e.pushLiveUpdates()
+}
+
+func providerHasEnabledCredential(p store.ProviderRecord) bool {
+	for _, c := range p.Credentials {
+		if c.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+func sameFocusTarget(a, b store.FocusTarget) bool {
+	if a.Kind == "codex" && b.Kind == "codex" {
+		return true
+	}
+	aIsProvider := a.Kind == "provider" || a.Kind == "credential"
+	bIsProvider := b.Kind == "provider" || b.Kind == "credential"
+	return aIsProvider && bIsProvider && a.ProviderID != "" && a.ProviderID == b.ProviderID
 }
 
 func (e *Engine) handleManageSubscription(ctx context.Context, values map[string]any) {
@@ -993,10 +1037,9 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 			e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: "菜单栏现在展示 Codex 官方订阅。", Tone: "success"})
 			e.pushLiveUpdates()
 		case "refresh":
-			e.setBanner(&statusBanner{Title: "正在刷新 Codex", Message: "正在只读刷新官方 Codex 双周期额度。", Tone: "accent"})
+			e.setBanner(nil)
 			e.launchBackground(func(bgCtx context.Context) {
 				e.RefreshCodex(bgCtx)
-				e.setBanner(nil)
 				e.pushLiveUpdates()
 			})
 		default:
@@ -1026,17 +1069,15 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 		return
 	case "deleteKey":
 		if credID == "" {
-			e.setBanner(&statusBanner{Title: "无 Key 可删", Message: "该服务下已无 Key，可选择「移除整个 API 服务」。", Tone: "warning"})
+			e.setBanner(&statusBanner{Title: "请选择具体 Key", Message: "删除单把 Key 时请从列表选择具体某把 Key，或选择「移除整个 API 服务」。", Tone: "warning"})
 			return
 		}
 		e.deleteSingleCredential(ctx, providerID, credID)
 		return
 	case "refresh":
-		e.setBanner(&statusBanner{Title: "正在刷新", Message: "已触发所选 API 服务的模型目录与额度刷新。", Tone: "accent"})
-		e.pushLiveUpdates()
+		e.setBanner(nil)
 		e.launchBackground(func(bgCtx context.Context) {
 			e.RefreshProvider(bgCtx, providerID)
-			e.setBanner(nil)
 			e.pushLiveUpdates()
 		})
 		return
@@ -1051,15 +1092,11 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 		e.pushLiveUpdates()
 		return
 	case "focus":
-		if credID == "" {
-			e.setBanner(&statusBanner{Title: "无法盯盘", Message: "该服务下尚无可用 Key。", Tone: "warning"})
-			return
-		}
-		e.handleManageCredential(ctx, providerID, credID, map[string]any{"operation": "focus"})
+		e.focusProvider(ctx, providerID)
 		return
 	case "verify":
 		if credID == "" {
-			e.setBanner(&statusBanner{Title: "无法验证", Message: "该服务下尚无可用 Key。", Tone: "warning"})
+			e.setBanner(&statusBanner{Title: "请选择具体 Key", Message: "显式验证调用时请从列表选择该服务下具体的一把 Key。", Tone: "warning"})
 			return
 		}
 		verifyVals := map[string]any{"operation": "verify"}
@@ -1349,7 +1386,7 @@ func (e *Engine) appendKeysToProvider(
 	if totalDups := dupInBatch + dupExisting; totalDups > 0 {
 		prefix += fmt.Sprintf("（跳过 %d 把重复 Key）", totalDups)
 	}
-	e.setBanner(&statusBanner{Title: "已更新 Key 池", Message: prefix + "，正在后台刷新额度。", Tone: "success"})
+	e.setBanner(&statusBanner{Title: "已更新 Key 池", Message: prefix + "。", Tone: "success"})
 	e.pushLiveUpdates()
 
 	e.launchBackground(func(bgCtx context.Context) {
@@ -1444,6 +1481,9 @@ func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, va
 	}
 	removedName := e.state.Providers[idx].Name
 	e.state.Providers = append(e.state.Providers[:idx], e.state.Providers[idx+1:]...)
+	if isProviderFocused(e.state.Focus, providerID) {
+		e.state.Focus = store.FocusTarget{Kind: "codex"}
+	}
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
@@ -1506,13 +1546,13 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 	}
 	if op == "focus" {
 		e.state.Focus = store.FocusTarget{
-			Kind:         "credential",
-			ProviderID:   providerID,
-			CredentialID: credID,
+			Kind:       "provider",
+			ProviderID: providerID,
 		}
 	}
 	credLabel := target.Label
 	providerName := e.state.Providers[pIdx].Name
+	keyCount := len(e.state.Providers[pIdx].Credentials)
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
@@ -1520,17 +1560,19 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 
 	switch op {
 	case "focus":
-		e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: fmt.Sprintf("菜单栏现在展示 %s · %s。", providerName, credLabel), Tone: "success"})
+		msg := fmt.Sprintf("菜单栏现在展示 %s。", providerName)
+		if keyCount >= 2 {
+			msg = fmt.Sprintf("菜单栏现在展示 %s（%d 把 Key 合并额度）。", providerName, keyCount)
+		}
+		e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: msg, Tone: "success"})
 		e.pushLiveUpdates()
 	case "refresh":
-		e.setBanner(&statusBanner{Title: "正在刷新", Message: fmt.Sprintf("正在刷新 %s · %s 的目录与额度。", providerName, credLabel), Tone: "accent"})
-		e.pushLiveUpdates()
+		e.setBanner(nil)
 		e.launchBackground(func(bgCtx context.Context) {
 			secrets, err := store.LoadProviderSecrets(bgCtx, e.host, providerID)
 			if err == nil {
 				e.probeSingleCredential(bgCtx, providerID, credID, secrets[credID])
 			}
-			e.setBanner(nil)
 			e.pushLiveUpdates()
 		})
 	case "verify":
