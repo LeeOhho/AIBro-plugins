@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T08:39:04Z",
+  "updatedAt": "2026-12-06T08:39:48Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -66,17 +66,17 @@
     },
     {
       "id": "com.aibro.plugin.local-usage",
-      "name": "AI用量",
+      "name": "AI 用量",
       "nameEn": "AI Usage",
-      "version": "1.1.4",
+      "version": "1.1.5",
       "minHostVersion": "1.2.4",
-      "summary": "离线增量统计 30 个本机 AI 开发工具的 24 小时与历史 Token 用量、缓存命中率、工具模型分布与真实生成速度，不读正文、不上传。",
-      "summaryEn": "Offline incremental 24h and historical token usage, cache hit rate, grouped tool-to-model breakdown, and measured decode speed across 30 local AI tools — zero prompt reading or uploads.",
+      "summary": "离线统计 30 个本机 AI 工具的 Token 用量、缓存命中率与实测解码速度，不读正文、不上传。",
+      "summaryEn": "Offline token usage, cache hit rate, and measured decode speed across 30 local AI tools — zero prompt reading or uploads.",
       "icon": "chart.bar",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/local-usage-v1.1.4/local-usage-1.1.4-darwin-arm64.tar.gz",
-      "sha256": "2e0548233d4c99aeb88aee3587895918dc0cae45fca7c31d623e39c651c3760f",
-      "sizeBytes": 816848,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/local-usage-v1.1.5/local-usage-1.1.5-darwin-arm64.tar.gz",
+      "sha256": "118d534f61575de61451c5ff6a06378627e0e5bfcc73c41facd72a169ce679e6",
+      "sizeBytes": 819032,
       "capabilities": [
         "local.usage",
         "ui.page",
@@ -89,7 +89,7 @@
         "popoverCard": true,
         "sidebarPage": {
           "id": "usage",
-          "title": "AI用量",
+          "title": "AI 用量",
           "titleEn": "AI Usage",
           "systemImage": "chart.bar",
           "order": 30
@@ -98,7 +98,7 @@
       "permissions": [
         {
           "kind": "filesystem.localUsageLogs",
-          "reason": "只读增量采集已支持的 30 个本机 AI 工具用量元数据目录及用户主动添加的目录，不读取对话正文或项目源码"
+          "reason": "只读增量扫描本机 30 个 AI 工具的用量日志元数据，不读取对话正文或项目源码。"
         }
       ]
     },
