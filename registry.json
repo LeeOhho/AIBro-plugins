@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T08:39:48Z",
+  "updatedAt": "2026-12-06T08:40:11Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -150,17 +150,17 @@
     },
     {
       "id": "com.aibro.plugin.ai-tasks",
-      "name": "AI任务",
+      "name": "AI 任务",
       "nameEn": "AI Tasks",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "minHostVersion": "1.2.2",
-      "summary": "只读显示正在进行的 AI 任务、已运行时长与目录名。一轮结束即消失。Antigravity 与 Codex 按会话状态把同时进行的回合分开，应用开着但不在回合中不算任务。只读状态、开始时间与目录名，不读取正文，不审批，不保留历史。",
-      "summaryEn": "Read-only list of AI turns in progress, elapsed time, and the directory name. A task disappears when the turn ends. AntiGravity and Codex split concurrent turns by session status; an open app between turns is not a task. Reads only status, start time, and the directory name. No prompts, approvals, or history.",
+      "summary": "只读监测正在进行的本机 AI 任务、已运行时长与目录名，不读正文、不保留历史。",
+      "summaryEn": "Read-only live monitor for active local AI turns, elapsed time, and folder name — zero prompts or history.",
       "icon": "timer",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.0.4/ai-tasks-1.0.4-darwin-arm64.tar.gz",
-      "sha256": "6ddce8609c54217a6a296e79d49bc5229388e12d940f4deb8086aed00ace8882",
-      "sizeBytes": 100081,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.0.5/ai-tasks-1.0.5-darwin-arm64.tar.gz",
+      "sha256": "793ac4e127eb169115a25517c60fb5b085c2029780a03103e776ddff2a2f89ca",
+      "sizeBytes": 101498,
       "capabilities": [
         "companion",
         "ui.page",
@@ -173,7 +173,7 @@
         "popoverCard": true,
         "sidebarPage": {
           "id": "ai-tasks",
-          "title": "AI任务",
+          "title": "AI 任务",
           "titleEn": "AI Tasks",
           "systemImage": "timer",
           "order": 20
@@ -182,7 +182,7 @@
       "permissions": [
         {
           "kind": "process.aiSessions",
-          "reason": "只读识别正在运行的 AI 代理进程、已运行时长与工作目录名。Antigravity 额外只读会话是否仍在运行以及目录名，不读取正文或项目文件"
+          "reason": "只读识别正在运行的 AI 代理进程、会话状态与工作目录名，不读取对话正文或项目文件。"
         }
       ]
     }
