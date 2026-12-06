@@ -6,7 +6,7 @@
     "Host/Resources/Info.plist",
     "Contracts/proto/aibro_gateway.proto"
   ],
-  "hostVersion": "1.2.7",
+  "hostVersion": "1.2.8",
   "pluginProtocol": {
     "version": 1,
     "maximumFrameBytes": 4194304,
@@ -58,7 +58,7 @@
     "proto": "proto/aibro_gateway.proto"
   },
   "documents": {
-    "plugin-protocol.md": "a9c266d0a3fd31c995e2b1b8eb289bd6c264fdddff94cd92802fa5223990a9a1",
+    "plugin-protocol.md": "cae7610a6b6d9124ba64f04e4fb985316cd66a19b9651eb1aa9e71fb4575182f",
     "plugin-visual-spec.md": "742a9f0b33cb6644096acb4397b8cc33ef67b1c790149870717e5483f541ed8f",
     "proto/aibro_gateway.proto": "67e40fa4fad7a34a44f56e54e42c7b9dae1220db032c57b8263cc2b4a2f3021f",
     "proto/README.md": "a5bbbfb667281f9d0040dcea5f7942b7bb89c1023a858faf9bd4cac7b9dea628"
