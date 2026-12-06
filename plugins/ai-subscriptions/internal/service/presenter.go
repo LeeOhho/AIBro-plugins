@@ -62,7 +62,7 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	if len(topCards) > 0 {
-		blocks = append(blocks, chunkMetricsBlocks("sub-cards", "订阅额度", topCards, 6)...)
+		blocks = append(blocks, buildPageSubscriptionBlocks(topCards, supportsRings)...)
 	}
 
 	// 2. Multi-Period Small-Card Grids (e.g. openkodo: 5H 100% | 周 52% | 月 81% — zero vertical bars!)
@@ -197,11 +197,16 @@ func buildCodexSmallCards(st store.State, supportsRings bool, compact bool) []UI
 			primaryVal = formatPercent(*cx.FiveHourPercent)
 		}
 		var detailParts []string
-		if cx.MaskedEmail != "" {
+		if !compact && cx.MaskedEmail != "" {
 			detailParts = append(detailParts, cx.MaskedEmail)
 		}
 		if r := formatResetClock(cx.SevenDayResetAt); r != "" {
 			detailParts = append(detailParts, r)
+		} else if r := formatResetClock(cx.FiveHourResetAt); r != "" {
+			detailParts = append(detailParts, r)
+		}
+		if len(detailParts) == 0 && cx.MaskedEmail != "" {
+			detailParts = append(detailParts, cx.MaskedEmail)
 		}
 		return []UIMetricItem{{
 			ID:        "card-codex-rings",
@@ -354,7 +359,8 @@ func buildProviderCardRepresentation(
 		label += " · 盯盘"
 	}
 
-	detail := buildProviderCardDetail(p, agg, compact)
+	badge, badgeTone := providerCardBadge(p, agg, isFocused)
+	detail := buildProviderCardDetail(p, agg, compact, badge)
 	periodic := extractPeriodicQuotas(agg.CombinedQuotas)
 	numeric := extractNumericQuotas(agg.CombinedQuotas)
 
@@ -369,7 +375,6 @@ func buildProviderCardRepresentation(
 			if agg.HasAttention && tone != "critical" {
 				tone = "warning"
 			}
-			badge, badgeTone := providerCardBadge(p, agg, isFocused)
 			return []UIMetricItem{{
 				ID:        "card-provider-" + p.ID,
 				Label:     p.Name,
@@ -399,7 +404,6 @@ func buildProviderCardRepresentation(
 			if agg.HasAttention && tone != "critical" {
 				tone = "warning"
 			}
-			badge, badgeTone := providerCardBadge(p, agg, isFocused)
 			return []UIMetricItem{{
 				ID:        "card-provider-" + p.ID,
 				Label:     p.Name,
@@ -423,9 +427,9 @@ func buildProviderCardRepresentation(
 			} else if idx == len(periodic)-1 && detail != "" {
 				wDetail = detail
 			}
-			badge, badgeTone := "", ""
+			cardBadge, cardBadgeTone := "", ""
 			if idx == 0 {
-				badge, badgeTone = providerCardBadge(p, agg, isFocused)
+				cardBadge, cardBadgeTone = badge, badgeTone
 			}
 			periodCards = append(periodCards, UIMetricItem{
 				ID:        fmt.Sprintf("pcard-%s-%s", p.ID, emptyWindowID(q.Window)),
@@ -435,8 +439,8 @@ func buildProviderCardRepresentation(
 				Progress:  &fCopy,
 				Tone:      uiToneForFraction(&fCopy),
 				Symbol:    "gauge.with.dots.needle.67percent",
-				Badge:     badge,
-				BadgeTone: badgeTone,
+				Badge:     cardBadge,
+				BadgeTone: cardBadgeTone,
 			})
 		}
 		periodBlock := &UIBlock{
@@ -448,7 +452,6 @@ func buildProviderCardRepresentation(
 		}
 		// If the service ALSO has a monetary/points balance alongside periodic windows, keep its pure numeric card too!
 		if len(numeric) > 0 {
-			badge, badgeTone := providerCardBadge(p, agg, isFocused)
 			return []UIMetricItem{{
 				ID:        "card-provider-money-" + p.ID,
 				Label:     p.Name,
@@ -471,7 +474,6 @@ func buildProviderCardRepresentation(
 		if agg.HasAttention && tone != "critical" {
 			tone = "warning"
 		}
-		badge, badgeTone := providerCardBadge(p, agg, isFocused)
 		item := UIMetricItem{
 			ID:        "card-provider-" + p.ID,
 			Label:     fmt.Sprintf("%s · %s", p.Name, windowShortLabel(q.Window)),
@@ -497,7 +499,6 @@ func buildProviderCardRepresentation(
 	} else if len(numeric) > 0 {
 		tone = "success"
 	}
-	badge, badgeTone := providerCardBadge(p, agg, isFocused)
 	return []UIMetricItem{{
 		ID:        "card-provider-" + p.ID,
 		Label:     p.Name,
@@ -565,7 +566,8 @@ func providerCardBadge(p store.ProviderRecord, agg ProviderAggregation, isFocuse
 	return "", ""
 }
 
-func buildProviderCardDetail(p store.ProviderRecord, agg ProviderAggregation, compact bool) string {
+func buildProviderCardDetail(p store.ProviderRecord, agg ProviderAggregation, compact bool, badge string) string {
+	host := hostDisplayName(p.BaseURL)
 	if len(p.Credentials) == 1 {
 		c := p.Credentials[0]
 		var parts []string
@@ -579,8 +581,6 @@ func buildProviderCardDetail(p store.ProviderRecord, agg ProviderAggregation, co
 			parts = append(parts, c.ConnectionError)
 		} else if c.QuotaError != "" {
 			parts = append(parts, c.QuotaError)
-		} else if c.ConnectionState == "connected" {
-			parts = append(parts, "正常")
 		}
 		if !compact {
 			if t := formatShortClock(c.LastCheckedAt); t != "" {
@@ -590,19 +590,95 @@ func buildProviderCardDetail(p store.ProviderRecord, agg ProviderAggregation, co
 		if len(parts) > 0 {
 			return strings.Join(parts, " · ")
 		}
-		return hostDisplayName(p.BaseURL)
+		if c.ConnectionState == "connected" && badge != "正常" {
+			return host + " · 正常"
+		}
+		return host
 	}
 
-	status := "正常"
+	var parts []string
 	if agg.EnabledCount == 0 {
-		status = "已停用"
-	} else if agg.HasAttention {
-		status = "需关注"
+		if badge != "已停用" {
+			parts = append(parts, "已停用")
+		}
+	} else if agg.EnabledCount < len(p.Credentials) {
+		parts = append(parts, fmt.Sprintf("%d/%d 启用", agg.EnabledCount, len(p.Credentials)))
+	} else if keyCountBadge := fmt.Sprintf("%d 把 Key", len(p.Credentials)); badge != keyCountBadge {
+		parts = append(parts, keyCountBadge)
 	}
-	if compact {
-		return fmt.Sprintf("%d 把 Key · %s", len(p.Credentials), status)
+	if host != "" {
+		parts = append(parts, host)
 	}
-	return fmt.Sprintf("%d/%d Key · %s · %s", agg.EnabledCount, len(p.Credentials), status, hostDisplayName(p.BaseURL))
+	if !compact {
+		if t := latestCheckedClock(p.Credentials); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " · ")
+	}
+	return host
+}
+
+func latestCheckedClock(creds []store.CredentialRecord) string {
+	var latest time.Time
+	for _, c := range creds {
+		if c.LastCheckedAt == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, c.LastCheckedAt)
+		if err != nil {
+			continue
+		}
+		if t.After(latest) {
+			latest = t
+		}
+	}
+	if latest.IsZero() {
+		return ""
+	}
+	return latest.Local().Format("15:04")
+}
+
+// buildPageSubscriptionBlocks groups Bento cards by visual morphology when host supports ui.rings:
+// - When both ring cards and numeric/balance cards have >= 2 items, split into two balanced grids
+//   ("周期额度" and "余额与积分") so ring gauges get generous room and no orphan card dangles alone.
+// - Otherwise keep a single unified Bento grid ordered ring-cards-first to avoid lone full-width stretches.
+func buildPageSubscriptionBlocks(cards []UIMetricItem, supportsRings bool) []UIBlock {
+	if !supportsRings {
+		return chunkMetricsBlocks("sub-cards", "订阅额度", cards, 6)
+	}
+	ringCards, otherCards := partitionRingCards(cards)
+	if len(ringCards) >= 2 && len(otherCards) >= 2 {
+		blocks := chunkMetricsBlocks("sub-cards-rings", "周期额度", ringCards, 6)
+		blocks = append(blocks, chunkMetricsBlocks("sub-cards-balance", "余额与积分", otherCards, 6)...)
+		return blocks
+	}
+	ordered := make([]UIMetricItem, 0, len(cards))
+	ordered = append(ordered, ringCards...)
+	ordered = append(ordered, otherCards...)
+	return chunkMetricsBlocks("sub-cards", "订阅额度", ordered, 6)
+}
+
+func partitionRingCards(cards []UIMetricItem) (ringCards []UIMetricItem, otherCards []UIMetricItem) {
+	ringCards = make([]UIMetricItem, 0, len(cards))
+	otherCards = make([]UIMetricItem, 0, len(cards))
+	for _, item := range cards {
+		if len(item.Rings) > 0 {
+			ringCards = append(ringCards, item)
+		} else {
+			otherCards = append(otherCards, item)
+		}
+	}
+	return ringCards, otherCards
+}
+
+func orderRingCardsFirst(cards []UIMetricItem) []UIMetricItem {
+	ringCards, otherCards := partitionRingCards(cards)
+	ordered := make([]UIMetricItem, 0, len(cards))
+	ordered = append(ordered, ringCards...)
+	ordered = append(ordered, otherCards...)
+	return ordered
 }
 
 func mostConstrainedPercent(periodic []store.QuotaItem) float64 {
@@ -670,7 +746,7 @@ func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, 
 		detailParts = append(detailParts, c.QuotaError)
 	} else if c.InvocationState == "verified" {
 		detailParts = append(detailParts, "已验证")
-	} else {
+	} else if isFocused && badgeText != "" {
 		detailParts = append(detailParts, badgeText)
 	}
 	if t := formatShortClock(c.LastCheckedAt); t != "" {
@@ -1052,6 +1128,9 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Message:     "打开主窗口「AI 订阅」添加 API 服务或开启 Codex 监控。",
 		})
 	} else {
+		if supportsRings && len(metricCards) > 1 {
+			metricCards = orderRingCardsFirst(metricCards)
+		}
 		if len(metricCards) > 6 {
 			metricCards = metricCards[:6]
 		}

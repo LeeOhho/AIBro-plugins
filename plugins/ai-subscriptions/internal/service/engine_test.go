@@ -673,3 +673,152 @@ func TestLegacyProviderMigrationGatedByHostCapability(t *testing.T) {
 		t.Fatalf("expected one-time migration only, got called=%d", host.legacyExportCalled)
 	}
 }
+
+func TestBentoGroupingAndCopyDeduplication(t *testing.T) {
+	host := newFakeHost()
+	eng := NewEngine(host, nil, nil)
+	eng.ApplyHostCapabilities([]string{"ui.rings", "ui.bentoMetrics"})
+
+	sevenDay := 76.0
+	checkedAt := "2026-12-06T02:12:00Z"
+	eng.mu.Lock()
+	eng.state.Codex = store.CodexSnapshot{
+		Status:          "available",
+		MaskedEmail:     "ze***@gmail.com",
+		SevenDayPercent: &sevenDay,
+		SevenDayResetAt: "2026-12-10T07:26:00Z",
+	}
+	eng.state.Providers = []store.ProviderRecord{
+		{
+			ID:      "p-hi",
+			Name:    "Hi Models",
+			BaseURL: "https://hi.example.com/v1",
+			Credentials: []store.CredentialRecord{
+				{
+					ID:              "c-hi-1",
+					Label:           "Key 1",
+					MaskedHint:      "sk-•••70a6",
+					Enabled:         true,
+					SelectedModel:   "MiniMax-H3",
+					ConnectionState: "connected",
+					LastCheckedAt:   checkedAt,
+					Quotas:          []store.QuotaItem{{Kind: store.QuotaKindPoints, Amount: 4_980_000}},
+				},
+			},
+		},
+		{
+			ID:      "p-woyao",
+			Name:    "WOYAO.PRO",
+			BaseURL: "https://api.iiiiitoken.com/v1",
+			Credentials: []store.CredentialRecord{
+				{
+					ID:              "c-w1",
+					Label:           "Key 1",
+					MaskedHint:      "sk-•••306e",
+					Enabled:         true,
+					ConnectionState: "connected",
+					LastCheckedAt:   checkedAt,
+					Quotas:          []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 31.97}},
+				},
+				{
+					ID:              "c-w2",
+					Label:           "Key 2",
+					MaskedHint:      "sk-•••55df",
+					Enabled:         true,
+					ConnectionState: "connected",
+					LastCheckedAt:   checkedAt,
+					Quotas:          []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 278.73}},
+				},
+				{
+					ID:              "c-w3",
+					Label:           "Key 3",
+					MaskedHint:      "sk-•••f06b",
+					Enabled:         true,
+					ConnectionState: "connected",
+					LastCheckedAt:   checkedAt,
+					Quotas:          []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 500}},
+				},
+			},
+		},
+		{
+			ID:      "p-kodo",
+			Name:    "openkodo",
+			BaseURL: "https://api.openkodo.dev",
+			Credentials: []store.CredentialRecord{
+				{
+					ID:              "c-k1",
+					Label:           "Key 1",
+					MaskedHint:      "ok_•••tkmQ",
+					Enabled:         true,
+					SelectedModel:   "claude-opus-5-5",
+					ConnectionState: "connected",
+					LastCheckedAt:   checkedAt,
+					Quotas: []store.QuotaItem{
+						{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 100},
+						{Kind: store.QuotaKindPercent, Window: "sevenDay", Amount: 51.73},
+						{Kind: store.QuotaKindPercent, Window: "monthly", Amount: 80.81},
+					},
+				},
+			},
+		},
+	}
+	eng.mu.Unlock()
+
+	// Main page splits 2 ring cards ("周期额度") and 2 balance/points cards ("余额与积分") cleanly.
+	page := eng.RenderPage()
+	if len(page.Blocks) != 2 {
+		t.Fatalf("expected 2 grouped Bento blocks on main page, got %d (%+v)", len(page.Blocks), page.Blocks)
+	}
+	if page.Blocks[0].ID != "sub-cards-rings" || page.Blocks[0].Title != "周期额度" {
+		t.Fatalf("unexpected first block: id=%q title=%q", page.Blocks[0].ID, page.Blocks[0].Title)
+	}
+	if page.Blocks[1].ID != "sub-cards-balance" || page.Blocks[1].Title != "余额与积分" {
+		t.Fatalf("unexpected second block: id=%q title=%q", page.Blocks[1].ID, page.Blocks[1].Title)
+	}
+
+	ringItems := page.Blocks[0].Items.([]UIMetricItem)
+	balItems := page.Blocks[1].Items.([]UIMetricItem)
+	if len(ringItems) != 2 || len(balItems) != 2 {
+		t.Fatalf("expected 2 ring cards and 2 balance cards, got %d and %d", len(ringItems), len(balItems))
+	}
+	if ringItems[0].ID != "card-codex-rings" || ringItems[1].ID != "card-provider-p-kodo" {
+		t.Fatalf("unexpected ring card ordering: %+v", ringItems)
+	}
+	if balItems[0].ID != "card-provider-p-hi" || balItems[1].ID != "card-provider-p-woyao" {
+		t.Fatalf("unexpected balance card ordering: %+v", balItems)
+	}
+
+	// Copy deduplication checks on page cards.
+	if balItems[0].Badge != "正常" || strings.Contains(balItems[0].Detail, "正常") {
+		t.Fatalf("Hi Models page detail must not duplicate badge '正常': badge=%q detail=%q", balItems[0].Badge, balItems[0].Detail)
+	}
+	if balItems[1].Badge != "3 把 Key" || strings.Contains(balItems[1].Detail, "3 把 Key") || strings.Contains(balItems[1].Detail, "正常") {
+		t.Fatalf("WOYAO.PRO page detail must not duplicate badge or '正常': badge=%q detail=%q", balItems[1].Badge, balItems[1].Detail)
+	}
+	if !strings.Contains(balItems[1].Detail, "api.iiiiitoken.com") {
+		t.Fatalf("expected host in WOYAO.PRO page detail, got %q", balItems[1].Detail)
+	}
+
+	// Compact popover keeps a single 2x2 Bento grid ordered [ring, ring, numeric, numeric] with crisp non-duplicate footers.
+	pop := eng.RenderPopover()
+	if len(pop.Blocks) < 1 || pop.Blocks[0].ID != "pop-bento-cards" {
+		t.Fatalf("expected leading pop-bento-cards block, got %+v", pop.Blocks)
+	}
+	popItems := pop.Blocks[0].Items.([]UIMetricItem)
+	if len(popItems) != 4 {
+		t.Fatalf("expected 4 popover cards, got %d", len(popItems))
+	}
+	if popItems[0].ID != "card-codex-rings" || popItems[1].ID != "card-provider-p-kodo" ||
+		popItems[2].ID != "card-provider-p-hi" || popItems[3].ID != "card-provider-p-woyao" {
+		t.Fatalf("expected popover ordered [rings..., numeric...] for height-matched 2x2 rows, got %+v", popItems)
+	}
+	if strings.Contains(popItems[0].Detail, "ze***@gmail.com") || !strings.Contains(popItems[0].Detail, "重置") {
+		t.Fatalf("compact Codex ring detail should prioritize reset clock over email, got %q", popItems[0].Detail)
+	}
+	if popItems[2].Detail != "MiniMax-H3" {
+		t.Fatalf("compact Hi Models detail should be clean 'MiniMax-H3' without duplicate '正常', got %q", popItems[2].Detail)
+	}
+	if popItems[3].Detail != "api.iiiiitoken.com" {
+		t.Fatalf("compact WOYAO.PRO detail should be clean 'api.iiiiitoken.com' without duplicate '3 把 Key · 正常', got %q", popItems[3].Detail)
+	}
+}
