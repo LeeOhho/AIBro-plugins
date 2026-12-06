@@ -463,8 +463,8 @@ func TestAggregateProviderNeverCombinesIncompatibleUnitsOrMissingReadings(t *tes
 			{ID: "2", Enabled: true, Quotas: nil},
 		},
 	}
-	if agg := AggregateProvider(pPartial); agg.Summary != "1/2 把额度已读" {
-		t.Fatalf("expected '1/2 把额度已读', got %q", agg.Summary)
+	if agg := AggregateProvider(pPartial); agg.Summary != "1/2 已读" {
+		t.Fatalf("expected '1/2 已读', got %q", agg.Summary)
 	}
 
 	// Percent windows take minimum across keys in pool.
@@ -475,8 +475,8 @@ func TestAggregateProviderNeverCombinesIncompatibleUnitsOrMissingReadings(t *tes
 			{ID: "2", Enabled: true, Quotas: []store.QuotaItem{{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 35}}},
 		},
 	}
-	if agg := AggregateProvider(pPct); agg.Summary != "池内最低 5H剩 35%" {
-		t.Fatalf("expected '池内最低 5H剩 35%%', got %q", agg.Summary)
+	if agg := AggregateProvider(pPct); agg.Summary != "最低 5H 35%" {
+		t.Fatalf("expected '最低 5H 35%%', got %q", agg.Summary)
 	}
 }
 
@@ -795,9 +795,9 @@ func TestBentoGroupingAndCopyDeduplication(t *testing.T) {
 	if strings.Contains(ringItems[1].Detail, "claude-opus-5-5") || strings.Contains(ringItems[1].Detail, "openkodo.dev") {
 		t.Fatalf("openkodo page card must not expose model name or URL, got %q", ringItems[1].Detail)
 	}
-	if balItems[0].Badge != "正常" || strings.Contains(balItems[0].Detail, "正常") ||
+	if balItems[0].Badge != "" || strings.Contains(balItems[0].Detail, "正常") ||
 		strings.Contains(balItems[0].Detail, "MiniMax-H3") || strings.Contains(balItems[0].Detail, "hi.example.com") {
-		t.Fatalf("Hi Models page detail must not show model, URL, or duplicate '正常': badge=%q detail=%q", balItems[0].Badge, balItems[0].Detail)
+		t.Fatalf("Hi Models page card must stay quiet when healthy and omit model/URL: badge=%q detail=%q", balItems[0].Badge, balItems[0].Detail)
 	}
 	if balItems[1].Badge != "3 把 Key" || strings.Contains(balItems[1].Detail, "3 把 Key") ||
 		strings.Contains(balItems[1].Detail, "正常") || strings.Contains(balItems[1].Detail, "iiiiitoken.com") {
@@ -1097,5 +1097,62 @@ func TestAutoDetectLocalSubscriptionsAndHideUnavailable(t *testing.T) {
 	rawOff, _ := json.Marshal(offPage)
 	if strings.Contains(string(rawOff), "MiniMax Code") || strings.Contains(string(rawOff), "Droid") {
 		t.Fatalf("expected local subs hidden when enableLocalAutoDetect=false, got %s", string(rawOff))
+	}
+}
+
+func TestBilingualEnglishRenderingAndHeaderActionCap(t *testing.T) {
+	host := newFakeHost()
+	eng := NewEngine(host, nil, nil)
+	eng.EnsureLoaded(context.Background())
+	eng.SetLocale("en")
+
+	fiveH := 88.0
+	sevenD := 64.0
+	eng.mu.Lock()
+	eng.state.Codex = store.CodexSnapshot{
+		Status:          "available",
+		FiveHourPercent: &fiveH,
+		SevenDayPercent: &sevenD,
+	}
+	eng.state.Providers = []store.ProviderRecord{
+		{
+			ID:      "p-en",
+			Name:    "OpenRouter",
+			BaseURL: "https://openrouter.ai/api/v1",
+			Credentials: []store.CredentialRecord{
+				{
+					ID:              "c-1",
+					Label:           "Key 1",
+					MaskedHint:      "sk-•••1234",
+					Enabled:         true,
+					ConnectionState: "connected",
+					Quotas:          []store.QuotaItem{{Kind: store.QuotaKindPoints, Amount: 2400}},
+				},
+			},
+		},
+	}
+	eng.mu.Unlock()
+
+	page := eng.RenderPage()
+	if page.Title != "AI Subscriptions" {
+		t.Fatalf("expected English page title 'AI Subscriptions', got %q", page.Title)
+	}
+	if len(page.HeaderActions) > 2 {
+		t.Fatalf("header actions must be capped at <= 2, got %d (%+v)", len(page.HeaderActions), page.HeaderActions)
+	}
+	if page.HeaderActions[0].Style != "primary" || page.HeaderActions[0].Title != "Add" {
+		t.Fatalf("expected primary 'Add' header action, got %+v", page.HeaderActions[0])
+	}
+	rawPage, _ := json.Marshal(page)
+	if strings.Contains(string(rawPage), "周期额度") || strings.Contains(string(rawPage), "余额与积分") || strings.Contains(string(rawPage), "积分") {
+		t.Fatalf("English page leaked Chinese strings: %s", string(rawPage))
+	}
+
+	mb := eng.RenderMenuBar()
+	if mb.StandardText != "Codex 7D 64%" {
+		t.Fatalf("expected English menu bar text 'Codex 7D 64%%', got %q", mb.StandardText)
+	}
+	if strings.Contains(mb.Tooltip, "剩余") || strings.Contains(mb.Tooltip, "5小时") {
+		t.Fatalf("English tooltip leaked Chinese strings: %q", mb.Tooltip)
 	}
 }

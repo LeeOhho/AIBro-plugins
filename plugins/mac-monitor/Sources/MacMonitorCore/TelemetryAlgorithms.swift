@@ -693,21 +693,21 @@ public enum TelemetryAlgorithms {
         let hours = (seconds % 86_400) / 3_600
         let mins = (seconds % 3_600) / 60
         if days > 0 {
-            return "\(days)天 \(hours)小时"
+            return "\(days) 天 \(hours) 小时"
         }
         if hours > 0 {
-            return "\(hours)小时 \(mins)分"
+            return "\(hours) 小时 \(mins) 分"
         }
-        return "\(max(1, mins))分钟"
+        return "\(max(1, mins)) 分钟"
     }
 
     public static func formatDurationMinutes(_ minutes: Int) -> String {
         let h = minutes / 60
         let m = minutes % 60
         if h > 0 {
-            return "\(h)小时 \(m)分"
+            return "\(h) 小时 \(m) 分"
         }
-        return "\(m)分钟"
+        return "\(m) 分钟"
     }
 
     // MARK: 10. Sparkline Normalization & Host Capability Gating

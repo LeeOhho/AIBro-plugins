@@ -29,7 +29,7 @@ public struct LocalUsageOptions: Equatable, Sendable {
 /// - Menu bar popover follows Tool-icon header -> indented nested Models hierarchy for instant 380pt scanability.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.1.4"
+    public static let pluginVersion = "1.1.5"
 
     // MARK: - Formatting
 
@@ -125,6 +125,22 @@ public enum UsageDeclarativePresenter {
         isEnglish(locale) ? en : zh
     }
 
+    private static func plural(_ count: Int, singular: String, plural: String) -> String {
+        count == 1 ? "1 \(singular)" : "\(count) \(plural)"
+    }
+
+    private static func pluralInt64(_ count: Int64, singular: String, plural: String) -> String {
+        count == 1 ? "1 \(singular)" : "\(formatInteger(count)) \(plural)"
+    }
+
+    private static func localizedSourceTitle(_ source: UsageSource, locale: String) -> String {
+        switch source {
+        case .cindy: return isEnglish(locale) ? "Cindy" : "Cindy"
+        case .kiro: return isEnglish(locale) ? "Kiro" : "Kiro"
+        default: return source.title
+        }
+    }
+
     private static func menuBarWindowToken(_ window: UsageDashboardWindow) -> String {
         switch window {
         case .hours24: return "24h"
@@ -135,9 +151,9 @@ public enum UsageDeclarativePresenter {
 
     private static func windowShortLabel(_ window: UsageDashboardWindow, locale: String) -> String {
         switch window {
-        case .hours24: return t("24小时", "24h", locale: locale)
-        case .days7: return t("7天", "7d", locale: locale)
-        case .days30: return t("30天", "30d", locale: locale)
+        case .hours24: return t("24 小时", "24h", locale: locale)
+        case .days7: return t("7 天", "7d", locale: locale)
+        case .days30: return t("30 天", "30d", locale: locale)
         }
     }
 
@@ -161,7 +177,7 @@ public enum UsageDeclarativePresenter {
         return buckets.map { Double($0.totalTokens) / Double(maxVal) }
     }
 
-    /// Magpie-style factual model telemetry subtitle (requests · speed · timed · TTFT · share, ZERO cost estimation).
+    /// Factual model telemetry subtitle (requests · speed · timed · TTFT · share, ZERO cost estimation).
     public static func magpieModelSubtitle(
         requests: Int64,
         tokens: UsageTokens,
@@ -173,29 +189,21 @@ public enum UsageDeclarativePresenter {
         var parts: [String] = []
         if requests > 0 {
             let reqStr = formatInteger(requests)
-            parts.append(compact
-                ? t("\(reqStr) 请求", "\(reqStr) reqs", locale: locale)
-                : t("\(reqStr) 个请求", "\(reqStr) reqs", locale: locale))
+            parts.append(t("\(reqStr) 请求", pluralInt64(requests, singular: "req", plural: "reqs"), locale: locale))
         }
         if let speed, let tps = speed.tokensPerSecond {
             let rounded = max(1, Int(tps.rounded()))
-            parts.append(compact
-                ? "\(rounded) tok/s"
-                : t("\(rounded) token/秒", "\(rounded) tok/s", locale: locale))
+            parts.append("\(rounded) tok/s")
             if !compact, speed.samples > 0 {
                 parts.append(t("\(formatInteger(speed.samples)) 次计时", "\(formatInteger(speed.samples)) timed", locale: locale))
             }
             if let ttft = speed.averageTTFTSeconds, ttft > 0 {
                 let sec = String(format: "%.1f", ttft)
-                parts.append(compact
-                    ? t("首字 \(sec)s", "TTFT \(sec)s", locale: locale)
-                    : t("首字 \(sec) 秒", "TTFT \(sec)s", locale: locale))
+                parts.append(t("首字 \(sec)s", "TTFT \(sec)s", locale: locale))
             }
         } else if let rate = tokens.cacheHitRate {
             let pct = String(format: "%.1f%%", min(1, max(0, rate)) * 100.0)
-            parts.append(compact
-                ? t("缓存 \(pct)", "Cache \(pct)", locale: locale)
-                : t("缓存命中 \(pct)", "Cache \(pct)", locale: locale))
+            parts.append(t("缓存 \(pct)", "Cache \(pct)", locale: locale))
         }
         if !compact {
             parts.append(formatShare(tokens.total, of: grandTotal))
@@ -203,7 +211,7 @@ public enum UsageDeclarativePresenter {
         return parts.joined(separator: " · ")
     }
 
-    // MARK: - Grouped Tool -> Nested Model Rows (Image 3 Hierarchy)
+    // MARK: - Grouped Tool -> Nested Model Rows (Compact Popover Hierarchy)
 
     private static func buildGroupedToolModelRows(
         tools: [UsageToolGroupRow],
@@ -219,7 +227,7 @@ public enum UsageDeclarativePresenter {
 
         for (toolIndex, tool) in visibleTools.enumerated() {
             let tone = rankTone(toolIndex)
-            let toolTitle = tool.source.title.uppercased()
+            let toolTitle = localizedSourceTitle(tool.source, locale: locale)
             let toolRow: [String: Any] = [
                 "id": "tool-\(tool.source.rawValue)",
                 "title": toolTitle,
@@ -242,13 +250,13 @@ public enum UsageDeclarativePresenter {
                 )
                 var item: [String: Any] = [
                     "id": "tool-\(tool.source.rawValue)-model-\(mIdx)",
-                    "title": "    • \(modelRow.model)",
+                    "title": "↳ \(modelRow.model)",
                     "value": formatCompactTokens(modelRow.tokens.total),
                     "badgeTone": tone,
                     "progress": relativeProgress(modelRow.tokens.total, maxTotal: maxModelTotal),
                 ]
                 if !telemetry.isEmpty {
-                    item["subtitle"] = "      \(telemetry)"
+                    item["subtitle"] = telemetry
                 }
                 rows.append(item)
             }
@@ -257,7 +265,7 @@ public enum UsageDeclarativePresenter {
             if hiddenCount > 0 {
                 rows.append([
                     "id": "tool-\(tool.source.rawValue)-more",
-                    "title": t("    • 其余 \(hiddenCount) 个模型", "    • \(hiddenCount) more models", locale: locale),
+                    "title": t("↳ 其余 \(hiddenCount) 个模型", "↳ \(hiddenCount) more", locale: locale),
                     "badgeTone": "neutral",
                 ])
             }
@@ -267,12 +275,48 @@ public enum UsageDeclarativePresenter {
             let hiddenTools = tools.count - visibleTools.count
             rows.append([
                 "id": "tools-overflow",
-                "title": t("其余 \(hiddenTools) 个工具（主窗口查看全部）", "\(hiddenTools) more tools (open main window)", locale: locale),
+                "title": t("其余 \(hiddenTools) 个工具", "\(plural(hiddenTools, singular: "more tool", plural: "more tools"))", locale: locale),
                 "badgeTone": "neutral",
             ])
         }
 
         return rows
+    }
+
+    private static func buildToolSummaryRows(
+        tools: [UsageToolGroupRow],
+        grandTotal: Int64,
+        locale: String
+    ) -> [[String: Any]] {
+        let maxToolTotal = tools.first?.tokens.total ?? 1
+        return tools.prefix(20).enumerated().map { idx, tool in
+            let tone = rankTone(idx)
+            var subParts: [String] = []
+            let topModels = tool.models.prefix(3).map(\.model)
+            if !topModels.isEmpty {
+                subParts.append(topModels.joined(separator: " · "))
+            }
+            if tool.requests > 0 {
+                subParts.append(t(
+                    "\(formatInteger(tool.requests)) 请求",
+                    pluralInt64(tool.requests, singular: "req", plural: "reqs"),
+                    locale: locale
+                ))
+            }
+            var row: [String: Any] = [
+                "id": "tool-summary-\(tool.source.rawValue)",
+                "title": localizedSourceTitle(tool.source, locale: locale),
+                "symbol": toolSymbol(for: tool.source),
+                "secondaryValue": formatShare(tool.tokens.total, of: grandTotal),
+                "value": formatCompactTokens(tool.tokens.total),
+                "badgeTone": tone,
+                "progress": relativeProgress(tool.tokens.total, maxTotal: maxToolTotal),
+            ]
+            if !subParts.isEmpty {
+                row["subtitle"] = subParts.joined(separator: " · ")
+            }
+            return row
+        }
     }
 
     // MARK: - Period Actions Block
@@ -311,7 +355,7 @@ public enum UsageDeclarativePresenter {
         options: LocalUsageOptions,
         locale: String = "zh-Hans"
     ) -> [String: Any] {
-        let name = t("AI用量", "AI Usage", locale: locale)
+        let name = t("AI 用量", "AI Usage", locale: locale)
         let total = summary.totalTokens.total
         let compactTotal = total > 0 ? formatCompactTokens(total) : "0"
         let winPrefix = menuBarWindowToken(summary.window)
@@ -346,10 +390,14 @@ public enum UsageDeclarativePresenter {
             }
         }
 
-        var tipLines = ["\(name)（\(windowLongLabel(summary.window, locale: locale))）：\(formatCompactTokens(total, hero: true)) Token"]
+        let headerLine = isEnglish(locale)
+            ? "\(name) (\(windowLongLabel(summary.window, locale: locale))): \(formatCompactTokens(total, hero: true)) tokens"
+            : "\(name)（\(windowLongLabel(summary.window, locale: locale))）：\(formatCompactTokens(total, hero: true)) Token"
+        var tipLines = [headerLine]
         for tool in summary.tools.prefix(4) {
+            let toolTitle = localizedSourceTitle(tool.source, locale: locale)
             let modelsText = tool.models.prefix(2).map { "\($0.model) \(formatCompactTokens($0.tokens.total))" }.joined(separator: " / ")
-            tipLines.append("\(tool.source.title): \(formatCompactTokens(tool.tokens.total))" + (modelsText.isEmpty ? "" : " (\(modelsText))"))
+            tipLines.append("\(toolTitle): \(formatCompactTokens(tool.tokens.total))" + (modelsText.isEmpty ? "" : " (\(modelsText))"))
         }
 
         var payload: [String: Any] = [
@@ -376,78 +424,20 @@ public enum UsageDeclarativePresenter {
         locale: String = "zh-Hans",
         isRefreshing: Bool = false
     ) -> [String: Any] {
-        let name = t("AI用量", "AI Usage", locale: locale)
+        let name = t("AI 用量", "AI Usage", locale: locale)
         let total = summary.totalTokens.total
         var blocks: [[String: Any]] = []
 
         // 1. Compact rolling window switcher (24h default | 7d | 30d | Refresh)
         blocks.append(periodActionsBlock(activeWindow: summary.window, locale: locale, includeRefresh: true))
 
-        // 2. 2-Column Bento Summary Cards (Total + 24h Sparkline | Cache Hit + Active Tools)
-        let winLabel = windowShortLabel(summary.window, locale: locale)
-        let reqBadge = t("\(formatInteger(summary.totalRequests)) 请求", "\(formatInteger(summary.totalRequests)) reqs", locale: locale)
-        var card1: [String: Any] = [
-            "id": "pop-total",
-            "symbol": "chart.bar.fill",
-            "label": winLabel,
-            "value": total > 0 ? formatCompactTokens(total, hero: true) : "—",
-            "badge": isRefreshing ? t("更新中", "Updating", locale: locale) : reqBadge,
-            "badgeTone": isRefreshing ? "accent" : "neutral",
-            "detail": t(
-                "输入 \(formatCompactTokens(summary.totalTokens.input)) · 输出 \(formatCompactTokens(summary.totalTokens.output))",
-                "In \(formatCompactTokens(summary.totalTokens.input)) · Out \(formatCompactTokens(summary.totalTokens.output))",
-                locale: locale
-            ),
-            "tone": "accent",
-        ]
-        if let spark = sparklineSeries(from: summary.trendBuckets) {
-            card1["sparkline"] = spark
-        }
-
-        let scopeBadge = t("\(summary.tools.count) 工具", "\(summary.tools.count) tools", locale: locale)
-        let cacheDetail: String
-        if let speed = summary.overallSpeed, let tps = speed.tokensPerSecond {
-            cacheDetail = t(
-                "缓存读 \(formatCompactTokens(summary.totalTokens.cacheRead)) · 均速 \(Int(tps.rounded())) tok/s",
-                "Read \(formatCompactTokens(summary.totalTokens.cacheRead)) · \(Int(tps.rounded())) tok/s",
-                locale: locale
-            )
-        } else {
-            cacheDetail = t(
-                "缓存读 \(formatCompactTokens(summary.totalTokens.cacheRead)) · 写 \(formatCompactTokens(summary.totalTokens.cacheWrite))",
-                "Read \(formatCompactTokens(summary.totalTokens.cacheRead)) · Write \(formatCompactTokens(summary.totalTokens.cacheWrite))",
-                locale: locale
-            )
-        }
-        var card2: [String: Any] = [
-            "id": "pop-cache",
-            "symbol": "bolt.horizontal.circle",
-            "label": t("缓存命中", "Cache Hit", locale: locale),
-            "value": formatPercent(summary.totalTokens.cacheHitRate),
-            "badge": scopeBadge,
-            "badgeTone": "neutral",
-            "detail": cacheDetail,
-            "tone": "success",
-        ]
-        if let rate = summary.totalTokens.cacheHitRate {
-            card2["progress"] = min(1, max(0, rate))
-        }
-
-        blocks.append([
-            "type": "metrics",
-            "id": "pop-bento-summary",
-            "style": "bento",
-            "items": [card1, card2],
-        ])
-
-        // 3. Image-3 Grouped Tool -> Nested Model List
-        if summary.tools.isEmpty {
+        if total == 0 || summary.tools.isEmpty {
             blocks.append([
                 "type": "empty",
                 "id": "pop-empty",
                 "systemImage": "chart.bar",
                 "title": t("\(windowLongLabel(summary.window, locale: locale))暂无记录", "No usage in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
-                "message": t("可切换 7天 / 30天 或刷新本机日志。", "Switch to 7d / 30d or refresh local logs.", locale: locale),
+                "message": t("可切换 7 天 / 30 天或点击刷新扫描日志。", "Switch to 7d / 30d or refresh local logs.", locale: locale),
                 "action": [
                     "id": "refresh",
                     "title": t("刷新", "Refresh", locale: locale),
@@ -456,6 +446,72 @@ public enum UsageDeclarativePresenter {
                 ],
             ])
         } else {
+            // 2. 2-Column Bento Summary Cards (Total + Sparkline | Cache Hit + Active Tools)
+            let winLabel = windowShortLabel(summary.window, locale: locale)
+            let reqBadge = t(
+                "\(formatInteger(summary.totalRequests)) 请求",
+                pluralInt64(summary.totalRequests, singular: "req", plural: "reqs"),
+                locale: locale
+            )
+            var card1: [String: Any] = [
+                "id": "pop-total",
+                "symbol": "chart.bar.fill",
+                "label": winLabel,
+                "value": formatCompactTokens(total, hero: true),
+                "badge": isRefreshing ? t("更新中", "Updating", locale: locale) : reqBadge,
+                "badgeTone": isRefreshing ? "accent" : "neutral",
+                "detail": t(
+                    "输入 \(formatCompactTokens(summary.totalTokens.input)) · 输出 \(formatCompactTokens(summary.totalTokens.output))",
+                    "In \(formatCompactTokens(summary.totalTokens.input)) · Out \(formatCompactTokens(summary.totalTokens.output))",
+                    locale: locale
+                ),
+                "tone": "accent",
+            ]
+            if let spark = sparklineSeries(from: summary.trendBuckets) {
+                card1["sparkline"] = spark
+            }
+
+            let scopeBadge = t(
+                "\(summary.tools.count) 工具",
+                plural(summary.tools.count, singular: "tool", plural: "tools"),
+                locale: locale
+            )
+            let cacheDetail: String
+            if let speed = summary.overallSpeed, let tps = speed.tokensPerSecond {
+                cacheDetail = t(
+                    "均速 \(Int(tps.rounded())) tok/s",
+                    "\(Int(tps.rounded())) tok/s avg",
+                    locale: locale
+                )
+            } else {
+                cacheDetail = t(
+                    "缓存读 \(formatCompactTokens(summary.totalTokens.cacheRead))",
+                    "Read \(formatCompactTokens(summary.totalTokens.cacheRead))",
+                    locale: locale
+                )
+            }
+            var card2: [String: Any] = [
+                "id": "pop-cache",
+                "symbol": "bolt.horizontal.circle",
+                "label": t("缓存命中", "Cache Hit", locale: locale),
+                "value": formatPercent(summary.totalTokens.cacheHitRate),
+                "badge": scopeBadge,
+                "badgeTone": "neutral",
+                "detail": cacheDetail,
+                "tone": "success",
+            ]
+            if let rate = summary.totalTokens.cacheHitRate {
+                card2["progress"] = min(1, max(0, rate))
+            }
+
+            blocks.append([
+                "type": "metrics",
+                "id": "pop-bento-summary",
+                "style": "bento",
+                "items": [card1, card2],
+            ])
+
+            // 3. Grouped Tool -> Nested Model List
             let groupedRows = buildGroupedToolModelRows(
                 tools: summary.tools,
                 grandTotal: total,
@@ -479,24 +535,21 @@ public enum UsageDeclarativePresenter {
                 "id": "pop-pending",
                 "title": t("正在补齐历史", "Syncing History", locale: locale),
                 "message": t(
-                    "正在增量同步 \(summary.pendingSources.count) 个来源的记录。",
-                    "Incrementally syncing \(summary.pendingSources.count) sources.",
+                    "正在增量同步 \(summary.pendingSources.count) 个来源。",
+                    "Syncing \(plural(summary.pendingSources.count, singular: "source", plural: "sources")).",
                     locale: locale
                 ),
                 "tone": "neutral",
             ])
         }
 
-        let badgeText = total > 0 ? "\(windowShortLabel(summary.window, locale: locale)) \(formatCompactTokens(total))" : windowShortLabel(summary.window, locale: locale)
         return [
             "title": name,
-            "badge": badgeText,
-            "badgeTone": "accent",
             "blocks": blocks,
         ]
     }
 
-    // MARK: - Main Page Document (`page.render`, Minimalist Magpie-Inspired Quality)
+    // MARK: - Main Page Document (`page.render`)
 
     public static func pageDocument(
         summary: UsageDashboardSummary,
@@ -504,18 +557,18 @@ public enum UsageDeclarativePresenter {
         supportsBarsBlock: Bool = true,
         isRefreshing: Bool = false
     ) -> [String: Any] {
-        let name = t("AI用量", "AI Usage", locale: locale)
+        let name = t("AI 用量", "AI Usage", locale: locale)
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
 
         let subtitle: String
         if isRefreshing {
-            subtitle = t("正在增量采集本机 AI 工具日志…", "Incrementally scanning local AI tool logs…", locale: locale)
+            subtitle = t("正在扫描本机 AI 工具日志…", "Scanning local AI tool logs…", locale: locale)
         } else {
             var parts = [
                 windowLongLabel(summary.window, locale: locale),
-                t("\(summary.tools.count) 个工具", "\(summary.tools.count) tools", locale: locale),
-                t("\(summary.models.count) 个模型", "\(summary.models.count) models", locale: locale),
+                t("\(summary.tools.count) 个工具", plural(summary.tools.count, singular: "tool", plural: "tools"), locale: locale),
+                t("\(summary.models.count) 个模型", plural(summary.models.count, singular: "model", plural: "models"), locale: locale),
             ]
             if let checked = summary.lastCheckedAt {
                 parts.append(t("更新于 \(formatClockTime(checked))", "Updated \(formatClockTime(checked))", locale: locale))
@@ -543,12 +596,13 @@ public enum UsageDeclarativePresenter {
         let total = summary.totalTokens.total
 
         if !summary.pendingSources.isEmpty {
-            let names = summary.pendingSources.prefix(4).map(\.source.title).joined(separator: "、")
+            let sep = isEnglish(locale) ? ", " : "、"
+            let names = summary.pendingSources.prefix(4).map { localizedSourceTitle($0.source, locale: locale) }.joined(separator: sep)
             blocks.append([
                 "type": "callout",
                 "id": "page-pending",
-                "title": t("正在补齐历史记录", "Syncing Historical Logs", locale: locale),
-                "message": t("\(names) 正在后台增量同步，数值将自动刷新。", "Syncing \(names) in background; totals update automatically.", locale: locale),
+                "title": t("正在补齐历史", "Syncing History", locale: locale),
+                "message": t("\(names) 正在后台增量同步。", "Syncing \(names) in background.", locale: locale),
                 "tone": "neutral",
             ])
         }
@@ -556,14 +610,31 @@ public enum UsageDeclarativePresenter {
         // 1. Period Switcher (Rolling 24h default | 7d | 30d)
         blocks.append(periodActionsBlock(activeWindow: summary.window, locale: locale, includeRefresh: false))
 
+        if total == 0 {
+            blocks.append([
+                "type": "empty",
+                "id": "page-empty",
+                "systemImage": "chart.bar",
+                "title": t("\(windowLongLabel(summary.window, locale: locale))暂无用量", "No Usage in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
+                "message": t("可切换 7 天 / 30 天，或刷新扫描本机日志。", "Switch to 7d / 30d, or refresh to scan local logs.", locale: locale),
+                "action": [
+                    "id": "refresh",
+                    "title": t("刷新", "Refresh", locale: locale),
+                    "systemImage": "arrow.clockwise",
+                    "style": "secondary",
+                ],
+            ])
+            return blocks
+        }
+
         // 2. 3-Column Bento Summary Cards
         let winLabel = t("\(windowShortLabel(summary.window, locale: locale))总量", "\(windowShortLabel(summary.window, locale: locale)) Total", locale: locale)
         var totalCard: [String: Any] = [
             "id": "card-total",
             "symbol": "chart.bar.fill",
             "label": winLabel,
-            "value": total > 0 ? formatCompactTokens(total, hero: true) : "—",
-            "badge": t("\(formatInteger(summary.totalRequests)) 次请求", "\(formatInteger(summary.totalRequests)) reqs", locale: locale),
+            "value": formatCompactTokens(total, hero: true),
+            "badge": t("\(formatInteger(summary.totalRequests)) 请求", pluralInt64(summary.totalRequests, singular: "req", plural: "reqs"), locale: locale),
             "badgeTone": "neutral",
             "detail": t(
                 "输入 \(formatCompactTokens(summary.totalTokens.input)) · 输出 \(formatCompactTokens(summary.totalTokens.output))",
@@ -584,7 +655,7 @@ public enum UsageDeclarativePresenter {
             "badge": t("读 \(formatCompactTokens(summary.totalTokens.cacheRead))", "Read \(formatCompactTokens(summary.totalTokens.cacheRead))", locale: locale),
             "badgeTone": "neutral",
             "detail": t(
-                "缓存写 \(formatCompactTokens(summary.totalTokens.cacheWrite)) · 新增输入 \(formatCompactTokens(summary.totalTokens.uncachedInput))",
+                "写 \(formatCompactTokens(summary.totalTokens.cacheWrite)) · 新增 \(formatCompactTokens(summary.totalTokens.uncachedInput))",
                 "Write \(formatCompactTokens(summary.totalTokens.cacheWrite)) · Uncached \(formatCompactTokens(summary.totalTokens.uncachedInput))",
                 locale: locale
             ),
@@ -602,12 +673,12 @@ public enum UsageDeclarativePresenter {
             speedBadge = t("\(formatInteger(speed.samples)) 次计时", "\(formatInteger(speed.samples)) timed", locale: locale)
             var dParts: [String] = []
             if let ttft = speed.averageTTFTSeconds, ttft > 0 {
-                dParts.append(t("平均首字 \(String(format: "%.1f", ttft)) 秒", "Avg TTFT \(String(format: "%.1f", ttft))s", locale: locale))
+                dParts.append(t("首字 \(String(format: "%.1f", ttft))s", "TTFT \(String(format: "%.1f", ttft))s", locale: locale))
             }
             if let reasoning = summary.totalTokens.reasoning, reasoning > 0 {
                 dParts.append(t("推理 \(formatCompactTokens(reasoning))", "Reasoning \(formatCompactTokens(reasoning))", locale: locale))
             }
-            speedDetail = dParts.isEmpty ? t("加权输出解码吞吐", "Token-weighted decode speed", locale: locale) : dParts.joined(separator: " · ")
+            speedDetail = dParts.isEmpty ? t("实测输出速率", "Measured decode speed", locale: locale) : dParts.joined(separator: " · ")
         } else if let reasoning = summary.totalTokens.reasoning, reasoning > 0 {
             speedValue = formatCompactTokens(reasoning)
             speedBadge = t("推理输出", "Reasoning", locale: locale)
@@ -615,14 +686,14 @@ public enum UsageDeclarativePresenter {
         } else {
             speedValue = "—"
             speedBadge = t("无计时样本", "No timing", locale: locale)
-            speedDetail = t("仅记录日志自带耗时与首字延迟", "Measured only when logged natively", locale: locale)
+            speedDetail = t("暂无日志计时数据", "No timing metadata logged", locale: locale)
         }
         let speedCard: [String: Any] = [
             "id": "card-speed",
             "symbol": "gauge.with.dots.needle.67percent",
             "label": (summary.overallSpeed?.tokensPerSecond != nil)
-                ? t("实测解码速度", "Decode Speed", locale: locale)
-                : t("推理与速度", "Reasoning & Speed", locale: locale),
+                ? t("解码速度", "Decode Speed", locale: locale)
+                : t("推理与速度", "Reasoning", locale: locale),
             "value": speedValue,
             "badge": speedBadge,
             "badgeTone": "neutral",
@@ -637,31 +708,15 @@ public enum UsageDeclarativePresenter {
             "items": [totalCard, cacheCard, speedCard],
         ])
 
-        if total == 0 {
-            blocks.append([
-                "type": "empty",
-                "id": "page-empty",
-                "systemImage": "chart.bar",
-                "title": t("\(windowLongLabel(summary.window, locale: locale))暂无用量记录", "No Usage in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
-                "message": t("可切换到 7 天 / 30 天或点击刷新检查最新本机日志。", "Switch to 7d / 30d or refresh to scan local logs.", locale: locale),
-                "action": [
-                    "id": "refresh",
-                    "title": t("刷新", "Refresh", locale: locale),
-                    "systemImage": "arrow.clockwise",
-                    "style": "secondary",
-                ],
-            ])
-            return blocks
-        }
-
         // 3. Trend Bars (24 hourly bars for 24h | 7/30 daily bars)
         if supportsBarsBlock, let peak = summary.trendBuckets.max(by: { $0.totalTokens < $1.totalTokens }), peak.totalTokens > 0 {
             let maxBucket = peak.totalTokens
             let barItems: [[String: Any]] = summary.trendBuckets.enumerated().map { idx, bucket in
                 let fraction = bucket.totalTokens > 0 ? max(0.04, Double(bucket.totalTokens) / Double(maxBucket)) : 0
                 let isPeak = bucket.totalTokens == maxBucket
+                let reqPart = t("\(formatInteger(bucket.requests)) 请求", pluralInt64(bucket.requests, singular: "req", plural: "reqs"), locale: locale)
                 let tip = bucket.totalTokens > 0
-                    ? "\(bucket.tooltipPrefix) · \(formatCompactTokens(bucket.totalTokens, hero: true)) (\(formatInteger(bucket.requests)) \(t("请求", "reqs", locale: locale)))"
+                    ? "\(bucket.tooltipPrefix) · \(formatCompactTokens(bucket.totalTokens, hero: true)) (\(reqPart))"
                     : "\(bucket.tooltipPrefix) · 0"
                 return [
                     "id": "trend-\(idx)",
@@ -691,7 +746,7 @@ public enum UsageDeclarativePresenter {
             ])
         }
 
-        // 4. Magpie-Style Model Breakdown (Image 1!)
+        // 4. Clean Model Breakdown (zero generic `app.fill` icon spam)
         let maxModelTotal = summary.models.first?.tokens.total ?? 1
         let modelRows: [[String: Any]] = summary.models.prefix(20).enumerated().map { idx, row in
             let subtitle = magpieModelSubtitle(
@@ -707,7 +762,6 @@ public enum UsageDeclarativePresenter {
                 "title": row.model,
                 "subtitle": subtitle,
                 "value": formatCompactTokens(row.tokens.total),
-                "symbol": "app.fill",
                 "badgeTone": rankTone(idx),
                 "progress": relativeProgress(row.tokens.total, maxTotal: maxModelTotal),
             ]
@@ -720,21 +774,13 @@ public enum UsageDeclarativePresenter {
             "rows": modelRows,
         ])
 
-        // 5. Grouped Tools -> Nested Models Breakdown (Image 3!)
-        let groupedRows = buildGroupedToolModelRows(
-            tools: summary.tools,
-            grandTotal: total,
-            locale: locale,
-            maxTools: 20,
-            maxModelsPerTool: 8,
-            compact: false
-        )
+        // 5. Tool Distribution Summary (1 crisp row per tool, zero duplicated nested model rows)
         blocks.append([
             "type": "list",
             "id": "page-tools-hierarchy",
-            "title": t("来源与模型", "Tools & Models", locale: locale),
+            "title": t("工具分布", "Tools", locale: locale),
             "layout": "compact",
-            "rows": groupedRows,
+            "rows": buildToolSummaryRows(tools: summary.tools, grandTotal: total, locale: locale),
         ])
 
         return blocks

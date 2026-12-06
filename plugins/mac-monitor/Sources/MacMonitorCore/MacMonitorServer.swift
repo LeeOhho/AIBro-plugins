@@ -124,7 +124,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             sendLog(
                 level: "info",
                 message: loc.text(
-                    "Mac 状态监控 v\(MacMonitorPresenter.pluginVersion) 已就绪（采样间隔 \(Int(currentOptions().refreshSeconds))s\(barsNote)）",
+                    "本机监控 v\(MacMonitorPresenter.pluginVersion) 已就绪（采样间隔 \(Int(currentOptions().refreshSeconds))s\(barsNote)）",
                     "Mac Monitor v\(MacMonitorPresenter.pluginVersion) ready (interval \(Int(currentOptions().refreshSeconds))s\(barsNote))"
                 )
             )
@@ -192,7 +192,8 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "page.render":
             let opts = currentOptions()
             let loc = currentLocale()
-            let snap = snapshotForUIRequest(now: now, options: opts)
+            let forceRefresh = (params["forceRefresh"] as? Bool) == true
+            let snap = snapshotForUIRequest(now: now, options: opts, forceRefresh: forceRefresh)
             let optState = optimizer.currentState(now: now)
             sendResponse(
                 id: reqID,
@@ -385,8 +386,12 @@ public final class MacMonitorServer: @unchecked Sendable {
     }
 
     /// Serves a fresh cached snapshot to `page.render` / `popover.render` without duplicating collection
-    /// immediately after a timer push (`host.ui.invalidate`).
-    private func snapshotForUIRequest(now: Date, options: MonitorOptions) -> MacSystemSnapshot {
+    /// immediately after a timer push (`host.ui.invalidate`), unless `forceRefresh` is requested explicitly.
+    private func snapshotForUIRequest(
+        now: Date,
+        options: MonitorOptions,
+        forceRefresh: Bool = false
+    ) -> MacSystemSnapshot {
         let (cached, cachedAt) = stateLock.withLock { () -> (MacSystemSnapshot, Date) in
             lastUIRequestAt = now
             return (latestSnapshot, latestSnapshotAt)
@@ -397,11 +402,11 @@ public final class MacMonitorServer: @unchecked Sendable {
         let freshWindow = min(2.0, max(1.0, options.refreshSeconds * 0.7))
         let processFreshWindow = max(6.0, options.refreshSeconds * 2.0)
 
-        if snapshotAge <= freshWindow && processAge <= processFreshWindow && collector.hasLiveDeltaSample {
+        if !forceRefresh && snapshotAge <= freshWindow && processAge <= processFreshWindow && collector.hasLiveDeltaSample {
             return cached
         }
 
-        let mode: TelemetryCollectionMode = processAge >= 3.0 ? .withProcesses : .fast
+        let mode: TelemetryCollectionMode = (forceRefresh || processAge >= 3.0) ? .withProcesses : .fast
         let fresh = collector.collect(mode: mode, processSort: options.processSort)
         stateLock.withLock {
             latestSnapshot = fresh

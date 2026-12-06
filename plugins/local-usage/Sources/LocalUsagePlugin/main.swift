@@ -290,7 +290,7 @@ private actor LocalUsageCoordinator {
                 ])
                 writer.writeNotification(method: "host.log", params: [
                     "level": "info",
-                    "message": "AI用量 v\(kPluginVersion) 已就绪（默认窗口：\(activeWindow.rawValue)）",
+                    "message": "AI 用量 v\(kPluginVersion) 已就绪（默认窗口：\(activeWindow.rawValue)）",
                 ])
                 if let summary = try? await owner.dashboardSummary(window: activeWindow) {
                     pushMenuBarAndInvalidate(target: "all", summary: summary)
@@ -322,7 +322,22 @@ private actor LocalUsageCoordinator {
 
             case "page.render":
                 let owner = try await ensureMonitor(dataDirectory: nil)
+                let forceRefresh = (params["forceRefresh"] as? Bool) == true
+                if forceRefresh {
+                    isRefreshing = true
+                    defer { isRefreshing = false }
+                    var rounds = 0
+                    while rounds < 6 {
+                        let snap = try await owner.collect(scheduled: false)
+                        lastCollectedAt = .now
+                        rounds += 1
+                        if snap.pendingSources.isEmpty { break }
+                    }
+                }
                 let summary = try await owner.dashboardSummary(window: activeWindow)
+                if forceRefresh {
+                    pushMenuBarAndInvalidate(target: "popover", summary: summary)
+                }
                 let doc = UsageDeclarativePresenter.pageDocument(
                     summary: summary,
                     locale: locale,

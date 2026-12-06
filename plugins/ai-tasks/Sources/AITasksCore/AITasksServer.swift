@@ -86,7 +86,7 @@ public final class AITasksServer: @unchecked Sendable {
                 "pluginVersion": TaskPresenter.pluginVersion,
                 "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
             ])
-            sendLog(level: "info", message: "AI任务 v\(TaskPresenter.pluginVersion) 已就绪")
+            sendLog(level: "info", message: "AI 任务 v\(TaskPresenter.pluginVersion) 已就绪")
             refreshAndPush(now: now)
             if enableTimer {
                 startTimer()
@@ -100,6 +100,9 @@ public final class AITasksServer: @unchecked Sendable {
 
         case "plugin.optionsChanged":
             stateLock.withLock { options.apply(raw: params) }
+            if enableTimer {
+                startTimer()
+            }
             refreshAndPush(now: now)
 
         case "menubar.render":
@@ -112,8 +115,13 @@ public final class AITasksServer: @unchecked Sendable {
             sendResponse(id: requestID, result: TaskPresenter.popoverDocument(snapshot: snapshot, options: current))
 
         case "page.render":
-            let snapshot = snapshotForUI(now: now)
+            let forceRefresh = (params["forceRefresh"] as? Bool) == true
+            let snapshot = snapshotForUI(now: now, forceRefresh: forceRefresh)
             let current = stateLock.withLock { options }
+            if forceRefresh {
+                sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
+                sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+            }
             sendResponse(id: requestID, result: TaskPresenter.pageDocument(snapshot: snapshot, options: current))
 
         case "page.action":
@@ -131,9 +139,9 @@ public final class AITasksServer: @unchecked Sendable {
         }
     }
 
-    private func snapshotForUI(now: Date) -> AITaskSnapshot {
+    private func snapshotForUI(now: Date, forceRefresh: Bool = false) -> AITaskSnapshot {
         let cached = stateLock.withLock { latest }
-        if cached.collectedAt != .distantPast, now.timeIntervalSince(cached.collectedAt) <= 1 {
+        if !forceRefresh, cached.collectedAt != .distantPast, now.timeIntervalSince(cached.collectedAt) <= 1 {
             return cached
         }
         return collect(now: now) ?? cached

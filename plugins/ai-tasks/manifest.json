@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "id": "com.aibro.plugin.ai-tasks",
-  "name": "AI任务",
+  "name": "AI 任务",
   "nameEn": "AI Tasks",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "minHostVersion": "1.2.2",
-  "summary": "只读显示正在进行的 AI 任务、已运行时长与目录名。一轮结束即消失。Antigravity 与 Codex 按会话状态把同时进行的回合分开，应用开着但不在回合中不算任务。只读状态、开始时间与目录名，不读取正文，不审批，不保留历史。",
-  "summaryEn": "Read-only list of AI turns in progress, elapsed time, and the directory name. A task disappears when the turn ends. AntiGravity and Codex split concurrent turns by session status; an open app between turns is not a task. Reads only status, start time, and the directory name. No prompts, approvals, or history.",
+  "summary": "只读监测正在进行的本机 AI 任务、已运行时长与目录名，不读正文、不保留历史。",
+  "summaryEn": "Read-only live monitor for active local AI turns, elapsed time, and folder name — zero prompts or history.",
   "icon": "timer",
   "runtime": {
     "kind": "executable",
@@ -26,7 +26,7 @@
     "popoverCard": true,
     "sidebarPage": {
       "id": "ai-tasks",
-      "title": "AI任务",
+      "title": "AI 任务",
       "titleEn": "AI Tasks",
       "systemImage": "timer",
       "order": 20
@@ -35,14 +35,13 @@
   "permissions": [
     {
       "kind": "process.aiSessions",
-      "reason": "只读识别正在运行的 AI 代理进程、已运行时长与工作目录名。Antigravity 额外只读会话是否仍在运行以及目录名，不读取正文或项目文件"
+      "reason": "只读识别正在运行的 AI 代理进程、会话状态与工作目录名，不读取对话正文或项目文件。"
     }
   ],
   "optionsSchema": [
     {
       "key": "refreshSeconds",
       "title": "采样间隔",
-      "description": "后台查看代理进程的刷新周期",
       "kind": "choice",
       "defaultValue": "3",
       "choices": [
@@ -55,7 +54,7 @@
     {
       "key": "showProject",
       "title": "显示目录名",
-      "description": "在任务行显示工作目录的最后一段名称",
+      "description": "在任务行显示工作目录名称",
       "kind": "toggle",
       "defaultValue": true
     }

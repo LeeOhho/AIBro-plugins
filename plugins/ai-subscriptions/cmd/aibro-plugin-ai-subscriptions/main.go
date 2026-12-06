@@ -39,8 +39,17 @@ type handshakeParams struct {
 	HostVersion      string         `json:"hostVersion"`
 	PluginID         string         `json:"pluginID"`
 	DataDirectory    string         `json:"dataDirectory"`
+	Locale           string         `json:"locale"`
 	Options          map[string]any `json:"options"`
 	HostCapabilities []string       `json:"hostCapabilities"`
+}
+
+type localeChangedParams struct {
+	Locale string `json:"locale"`
+}
+
+type pageRenderParams struct {
+	ForceRefresh bool `json:"forceRefresh"`
 }
 
 type handshakeResult struct {
@@ -161,9 +170,18 @@ func main() {
 				engine.ApplyOptions(opts)
 			}
 
+		case "plugin.localeChanged":
+			var lp localeChangedParams
+			if json.Unmarshal(msg.Params, &lp) == nil && lp.Locale != "" {
+				engine.SetLocale(lp.Locale)
+			}
+
 		case "plugin.handshake":
 			var hp handshakeParams
 			_ = json.Unmarshal(msg.Params, &hp)
+			if hp.Locale != "" {
+				engine.SetLocale(hp.Locale)
+			}
 			if len(hp.HostCapabilities) > 0 {
 				engine.ApplyHostCapabilities(hp.HostCapabilities)
 			}
@@ -198,8 +216,13 @@ func main() {
 			if reqID == "" {
 				continue
 			}
-			runAsync(reqID, 10*time.Second, func(ctx context.Context) {
+			rawParams := append([]byte(nil), msg.Params...)
+			runAsync(reqID, 16*time.Second, func(ctx context.Context) {
 				engine.EnsureLoaded(ctx)
+				var rp pageRenderParams
+				if len(rawParams) > 0 && json.Unmarshal(rawParams, &rp) == nil && rp.ForceRefresh {
+					engine.RefreshAll(ctx)
+				}
 				rpcClient.SendResponse(reqID, engine.RenderPage(), nil)
 			})
 

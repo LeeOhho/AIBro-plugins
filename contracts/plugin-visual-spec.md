@@ -29,10 +29,10 @@ AI Bro 基座采用 **Braun / Dieter Rams / Leica / Teenage Engineering Field �
 | `item.miniBars` (2–24 项) | **`1.5pt` 切削矩形内联 VU 电平柱** | 用于多核负载、多节点并发等微柱阵，高负载自动映射琥珀/信号橙 |
 | `type: "bars"` (≤32 项) | 独立多核心竖向 VU 电平柱阵 + 底部等宽丝印标签 | 仅用于需要明确标注每个核心/通道标签的硬件或节点矩阵 |
 | `item.sparkline` / `sparklineSecondary` | 精密示波折线（实线主轨 + 虚线次轨，最多 60 点） | 用于实时速率、吞吐或延迟趋势 |
-| `item.badge` + `badgeTone` | **`3.5pt` 倒角丝印 LED 徽章**（圆点灯 + 紧凑状态词） | 保持 2–5 字（如 `正常` / `盯盘` / `48°C` / `压力偏高`）；无异常时优先用 `neutral` 灰度，切勿整排铺满彩色 |
+| `item.badge` + `badgeTone` | **`3.5pt` 倒角丝印 LED 徽章**（圆点灯 + 紧凑状态词） | 保持 2–5 字（如 `盯盘` / `48°C` / `压力偏高`）；**健康/正常默认态保持安静不铺绿色「正常」胶囊**，仅在异常、数值标定或关注态时展示，且严禁在 `detail` 中复读相同词 |
 | `list` (`layout: "compact"`) | `28–32pt` 紧凑仪器数据行（左侧 16pt 单色 SF Symbol + 右对齐等宽 `secondaryValue` / `value`） | 明细、外设、服务项、进程列表首选；与 `secondaryValue` 文本相同的 `badge` 会被基座自动去重 |
 | `hero` | 全宽核心遥测面板（大号等宽主值 + 可选双轨示波线 / 16 格 LED 条 + 顶部键帽操作） | 每页至多 1 个，仅当存在唯一绝对核心实时指标（如实时总网速、今日总 Token）时使用 |
-| `headerActions` / `actions` | `4pt` 切削哑光硬件键帽（单行不折行）；当 `actions` 块含唯一 `primary` 与同排切换项（如 `24小时 / 7天 / 30天 / 刷新`）时，基座自动通过共享 `matchedGeometryEffect` 呈现信号橙滑块阻尼过渡 | 顶栏按钮最多 2–3 个，**每页至多 1 个 `style: "primary"`（信号橙主操作键）**，其余用 `secondary` / `quiet`；互斥时间窗/筛选器请固定使用同一 `actions` 块 ID 并以单个 `primary` 标记当前态 |
+| `headerActions` / `actions` | `4pt` 切削哑光硬件键帽（单行不折行）；当 `actions` 块含唯一 `primary` 与同排切换项（如 `24 小时 / 7 天 / 30 天`）时，基座自动呈现信号橙滑块光学反色阻尼过渡 | 顶栏 `headerActions` **至多 2 个高频业务动作**，**每页至多 1 个 `style: "primary"`（信号橙主操作键）**，其余用 `secondary` / `quiet`；宿主右上角已内置 `[↻]`（透传 `forceRefresh: true`）与 `[⋯]`（收纳设置/日志/热重载），**插件主页面严禁在 `headerActions` 重复放置「刷新」按钮** |
 | `PluginUIAction.form` | 基座统一硬件弹窗（`4pt` 输入槽、34×19pt 机械滑块开关、凹槽分段拨片） | 最多 12 字段；敏感密钥字段必须用 `type: "secret"`（原生 `SecureField`），经 `host.secrets.*` 加密落盘 |
 
 > **Bento 卡片中间可视化区渲染优先级**（基座强制固定）：
@@ -67,8 +67,8 @@ AI Bro 基座采用 **Braun / Dieter Rams / Leica / Teenage Engineering Field �
 2. **丝印级极简文案**
    - 卡片 `label`：中文 ≤ 8 字 / 英文 ≤ 16 字符（如 `5 小时额度` / `CPU` / `磁盘 I/O`）。
    - 卡片 `value`：数值 + 明确单位（如 `84%`、`14.8 MB/s`、`$810.70`、`4.98M 积分`），未知态统一输出 `"—"`，绝不伪造 `"0"` 或 `"0%"`。
-   - 卡片 `detail`：单行短事实（如 `12-10 15:26 重置`、`1/1 Key 启用`、`Apple M6 · 显存 1.4 GB`），严禁整段解释。
-   - 禁用一切营销措辞、感叹号、重复选项含义的副标题。
+   - 卡片 `detail`：单行短事实（如 `12-10 15:26 重置`、`1/1 Key 启用`、`Apple M6 · 显存 1.4 GB`），严禁整段解释或复读 `badge`/`value` 已有信息；空态直接展示单个 `empty` 块，严禁在上方堆叠零值或 `"—"` 指标卡。
+   - 命名与中英混排规范：插件名统一留白（如 `AI 订阅` / `AI 用量` / `AI 任务` / `本机监控`），中英文/数字之间保留半角空格，温度统一用 `°C`，禁止营销措辞、感叹号与复读标题的选项描述。
 3. **中英双语零延迟切换**
    - 启动时读取 `plugin.handshake` 的 `locale`（`"zh-Hans"` / `"en"`），收到 `plugin.localeChanged` 通知后立即切换内存语言并调用 `host.ui.invalidate` + `host.menubar.push`。
    - `manifest.json` 与 `registry.json` 必须完整提供 `nameEn`、`summaryEn` 与 `slots.sidebarPage.titleEn`。
@@ -78,20 +78,20 @@ AI Bro 基座采用 **Braun / Dieter Rams / Leica / Teenage Engineering Field �
 ## 5. 标准布局模板（按插件类型选用）
 
 ### A. 额度 / 订阅 / 状态面板型（如 `ai-subscriptions`）
-- **主页面**：顶部 `headerActions`（1 个 `primary` 添加 + 1 个 `secondary` 刷新） → `metrics(style: "bento")`（多周期用 `rings`，纯积分/余额用纯读数卡自动居中） → 可选分组 `list(layout: "compact")` 明细与操作。
-- **菜单栏 `380pt` 弹层**：核心 `metrics(style: "bento")`（2 列，2–4 张卡） + 1 行紧凑更新/状态提示；确保一屏直读。
+- **主页面**：顶部 `headerActions`（至多 2 项：1 个 `primary` 添加 + 1 个 `secondary` 管理；空态隐藏顶栏添加避免双主按钮；刷新交由宿主 `[↻]`） → `metrics(style: "bento")`（多周期用 `rings`，纯积分/余额用纯读数卡自动居中）。
+- **菜单栏 `380pt` 弹层**：核心 `metrics(style: "bento")`（2 列，2–4 张卡） + 紧凑操作行；确保一屏直读。
 
 ### B. 实时硬件 / 遥测监控型（如 `mac-monitor`）
-- **主页面**：1 个 `hero`（带双轨 `sparkline`） → 可选 1 个 `bars`（多核/通道柱阵） → `metrics(style: "bento")`（3 列系统状态格） → 1–2 个 `list(layout: "compact")`（外设/异常进程）。
-- **菜单栏 `380pt` 弹层**：紧凑 `hero` → 紧凑 `bars` → 2 列 `metrics(style: "bento")`（最多 4 张核心卡）。
+- **主页面**：`metrics(style: "bento")`（3 列核心状态格；仅实时网速用 `accent`，其余稳态指标用 `neutral`） → 可选 1 个 `bars`（多核柱阵；启用后不在 CPU 卡内重复 `miniBars`） → 详情 Bento 格 → 1 个 `list(layout: "compact")`（高占用应用）。
+- **菜单栏 `380pt` 弹层**：2×2 核心 `metrics(style: "bento")`（最多 4 张卡） + 紧凑蓝牙与 Top 4 应用行。
 
 ### C. 统计分析 / 计量型（如 `local-usage`）
-- **主页面**：顶部范围/分组筛选 → 核心总量与命中率摘要 → 趋势图（`1.5pt` 切削矩形柱/折线） → 紧凑占比排行列表。
-- **菜单栏 `380pt` 弹层**：顶部周期切换 + 累计读数 + 紧凑分段构成条 + Top 3 来源排行 + 活动热力图（信号橙阶梯）。
+- **主页面**：顶部周期切换（`24 小时 / 7 天 / 30 天`） → 有数据时展示 3 列 KPI + 趋势 `bars` + 模型消耗 + 工具分布（空态仅展示周期切换与单个 `empty` 块）。
+- **菜单栏 `380pt` 弹层**：顶部周期切换 + 2 列摘要卡 + 工具→模型层级行（空态仅展示周期切换与 `empty`）。
 
 ### D. 在场任务型（如 `ai-tasks`）
-- **主页面**：1 个 `secondary` 刷新 → `metrics(style: "bento")` 两张纯读数卡（任务数、最久时长，不填进度）→ 有进程时 `list(layout: "compact")`，没有时 `empty`。
-- **菜单栏 `380pt` 弹层**：同样两张卡 + 最多 6 行当前进程。进程退出即消失，不保留历史。
+- **主页面**：无重复顶栏刷新按钮（交由宿主 `[↻]`）；空态仅展示单个 `empty` 块；有进程时展示 2 张等高对齐的 `metrics(style: "bento")` 摘要卡 + `list(layout: "compact")`。
+- **菜单栏 `380pt` 弹层**：空态单卡；有进程时两张摘要卡 + 最多 6 行当前进程。进程退出即消失，不保留历史。
 
 ---
 

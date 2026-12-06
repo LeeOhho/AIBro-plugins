@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "id": "com.aibro.plugin.mac-monitor",
-  "name": "Mac 状态监控",
+  "name": "本机监控",
   "nameEn": "Mac Monitor",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "minHostVersion": "1.1.0",
-  "summary": "实时监控 Mac 网速、CPU/GPU 温度与各核心柱阵、风扇转速、内存与 Swap、磁盘读写、功耗、蓝牙电量与应用级进程，并支持一键内存回收与可重建大缓存瘦身。",
-  "summaryEn": "Real-time telemetry for network, CPU/GPU temperature & per-core load, fan speed, memory & swap, disk I/O, power, Bluetooth battery, app-grouped processes, plus one-click RAM purge & safe cache cleanup.",
+  "summary": "实时监测网速、CPU/GPU、内存、磁盘、功耗与高占用应用，支持一键内存回收与安全缓存清理。",
+  "summaryEn": "Real-time Mac telemetry for network, CPU/GPU, memory, disk, power, and top apps, with one-click RAM purge and safe cache cleanup.",
   "icon": "cpu",
   "runtime": {
     "kind": "executable",
@@ -35,22 +35,21 @@
   "permissions": [
     {
       "kind": "system.telemetry",
-      "reason": "只读读取本机 CPU、GPU、内存/Swap、网卡流量与代理状态、磁盘容量/读写/SMART、本机电源/SMC 功耗、蓝牙外设电量与进程占用"
+      "reason": "只读读取本机 CPU、GPU、内存、网络、磁盘、功耗、蓝牙电量与进程占用。"
     },
     {
       "kind": "system.maintenance",
-      "reason": "仅在你主动点击「一键优化」时，请求原生管理员授权执行内存缓存回收（purge）与系统 DNS 刷新，并清理浏览器/Electron 渲染缓存、开发工具可重建缓存与过期日志，绝不触碰登录态、Cookie 或个人文件"
+      "reason": "仅在手动点击「一键优化」时请求管理员授权回收内存、刷新 DNS 并清理可重建缓存，不触碰登录态或个人文件。"
     },
     {
       "kind": "host.notifications",
-      "reason": "当磁盘 SMART 异常、系统盘空间严重不足、进程持续高 CPU 或蓝牙外设电量低于 20% 时发送低频桌面提醒"
+      "reason": "在磁盘异常、空间不足、持续高负载或蓝牙低电量时推送低频提醒。"
     }
   ],
   "optionsSchema": [
     {
       "key": "menuBarMetric",
       "title": "菜单栏指标",
-      "description": "选择接管菜单栏时展示的主要状态",
       "kind": "choice",
       "defaultValue": "network",
       "choices": [
@@ -58,14 +57,13 @@
         { "value": "cpu", "label": "CPU 与内存" },
         { "value": "cpu_gpu", "label": "CPU 与 GPU" },
         { "value": "disk", "label": "磁盘剩余空间" },
-        { "value": "power", "label": "本机电源 / 功耗" },
+        { "value": "power", "label": "电源与功耗" },
         { "value": "bluetooth", "label": "蓝牙最低电量" }
       ]
     },
     {
       "key": "refreshSeconds",
       "title": "采样间隔",
-      "description": "后台实时采样的刷新周期",
       "kind": "choice",
       "defaultValue": "3",
       "choices": [
@@ -77,8 +75,7 @@
     },
     {
       "key": "processSort",
-      "title": "高占用进程排序",
-      "description": "默认高占用进程列表排序方式",
+      "title": "应用排序",
       "kind": "choice",
       "defaultValue": "cpu",
       "choices": [
@@ -89,21 +86,21 @@
     {
       "key": "runawayProcessAlert",
       "title": "失控进程提醒",
-      "description": "单进程持续高 CPU（≥100% 且超过 30 秒）时推送低频提醒",
+      "description": "单进程持续 ≥ 100% CPU 超过 30 秒时提醒",
       "kind": "toggle",
       "defaultValue": true
     },
     {
       "key": "lowBatteryAlert",
       "title": "蓝牙低电提醒",
-      "description": "已连接蓝牙外设电量低于 20% 时推送提醒",
+      "description": "蓝牙外设电量低于 20% 时提醒",
       "kind": "toggle",
       "defaultValue": true
     },
     {
       "key": "lowDiskAlert",
       "title": "存储不足提醒",
-      "description": "系统盘已用 ≥90% 且可用空间低于 30 GB 或 SMART 异常时推送提醒",
+      "description": "系统盘已用 ≥ 90% 且余量不足 30 GB，或 SMART 异常时提醒",
       "kind": "toggle",
       "defaultValue": true
     }

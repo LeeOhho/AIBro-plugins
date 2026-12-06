@@ -34,7 +34,7 @@
 ```json
 {
   "protocolVersion": 1,
-  "hostVersion": "1.2.9",
+  "hostVersion": "1.2.10",
   "locale": "zh-Hans",
   "pluginID": "com.aibro.plugin.mac-monitor",
   "dataDirectory": "/Users/.../Application Support/AI Bro/plugins/data/com.aibro.plugin.mac-monitor",
@@ -65,7 +65,7 @@
 | `plugin.handshake` | Request | 初始化握手，传入 `locale`、`options` 与 `hostCapabilities` |
 | `plugin.localeChanged` | Notification | 用户切换中英文时实时广播 `{"locale": "zh-Hans" \| "en"}` |
 | `plugin.optionsChanged` | Notification | 插件配置更新通知 |
-| `page.render` | Request | 返回主页面 `PluginPageDocument` |
+| `page.render` | Request | 返回主页面 `PluginPageDocument`；可选参数 `{"forceRefresh": true}`（用户点击宿主顶栏刷新键时传入，插件应绕过缓存执行实时采集/刷新） |
 | `popover.render` | Request | 返回菜单栏弹层 `PluginPopoverDocument` |
 | `page.action` | Request | 响应按钮点击或表单提交（`PluginUIAction.form`） |
 | `menubar.render` | Request | 返回顶部状态栏 `PluginMenuBarPayload` |

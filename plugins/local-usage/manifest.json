@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "id": "com.aibro.plugin.local-usage",
-  "name": "AI用量",
+  "name": "AI 用量",
   "nameEn": "AI Usage",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "minHostVersion": "1.2.4",
-  "summary": "离线增量统计 30 个本机 AI 开发工具的 24 小时与历史 Token 用量、缓存命中率、工具模型分布与真实生成速度，不读正文、不上传。",
-  "summaryEn": "Offline incremental 24h and historical token usage, cache hit rate, grouped tool-to-model breakdown, and measured decode speed across 30 local AI tools — zero prompt reading or uploads.",
+  "summary": "离线统计 30 个本机 AI 工具的 Token 用量、缓存命中率与实测解码速度，不读正文、不上传。",
+  "summaryEn": "Offline token usage, cache hit rate, and measured decode speed across 30 local AI tools — zero prompt reading or uploads.",
   "icon": "chart.bar",
   "runtime": {
     "kind": "executable",
@@ -26,7 +26,7 @@
     "popoverCard": true,
     "sidebarPage": {
       "id": "usage",
-      "title": "AI用量",
+      "title": "AI 用量",
       "titleEn": "AI Usage",
       "systemImage": "chart.bar",
       "order": 30
@@ -35,7 +35,31 @@
   "permissions": [
     {
       "kind": "filesystem.localUsageLogs",
-      "reason": "只读增量采集已支持的 30 个本机 AI 工具用量元数据目录及用户主动添加的目录，不读取对话正文或项目源码"
+      "reason": "只读增量扫描本机 30 个 AI 工具的用量日志元数据，不读取对话正文或项目源码。"
+    }
+  ],
+  "optionsSchema": [
+    {
+      "key": "defaultWindow",
+      "title": "默认统计周期",
+      "kind": "choice",
+      "defaultValue": "24h",
+      "choices": [
+        { "value": "24h", "label": "近 24 小时" },
+        { "value": "7d", "label": "近 7 天" },
+        { "value": "30d", "label": "近 30 天" }
+      ]
+    },
+    {
+      "key": "menuBarMetric",
+      "title": "菜单栏指标",
+      "kind": "choice",
+      "defaultValue": "total",
+      "choices": [
+        { "value": "total", "label": "Token 总量" },
+        { "value": "cache_hit", "label": "缓存命中率" },
+        { "value": "top_model", "label": "最常用模型" }
+      ]
     }
   ]
 }

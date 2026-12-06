@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "minHostVersion": "1.2.2",
-  "summary": "只读自动检测本机已登录 AI 工具可用额度（Codex、MiniMax Code、Droid、Grok Build、WorkBuddy、ZCode、Claude Code、Kimi Code、Copilot 等，探测不到自动隐藏），并支持自定义多 Key API 额度监控。",
-  "summaryEn": "Read-only auto-detection of local signed-in AI tool quotas (Codex, MiniMax Code, Droid, Grok Build, WorkBuddy, ZCode, Claude Code, Kimi Code, Copilot — auto-hidden when unavailable) plus custom multi-key API quota monitoring.",
+  "summary": "只读监测本机 AI 订阅与自定义 API 额度。",
+  "summaryEn": "Track local AI subscriptions and custom API quotas.",
   "icon": "key.horizontal",
   "replaces": [
     "com.aibro.plugin.codex-quota",
@@ -65,7 +65,7 @@
   "optionsSchema": [
     {
       "key": "refreshIntervalSeconds",
-      "title": "自动刷新间隔（秒）",
+      "title": "刷新间隔（秒）",
       "description": "60–3600 秒",
       "kind": "number",
       "defaultValue": 300,
@@ -74,15 +74,14 @@
     },
     {
       "key": "enableCodex",
-      "title": "监控官方 Codex 额度",
-      "description": "关闭后不再只读探测本机 Codex 额度",
+      "title": "监控 Codex 额度",
       "kind": "toggle",
       "defaultValue": true
     },
     {
       "key": "enableLocalAutoDetect",
-      "title": "自动检测本机工具额度",
-      "description": "严格只读探测本机已登录工具的可用额度（探测不到自动隐藏，绝不触碰钥匙串）",
+      "title": "自动探测本机工具额度",
+      "description": "仅只读扫描本地状态，不触碰钥匙串",
       "kind": "toggle",
       "defaultValue": true
     }

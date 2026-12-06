@@ -67,6 +67,7 @@ type Engine struct {
 	mu               sync.RWMutex
 	state            store.State
 	options          Options
+	locale           string
 	hostCapabilities map[string]bool
 	banner           *statusBanner
 	loadOnce         sync.Once
@@ -93,6 +94,7 @@ func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProbe
 		now:              time.Now,
 		state:            store.NewDefaultState(),
 		options:          DefaultOptions(),
+		locale:           "zh-Hans",
 		hostCapabilities: make(map[string]bool),
 		loadedCh:         make(chan struct{}),
 		busyCredIDs:      make(map[string]bool),
@@ -106,6 +108,33 @@ func (e *Engine) SetLocalScanner(scanner LocalSubsScanner) {
 	e.mu.Lock()
 	e.localScanner = scanner
 	e.mu.Unlock()
+}
+
+// SetLocale switches the active UI locale ("zh-Hans" or "en") and pushes live invalidation.
+func (e *Engine) SetLocale(locale string) {
+	trimmed := strings.TrimSpace(locale)
+	if trimmed == "" {
+		return
+	}
+	e.mu.Lock()
+	changed := e.locale != trimmed
+	e.locale = trimmed
+	started := e.rootCtx != nil
+	e.mu.Unlock()
+	if changed && started {
+		e.pushLiveUpdates()
+	}
+}
+
+func (e *Engine) isEnglish() bool {
+	e.mu.RLock()
+	loc := e.locale
+	e.mu.RUnlock()
+	return isEnglishLocale(loc)
+}
+
+func isEnglishLocale(locale string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(locale)), "en")
 }
 
 // ApplyHostCapabilities records capabilities advertised by the host during plugin.handshake
@@ -1133,7 +1162,12 @@ func (e *Engine) focusProvider(ctx context.Context, providerID string) {
 	p := e.state.Providers[pIdx]
 	if len(p.Credentials) == 0 {
 		e.mu.Unlock()
-		e.setBanner(&statusBanner{Title: "无法盯盘", Message: "该服务下尚无可用 Key。", Tone: "warning"})
+		en := e.isEnglish()
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "无法盯盘", "Cannot Pin"),
+			Message: tr(en, "该服务下尚无可用 Key。", "No keys configured for this service."),
+			Tone:    "warning",
+		})
 		return
 	}
 	e.state.Focus = store.FocusTarget{
@@ -1146,11 +1180,9 @@ func (e *Engine) focusProvider(ctx context.Context, providerID string) {
 	e.mu.Unlock()
 
 	_ = store.SaveState(ctx, e.host, snapshot)
-	msg := fmt.Sprintf("菜单栏现在展示 %s。", providerName)
-	if keyCount >= 2 {
-		msg = fmt.Sprintf("菜单栏现在展示 %s（%d 把 Key 合并额度）。", providerName, keyCount)
-	}
-	e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: msg, Tone: "success"})
+	_ = keyCount
+	_ = providerName
+	e.setBanner(nil)
 	e.pushLiveUpdates()
 }
 
@@ -1186,7 +1218,7 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 		switch op {
 		case "focus":
 			e.handleFocusSet(ctx, actionPayload{FocusKind: "codex"})
-			e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: "菜单栏现在展示 Codex 官方订阅。", Tone: "success"})
+			e.setBanner(nil)
 			e.pushLiveUpdates()
 		case "refresh":
 			e.setBanner(nil)
@@ -1195,7 +1227,12 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 				e.pushLiveUpdates()
 			})
 		default:
-			e.setBanner(&statusBanner{Title: "提示", Message: "Codex 官方订阅支持「设为菜单栏盯盘」与「立即刷新」，开关请在右上角插件设置中调整。", Tone: "neutral"})
+			en := e.isEnglish()
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "提示", "Note"),
+				Message: tr(en, "Codex 支持设为盯盘与刷新，可在插件设置中开关。", "Codex supports pinning and refresh; toggle it in Plugin Settings."),
+				Tone:    "neutral",
+			})
 		}
 		return
 	}
@@ -1205,7 +1242,7 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 		switch op {
 		case "focus":
 			e.handleFocusSet(ctx, actionPayload{FocusKind: "local", LocalID: localID})
-			e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: "已将本机订阅设为菜单栏盯盘。", Tone: "success"})
+			e.setBanner(nil)
 			e.pushLiveUpdates()
 		case "refresh":
 			e.setBanner(nil)
@@ -1214,7 +1251,12 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 				e.pushLiveUpdates()
 			})
 		default:
-			e.setBanner(&statusBanner{Title: "提示", Message: "本机只读订阅支持「设为菜单栏盯盘」与「立即刷新」。", Tone: "neutral"})
+			en := e.isEnglish()
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "提示", "Note"),
+				Message: tr(en, "本机只读订阅仅支持设为盯盘与刷新。", "Local read-only subscriptions support pinning and refresh."),
+				Tone:    "neutral",
+			})
 		}
 		return
 	}
@@ -1267,7 +1309,12 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 		return
 	case "verify":
 		if credID == "" {
-			e.setBanner(&statusBanner{Title: "请选择具体 Key", Message: "显式验证调用时请从列表选择该服务下具体的一把 Key。", Tone: "warning"})
+			en := e.isEnglish()
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "请选择具体 Key", "Select a Key"),
+				Message: tr(en, "请从列表选择具体的一把 Key 后再验证调用。", "Select a specific key from the list before verifying."),
+				Tone:    "warning",
+			})
 			return
 		}
 		verifyVals := map[string]any{"operation": "verify"}
@@ -1319,25 +1366,26 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 	extraKeys := stringField(values, "extraKeys")
 	modelRaw := stringField(values, "selectedModel")
 
+	en := e.isEnglish()
 	// Enforce explicit user naming for every URL!
 	name, err := store.ValidateProviderName(nameRaw)
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "无法添加服务", Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "无法添加服务", "Cannot Add Service"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 	baseURL, proto, err := store.NormalizeBaseURL(urlRaw)
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "API 地址无效", Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "API 地址无效", "Invalid API URL"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 	selectedModel, err := store.ValidateOptionalModel(modelRaw)
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "模型名称无效", Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "模型名称无效", "Invalid Model"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 	keys, dupInBatch, err := store.ParseAPIKeys(singleKey, extraKeys)
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "API Key 无效", Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "API Key 无效", "Invalid API Key"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 
@@ -1358,11 +1406,19 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 	}
 
 	if providerCount >= store.MaxProviders {
-		e.setBanner(&statusBanner{Title: "已达服务数量上限", Message: fmt.Sprintf("最多支持配置 %d 个独立 API 地址。", store.MaxProviders), Tone: "warning"})
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "已达服务数量上限", "Service Limit Reached"),
+			Message: tr(en, fmt.Sprintf("最多支持 %d 个独立服务。", store.MaxProviders), fmt.Sprintf("Up to %d services are supported.", store.MaxProviders)),
+			Tone:    "warning",
+		})
 		return
 	}
 	if totalKeys+len(keys) > store.MaxTotalKeys {
-		e.setBanner(&statusBanner{Title: "Key 总数超出上限", Message: fmt.Sprintf("全部服务最多共保存 %d 把 Key。", store.MaxTotalKeys), Tone: "warning"})
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "Key 总数超出上限", "Key Limit Reached"),
+			Message: tr(en, fmt.Sprintf("全部服务最多保存 %d 把 Key。", store.MaxTotalKeys), fmt.Sprintf("Up to %d keys total are supported.", store.MaxTotalKeys)),
+			Tone:    "warning",
+		})
 		return
 	}
 
@@ -1385,7 +1441,11 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 
 	// Write encrypted secrets to host AES-GCM vault FIRST; never commit metadata if vault write fails.
 	if err := store.SaveProviderSecrets(ctx, e.host, providerID, secretMap); err != nil {
-		e.setBanner(&statusBanner{Title: "加密保存失败", Message: "写入基座加密凭据仓失败：" + err.Error(), Tone: "critical"})
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "保存凭据失败", "Failed to Save Credentials"),
+			Message: err.Error(),
+			Tone:    "critical",
+		})
 		return
 	}
 
@@ -1412,15 +1472,23 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 			e.state.Providers = append(e.state.Providers[:idx], e.state.Providers[idx+1:]...)
 		}
 		e.mu.Unlock()
-		e.setBanner(&statusBanner{Title: "保存配置失败", Message: err.Error(), Tone: "critical"})
+		e.setBanner(&statusBanner{Title: tr(en, "保存配置失败", "Failed to Save"), Message: err.Error(), Tone: "critical"})
 		return
 	}
 
-	msg := fmt.Sprintf("已保存「%s」（%d 把加密 Key），正在后台读取模型目录与额度。", name, len(creds))
 	if dupInBatch > 0 {
-		msg += fmt.Sprintf("（已自动去除 %d 把重复 Key）", dupInBatch)
+		e.setBanner(&statusBanner{
+			Title: tr(en, "已添加服务", "Service Added"),
+			Message: tr(
+				en,
+				fmt.Sprintf("已添加「%s」（%d 把 Key，已跳过 %d 把重复）。", name, len(creds), dupInBatch),
+				fmt.Sprintf("Added %s (%d keys, %d duplicate skipped).", name, len(creds), dupInBatch),
+			),
+			Tone: "success",
+		})
+	} else {
+		e.setBanner(nil)
 	}
-	e.setBanner(&statusBanner{Title: "已添加 API 服务", Message: msg, Tone: "success"})
 	if e.host != nil {
 		e.host.Log("info", fmt.Sprintf("已添加服务「%s」（%d 把 Key）", name, len(creds)))
 	}
@@ -1436,14 +1504,15 @@ func (e *Engine) handleAddKeys(ctx context.Context, providerID string, values ma
 	extraKeys := stringField(values, "extraKeys")
 	modelRaw := stringField(values, "selectedModel")
 
+	en := e.isEnglish()
 	selectedModel, err := store.ValidateOptionalModel(modelRaw)
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "模型名称无效", Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "模型名称无效", "Invalid Model"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 	keys, dupInBatch, err := store.ParseAPIKeys(singleKey, extraKeys)
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "API Key 无效", Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "API Key 无效", "Invalid API Key"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 	e.appendKeysToProvider(ctx, providerID, keys, selectedModel, dupInBatch, false)
@@ -1457,11 +1526,16 @@ func (e *Engine) appendKeysToProvider(
 	dupInBatch int,
 	mergedBySameURL bool,
 ) {
+	en := e.isEnglish()
 	e.mu.RLock()
 	pIdx := e.state.FindProviderByID(providerID)
 	if pIdx < 0 {
 		e.mu.RUnlock()
-		e.setBanner(&statusBanner{Title: "服务不存在", Message: "目标 API 服务已被移除。", Tone: "warning"})
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "服务不存在", "Service Not Found"),
+			Message: tr(en, "目标服务已被移除。", "This service was removed."),
+			Tone:    "warning",
+		})
 		return
 	}
 	provider := e.state.Providers[pIdx]
@@ -1470,7 +1544,7 @@ func (e *Engine) appendKeysToProvider(
 
 	existingSecrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "读取凭据仓失败", Message: err.Error(), Tone: "critical"})
+		e.setBanner(&statusBanner{Title: tr(en, "读取凭据失败", "Failed to Load Credentials"), Message: err.Error(), Tone: "critical"})
 		return
 	}
 	existingValues := make(map[string]struct{}, len(existingSecrets))
@@ -1489,22 +1563,30 @@ func (e *Engine) appendKeysToProvider(
 	}
 	if len(uniqueNew) == 0 {
 		e.setBanner(&statusBanner{
-			Title:   "无新增 Key",
-			Message: fmt.Sprintf("「%s」已包含这些 Key，未重复写入。", provider.Name),
+			Title:   tr(en, "无新增 Key", "No New Keys"),
+			Message: tr(en, fmt.Sprintf("「%s」已包含这些 Key。", provider.Name), fmt.Sprintf("%s already contains these keys.", provider.Name)),
 			Tone:    "warning",
 		})
 		return
 	}
 	if len(provider.Credentials)+len(uniqueNew) > store.MaxKeysPerProvider {
 		e.setBanner(&statusBanner{
-			Title:   "超出单服务上限",
-			Message: fmt.Sprintf("「%s」最多保存 %d 把 Key，当前还可新增 %d 把。", provider.Name, store.MaxKeysPerProvider, max(0, store.MaxKeysPerProvider-len(provider.Credentials))),
-			Tone:    "warning",
+			Title: tr(en, "超出单服务上限", "Key Limit Reached"),
+			Message: tr(
+				en,
+				fmt.Sprintf("「%s」最多保存 %d 把 Key，还可新增 %d 把。", provider.Name, store.MaxKeysPerProvider, max(0, store.MaxKeysPerProvider-len(provider.Credentials))),
+				fmt.Sprintf("%s allows up to %d keys (%d remaining).", provider.Name, store.MaxKeysPerProvider, max(0, store.MaxKeysPerProvider-len(provider.Credentials))),
+			),
+			Tone: "warning",
 		})
 		return
 	}
 	if totalKeys+len(uniqueNew) > store.MaxTotalKeys {
-		e.setBanner(&statusBanner{Title: "Key 总数超出上限", Message: fmt.Sprintf("全部服务最多共保存 %d 把 Key。", store.MaxTotalKeys), Tone: "warning"})
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "Key 总数超出上限", "Total Key Limit Reached"),
+			Message: tr(en, fmt.Sprintf("全部服务最多保存 %d 把 Key。", store.MaxTotalKeys), fmt.Sprintf("Up to %d keys total are supported.", store.MaxTotalKeys)),
+			Tone:    "warning",
+		})
 		return
 	}
 
@@ -1528,7 +1610,7 @@ func (e *Engine) appendKeysToProvider(
 	}
 
 	if err := store.SaveProviderSecrets(ctx, e.host, providerID, updatedSecrets); err != nil {
-		e.setBanner(&statusBanner{Title: "加密保存失败", Message: err.Error(), Tone: "critical"})
+		e.setBanner(&statusBanner{Title: tr(en, "保存凭据失败", "Failed to Save Credentials"), Message: err.Error(), Tone: "critical"})
 		return
 	}
 
@@ -1546,18 +1628,32 @@ func (e *Engine) appendKeysToProvider(
 
 	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
 		_ = store.SaveProviderSecrets(ctx, e.host, providerID, existingSecrets)
-		e.setBanner(&statusBanner{Title: "保存配置失败", Message: err.Error(), Tone: "critical"})
+		e.setBanner(&statusBanner{Title: tr(en, "保存配置失败", "Failed to Save"), Message: err.Error(), Tone: "critical"})
 		return
 	}
 
-	prefix := fmt.Sprintf("已为「%s」追加 %d 把加密 Key", providerName, len(newCreds))
-	if mergedBySameURL {
-		prefix = fmt.Sprintf("检测到相同 URL，已将 %d 把新 Key 合并至「%s」Key 池", len(newCreds), providerName)
+	totalDups := dupInBatch + dupExisting
+	if mergedBySameURL || totalDups > 0 {
+		var msgZH, msgEN string
+		if mergedBySameURL {
+			msgZH = fmt.Sprintf("相同地址，已将 %d 把新 Key 合并至「%s」", len(newCreds), providerName)
+			msgEN = fmt.Sprintf("Same URL detected; merged %d new keys into %s", len(newCreds), providerName)
+		} else {
+			msgZH = fmt.Sprintf("已为「%s」追加 %d 把 Key", providerName, len(newCreds))
+			msgEN = fmt.Sprintf("Added %d keys to %s", len(newCreds), providerName)
+		}
+		if totalDups > 0 {
+			msgZH += fmt.Sprintf("（跳过 %d 把重复）", totalDups)
+			msgEN += fmt.Sprintf(" (%d duplicate skipped)", totalDups)
+		}
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "已更新 Key 池", "Keys Updated"),
+			Message: tr(en, msgZH+"。", msgEN+"."),
+			Tone:    "success",
+		})
+	} else {
+		e.setBanner(nil)
 	}
-	if totalDups := dupInBatch + dupExisting; totalDups > 0 {
-		prefix += fmt.Sprintf("（跳过 %d 把重复 Key）", totalDups)
-	}
-	e.setBanner(&statusBanner{Title: "已更新 Key 池", Message: prefix + "。", Tone: "success"})
 	e.pushLiveUpdates()
 
 	e.launchBackground(func(bgCtx context.Context) {
@@ -1568,14 +1664,15 @@ func (e *Engine) appendKeysToProvider(
 }
 
 func (e *Engine) handleEditProvider(ctx context.Context, providerID string, values map[string]any) {
+	en := e.isEnglish()
 	name, err := store.ValidateProviderName(stringField(values, "name"))
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "名称无效", Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "名称无效", "Invalid Name"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 	baseURL, proto, err := store.NormalizeBaseURL(stringField(values, "baseURL"))
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "API 地址无效", Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "API 地址无效", "Invalid API URL"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 
@@ -1589,7 +1686,11 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 	for i, other := range e.state.Providers {
 		if i != pIdx && other.BaseURL == baseURL && other.Protocol == proto {
 			e.mu.Unlock()
-			e.setBanner(&statusBanner{Title: "地址冲突", Message: fmt.Sprintf("该 URL 已被服务「%s」使用。", other.Name), Tone: "warning"})
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "地址冲突", "URL Conflict"),
+				Message: tr(en, fmt.Sprintf("该 URL 已被「%s」使用。", other.Name), fmt.Sprintf("This URL is already used by %s.", other.Name)),
+				Tone:    "warning",
+			})
 			return
 		}
 	}
@@ -1616,7 +1717,8 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 	e.mu.Unlock()
 
 	_ = store.SaveState(ctx, e.host, snapshot)
-	e.setBanner(&statusBanner{Title: "已更新服务", Message: fmt.Sprintf("服务名称已更新为「%s」。", name), Tone: "success"})
+	_ = name
+	e.setBanner(nil)
 	e.pushLiveUpdates()
 
 	if urlChanged {
@@ -1640,7 +1742,12 @@ func (e *Engine) handleToggleExpand(ctx context.Context, providerID string) {
 func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, values map[string]any) {
 	if values != nil {
 		if confirmed, ok := values["confirm"].(bool); ok && !confirmed {
-			e.setBanner(&statusBanner{Title: "已取消移除", Message: "未勾选确认开关，服务与加密 Key 均已保留。", Tone: "neutral"})
+			en := e.isEnglish()
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "已取消移除", "Removal Cancelled"),
+				Message: tr(en, "未勾选确认，服务已保留。", "Not confirmed; service was kept."),
+				Tone:    "neutral",
+			})
 			return
 		}
 	}
@@ -1660,7 +1767,8 @@ func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, va
 
 	_ = store.DeleteProviderSecrets(ctx, e.host, providerID)
 	_ = store.SaveState(ctx, e.host, snapshot)
-	e.setBanner(&statusBanner{Title: "已移除服务", Message: fmt.Sprintf("已移除「%s」并销毁其全部加密 Key。", removedName), Tone: "accent"})
+	_ = removedName
+	e.setBanner(nil)
 	e.pushLiveUpdates()
 }
 
@@ -1677,7 +1785,8 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 
 	manualModel, err := store.ValidateOptionalModel(stringField(values, "manualModel"))
 	if err != nil {
-		e.setBanner(&statusBanner{Title: "模型名称无效", Message: err.Error(), Tone: "warning"})
+		en := e.isEnglish()
+		e.setBanner(&statusBanner{Title: tr(en, "模型名称无效", "Invalid Model"), Message: err.Error(), Tone: "warning"})
 		return
 	}
 	chosenModel := strings.TrimSpace(stringField(values, "selectedModel"))
@@ -1731,11 +1840,9 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 
 	switch op {
 	case "focus":
-		msg := fmt.Sprintf("菜单栏现在展示 %s。", providerName)
-		if keyCount >= 2 {
-			msg = fmt.Sprintf("菜单栏现在展示 %s（%d 把 Key 合并额度）。", providerName, keyCount)
-		}
-		e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: msg, Tone: "success"})
+		_ = keyCount
+		_ = providerName
+		e.setBanner(nil)
 		e.pushLiveUpdates()
 	case "refresh":
 		e.setBanner(nil)
@@ -1748,14 +1855,23 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 		})
 	case "verify":
 		detail, ok := e.VerifyCredential(ctx, providerID, credID)
+		en := e.isEnglish()
 		if ok {
-			e.setBanner(&statusBanner{Title: "模型调用验证通过", Message: fmt.Sprintf("%s · %s：%s", providerName, credLabel, detail), Tone: "success"})
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "验证通过", "Verified"),
+				Message: fmt.Sprintf("%s · %s: %s", providerName, credLabel, detail),
+				Tone:    "success",
+			})
 		} else {
-			e.setBanner(&statusBanner{Title: "模型调用验证失败", Message: fmt.Sprintf("%s · %s：%s", providerName, credLabel, detail), Tone: "warning"})
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "验证失败", "Verification Failed"),
+				Message: fmt.Sprintf("%s · %s: %s", providerName, credLabel, detail),
+				Tone:    "warning",
+			})
 		}
 		e.pushLiveUpdates()
 	default:
-		e.setBanner(&statusBanner{Title: "已保存 Key 设置", Message: fmt.Sprintf("已更新 %s · %s 配置。", providerName, credLabel), Tone: "success"})
+		e.setBanner(nil)
 		e.pushLiveUpdates()
 	}
 }
@@ -1786,7 +1902,9 @@ func (e *Engine) deleteSingleCredential(ctx context.Context, providerID, credID 
 	e.mu.Unlock()
 
 	_ = store.SaveState(ctx, e.host, snapshot)
-	e.setBanner(&statusBanner{Title: "已移除 Key", Message: fmt.Sprintf("已删除 %s · %s 并销毁加密凭据。", providerName, removedLabel), Tone: "accent"})
+	_ = providerName
+	_ = removedLabel
+	e.setBanner(nil)
 	e.pushLiveUpdates()
 }
 

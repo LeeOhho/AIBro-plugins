@@ -459,9 +459,9 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertTrue(dash7.models.contains { $0.model == "old-model" })
         XCTAssertEqual(dash7.totalTokens.total, 1_710_000 + 51_000)
 
-        // 3. Verify minimalist Magpie page document (zero headerActions, no incomplete warning banner, no cost estimation, default 24h primary)
+        // 3. Verify minimalist page document (zero headerActions, no incomplete warning banner, no cost estimation, default 24h primary)
         let page = UsageDeclarativePresenter.pageDocument(summary: dash24, locale: "zh-Hans")
-        XCTAssertEqual(page["title"] as? String, "AI用量")
+        XCTAssertEqual(page["title"] as? String, "AI 用量")
         let headerActions = try XCTUnwrap(page["headerActions"] as? [[String: Any]])
         XCTAssertTrue(headerActions.isEmpty, "Minimalist page must not clutter toolbar with custom settings/source buttons")
         let pageBlocks = try XCTUnwrap(page["blocks"] as? [[String: Any]])
@@ -475,34 +475,38 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let modelRows = try XCTUnwrap(modelBlock["rows"] as? [[String: Any]])
         XCTAssertEqual(modelRows.count, 3)
         XCTAssertEqual(modelRows[0]["title"] as? String, "kimi-k3")
-        XCTAssertEqual(modelRows[0]["symbol"] as? String, "app.fill")
+        XCTAssertNil(modelRows[0]["symbol"])
         XCTAssertEqual(modelRows[0]["progress"] as? Double, 1.0)
         // Verify ZERO cost estimation anywhere in serialized JSON
         let pageData = try JSONSerialization.data(withJSONObject: page)
         let pageJSON = String(decoding: pageData, as: UTF8.self)
         XCTAssertFalse(pageJSON.contains("$"), "Must never estimate or display currency costs")
 
-        // 4. Verify Image-3 grouped Tool -> Nested Model popover layout
+        // 4. Verify grouped Tool -> Nested Model popover layout (natural casing & clean arrow indent)
         let popover = UsageDeclarativePresenter.popoverDocument(summary: dash24, locale: "zh-Hans")
+        XCTAssertNil(popover["badge"])
         let popBlocks = try XCTUnwrap(popover["blocks"] as? [[String: Any]])
         let hierarchyBlock = try XCTUnwrap(popBlocks.first { ($0["id"] as? String) == "pop-tool-model-hierarchy" })
         let popRows = try XCTUnwrap(hierarchyBlock["rows"] as? [[String: Any]])
-        // Expected order: DROID (1.208M) -> kimi-k3, claude-opus-5-5 -> CODEX (502K) -> gpt-6.2-sol
+        // Expected order: Droid (1.208M) -> kimi-k3, claude-opus-5-5 -> Codex (502K) -> gpt-6.2-sol
         let titles = popRows.compactMap { $0["title"] as? String }
         XCTAssertEqual(titles, [
-            "DROID",
-            "    • kimi-k3",
-            "    • claude-opus-5-5",
-            "CODEX",
-            "    • gpt-6.2-sol",
+            "Droid",
+            "↳ kimi-k3",
+            "↳ claude-opus-5-5",
+            "Codex",
+            "↳ gpt-6.2-sol",
         ])
         XCTAssertEqual(popRows[0]["symbol"] as? String, "gearshape.2")
         XCTAssertEqual(popRows[3]["symbol"] as? String, "terminal.fill")
 
-        // 5. Verify English locale & menu bar payload
+        // 5. Verify English locale & menu bar payload (halfwidth punctuation, zero CJK leaks)
         let menuBarEn = UsageDeclarativePresenter.menuBarPayload(summary: dash24, options: LocalUsageOptions(), locale: "en")
         XCTAssertEqual(menuBarEn["pluginName"] as? String, "AI Usage")
         XCTAssertEqual(menuBarEn["standardText"] as? String, "24h 1.7M")
+        let tipEn = try XCTUnwrap(menuBarEn["tooltip"] as? String)
+        XCTAssertTrue(tipEn.contains("AI Usage (Last 24h):"))
+        XCTAssertFalse(tipEn.contains("（"))
 
         await monitor.stopDiscovery()
     }

@@ -150,16 +150,13 @@ func menuBarCopy() {
     #expect(manyPayload["standardText"] as? String == "2 tasks")
 }
 
-@Test("empty page uses an empty block and a real zero, not a fake progress")
+@Test("empty page renders a single clean empty card and active page aligns summary cards without duplicate header refresh")
 func pageEmptyAndList() throws {
     let page = TaskPresenter.pageDocument(snapshot: .empty, options: TaskOptions())
+    #expect(page["title"] as? String == "AI 任务")
     let blocks = try #require(page["blocks"] as? [[String: Any]])
-    #expect(blocks.contains { ($0["type"] as? String) == "empty" })
-    let metrics = try #require(blocks.first { ($0["id"] as? String) == "task-summary" })
-    let items = try #require(metrics["items"] as? [[String: Any]])
-    #expect(items[0]["value"] as? String == "0")
-    #expect(items[0]["progress"] == nil)
-    #expect(items[1]["value"] as? String == "—")
+    #expect(blocks.count == 1)
+    #expect(blocks[0]["type"] as? String == "empty")
 
     let snapshot = AITaskSnapshot(collectedAt: .now, tasks: [
         AITask(pid: 4, toolName: "Claude Code", elapsedSeconds: 5, phase: .running, project: "AIBro"),
@@ -167,14 +164,17 @@ func pageEmptyAndList() throws {
     let live = TaskPresenter.pageDocument(snapshot: snapshot, options: TaskOptions())
     let liveBlocks = try #require(live["blocks"] as? [[String: Any]])
     #expect(!liveBlocks.contains { ($0["type"] as? String) == "empty" })
+    let metrics = try #require(liveBlocks.first { ($0["id"] as? String) == "task-summary" })
+    let items = try #require(metrics["items"] as? [[String: Any]])
+    #expect(items[0]["detail"] as? String == "1 个进行中")
+    #expect(items[1]["detail"] as? String == "Claude Code")
     let list = try #require(liveBlocks.first { ($0["type"] as? String) == "list" })
     let rows = try #require(list["rows"] as? [[String: Any]])
     #expect(rows[0]["title"] as? String == "Claude Code")
     #expect(rows[0]["subtitle"] as? String == "AIBro")
     #expect(rows[0]["value"] as? String == "5s")
     let actions = try #require(live["headerActions"] as? [[String: Any]])
-    #expect(actions.count == 1)
-    #expect(actions[0]["style"] as? String == "secondary")
+    #expect(actions.isEmpty)
 }
 
 @Test("resident Cursor helpers stay hidden until they are actually busy")
@@ -357,7 +357,8 @@ func handshakeAndLocale() {
     ])
     let page = (box.messages.first { $0["id"] as? Int == 2 }?["result"] as? [String: Any])
     #expect(page?["title"] as? String == "AI Tasks")
-    #expect(page?["subtitle"] as? String == "Every 5s")
+    #expect(page?["subtitle"] as? String == "1 waiting · Every 5s")
+    #expect(params?["tone"] as? String == "neutral")
 }
 
 private final class StubCollector: AgentProcessCollecting, @unchecked Sendable {

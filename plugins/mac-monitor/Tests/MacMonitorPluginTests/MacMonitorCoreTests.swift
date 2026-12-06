@@ -446,7 +446,7 @@ func serverAvoidsDoubleCollectionAndConformsToHostSchema() throws {
 
     // Verify popover document structure
     let popReply = try #require(allMessages.first { ($0["id"] as? String) == "2b" }?["result"] as? [String: Any])
-    #expect(popReply["title"] as? String == "Mac 状态监控")
+    #expect(popReply["title"] as? String == "本机监控")
     let popBlocks = try #require(popReply["blocks"] as? [[String: Any]])
     #expect(!popBlocks.isEmpty)
     for block in popBlocks {
@@ -524,7 +524,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.6.0 schema")
+@Test("manifest.json is valid JSON with updated v1.6.1 schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -534,7 +534,7 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.6.0")
+    #expect(obj["version"] as? String == "1.6.1")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -616,7 +616,8 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(oldBlocks.contains { ($0["type"] as? String) == "bars" } == false)
 
     // Case 2: AI Bro v1.2.2 -> sparklines present AND `page-cpu-cores` (`type: "bars"`) emitted with 12 cores
-    let newMock = MockCollector(snapshot: makeFixtureSnapshot(now: t0))
+    let fixture = makeFixtureSnapshot(now: t0)
+    let newMock = MockCollector(snapshot: fixture)
     let newCaptured = CapturedMessages()
     let newServer = MacMonitorServer(collector: newMock, writer: { newCaptured.append($0) }, enableTimer: false)
     newServer.handleMessageSync(["id": "h1", "method": "plugin.handshake", "params": ["hostVersion": "1.2.2"]], now: t0)
@@ -632,7 +633,7 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(barItems[0]["label"] as? String == "C1")
     #expect(barItems[0]["valueText"] as? String == "42%")
 
-    // Sparklines, badges, icons & miniBars emitted on main page metrics, details grid, and popover 2x3 bento grid
+    // Sparklines, badges & icons emitted on main page metrics, details grid, and popover 2x2 bento grid
     let metricsBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-metrics" })
     #expect(metricsBlock["style"] as? String == "bento")
     let metricItems = try #require(metricsBlock["items"] as? [[String: Any]])
@@ -642,12 +643,15 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect((netMetric["sparkline"] as? [Double])?.count == 4)
     #expect((netMetric["sparklineSecondary"] as? [Double])?.count == 4)
     let cpuMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-cpu" })
-    #expect(cpuMetric["badge"] as? String == "53℃")
-    #expect((cpuMetric["miniBars"] as? [Double])?.count == 12)
+    #expect(cpuMetric["badge"] as? String == "53°C")
+    // Dedicated `page-cpu-cores` bars block is shown, so `m-cpu` avoids duplicate inline miniBars.
+    #expect(cpuMetric["miniBars"] == nil)
     #expect((cpuMetric["sparkline"] as? [Double])?.count == 4)
+    let diskMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-disk" })
+    #expect(diskMetric["progress"] as? Double == fixture.disks.first?.freeFraction)
     let fanMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-fan" })
     #expect(fanMetric["value"] as? String == "1,000 RPM")
-    #expect(fanMetric["badge"] as? String == "转速 20%")
+    #expect(fanMetric["badge"] as? String == "20%")
 
     // Details grid (3x2 small cards) includes Disk I/O dual sparkline and desktop power sparkline
     let detailsGrid = try #require(newBlocks.first { ($0["id"] as? String) == "page-details-grid" })
@@ -671,18 +675,20 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     let procRows = try #require(listBlocks[0]["rows"] as? [[String: Any]])
     #expect(procRows.allSatisfy { $0["progress"] == nil })
 
-    // Popover uses 2x3 small-card bento grid (no full-width hero strip) + single-line compact bluetooth & process rows
+    // Popover uses crisp 2x2 small-card bento grid (<= 4 cards, no full-width hero strip) + compact bluetooth & process rows
     let popDoc = try #require(newCaptured.all().first { ($0["id"] as? String) == "pop1" }?["result"] as? [String: Any])
     let popBlocks = try #require(popDoc["blocks"] as? [[String: Any]])
     #expect(popBlocks.contains { ($0["type"] as? String) == "hero" } == false)
     let popMetrics = try #require(popBlocks.first { ($0["id"] as? String) == "pop-metrics" })
     #expect(popMetrics["style"] as? String == "bento")
     let popMetricItems = try #require(popMetrics["items"] as? [[String: Any]])
-    #expect(popMetricItems.count == 6)
+    #expect(popMetricItems.count == 4)
     let popNet = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-net" })
     #expect(popNet["badge"] as? String == "Wi-Fi")
     #expect((popNet["sparkline"] as? [Double])?.count == 4)
     #expect((popNet["sparklineSecondary"] as? [Double])?.count == 4)
+    let popCPU = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-cpu" })
+    #expect((popCPU["miniBars"] as? [Double])?.count == 12)
     let popBT = try #require(popBlocks.first { ($0["id"] as? String) == "pop-bt" })
     #expect(popBT["layout"] as? String == "compact")
     let popProcs = try #require(popBlocks.first { ($0["id"] as? String) == "pop-procs" })

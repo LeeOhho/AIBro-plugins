@@ -14,8 +14,20 @@ import (
 const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
-	PluginVersion = "1.4.0"
+	PluginNameEn  = "AI Subscriptions"
+	PluginVersion = "1.4.1"
 )
+
+func tr(en bool, zh, enStr string) string {
+	if en {
+		return enStr
+	}
+	return zh
+}
+
+func pluginTitle(en bool) string {
+	return tr(en, PluginName, PluginNameEn)
+}
 
 // MARK: - AI Bro v1.2.2 Declarative UI & Menu Bar Wire Models
 
@@ -171,32 +183,40 @@ func formatPercent(v float64) string {
 }
 
 func windowShortLabel(w string) string {
+	return windowShortLabelLocalized(w, false)
+}
+
+func windowShortLabelLocalized(w string, en bool) string {
 	switch w {
 	case "fiveHour":
 		return "5H"
 	case "daily":
-		return "日"
+		return tr(en, "日", "1D")
 	case "sevenDay":
-		return "周"
+		return tr(en, "周", "7D")
 	case "monthly":
-		return "月"
+		return tr(en, "月", "30D")
 	default:
-		return "总"
+		return tr(en, "总", "All")
 	}
 }
 
 func windowRemainingLabel(w string) string {
+	return windowRemainingLabelLocalized(w, false)
+}
+
+func windowRemainingLabelLocalized(w string, en bool) string {
 	switch w {
 	case "fiveHour":
-		return "5H剩"
+		return tr(en, "5H", "5H")
 	case "daily":
-		return "日剩"
+		return tr(en, "日", "1D")
 	case "sevenDay":
-		return "周剩"
+		return tr(en, "周", "7D")
 	case "monthly":
-		return "月剩"
+		return tr(en, "月", "30D")
 	default:
-		return "剩余"
+		return tr(en, "余", "Left")
 	}
 }
 
@@ -239,6 +259,10 @@ func extractNumericQuotas(items []store.QuotaItem) []store.QuotaItem {
 }
 
 func buildRingsForQuotas(prefix string, items []store.QuotaItem) []UIRingItem {
+	return buildRingsForQuotasLocalized(prefix, items, false)
+}
+
+func buildRingsForQuotasLocalized(prefix string, items []store.QuotaItem, en bool) []UIRingItem {
 	periodic := extractPeriodicQuotas(items)
 	if len(periodic) == 0 {
 		return nil
@@ -249,11 +273,11 @@ func buildRingsForQuotas(prefix string, items []store.QuotaItem) []UIRingItem {
 		fCopy := frac
 		rings = append(rings, UIRingItem{
 			ID:       prefix + "-" + emptyWindowID(q.Window),
-			Label:    windowShortLabel(q.Window),
+			Label:    windowShortLabelLocalized(q.Window, en),
 			Value:    formatPercent(q.Amount),
 			Fraction: frac,
 			Tone:     uiToneForFraction(&fCopy),
-			Detail:   formatResetClock(q.ResetAt),
+			Detail:   formatResetClockLocalized(q.ResetAt, en),
 		})
 	}
 	return rings
@@ -305,9 +329,13 @@ func formatMoneyAmount(v float64) string {
 }
 
 func formatQuotaCompact(q store.QuotaItem) string {
+	return formatQuotaCompactLocalized(q, false)
+}
+
+func formatQuotaCompactLocalized(q store.QuotaItem, en bool) string {
 	switch q.Kind {
 	case store.QuotaKindPercent:
-		return fmt.Sprintf("%s %s", windowRemainingLabel(q.Window), formatPercent(q.Amount))
+		return fmt.Sprintf("%s %s", windowRemainingLabelLocalized(q.Window, en), formatPercent(q.Amount))
 	case store.QuotaKindMoney:
 		cur := strings.ToUpper(strings.TrimSpace(q.Currency))
 		if cur == "USD" {
@@ -321,7 +349,7 @@ func formatQuotaCompact(q store.QuotaItem) string {
 		}
 		return cur + " " + formatMoneyAmount(q.Amount)
 	case store.QuotaKindPoints:
-		return formatCompactNumber(q.Amount) + " 积分"
+		return formatCompactNumber(q.Amount) + tr(en, " 积分", " pts")
 	case store.QuotaKindQuantity:
 		if q.Unit != "" {
 			return formatCompactNumber(q.Amount) + " " + q.Unit
@@ -333,12 +361,16 @@ func formatQuotaCompact(q store.QuotaItem) string {
 }
 
 func formatQuotaList(items []store.QuotaItem) string {
+	return formatQuotaListLocalized(items, false)
+}
+
+func formatQuotaListLocalized(items []store.QuotaItem, en bool) string {
 	if len(items) == 0 {
 		return ""
 	}
 	parts := make([]string, 0, len(items))
 	for _, item := range items {
-		parts = append(parts, formatQuotaCompact(item))
+		parts = append(parts, formatQuotaCompactLocalized(item, en))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -417,6 +449,10 @@ func formatShortClock(iso string) string {
 }
 
 func formatResetClock(iso string) string {
+	return formatResetClockLocalized(iso, false)
+}
+
+func formatResetClockLocalized(iso string, en bool) string {
 	if iso == "" {
 		return ""
 	}
@@ -424,7 +460,7 @@ func formatResetClock(iso string) string {
 	if err != nil {
 		return ""
 	}
-	return t.Local().Format("01-02 15:04") + " 重置"
+	return tr(en, t.Local().Format("01-02 15:04")+" 重置", "Resets "+t.Local().Format("01-02 15:04"))
 }
 
 // ProviderAggregation strictly aggregates quotas across enabled credentials only when units are compatible
@@ -439,6 +475,10 @@ type ProviderAggregation struct {
 }
 
 func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
+	return AggregateProviderLocalized(p, false)
+}
+
+func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggregation {
 	var enabled []store.CredentialRecord
 	for _, c := range p.Credentials {
 		if c.Enabled {
@@ -447,11 +487,11 @@ func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 	}
 	agg := ProviderAggregation{EnabledCount: len(enabled)}
 	if len(p.Credentials) == 0 {
-		agg.Summary = "未添加 Key"
+		agg.Summary = tr(en, "未添加 Key", "No keys")
 		return agg
 	}
 	if len(enabled) == 0 {
-		agg.Summary = "全部停用"
+		agg.Summary = tr(en, "已停用", "Disabled")
 		return agg
 	}
 
@@ -476,18 +516,18 @@ func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 	if len(withQuota) == 0 {
 		switch {
 		case allNotEntitled:
-			agg.Summary = "未开通订阅"
+			agg.Summary = tr(en, "未开通", "Not entitled")
 		case allUnsupported:
-			agg.Summary = "不支持查额"
+			agg.Summary = tr(en, "不支持查额", "Unsupported")
 		default:
-			agg.Summary = "额度未读取"
+			agg.Summary = "—"
 		}
 		return agg
 	}
 
 	// Single enabled credential -> direct readout.
 	if len(enabled) == 1 {
-		agg.Summary = formatQuotaList(withQuota[0].Quotas)
+		agg.Summary = formatQuotaListLocalized(withQuota[0].Quotas, en)
 		agg.Fraction = fractionFromQuota(withQuota[0].Quotas)
 		agg.CombinedQuotas = append([]store.QuotaItem(nil), withQuota[0].Quotas...)
 		if agg.Fraction != nil && *agg.Fraction < 0.30 {
@@ -498,7 +538,7 @@ func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 
 	// Partial coverage: do not treat missing credentials as zero.
 	if len(withQuota) < len(enabled) {
-		agg.Summary = fmt.Sprintf("%d/%d 把额度已读", len(withQuota), len(enabled))
+		agg.Summary = tr(en, fmt.Sprintf("%d/%d 已读", len(withQuota), len(enabled)), fmt.Sprintf("%d/%d read", len(withQuota), len(enabled)))
 		return agg
 	}
 
@@ -516,7 +556,7 @@ func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 		for _, q := range c.Quotas {
 			id := metricIdentity{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit}
 			if _, dup := m[id]; dup {
-				agg.Summary = "口径不一致"
+				agg.Summary = tr(en, "口径不一致", "Mixed units")
 				return agg
 			}
 			m[id] = q.Amount
@@ -527,12 +567,12 @@ func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 			}
 		} else {
 			if len(m) != len(firstKeys) {
-				agg.Summary = "口径不一致"
+				agg.Summary = tr(en, "口径不一致", "Mixed units")
 				return agg
 			}
 			for _, id := range firstKeys {
 				if _, ok := m[id]; !ok {
-					agg.Summary = "口径不一致"
+					agg.Summary = tr(en, "口径不一致", "Mixed units")
 					return agg
 				}
 			}
@@ -581,11 +621,11 @@ func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 			Amount:   val,
 		})
 	}
-	prefix := "合计 "
+	prefix := tr(en, "合计 ", "Total ")
 	if onlyPercent {
-		prefix = "池内最低 "
+		prefix = tr(en, "最低 ", "Min ")
 	}
-	agg.Summary = prefix + formatQuotaList(combined)
+	agg.Summary = prefix + formatQuotaListLocalized(combined, en)
 	agg.Fraction = fractionFromQuota(combined)
 	agg.CombinedQuotas = combined
 	if agg.Fraction != nil && *agg.Fraction < 0.30 {

@@ -496,7 +496,7 @@ type ZCodeProber struct {
 }
 
 func (p *ZCodeProber) ID() string     { return "zcode" }
-func (p *ZCodeProber) Name() string   { return "ZCode" }
+func (p *ZCodeProber) Name() string   { return "zCode" }
 func (p *ZCodeProber) Symbol() string { return "terminal" }
 
 func (p *ZCodeProber) Probe(ctx context.Context, env Env) store.LocalSubSnapshot {
