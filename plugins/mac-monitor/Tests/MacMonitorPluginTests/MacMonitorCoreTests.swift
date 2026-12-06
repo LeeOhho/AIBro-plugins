@@ -524,7 +524,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.6.1 schema")
+@Test("manifest.json is valid JSON with updated v1.7.0 schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -534,7 +534,7 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.6.1")
+    #expect(obj["version"] as? String == "1.7.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -762,9 +762,7 @@ func networkPortDisplayNames() {
 private final class MockOptimizationRunner: OptimizationCommandRunning, @unchecked Sendable {
     private let lock = NSLock()
     var calls: [(executable: String, arguments: [String])] = []
-    var privilegedCalls: [MonitorLocale] = []
     var shouldSucceed: @Sendable (String, [String]) -> Bool = { _, _ in true }
-    var privilegedAuthorized: Bool = true
 
     func runCommand(executable: String, arguments: [String], timeoutSeconds: Double) -> Bool {
         lock.withLock {
@@ -773,35 +771,8 @@ private final class MockOptimizationRunner: OptimizationCommandRunning, @uncheck
         return shouldSucceed(executable, arguments)
     }
 
-    func runPrivilegedMemoryAndDNSPurge(locale: MonitorLocale, timeoutSeconds: Double) -> Bool {
-        lock.withLock {
-            privilegedCalls.append(locale)
-            return privilegedAuthorized
-        }
-    }
-
     func recordedCalls() -> [(executable: String, arguments: [String])] {
         lock.withLock { calls }
-    }
-
-    func recordedPrivilegedCalls() -> [MonitorLocale] {
-        lock.withLock { privilegedCalls }
-    }
-}
-
-private final class SequenceMemoryReader: MemoryFootprintReading, @unchecked Sendable {
-    private let lock = NSLock()
-    private var samples: [MemoryFootprintSample]
-
-    init(samples: [MemoryFootprintSample]) {
-        self.samples = samples
-    }
-
-    func sampleMemoryFootprint() -> MemoryFootprintSample {
-        lock.withLock {
-            guard !samples.isEmpty else { return MemoryFootprintSample(usedBytes: 0, cachedBytes: 0) }
-            return samples.count > 1 ? samples.removeFirst() : samples[0]
-        }
     }
 }
 
@@ -971,7 +942,7 @@ func deepCacheSweepersProtectUserData() throws {
     #expect(fm.fileExists(atPath: activeDD.path))
 }
 
-@Test("SystemOptimizationCoordinator runs fixed 6-step dual disk+RAM pipeline, persists history, and enforces cooldown")
+@Test("SystemOptimizationCoordinator runs fixed 6-step passwordless pipeline with live progress, persists history, and enforces cooldown")
 func optimizationCoordinatorPipelineAndPersistence() throws {
     let root = try makeIsolatedTempDir("coord")
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1000,20 +971,15 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
     )
 
     let runner = MockOptimizationRunner()
-    let memReader = SequenceMemoryReader(samples: [
-        MemoryFootprintSample(usedBytes: 12_000_000_000, cachedBytes: 3_500_000_000),
-        MemoryFootprintSample(usedBytes: 11_500_000_000, cachedBytes: 2_000_000_000),
-    ])
     let coordinator = SystemOptimizationCoordinator(
         commandRunner: runner,
         runningAppsProvider: MockRunningAppsProvider(ids: ["com.apple.finder"]),
-        memoryReader: memReader,
         homeDirectory: fakeHome,
         savedStateDirectory: savedDir,
         diagnosticReportsDirectory: diagDir,
         userLogsDirectory: logsDir,
         cooldownSeconds: 10.0,
-        postPurgeSettleSeconds: 0
+        minStepDurationSeconds: 0
     )
     coordinator.configureDataDirectory(dataDir.path)
 
@@ -1021,14 +987,20 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
     final class SummaryBox: @unchecked Sendable {
         let lock = NSLock()
         var summary: OptimizationSummary?
-        var progressCount = 0
+        var observedFractions: [Double] = []
     }
     let box = SummaryBox()
 
     let start = coordinator.startIfEligible(
         now: .now,
         locale: .zhHans,
-        onStateChange: { _ in box.lock.withLock { box.progressCount += 1 } },
+        onStateChange: { state in
+            box.lock.withLock {
+                if case let .running(_, _, _, frac, _, _, _) = state.phase {
+                    box.observedFractions.append(frac)
+                }
+            }
+        },
         onCompleted: { summary in
             box.lock.withLock { box.summary = summary }
             done.signal()
@@ -1040,19 +1012,25 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
     let summary = try #require(box.lock.withLock { box.summary })
     #expect(summary.succeededSteps == 6)
     #expect(summary.totalSteps == 6)
-    #expect(summary.memoryPurgeAuthorized == true)
     #expect(summary.reclaimedBytes == 65_536 + 8_192)
-    #expect(summary.reclaimedMemoryBytes == 2_000_000_000)
     #expect(summary.totalRuns == 1)
-    #expect(box.lock.withLock { box.progressCount } >= 6)
+    let fractions = box.lock.withLock { box.observedFractions }
+    #expect(fractions.count >= 5)
+    #expect((fractions.last ?? 0) > (fractions.first ?? 1))
 
-    // Verify privileged purge called once + exact safe user binaries (no killall Dock/Finder)
-    #expect(runner.recordedPrivilegedCalls() == [.zhHans])
+    // Strictly passwordless: ZERO osascript, sudo, purge, or killall calls!
     let calls = runner.recordedCalls()
-    #expect(calls.count == 3)
-    #expect(calls[0].executable == "/usr/bin/qlmanage" && calls[0].arguments == ["-r"])
-    #expect(calls[1].executable == "/usr/bin/qlmanage" && calls[1].arguments == ["-r", "cache"])
-    #expect(calls[2].executable.hasSuffix("/lsregister") && calls[2].arguments == ["-gc"])
+    #expect(calls.count == 4)
+    #expect(calls[0].executable == "/usr/bin/dscacheutil" && calls[0].arguments == ["-flushcache"])
+    #expect(calls[1].executable == "/usr/bin/qlmanage" && calls[1].arguments == ["-r"])
+    #expect(calls[2].executable == "/usr/bin/qlmanage" && calls[2].arguments == ["-r", "cache"])
+    #expect(calls[3].executable.hasSuffix("/lsregister") && calls[3].arguments == ["-gc"])
+    #expect(calls.allSatisfy {
+        !$0.executable.contains("osascript") &&
+        !$0.executable.contains("sudo") &&
+        !$0.executable.contains("purge") &&
+        !$0.executable.contains("killall")
+    })
 
     // Cooldown prevents immediate double-tap
     let second = coordinator.startIfEligible(now: .now, locale: .zhHans, onStateChange: { _ in }, onCompleted: { _ in })
@@ -1068,8 +1046,8 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
     #expect(reloadedStore.currentRecord().lifetimeReclaimedBytes == 65_536 + 8_192)
 }
 
-@Test("SystemOptimizationCoordinator gracefully falls back when user cancels admin auth and fails closed on saved states")
-func optimizationCoordinatorUnauthorizedFallbackAndFailClosed() throws {
+@Test("SystemOptimizationCoordinator fails closed on saved states when running app inspection fails")
+func optimizationCoordinatorFailsClosed() throws {
     let root = try makeIsolatedTempDir("failclosed")
     defer { try? FileManager.default.removeItem(at: root) }
 
@@ -1087,19 +1065,15 @@ func optimizationCoordinatorUnauthorizedFallbackAndFailClosed() throws {
         ofItemAtPath: stale.path
     )
 
-    let runner = MockOptimizationRunner()
-    runner.privilegedAuthorized = false
-
     let coordinator = SystemOptimizationCoordinator(
-        commandRunner: runner,
+        commandRunner: MockOptimizationRunner(),
         runningAppsProvider: MockRunningAppsProvider(ids: nil),
-        memoryReader: SequenceMemoryReader(samples: [MemoryFootprintSample(usedBytes: 8_000_000_000, cachedBytes: 2_000_000_000)]),
         homeDirectory: fakeHome,
         savedStateDirectory: savedDir,
         diagnosticReportsDirectory: diagDir,
         userLogsDirectory: logsDir,
         cooldownSeconds: 0,
-        postPurgeSettleSeconds: 0
+        minStepDurationSeconds: 0
     )
 
     let done = DispatchSemaphore(value: 0)
@@ -1117,16 +1091,12 @@ func optimizationCoordinatorUnauthorizedFallbackAndFailClosed() throws {
     )
     #expect(done.wait(timeout: .now() + 5.0) == .success)
     let summary = try #require(box.summary)
-    // User-space DNS fallback ran cleanly; savedStates failed-closed safely -> 5/6
-    #expect(summary.memoryPurgeAuthorized == false)
-    #expect(summary.reclaimedMemoryBytes == 0)
     #expect(summary.succeededSteps == 5)
     #expect(summary.totalSteps == 6)
     #expect(FileManager.default.fileExists(atPath: stale.path))
-    #expect(runner.recordedCalls().contains { $0.executable == "/usr/bin/dscacheutil" && $0.arguments == ["-flushcache"] })
 }
 
-@Test("Server handles one-click optimize-now asynchronously, displays dual disk+RAM summary, and switches locales live")
+@Test("Server renders animated 16-segment LED hero sweep, green completion lock-in, menu bar pulse, and live bilingual switch")
 func serverOneClickOptimizeAndBilingual() throws {
     let root = try makeIsolatedTempDir("server-opt")
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1145,20 +1115,15 @@ func serverOneClickOptimizeAndBilingual() throws {
 
     let t0 = Date.now
     let mockCollector = MockCollector(snapshot: makeFixtureSnapshot(now: t0))
-    let memReader = SequenceMemoryReader(samples: [
-        MemoryFootprintSample(usedBytes: 12_000_000_000, cachedBytes: 3_000_000_000),
-        MemoryFootprintSample(usedBytes: 11_500_000_000, cachedBytes: 1_889_387_264), // ~1.50 GiB freed
-    ])
     let coordinator = SystemOptimizationCoordinator(
         commandRunner: MockOptimizationRunner(),
         runningAppsProvider: MockRunningAppsProvider(ids: []),
-        memoryReader: memReader,
         homeDirectory: fakeHome,
         savedStateDirectory: emptyDir,
         diagnosticReportsDirectory: emptyDir,
         userLogsDirectory: emptyDir,
         cooldownSeconds: 0,
-        postPurgeSettleSeconds: 0
+        minStepDurationSeconds: 0
     )
     let captured = CapturedMessages()
     let server = MacMonitorServer(
@@ -1184,7 +1149,7 @@ func serverOneClickOptimizeAndBilingual() throws {
     #expect(optAction["style"] as? String == "primary")
     #expect(optAction["form"] == nil)
 
-    // Trigger optimize-now -> returns immediately with running banner
+    // Trigger optimize-now -> returns immediately with animated hero LED progress panel
     server.handleMessageSync([
         "id": "a1",
         "method": "page.action",
@@ -1192,7 +1157,10 @@ func serverOneClickOptimizeAndBilingual() throws {
     ], now: t0)
     let actionDoc = try #require(captured.all().first { ($0["id"] as? String) == "a1" }?["result"] as? [String: Any])
     let actionBlocks = try #require(actionDoc["blocks"] as? [[String: Any]])
-    #expect(actionBlocks.contains { ($0["id"] as? String) == "opt-status" })
+    let runningHero = try #require(actionBlocks.first { ($0["id"] as? String) == "opt-status" })
+    #expect(runningHero["type"] as? String == "hero")
+    #expect(runningHero["tone"] as? String == "accent")
+    #expect((runningHero["progress"] as? Double) != nil)
 
     // Wait briefly for async mock optimization to finish
     let deadline = Date.now.addingTimeInterval(3.0)
@@ -1200,17 +1168,24 @@ func serverOneClickOptimizeAndBilingual() throws {
         Thread.sleep(forTimeInterval: 0.02)
     }
 
-    // Completed banner shows BOTH real disk freed and RAM reclaimed
+    // Completed hero panel locks in at progress 1.0 in Swiss Instrument Green with freed space readout
     server.handleMessageSync(["id": "p1", "method": "page.render", "params": [:]], now: .now)
     let page1 = try #require(captured.all().first { ($0["id"] as? String) == "p1" }?["result"] as? [String: Any])
     let blocks1 = try #require(page1["blocks"] as? [[String: Any]])
-    let doneBanner = try #require(blocks1.first { ($0["id"] as? String) == "opt-status" })
-    #expect(doneBanner["tone"] as? String == "success")
-    let msg = try #require(doneBanner["message"] as? String)
-    #expect(msg.contains("释放磁盘 2 MB"))
-    #expect(msg.contains("回收内存"))
+    let doneHero = try #require(blocks1.first { ($0["id"] as? String) == "opt-status" })
+    #expect(doneHero["type"] as? String == "hero")
+    #expect(doneHero["tone"] as? String == "success")
+    #expect(doneHero["progress"] as? Double == 1.0)
+    #expect((doneHero["value"] as? String)?.contains("2 MB") == true)
 
-    // Live switch to English via plugin.localeChanged -> banner & actions switch immediately
+    // Menu bar immediately shows the 3s green completion pulse
+    server.handleMessageSync(["id": "mb1", "method": "menubar.render", "params": [:]], now: .now)
+    let mb1 = try #require(captured.all().first { ($0["id"] as? String) == "mb1" }?["result"] as? [String: Any])
+    #expect(mb1["symbol"] as? String == "checkmark.circle")
+    #expect(mb1["gaugeFraction"] as? Double == 1.0)
+    #expect((mb1["standardText"] as? String)?.contains("2 MB") == true)
+
+    // Live switch to English via plugin.localeChanged -> hero & actions switch immediately
     server.handleMessageSync([
         "method": "plugin.localeChanged",
         "params": ["locale": "en"],
@@ -1221,12 +1196,10 @@ func serverOneClickOptimizeAndBilingual() throws {
     let enActions = try #require(pageEN["headerActions"] as? [[String: Any]])
     #expect(enActions.first { ($0["id"] as? String) == "optimize-now" }?["title"] as? String == "Optimize")
     let enBlocks = try #require(pageEN["blocks"] as? [[String: Any]])
-    let enBanner = try #require(enBlocks.first { ($0["id"] as? String) == "opt-status" })
-    let enMsg = try #require(enBanner["message"] as? String)
-    #expect(enMsg.contains("Freed 2 MB disk"))
-    #expect(enMsg.contains("RAM"))
+    let enHero = try #require(enBlocks.first { ($0["id"] as? String) == "opt-status" })
+    #expect((enHero["value"] as? String)?.contains("Freed 2 MB") == true)
 
-    // Dismiss hides banner immediately
+    // Dismiss hides hero immediately
     server.handleMessageSync([
         "id": "a2",
         "method": "page.action",

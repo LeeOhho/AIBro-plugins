@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 // MARK: - Bilingual Locale Helper
@@ -27,26 +26,26 @@ public enum MonitorLocale: String, Sendable, Equatable, Codable {
     }
 }
 
-// MARK: - Fixed 6-Step High-Impact One-Click Optimization Models
+// MARK: - Fixed 6-Step Passwordless One-Click Optimization Models
 
 public enum OptimizationStepKind: String, CaseIterable, Sendable, Equatable, Codable {
-    case kernelMemoryAndDNS
     case browserAndElectronCaches
     case developerToolCaches
     case staleLogsAndStates
+    case dnsCache
     case quickLookCache
     case launchServices
 
     public func localizedTitle(_ locale: MonitorLocale) -> String {
         switch self {
-        case .kernelMemoryAndDNS:
-            locale.text("回收系统内存缓存并刷新 DNS", "Reclaiming kernel memory & flushing DNS")
         case .browserAndElectronCaches:
-            locale.text("清理浏览器与桌面应用渲染缓存", "Clearing browser & Electron render caches")
+            locale.text("清理浏览器与桌面应用渲染缓存", "Clearing browser & Electron caches")
         case .developerToolCaches:
-            locale.text("清理开发工具可重建缓存", "Clearing regenerable dev tool caches")
+            locale.text("清理开发工具可重建缓存", "Clearing regenerable dev caches")
         case .staleLogsAndStates:
             locale.text("清理过期日志与陈旧窗口状态", "Clearing stale logs & window states")
+        case .dnsCache:
+            locale.text("刷新 DNS 查找缓存", "Flushing DNS lookup cache")
         case .quickLookCache:
             locale.text("刷新 QuickLook 预览与缩略图缓存", "Refreshing QuickLook preview cache")
         case .launchServices:
@@ -59,7 +58,6 @@ public struct OptimizationStepOutcome: Sendable, Equatable {
     public let kind: OptimizationStepKind
     public let succeeded: Bool
     public let reclaimedDiskBytes: UInt64
-    public let reclaimedMemoryBytes: UInt64
     public let removedItems: Int
     public let durationSeconds: Double
     public let note: String?
@@ -68,7 +66,6 @@ public struct OptimizationStepOutcome: Sendable, Equatable {
         kind: OptimizationStepKind,
         succeeded: Bool,
         reclaimedDiskBytes: UInt64 = 0,
-        reclaimedMemoryBytes: UInt64 = 0,
         removedItems: Int = 0,
         durationSeconds: Double = 0,
         note: String? = nil
@@ -76,7 +73,6 @@ public struct OptimizationStepOutcome: Sendable, Equatable {
         self.kind = kind
         self.succeeded = succeeded
         self.reclaimedDiskBytes = reclaimedDiskBytes
-        self.reclaimedMemoryBytes = reclaimedMemoryBytes
         self.removedItems = removedItems
         self.durationSeconds = durationSeconds
         self.note = note
@@ -88,8 +84,6 @@ public struct OptimizationSummary: Codable, Sendable, Equatable {
     public let succeededSteps: Int
     public let totalSteps: Int
     public let reclaimedBytes: UInt64
-    public let reclaimedMemoryBytes: UInt64
-    public let memoryPurgeAuthorized: Bool
     public let removedItems: Int
     public let durationSeconds: Double
     public let totalRuns: Int
@@ -100,8 +94,6 @@ public struct OptimizationSummary: Codable, Sendable, Equatable {
         succeededSteps: Int,
         totalSteps: Int,
         reclaimedBytes: UInt64,
-        reclaimedMemoryBytes: UInt64 = 0,
-        memoryPurgeAuthorized: Bool = true,
         removedItems: Int,
         durationSeconds: Double,
         totalRuns: Int,
@@ -111,8 +103,6 @@ public struct OptimizationSummary: Codable, Sendable, Equatable {
         self.succeededSteps = succeededSteps
         self.totalSteps = totalSteps
         self.reclaimedBytes = reclaimedBytes
-        self.reclaimedMemoryBytes = reclaimedMemoryBytes
-        self.memoryPurgeAuthorized = memoryPurgeAuthorized
         self.removedItems = removedItems
         self.durationSeconds = durationSeconds
         self.totalRuns = totalRuns
@@ -122,7 +112,15 @@ public struct OptimizationSummary: Codable, Sendable, Equatable {
 
 public enum OptimizationPhase: Sendable, Equatable {
     case idle
-    case running(stepIndex: Int, totalSteps: Int, currentStep: OptimizationStepKind, startedAt: Date)
+    case running(
+        stepIndex: Int,
+        totalSteps: Int,
+        currentStep: OptimizationStepKind,
+        progressFraction: Double,
+        reclaimedBytesSoFar: UInt64,
+        removedItemsSoFar: Int,
+        startedAt: Date
+    )
     case finished(summary: OptimizationSummary, dismissed: Bool)
 }
 
@@ -156,7 +154,7 @@ public struct OptimizationUIState: Sendable, Equatable {
         return false
     }
 
-    /// Returns whether the status banner should currently be rendered on `page` (25s TTL) or `popover` (10s TTL).
+    /// Returns whether the animated optimization panel should render on `page` (25s TTL) or `popover` (10s TTL).
     public func shouldShowBanner(now: Date, compact: Bool) -> Bool {
         switch phase {
         case .idle:
@@ -170,68 +168,26 @@ public struct OptimizationUIState: Sendable, Equatable {
             return age >= -1.0 && age <= ttl
         }
     }
-}
 
-// MARK: - Memory Counter Measurement (Mach host_statistics64)
-
-public struct MemoryFootprintSample: Sendable, Equatable {
-    public let usedBytes: UInt64
-    public let cachedBytes: UInt64
-
-    public var totalOccupiedBytes: UInt64 { usedBytes &+ cachedBytes }
-
-    public init(usedBytes: UInt64, cachedBytes: UInt64) {
-        self.usedBytes = usedBytes
-        self.cachedBytes = cachedBytes
-    }
-
-    public static func reclaimedBytes(before: MemoryFootprintSample, after: MemoryFootprintSample) -> UInt64 {
-        let beforeTotal = before.totalOccupiedBytes
-        let afterTotal = after.totalOccupiedBytes
-        return beforeTotal > afterTotal ? beforeTotal - afterTotal : 0
-    }
-}
-
-public protocol MemoryFootprintReading: Sendable {
-    func sampleMemoryFootprint() -> MemoryFootprintSample
-}
-
-public struct MachMemoryFootprintReader: MemoryFootprintReading {
-    public init() {}
-
-    public func sampleMemoryFootprint() -> MemoryFootprintSample {
-        var vmStats = vm_statistics64()
-        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
-        let kr = withUnsafeMutablePointer(to: &vmStats) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
-            }
+    /// Returns whether the menu bar should show a live sweep progress or 3s green completion pulse.
+    public func shouldShowMenuBarPulse(now: Date) -> Bool {
+        switch phase {
+        case .idle:
+            return false
+        case .running:
+            return true
+        case let .finished(summary, dismissed):
+            guard !dismissed else { return false }
+            let age = now.timeIntervalSince(summary.completedAt)
+            return age >= -1.0 && age <= 3.0
         }
-        guard kr == KERN_SUCCESS else {
-            return MemoryFootprintSample(usedBytes: 0, cachedBytes: 0)
-        }
-        var pageSize: vm_size_t = 0
-        host_page_size(mach_host_self(), &pageSize)
-        let pSize = UInt64(pageSize > 0 ? pageSize : 16_384)
-
-        let internalPages = UInt64(vmStats.internal_page_count)
-        let purgeable = UInt64(vmStats.purgeable_count)
-        let appPages = internalPages >= purgeable ? internalPages - purgeable : internalPages
-        let wiredPages = UInt64(vmStats.wire_count)
-        let compressedPages = UInt64(vmStats.compressor_page_count)
-        let externalPages = UInt64(vmStats.external_page_count)
-
-        let usedBytes = (appPages + wiredPages + compressedPages) * pSize
-        let cachedBytes = (externalPages + purgeable) * pSize
-        return MemoryFootprintSample(usedBytes: usedBytes, cachedBytes: cachedBytes)
     }
 }
 
-// MARK: - Command & Running-App Abstractions (Deterministic & Testable)
+// MARK: - Command & Running-App Abstractions (Strictly Passwordless & Testable)
 
 public protocol OptimizationCommandRunning: Sendable {
     func runCommand(executable: String, arguments: [String], timeoutSeconds: Double) -> Bool
-    func runPrivilegedMemoryAndDNSPurge(locale: MonitorLocale, timeoutSeconds: Double) -> Bool
 }
 
 public struct SystemOptimizationCommandRunner: OptimizationCommandRunning {
@@ -245,24 +201,6 @@ public struct SystemOptimizationCommandRunner: OptimizationCommandRunning {
         return BoundedCommandRunner.run(
             executable: executable,
             arguments: arguments,
-            timeoutSeconds: timeoutSeconds
-        ) != nil
-    }
-
-    /// Invokes macOS native Administrator Authorization (Touch ID / Password) via `osascript`
-    /// with a fixed compile-time shell command (zero dynamic interpolation, zero Finder automation).
-    public func runPrivilegedMemoryAndDNSPurge(locale: MonitorLocale, timeoutSeconds: Double) -> Bool {
-        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/osascript") else {
-            return false
-        }
-        let script: String = if locale.isEnglish {
-            #"do shell script "/usr/sbin/purge && /usr/bin/dscacheutil -flushcache && /usr/bin/killall -HUP mDNSResponder" with administrator privileges with prompt "AI Bro needs administrator permission to reclaim kernel memory cache and flush system DNS.""#
-        } else {
-            #"do shell script "/usr/sbin/purge && /usr/bin/dscacheutil -flushcache && /usr/bin/killall -HUP mDNSResponder" with administrator privileges with prompt "AI Bro 需要管理员权限以回收系统内存缓存并刷新系统 DNS。""#
-        }
-        return BoundedCommandRunner.run(
-            executable: "/usr/bin/osascript",
-            arguments: ["-e", script],
             timeoutSeconds: timeoutSeconds
         ) != nil
     }
@@ -483,7 +421,6 @@ public enum SafeDirectorySweeper {
             guard verifiedCanonicalDirectory(appDir) != nil else { continue }
             for sub in safeChromiumCacheSubpaths {
                 let leaf = appDir.appendingPathComponent(sub, isDirectory: true)
-                // If Cache/Cache_Data already exists, skip parent "Cache" so we don't delete Cache_Data folder handle itself.
                 if sub == "Cache" {
                     let nested = appDir.appendingPathComponent("Cache/Cache_Data", isDirectory: true)
                     if verifiedCanonicalDirectory(nested) != nil {
@@ -552,8 +489,6 @@ public enum SafeDirectorySweeper {
 
     // MARK: 3. Stale Saved States, Diagnostic Reports & General User Logs
 
-    /// Plans deletion of stale `*.savedState` directories older than `minAgeDays`,
-    /// strictly skipping symbolic links, path escapes, and any currently running app bundle ID.
     public static func planSavedStateCleanup(
         baseDirectory: URL,
         now: Date = .now,
@@ -599,8 +534,6 @@ public enum SafeDirectorySweeper {
         return Plan(targets: targets.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent })
     }
 
-    /// Plans deletion of stale crash/diagnostic report files (`ips`, `crash`, `diag`, `spin`)
-    /// older than `minAgeDays` inside `~/Library/Logs/DiagnosticReports`.
     public static func planDiagnosticReportsCleanup(
         baseDirectory: URL,
         now: Date = .now,
@@ -642,8 +575,6 @@ public enum SafeDirectorySweeper {
         return Plan(targets: targets.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent })
     }
 
-    /// Plans deletion of old rotated `.log`/`.gz`/`.old` files (> `minAgeDays`) under `~/Library/Logs`
-    /// (top-level and 1-level app subdirectories only; excludes `DiagnosticReports` handled separately).
     public static func planGeneralUserLogsCleanup(
         logsDirectory: URL,
         now: Date = .now,
@@ -707,17 +638,20 @@ public enum SafeDirectorySweeper {
         return Plan(targets: targets)
     }
 
-    /// Executes a planned sweep with a final containment + non-symlink re-check before each removal.
+    /// Executes a planned sweep with final containment + non-symlink re-checks and live throttled progress ticks.
     public static func execute(
         plan: Plan,
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        onProgress: ((_ removedSoFar: Int, _ reclaimedSoFar: UInt64, _ fraction: Double) -> Void)? = nil
     ) -> (removedCount: Int, reclaimedBytes: UInt64) {
         guard !plan.targets.isEmpty else { return (0, 0) }
         var removed = 0
         var reclaimed: UInt64 = 0
+        let total = plan.targets.count
+        var lastEmit = Date.distantPast
         let fm = FileManager.default
 
-        for target in plan.targets {
+        for (idx, target) in plan.targets.enumerated() {
             guard let canonicalBase = verifiedCanonicalDirectory(target.baseDirectory),
                   let vals = try? target.url.resourceValues(forKeys: [.isSymbolicLinkKey]),
                   vals.isSymbolicLink != true else {
@@ -729,21 +663,27 @@ public enum SafeDirectorySweeper {
             if dryRun {
                 removed += 1
                 reclaimed &+= target.bytes
-                continue
+            } else {
+                do {
+                    try fm.removeItem(at: canonicalTarget)
+                    removed += 1
+                    reclaimed &+= target.bytes
+                } catch {
+                    continue
+                }
             }
 
-            do {
-                try fm.removeItem(at: canonicalTarget)
-                removed += 1
-                reclaimed &+= target.bytes
-            } catch {
-                continue
+            if let onProgress {
+                let now = Date.now
+                if idx == total - 1 || now.timeIntervalSince(lastEmit) >= 0.11 {
+                    lastEmit = now
+                    onProgress(removed, reclaimed, Double(idx + 1) / Double(total))
+                }
             }
         }
         return (removed, reclaimed)
     }
 
-    /// Legacy overload kept for explicit single-base callers & tests.
     public static func execute(
         plan: Plan,
         allowedBaseDirectory: URL,
@@ -782,7 +722,6 @@ public enum SafeDirectorySweeper {
                   vals.isSymbolicLink != true else {
                 continue
             }
-            // Skip files actively being written within the grace window (60s)
             if let modified = vals.contentModificationDate, modified >= cutoff {
                 continue
             }
@@ -917,7 +856,7 @@ public final class OptimizationHistoryStore: @unchecked Sendable {
     }
 }
 
-// MARK: - Asynchronous Serial Optimization Coordinator
+// MARK: - Asynchronous Serial Optimization Coordinator (100% Passwordless + Live LED Sweep Pacing)
 
 public protocol SystemOptimizing: AnyObject, Sendable {
     func configureDataDirectory(_ path: String?)
@@ -944,14 +883,13 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
 
     private let commandRunner: any OptimizationCommandRunning
     private let runningAppsProvider: any RunningAppBundleProviding
-    private let memoryReader: any MemoryFootprintReading
     private let historyStore: OptimizationHistoryStore
     private let homeDirectory: URL
     private let savedStateDirectory: URL
     private let diagnosticReportsDirectory: URL
     private let userLogsDirectory: URL
     private let cooldownSeconds: TimeInterval
-    private let postPurgeSettleSeconds: TimeInterval
+    private let minStepDurationSeconds: TimeInterval
     private let dryRun: Bool
 
     private var phase: OptimizationPhase = .idle
@@ -961,20 +899,18 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
     public init(
         commandRunner: any OptimizationCommandRunning = SystemOptimizationCommandRunner(),
         runningAppsProvider: any RunningAppBundleProviding = ProcessBundleIdentifierProvider(),
-        memoryReader: any MemoryFootprintReading = MachMemoryFootprintReader(),
         historyStore: OptimizationHistoryStore = OptimizationHistoryStore(),
         homeDirectory: URL? = nil,
         savedStateDirectory: URL? = nil,
         diagnosticReportsDirectory: URL? = nil,
         userLogsDirectory: URL? = nil,
         cooldownSeconds: TimeInterval = 10.0,
-        postPurgeSettleSeconds: TimeInterval = 0.35,
+        minStepDurationSeconds: TimeInterval = 0.18,
         dryRun: Bool = false
     ) {
         let resolvedHome = homeDirectory ?? FileManager.default.homeDirectoryForCurrentUser
         self.commandRunner = commandRunner
         self.runningAppsProvider = runningAppsProvider
-        self.memoryReader = memoryReader
         self.historyStore = historyStore
         self.homeDirectory = resolvedHome
         self.savedStateDirectory = savedStateDirectory
@@ -984,7 +920,7 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
         self.userLogsDirectory = userLogsDirectory
             ?? resolvedHome.appendingPathComponent("Library/Logs", isDirectory: true)
         self.cooldownSeconds = max(0, cooldownSeconds)
-        self.postPurgeSettleSeconds = max(0, postPurgeSettleSeconds)
+        self.minStepDurationSeconds = max(0, minStepDurationSeconds)
         self.dryRun = dryRun
     }
 
@@ -1042,6 +978,9 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
                 stepIndex: 1,
                 totalSteps: steps.count,
                 currentStep: steps[0],
+                progressFraction: 0.08,
+                reclaimedBytesSoFar: 0,
+                removedItemsSoFar: 0,
                 startedAt: now
             )
             return .started
@@ -1055,7 +994,6 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
             self?.runPipeline(
                 steps: steps,
                 startedAt: now,
-                locale: locale,
                 onStateChange: onStateChange,
                 onCompleted: onCompleted
             )
@@ -1066,16 +1004,14 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
     private func runPipeline(
         steps: [OptimizationStepKind],
         startedAt: Date,
-        locale: MonitorLocale,
         onStateChange: @escaping @Sendable (OptimizationUIState) -> Void,
         onCompleted: @escaping @Sendable (OptimizationSummary) -> Void
     ) {
         let wallStart = Date.now
         var succeededCount = 0
         var totalDiskReclaimed: UInt64 = 0
-        var totalMemoryReclaimed: UInt64 = 0
-        var memoryPurgeAuthorized = true
         var totalRemoved = 0
+        let totalCount = Double(steps.count)
 
         for (index, step) in steps.enumerated() {
             if lock.withLock({ isCancelled }) {
@@ -1083,28 +1019,68 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
                 return
             }
 
+            let stepStartFraction = max(0.08, Double(index) / totalCount)
+            let stepEndFraction = min(0.95, Double(index + 1) / totalCount)
+            let stepStart = Date.now
+
             if index > 0 {
-                lock.withLock {
-                    phase = .running(
+                publishRunning(
+                    stepIndex: index + 1,
+                    totalSteps: steps.count,
+                    currentStep: step,
+                    progressFraction: stepStartFraction,
+                    reclaimedBytes: totalDiskReclaimed,
+                    removedItems: totalRemoved,
+                    startedAt: startedAt,
+                    onStateChange: onStateChange
+                )
+            }
+
+            let baseReclaimed = totalDiskReclaimed
+            let baseRemoved = totalRemoved
+
+            let outcome = executeStep(
+                step,
+                now: .now,
+                onPartialProgress: { [weak self] stepRemoved, stepBytes, subFraction in
+                    guard let self, !self.lock.withLock({ self.isCancelled }) else { return }
+                    let blended = stepStartFraction + (stepEndFraction - stepStartFraction) * min(1, max(0, subFraction))
+                    self.publishRunning(
                         stepIndex: index + 1,
                         totalSteps: steps.count,
                         currentStep: step,
-                        startedAt: startedAt
+                        progressFraction: blended,
+                        reclaimedBytes: baseReclaimed &+ stepBytes,
+                        removedItems: baseRemoved + stepRemoved,
+                        startedAt: startedAt,
+                        onStateChange: onStateChange
                     )
                 }
-                onStateChange(currentState(now: .now))
-            }
+            )
 
-            let outcome = executeStep(step, now: .now, locale: locale)
             if outcome.succeeded {
                 succeededCount += 1
             }
-            if step == .kernelMemoryAndDNS {
-                memoryPurgeAuthorized = outcome.note != "unauthorized"
-            }
             totalDiskReclaimed &+= outcome.reclaimedDiskBytes
-            totalMemoryReclaimed &+= outcome.reclaimedMemoryBytes
             totalRemoved += outcome.removedItems
+
+            // Ensure a tactile, readable LED sweep cadence when a step finishes in a few milliseconds.
+            if minStepDurationSeconds > 0 {
+                let remaining = minStepDurationSeconds - Date.now.timeIntervalSince(stepStart)
+                if remaining > 0.01 && !lock.withLock({ isCancelled }) {
+                    publishRunning(
+                        stepIndex: index + 1,
+                        totalSteps: steps.count,
+                        currentStep: step,
+                        progressFraction: stepEndFraction,
+                        reclaimedBytes: totalDiskReclaimed,
+                        removedItems: totalRemoved,
+                        startedAt: startedAt,
+                        onStateChange: onStateChange
+                    )
+                    Thread.sleep(forTimeInterval: remaining)
+                }
+            }
         }
 
         if lock.withLock({ isCancelled }) {
@@ -1121,8 +1097,6 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
             succeededSteps: succeededCount,
             totalSteps: steps.count,
             reclaimedBytes: totalDiskReclaimed,
-            reclaimedMemoryBytes: totalMemoryReclaimed,
-            memoryPurgeAuthorized: memoryPurgeAuthorized,
             removedItems: totalRemoved,
             durationSeconds: elapsed,
             totalRuns: updatedHist.totalRuns,
@@ -1139,48 +1113,47 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
         onCompleted(summary)
     }
 
-    private func executeStep(_ step: OptimizationStepKind, now: Date, locale: MonitorLocale) -> OptimizationStepOutcome {
+    private func publishRunning(
+        stepIndex: Int,
+        totalSteps: Int,
+        currentStep: OptimizationStepKind,
+        progressFraction: Double,
+        reclaimedBytes: UInt64,
+        removedItems: Int,
+        startedAt: Date,
+        onStateChange: @escaping @Sendable (OptimizationUIState) -> Void
+    ) {
+        lock.withLock {
+            phase = .running(
+                stepIndex: stepIndex,
+                totalSteps: totalSteps,
+                currentStep: currentStep,
+                progressFraction: min(0.96, max(0.06, progressFraction)),
+                reclaimedBytesSoFar: reclaimedBytes,
+                removedItemsSoFar: removedItems,
+                startedAt: startedAt
+            )
+        }
+        onStateChange(currentState(now: .now))
+    }
+
+    private func executeStep(
+        _ step: OptimizationStepKind,
+        now: Date,
+        onPartialProgress: ((_ removed: Int, _ bytes: UInt64, _ fraction: Double) -> Void)?
+    ) -> OptimizationStepOutcome {
         let t0 = Date.now
         switch step {
-        case .kernelMemoryAndDNS:
-            let before = memoryReader.sampleMemoryFootprint()
-            let authorized = commandRunner.runPrivilegedMemoryAndDNSPurge(
-                locale: locale,
-                timeoutSeconds: 45.0
-            )
-            if authorized {
-                if postPurgeSettleSeconds > 0 {
-                    Thread.sleep(forTimeInterval: postPurgeSettleSeconds)
-                }
-                let after = memoryReader.sampleMemoryFootprint()
-                let reclaimedRAM = MemoryFootprintSample.reclaimedBytes(before: before, after: after)
-                return OptimizationStepOutcome(
-                    kind: step,
-                    succeeded: true,
-                    reclaimedMemoryBytes: reclaimedRAM,
-                    durationSeconds: Date.now.timeIntervalSince(t0)
-                )
-            } else {
-                // User cancelled auth or elevation unavailable -> gracefully flush user-space DNS and continue.
-                let fallbackOK = commandRunner.runCommand(
-                    executable: "/usr/bin/dscacheutil",
-                    arguments: ["-flushcache"],
-                    timeoutSeconds: 6.0
-                )
-                return OptimizationStepOutcome(
-                    kind: step,
-                    succeeded: fallbackOK,
-                    durationSeconds: Date.now.timeIntervalSince(t0),
-                    note: "unauthorized"
-                )
-            }
-
         case .browserAndElectronCaches:
             let plan = SafeDirectorySweeper.planBrowserAndElectronCacheCleanup(
                 homeDirectory: homeDirectory,
                 now: now
             )
-            let (removed, reclaimed) = SafeDirectorySweeper.execute(plan: plan, dryRun: dryRun)
+            let (removed, reclaimed) = SafeDirectorySweeper.execute(
+                plan: plan,
+                dryRun: dryRun,
+                onProgress: onPartialProgress
+            )
             return OptimizationStepOutcome(
                 kind: step,
                 succeeded: true,
@@ -1195,7 +1168,11 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
                 now: now,
                 derivedDataMinAgeDays: 14
             )
-            let (removed, reclaimed) = SafeDirectorySweeper.execute(plan: plan, dryRun: dryRun)
+            let (removed, reclaimed) = SafeDirectorySweeper.execute(
+                plan: plan,
+                dryRun: dryRun,
+                onProgress: onPartialProgress
+            )
             return OptimizationStepOutcome(
                 kind: step,
                 succeeded: true,
@@ -1220,7 +1197,6 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
                 totalRemoved += savedRes.removedCount
                 totalReclaimed &+= savedRes.reclaimedBytes
             } else {
-                // Fail-closed: never delete saved states if active apps cannot be determined.
                 savedStatesOK = false
             }
 
@@ -1249,6 +1225,18 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
                 removedItems: totalRemoved,
                 durationSeconds: Date.now.timeIntervalSince(t0),
                 note: savedStatesOK ? nil : "saved-states-skipped"
+            )
+
+        case .dnsCache:
+            let ok = commandRunner.runCommand(
+                executable: "/usr/bin/dscacheutil",
+                arguments: ["-flushcache"],
+                timeoutSeconds: 6.0
+            )
+            return OptimizationStepOutcome(
+                kind: step,
+                succeeded: ok,
+                durationSeconds: Date.now.timeIntervalSince(t0)
             )
 
         case .quickLookCache:

@@ -168,9 +168,16 @@ public final class MacMonitorServer: @unchecked Sendable {
             let snap = currentSnapshot()
             let opts = currentOptions()
             let loc = currentLocale()
+            let optState = optimizer.currentState(now: now)
             sendResponse(
                 id: reqID,
-                result: MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts, locale: loc)
+                result: MacMonitorPresenter.menuBarPayload(
+                    snapshot: snap,
+                    options: opts,
+                    locale: loc,
+                    optimization: optState,
+                    now: now
+                )
             )
 
         case "popover.render":
@@ -230,42 +237,50 @@ public final class MacMonitorServer: @unchecked Sendable {
             let outcome = optimizer.startIfEligible(
                 now: now,
                 locale: loc,
-                onStateChange: { [weak self] _ in
+                onStateChange: { [weak self] optState in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    let snap = self.currentSnapshot()
+                    let opts = self.currentOptions()
+                    let currentLoc = self.currentLocale()
+                    self.sendNotification(
+                        method: "host.menubar.push",
+                        params: MacMonitorPresenter.menuBarPayload(
+                            snapshot: snap,
+                            options: opts,
+                            locale: currentLoc,
+                            optimization: optState,
+                            now: .now
+                        )
+                    )
                     self.sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
                 },
                 onCompleted: { [weak self] summary in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     let currentLoc = self.currentLocale()
-                    var metricBits: [String] = []
-                    if summary.reclaimedBytes >= 1024 {
-                        metricBits.append(currentLoc.text(
-                            "释放磁盘 \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))",
-                            "freed \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes)) disk"
-                        ))
-                    }
-                    if summary.reclaimedMemoryBytes >= 1_048_576 {
-                        metricBits.append(currentLoc.text(
-                            "回收内存 \(MacMonitorPresenter.formatBytes(summary.reclaimedMemoryBytes))",
-                            "reclaimed \(MacMonitorPresenter.formatBytes(summary.reclaimedMemoryBytes)) RAM"
-                        ))
-                    } else if !summary.memoryPurgeAuthorized {
-                        metricBits.append(currentLoc.text("内存回收未授权", "RAM purge skipped"))
-                    }
-                    let detail = metricBits.isEmpty ? "" : currentLoc.text("，", ", ") + metricBits.joined(separator: " · ")
+                    let freed = summary.reclaimedBytes >= 1024
+                        ? currentLoc.text(
+                            "，释放磁盘 \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))",
+                            ", freed \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))"
+                        )
+                        : ""
                     self.sendLog(
                         level: "info",
                         message: currentLoc.text(
-                            String(format: "一键优化完成：%d/%d 项%@（%.1fs，累计 %d 次）", summary.succeededSteps, summary.totalSteps, detail, summary.durationSeconds, summary.totalRuns),
-                            String(format: "One-click optimization done: %d/%d tasks%@ (%.1fs, %d runs)", summary.succeededSteps, summary.totalSteps, detail, summary.durationSeconds, summary.totalRuns)
+                            String(format: "一键优化完成：%d/%d 项%@（%.1fs，累计 %d 次）", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns),
+                            String(format: "One-click optimization done: %d/%d tasks%@ (%.1fs, %d runs)", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns)
                         )
                     )
-                    // Immediately sample fresh memory & disk counters so dashboard cards reflect reclaimed RAM/storage live.
+                    // Immediately sample fresh disk & system counters so dashboard cards reflect freed space live.
                     self.workQueue.async { [weak self] in
                         self?.refreshAndPush(now: .now, forceProcesses: false)
                     }
                     if self.enableTimer {
-                        // Auto-hide the completed banner cleanly after popover (10s) and page (25s) TTLs.
+                        // Smoothly restore normal menu bar metric after the 3s green aha-moment pulse.
+                        self.workQueue.asyncAfter(deadline: .now() + 3.2) { [weak self] in
+                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                            self.refreshAndPush(now: .now, forceProcesses: false)
+                        }
+                        // Auto-hide the completed hero panel cleanly after popover (10s) and page (25s) TTLs.
                         self.workQueue.asyncAfter(deadline: .now() + 10.3) { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
@@ -282,7 +297,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             case .started:
                 sendLog(
                     level: "info",
-                    message: loc.text("已启动一键深度优化（内存回收 + 安全缓存瘦身）", "Started one-click optimization (RAM purge + safe cache sweep)")
+                    message: loc.text("已启动免密一键优化（深度缓存瘦身 + 系统维护）", "Started passwordless one-click optimization (deep cache sweep + maintenance)")
                 )
             case .alreadyRunning:
                 break
@@ -307,6 +322,16 @@ public final class MacMonitorServer: @unchecked Sendable {
                     now: now
                 )
             )
+            sendNotification(
+                method: "host.menubar.push",
+                params: MacMonitorPresenter.menuBarPayload(
+                    snapshot: snap,
+                    options: opts,
+                    locale: loc,
+                    optimization: optState,
+                    now: now
+                )
+            )
             sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
 
         case "optimize-dismiss":
@@ -320,6 +345,16 @@ public final class MacMonitorServer: @unchecked Sendable {
                     snapshot: snap,
                     options: opts,
                     supportsBarsBlock: currentSupportsBarsBlock(),
+                    locale: loc,
+                    optimization: optState,
+                    now: now
+                )
+            )
+            sendNotification(
+                method: "host.menubar.push",
+                params: MacMonitorPresenter.menuBarPayload(
+                    snapshot: snap,
+                    options: opts,
                     locale: loc,
                     optimization: optState,
                     now: now
@@ -376,6 +411,16 @@ public final class MacMonitorServer: @unchecked Sendable {
                     snapshot: snap,
                     options: opts,
                     supportsBarsBlock: currentSupportsBarsBlock(),
+                    locale: loc,
+                    optimization: optState,
+                    now: now
+                )
+            )
+            sendNotification(
+                method: "host.menubar.push",
+                params: MacMonitorPresenter.menuBarPayload(
+                    snapshot: snap,
+                    options: opts,
                     locale: loc,
                     optimization: optState,
                     now: now
@@ -462,9 +507,16 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
 
         // Push live menu bar payload + trigger reactive UI updates.
+        let optState = optimizer.currentState(now: now)
         sendNotification(
             method: "host.menubar.push",
-            params: MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts, locale: loc)
+            params: MacMonitorPresenter.menuBarPayload(
+                snapshot: snap,
+                options: opts,
+                locale: loc,
+                optimization: optState,
+                now: now
+            )
         )
         sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
 

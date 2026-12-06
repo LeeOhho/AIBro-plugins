@@ -31,7 +31,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "本机监控"
-    public static let pluginVersion = "1.6.1"
+    public static let pluginVersion = "1.7.0"
 
     // MARK: Formatting & Localization Helpers
 
@@ -279,7 +279,7 @@ public enum MacMonitorPresenter {
         return "neutral"
     }
 
-    // MARK: Optimization Status Banner (Ultra-Minimal Single-Line Progress / Result)
+    // MARK: Optimization Live Telemetry & Aha-Moment Hero Panel (16-Segment LED Sweep + Rolling Counter)
 
     public static func optimizationCalloutBlock(
         state: OptimizationUIState,
@@ -294,15 +294,30 @@ public enum MacMonitorPresenter {
         case .idle:
             return nil
 
-        case let .running(stepIndex, totalSteps, currentStep, _):
-            let title = compact
-                ? locale.text("优化中 (\(stepIndex)/\(totalSteps))", "Optimizing (\(stepIndex)/\(totalSteps))")
-                : locale.text("正在优化（\(stepIndex)/\(totalSteps)）", "Optimizing (\(stepIndex)/\(totalSteps))")
+        case let .running(stepIndex, totalSteps, currentStep, progressFraction, reclaimedBytesSoFar, removedItemsSoFar, _):
+            let pct = Int((min(0.99, max(0.05, progressFraction)) * 100).rounded())
+            let title = locale.text(
+                "正在优化 · \(stepIndex)/\(totalSteps)（\(pct)%）",
+                "Optimizing · \(stepIndex)/\(totalSteps) (\(pct)%)"
+            )
+            let value: String = if reclaimedBytesSoFar >= 1_024 {
+                locale.text(
+                    "已释放 \(formatBytes(reclaimedBytesSoFar))",
+                    "Freed \(formatBytes(reclaimedBytesSoFar))"
+                )
+            } else {
+                "\(pct)%"
+            }
+            let countPart = removedItemsSoFar > 0
+                ? locale.text(" · 已清理 \(removedItemsSoFar) 项", " · \(removedItemsSoFar) items")
+                : ""
             return [
-                "type": "callout",
+                "type": "hero",
                 "id": blockID,
                 "title": title,
-                "message": currentStep.localizedTitle(locale),
+                "value": value,
+                "subtitle": "\(currentStep.localizedTitle(locale))\(countPart)",
+                "progress": min(0.96, max(0.06, progressFraction)),
                 "tone": "accent",
             ]
 
@@ -310,47 +325,52 @@ public enum MacMonitorPresenter {
             guard !dismissed else { return nil }
             let allOK = summary.succeededSteps == summary.totalSteps
             let title = allOK
-                ? locale.text("已完成优化", "Optimization Complete")
-                : locale.text("优化完成（部分跳过）", "Optimized (Some Skipped)")
+                ? locale.text("优化完成 · \(summary.succeededSteps)/\(summary.totalSteps)", "Optimized · \(summary.succeededSteps)/\(summary.totalSteps)")
+                : locale.text("优化完成 · 部分跳过", "Optimized · Partial")
+            let value: String = if summary.reclaimedBytes >= 1_024 {
+                locale.text(
+                    "已释放 \(formatBytes(summary.reclaimedBytes))",
+                    "Freed \(formatBytes(summary.reclaimedBytes))"
+                )
+            } else {
+                locale.text("系统状态已焕新", "System Refreshed")
+            }
             let elapsed = String(format: "%.1fs", summary.durationSeconds)
-            var parts: [String] = []
-            if summary.reclaimedBytes >= 1024 {
-                parts.append(locale.text(
-                    "释放磁盘 \(formatBytes(summary.reclaimedBytes))",
-                    "Freed \(formatBytes(summary.reclaimedBytes)) disk"
+            var subParts: [String] = []
+            if summary.removedItems > 0 {
+                subParts.append(locale.text(
+                    "清理 \(summary.removedItems) 项缓存与日志",
+                    "Cleaned \(summary.removedItems) cache & log items"
+                ))
+            } else {
+                subParts.append(locale.text(
+                    "DNS、预览与关联库已刷新",
+                    "DNS, QuickLook & LaunchServices refreshed"
                 ))
             }
-            if summary.reclaimedMemoryBytes >= 1_048_576 {
-                parts.append(locale.text(
-                    "回收内存 \(formatBytes(summary.reclaimedMemoryBytes))",
-                    "Reclaimed \(formatBytes(summary.reclaimedMemoryBytes)) RAM"
-                ))
-            } else if !summary.memoryPurgeAuthorized {
-                parts.append(locale.text("内存回收未授权", "RAM purge cancelled"))
-            }
-            if parts.isEmpty {
-                parts.append(locale.text(
-                    "\(summary.succeededSteps)/\(summary.totalSteps) 项已刷新",
-                    "\(summary.succeededSteps)/\(summary.totalSteps) tasks refreshed"
+            subParts.append(elapsed)
+            if !compact && summary.totalRuns > 1 && summary.lifetimeReclaimedBytes >= 1_048_576 {
+                subParts.append(locale.text(
+                    "累计释放 \(formatBytes(summary.lifetimeReclaimedBytes))",
+                    "Total \(formatBytes(summary.lifetimeReclaimedBytes))"
                 ))
             }
-            parts.append(elapsed)
-            if !compact && summary.totalRuns > 1 {
-                parts.append(locale.text("累计 \(summary.totalRuns) 次", "\(summary.totalRuns) runs"))
-            }
-            let message = parts.joined(separator: " · ")
             var block: [String: Any] = [
-                "type": "callout",
+                "type": "hero",
                 "id": blockID,
                 "title": title,
-                "message": message,
+                "value": value,
+                "subtitle": subParts.joined(separator: " · "),
+                "progress": 1.0,
                 "tone": allOK ? "success" : "warning",
             ]
             if !compact {
-                block["action"] = [
-                    "id": "optimize-dismiss",
-                    "title": locale.text("关闭", "Dismiss"),
-                    "style": "quiet",
+                block["actions"] = [
+                    [
+                        "id": "optimize-dismiss",
+                        "title": locale.text("完成", "Done"),
+                        "style": "quiet",
+                    ],
                 ]
             }
             return block
@@ -461,8 +481,62 @@ public enum MacMonitorPresenter {
     public static func menuBarPayload(
         snapshot: MacSystemSnapshot,
         options: MonitorOptions,
-        locale: MonitorLocale = .zhHans
+        locale: MonitorLocale = .zhHans,
+        optimization: OptimizationUIState = .idle,
+        now: Date = .now
     ) -> [String: Any] {
+        // Live cleanup sweep & 3-second green aha-moment pulse in the macOS menu bar
+        if optimization.shouldShowMenuBarPulse(now: now) {
+            switch optimization.phase {
+            case let .running(stepIndex, totalSteps, currentStep, progressFraction, reclaimedBytesSoFar, _, _):
+                let pct = Int((min(0.99, max(0.05, progressFraction)) * 100).rounded())
+                let freedPart = reclaimedBytesSoFar >= 1_048_576
+                    ? " · \(formatBytes(reclaimedBytesSoFar))"
+                    : ""
+                return [
+                    "pluginID": pluginID,
+                    "pluginName": localizedPluginName(locale),
+                    "symbol": "arrow.triangle.2.circlepath",
+                    "compactText": "\(pct)%",
+                    "standardText": locale.text("优化 \(pct)%", "Opt \(pct)%"),
+                    "detailedText": locale.text(
+                        "优化 \(stepIndex)/\(totalSteps)\(freedPart)",
+                        "Opt \(stepIndex)/\(totalSteps)\(freedPart)"
+                    ),
+                    "gaugeFraction": min(0.96, max(0.06, progressFraction)),
+                    "tone": "accent",
+                    "tooltip": "\(localizedPluginName(locale))\n\(currentStep.localizedTitle(locale)) (\(pct)%)",
+                    "needsAttention": false,
+                ]
+
+            case let .finished(summary, dismissed) where !dismissed:
+                let hasFreed = summary.reclaimedBytes >= 1_024
+                let freedStr = formatBytes(summary.reclaimedBytes)
+                let compactFreed = freedStr.replacingOccurrences(of: " ", with: "")
+                return [
+                    "pluginID": pluginID,
+                    "pluginName": localizedPluginName(locale),
+                    "symbol": "checkmark.circle",
+                    "compactText": hasFreed ? compactFreed : locale.text("已优化", "Done"),
+                    "standardText": hasFreed
+                        ? locale.text("释放 \(freedStr)", "Freed \(freedStr)")
+                        : locale.text("已优化", "Optimized"),
+                    "detailedText": hasFreed
+                        ? locale.text("优化完成 · 释放 \(freedStr)", "Optimized · Freed \(freedStr)")
+                        : locale.text("优化完成 · \(summary.succeededSteps)/\(summary.totalSteps)", "Optimized · \(summary.succeededSteps)/\(summary.totalSteps)"),
+                    "gaugeFraction": 1.0,
+                    "tone": summary.succeededSteps == summary.totalSteps ? "healthy" : "warning",
+                    "tooltip": hasFreed
+                        ? locale.text("优化完成：已释放 \(freedStr)", "Optimization complete: freed \(freedStr)")
+                        : locale.text("优化完成：系统缓存与索引已刷新", "Optimization complete: caches & indexes refreshed"),
+                    "needsAttention": false,
+                ]
+
+            default:
+                break
+            }
+        }
+
         let rxShort = formatRate(snapshot.network.rxBytesPerSec, compact: true)
         let txShort = formatRate(snapshot.network.txBytesPerSec, compact: true)
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
