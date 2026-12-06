@@ -228,6 +228,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "optimize-now":
             let outcome = optimizer.startIfEligible(
                 now: now,
+                locale: loc,
                 onStateChange: { [weak self] _ in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     self.sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
@@ -235,26 +236,40 @@ public final class MacMonitorServer: @unchecked Sendable {
                 onCompleted: { [weak self] summary in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     let currentLoc = self.currentLocale()
-                    let freed = summary.reclaimedBytes >= 1024
-                        ? currentLoc.text(
-                            "，释放 \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))",
-                            ", freed \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))"
-                        )
-                        : ""
+                    var metricBits: [String] = []
+                    if summary.reclaimedBytes >= 1024 {
+                        metricBits.append(currentLoc.text(
+                            "释放磁盘 \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))",
+                            "freed \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes)) disk"
+                        ))
+                    }
+                    if summary.reclaimedMemoryBytes >= 1_048_576 {
+                        metricBits.append(currentLoc.text(
+                            "回收内存 \(MacMonitorPresenter.formatBytes(summary.reclaimedMemoryBytes))",
+                            "reclaimed \(MacMonitorPresenter.formatBytes(summary.reclaimedMemoryBytes)) RAM"
+                        ))
+                    } else if !summary.memoryPurgeAuthorized {
+                        metricBits.append(currentLoc.text("内存回收未授权", "RAM purge skipped"))
+                    }
+                    let detail = metricBits.isEmpty ? "" : currentLoc.text("，", ", ") + metricBits.joined(separator: " · ")
                     self.sendLog(
                         level: "info",
                         message: currentLoc.text(
-                            String(format: "一键优化完成：%d/%d 项成功%@（%.1fs，累计 %d 次）", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns),
-                            String(format: "One-click optimization done: %d/%d tasks succeeded%@ (%.1fs, %d runs)", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns)
+                            String(format: "一键优化完成：%d/%d 项%@（%.1fs，累计 %d 次）", summary.succeededSteps, summary.totalSteps, detail, summary.durationSeconds, summary.totalRuns),
+                            String(format: "One-click optimization done: %d/%d tasks%@ (%.1fs, %d runs)", summary.succeededSteps, summary.totalSteps, detail, summary.durationSeconds, summary.totalRuns)
                         )
                     )
+                    // Immediately sample fresh memory & disk counters so dashboard cards reflect reclaimed RAM/storage live.
+                    self.workQueue.async { [weak self] in
+                        self?.refreshAndPush(now: .now, forceProcesses: false)
+                    }
                     if self.enableTimer {
-                        // Auto-hide the completed banner cleanly after popover (8s) and page (20s) TTLs.
-                        self.workQueue.asyncAfter(deadline: .now() + 8.3) { [weak self] in
+                        // Auto-hide the completed banner cleanly after popover (10s) and page (25s) TTLs.
+                        self.workQueue.asyncAfter(deadline: .now() + 10.3) { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
                         }
-                        self.workQueue.asyncAfter(deadline: .now() + 20.3) { [weak self] in
+                        self.workQueue.asyncAfter(deadline: .now() + 25.3) { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
                         }
@@ -266,7 +281,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             case .started:
                 sendLog(
                     level: "info",
-                    message: loc.text("已启动静默一键优化（5 项安全维护）", "Started silent one-click optimization (5 safe tasks)")
+                    message: loc.text("已启动一键深度优化（内存回收 + 安全缓存瘦身）", "Started one-click optimization (RAM purge + safe cache sweep)")
                 )
             case .alreadyRunning:
                 break

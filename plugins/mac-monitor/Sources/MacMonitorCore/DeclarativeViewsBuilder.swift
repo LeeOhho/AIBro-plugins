@@ -31,7 +31,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "Mac 状态监控"
-    public static let pluginVersion = "1.5.0"
+    public static let pluginVersion = "1.6.0"
 
     // MARK: Formatting & Localization Helpers
 
@@ -289,21 +289,32 @@ public enum MacMonitorPresenter {
                 ? locale.text("已完成优化", "Optimization Complete")
                 : locale.text("优化完成（部分跳过）", "Optimized (Some Skipped)")
             let elapsed = String(format: "%.1fs", summary.durationSeconds)
-            let runsSuffix = (!compact && summary.totalRuns > 1)
-                ? locale.text(" · 累计 \(summary.totalRuns) 次", " · \(summary.totalRuns) runs")
-                : ""
-            let message: String
+            var parts: [String] = []
             if summary.reclaimedBytes >= 1024 {
-                message = locale.text(
-                    "\(summary.succeededSteps)/\(summary.totalSteps) 项 · 释放 \(formatBytes(summary.reclaimedBytes)) · \(elapsed)\(runsSuffix)",
-                    "\(summary.succeededSteps)/\(summary.totalSteps) tasks · Freed \(formatBytes(summary.reclaimedBytes)) · \(elapsed)\(runsSuffix)"
-                )
-            } else {
-                message = locale.text(
-                    "\(summary.succeededSteps)/\(summary.totalSteps) 项已刷新 · \(elapsed)\(runsSuffix)",
-                    "\(summary.succeededSteps)/\(summary.totalSteps) tasks refreshed · \(elapsed)\(runsSuffix)"
-                )
+                parts.append(locale.text(
+                    "释放磁盘 \(formatBytes(summary.reclaimedBytes))",
+                    "Freed \(formatBytes(summary.reclaimedBytes)) disk"
+                ))
             }
+            if summary.reclaimedMemoryBytes >= 1_048_576 {
+                parts.append(locale.text(
+                    "回收内存 \(formatBytes(summary.reclaimedMemoryBytes))",
+                    "Reclaimed \(formatBytes(summary.reclaimedMemoryBytes)) RAM"
+                ))
+            } else if !summary.memoryPurgeAuthorized {
+                parts.append(locale.text("内存回收未授权", "RAM purge cancelled"))
+            }
+            if parts.isEmpty {
+                parts.append(locale.text(
+                    "\(summary.succeededSteps)/\(summary.totalSteps) 项已刷新",
+                    "\(summary.succeededSteps)/\(summary.totalSteps) tasks refreshed"
+                ))
+            }
+            parts.append(elapsed)
+            if !compact && summary.totalRuns > 1 {
+                parts.append(locale.text("累计 \(summary.totalRuns) 次", "\(summary.totalRuns) runs"))
+            }
+            let message = parts.joined(separator: " · ")
             var block: [String: Any] = [
                 "type": "callout",
                 "id": blockID,

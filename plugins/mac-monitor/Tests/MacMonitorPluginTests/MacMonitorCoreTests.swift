@@ -524,7 +524,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.5.0 schema")
+@Test("manifest.json is valid JSON with updated v1.6.0 schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -534,7 +534,7 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.5.0")
+    #expect(obj["version"] as? String == "1.6.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -756,7 +756,9 @@ func networkPortDisplayNames() {
 private final class MockOptimizationRunner: OptimizationCommandRunning, @unchecked Sendable {
     private let lock = NSLock()
     var calls: [(executable: String, arguments: [String])] = []
+    var privilegedCalls: [MonitorLocale] = []
     var shouldSucceed: @Sendable (String, [String]) -> Bool = { _, _ in true }
+    var privilegedAuthorized: Bool = true
 
     func runCommand(executable: String, arguments: [String], timeoutSeconds: Double) -> Bool {
         lock.withLock {
@@ -765,8 +767,35 @@ private final class MockOptimizationRunner: OptimizationCommandRunning, @uncheck
         return shouldSucceed(executable, arguments)
     }
 
+    func runPrivilegedMemoryAndDNSPurge(locale: MonitorLocale, timeoutSeconds: Double) -> Bool {
+        lock.withLock {
+            privilegedCalls.append(locale)
+            return privilegedAuthorized
+        }
+    }
+
     func recordedCalls() -> [(executable: String, arguments: [String])] {
         lock.withLock { calls }
+    }
+
+    func recordedPrivilegedCalls() -> [MonitorLocale] {
+        lock.withLock { privilegedCalls }
+    }
+}
+
+private final class SequenceMemoryReader: MemoryFootprintReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [MemoryFootprintSample]
+
+    init(samples: [MemoryFootprintSample]) {
+        self.samples = samples
+    }
+
+    func sampleMemoryFootprint() -> MemoryFootprintSample {
+        lock.withLock {
+            guard !samples.isEmpty else { return MemoryFootprintSample(usedBytes: 0, cachedBytes: 0) }
+            return samples.count > 1 ? samples.removeFirst() : samples[0]
+        }
     }
 }
 
@@ -863,31 +892,122 @@ func safeDirectorySweeperGuardrails() throws {
     #expect(fm.fileExists(atPath: unrelatedTxt.path))
 }
 
-@Test("SystemOptimizationCoordinator runs fixed 5-step safe pipeline, persists history, and enforces cooldown")
+@Test("Browser, Electron, and dev cache sweepers reclaim stateless caches while strictly preserving logins, active writes, and recent DerivedData")
+func deepCacheSweepersProtectUserData() throws {
+    let fakeHome = try makeIsolatedTempDir("deep-caches")
+    defer { try? FileManager.default.removeItem(at: fakeHome) }
+    let fm = FileManager.default
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let oldTime = now.addingTimeInterval(-3600) // 1 hour ago (> 60s grace)
+    let veryOldTime = now.addingTimeInterval(-25 * 86_400) // 25 days ago
+    let recentWriteTime = now.addingTimeInterval(-10) // 10s ago (< 60s grace -> MUST skip)
+
+    // 1. Chrome Cache + Code Cache (under ~/Library/Caches/Google/Chrome/Default)
+    let chromeCacheData = fakeHome.appendingPathComponent("Library/Caches/Google/Chrome/Default/Cache/Cache_Data", isDirectory: true)
+    try fm.createDirectory(at: chromeCacheData, withIntermediateDirectories: true)
+    let oldBlob = chromeCacheData.appendingPathComponent("f_00001")
+    let activeBlob = chromeCacheData.appendingPathComponent("f_active")
+    try Data(repeating: 0xAA, count: 16_384).write(to: oldBlob)
+    try Data(repeating: 0xBB, count: 4_096).write(to: activeBlob)
+    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: oldBlob.path)
+    try fm.setAttributes([.modificationDate: recentWriteTime], ofItemAtPath: activeBlob.path)
+
+    // 2. Electron app (Cursor) with GPUCache AND sensitive Cookies + Local Storage (MUST NEVER touch logins!)
+    let cursorDir = fakeHome.appendingPathComponent("Library/Application Support/Cursor", isDirectory: true)
+    let cursorGPU = cursorDir.appendingPathComponent("GPUCache", isDirectory: true)
+    let cursorStorage = cursorDir.appendingPathComponent("Local Storage", isDirectory: true)
+    try fm.createDirectory(at: cursorGPU, withIntermediateDirectories: true)
+    try fm.createDirectory(at: cursorStorage, withIntermediateDirectories: true)
+    let gpuEntry = cursorGPU.appendingPathComponent("data_0")
+    let cookiesFile = cursorDir.appendingPathComponent("Cookies")
+    let localStorageFile = cursorStorage.appendingPathComponent("auth.ldb")
+    try Data(repeating: 0xCC, count: 8_192).write(to: gpuEntry)
+    try Data("session-cookie".utf8).write(to: cookiesFile)
+    try Data("auth-token".utf8).write(to: localStorageFile)
+    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: gpuEntry.path)
+    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: cookiesFile.path)
+    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: localStorageFile.path)
+
+    let browserPlan = SafeDirectorySweeper.planBrowserAndElectronCacheCleanup(homeDirectory: fakeHome, now: now)
+    let browserRes = SafeDirectorySweeper.execute(plan: browserPlan)
+    #expect(browserRes.removedCount == 2)
+    #expect(browserRes.reclaimedBytes == 16_384 + 8_192)
+    // Leaf cache dirs kept intact, active write & logins untouched!
+    #expect(fm.fileExists(atPath: chromeCacheData.path))
+    #expect(fm.fileExists(atPath: cursorGPU.path))
+    #expect(!fm.fileExists(atPath: oldBlob.path))
+    #expect(fm.fileExists(atPath: activeBlob.path))
+    #expect(!fm.fileExists(atPath: gpuEntry.path))
+    #expect(fm.fileExists(atPath: cookiesFile.path))
+    #expect(fm.fileExists(atPath: localStorageFile.path))
+
+    // 3. Developer caches: Homebrew + DerivedData (stale vs active)
+    let brewDir = fakeHome.appendingPathComponent("Library/Caches/Homebrew", isDirectory: true)
+    let staleDD = fakeHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/OldApp-abc", isDirectory: true)
+    let activeDD = fakeHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/ActiveApp-xyz", isDirectory: true)
+    try fm.createDirectory(at: brewDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: staleDD, withIntermediateDirectories: true)
+    try fm.createDirectory(at: activeDD, withIntermediateDirectories: true)
+    let bottle = brewDir.appendingPathComponent("foo.bottle.tar.gz")
+    try Data(repeating: 0xDD, count: 32_768).write(to: bottle)
+    try Data(repeating: 0xEE, count: 12_288).write(to: staleDD.appendingPathComponent("Build.o"))
+    try Data(repeating: 0xFF, count: 12_288).write(to: activeDD.appendingPathComponent("Build.o"))
+    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: bottle.path)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: staleDD.path)
+    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: activeDD.path)
+
+    let devPlan = SafeDirectorySweeper.planDeveloperToolCacheCleanup(homeDirectory: fakeHome, now: now, derivedDataMinAgeDays: 14)
+    let devRes = SafeDirectorySweeper.execute(plan: devPlan)
+    #expect(devRes.removedCount == 2)
+    #expect(devRes.reclaimedBytes == 32_768 + 12_288)
+    #expect(!fm.fileExists(atPath: bottle.path))
+    #expect(!fm.fileExists(atPath: staleDD.path))
+    #expect(fm.fileExists(atPath: activeDD.path))
+}
+
+@Test("SystemOptimizationCoordinator runs fixed 6-step dual disk+RAM pipeline, persists history, and enforces cooldown")
 func optimizationCoordinatorPipelineAndPersistence() throws {
     let root = try makeIsolatedTempDir("coord")
     defer { try? FileManager.default.removeItem(at: root) }
 
-    let savedDir = root.appendingPathComponent("SavedState", isDirectory: true)
-    let diagDir = root.appendingPathComponent("Diag", isDirectory: true)
+    let fakeHome = root.appendingPathComponent("Home", isDirectory: true)
+    let brewDir = fakeHome.appendingPathComponent("Library/Caches/Homebrew", isDirectory: true)
+    let savedDir = fakeHome.appendingPathComponent("Library/Saved Application State", isDirectory: true)
+    let diagDir = fakeHome.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+    let logsDir = fakeHome.appendingPathComponent("Library/Logs", isDirectory: true)
     let dataDir = root.appendingPathComponent("PluginData", isDirectory: true)
+    try FileManager.default.createDirectory(at: brewDir, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
 
+    let oldBottle = brewDir.appendingPathComponent("demo.bottle.tar.gz")
     let oldIPS = diagDir.appendingPathComponent("stale.ips")
-    try Data(repeating: 0x33, count: 8192).write(to: oldIPS)
+    try Data(repeating: 0x22, count: 65_536).write(to: oldBottle)
+    try Data(repeating: 0x33, count: 8_192).write(to: oldIPS)
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date.now.addingTimeInterval(-30 * 86_400)],
+        ofItemAtPath: oldBottle.path
+    )
     try FileManager.default.setAttributes(
         [.modificationDate: Date.now.addingTimeInterval(-30 * 86_400)],
         ofItemAtPath: oldIPS.path
     )
 
     let runner = MockOptimizationRunner()
+    let memReader = SequenceMemoryReader(samples: [
+        MemoryFootprintSample(usedBytes: 12_000_000_000, cachedBytes: 3_500_000_000),
+        MemoryFootprintSample(usedBytes: 11_500_000_000, cachedBytes: 2_000_000_000),
+    ])
     let coordinator = SystemOptimizationCoordinator(
         commandRunner: runner,
         runningAppsProvider: MockRunningAppsProvider(ids: ["com.apple.finder"]),
+        memoryReader: memReader,
+        homeDirectory: fakeHome,
         savedStateDirectory: savedDir,
         diagnosticReportsDirectory: diagDir,
-        cooldownSeconds: 10.0
+        userLogsDirectory: logsDir,
+        cooldownSeconds: 10.0,
+        postPurgeSettleSeconds: 0
     )
     coordinator.configureDataDirectory(dataDir.path)
 
@@ -901,6 +1021,7 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
 
     let start = coordinator.startIfEligible(
         now: .now,
+        locale: .zhHans,
         onStateChange: { _ in box.lock.withLock { box.progressCount += 1 } },
         onCompleted: { summary in
             box.lock.withLock { box.summary = summary }
@@ -911,23 +1032,24 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
     #expect(done.wait(timeout: .now() + 5.0) == .success)
 
     let summary = try #require(box.lock.withLock { box.summary })
-    #expect(summary.succeededSteps == 5)
-    #expect(summary.totalSteps == 5)
-    #expect(summary.reclaimedBytes == 8192)
+    #expect(summary.succeededSteps == 6)
+    #expect(summary.totalSteps == 6)
+    #expect(summary.memoryPurgeAuthorized == true)
+    #expect(summary.reclaimedBytes == 65_536 + 8_192)
+    #expect(summary.reclaimedMemoryBytes == 2_000_000_000)
     #expect(summary.totalRuns == 1)
-    #expect(box.lock.withLock { box.progressCount } >= 5)
+    #expect(box.lock.withLock { box.progressCount } >= 6)
 
-    // Verify exact safe system binaries (zero shell, zero killall, zero sudo)
+    // Verify privileged purge called once + exact safe user binaries (no killall Dock/Finder)
+    #expect(runner.recordedPrivilegedCalls() == [.zhHans])
     let calls = runner.recordedCalls()
-    #expect(calls.count == 4)
-    #expect(calls[0].executable == "/usr/bin/dscacheutil" && calls[0].arguments == ["-flushcache"])
-    #expect(calls[1].executable == "/usr/bin/qlmanage" && calls[1].arguments == ["-r"])
-    #expect(calls[2].executable == "/usr/bin/qlmanage" && calls[2].arguments == ["-r", "cache"])
-    #expect(calls[3].executable.hasSuffix("/lsregister") && calls[3].arguments == ["-gc"])
-    #expect(calls.allSatisfy { !$0.executable.contains("killall") && !$0.executable.contains("sudo") && !$0.executable.contains("/sh") })
+    #expect(calls.count == 3)
+    #expect(calls[0].executable == "/usr/bin/qlmanage" && calls[0].arguments == ["-r"])
+    #expect(calls[1].executable == "/usr/bin/qlmanage" && calls[1].arguments == ["-r", "cache"])
+    #expect(calls[2].executable.hasSuffix("/lsregister") && calls[2].arguments == ["-gc"])
 
     // Cooldown prevents immediate double-tap
-    let second = coordinator.startIfEligible(now: .now, onStateChange: { _ in }, onCompleted: { _ in })
+    let second = coordinator.startIfEligible(now: .now, locale: .zhHans, onStateChange: { _ in }, onCompleted: { _ in })
     if case .coolingDown = second {
         #expect(true)
     } else {
@@ -937,16 +1059,18 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
     // History persists across coordinator restart
     let reloadedStore = OptimizationHistoryStore(dataDirectory: dataDir)
     #expect(reloadedStore.currentRecord().totalRuns == 1)
-    #expect(reloadedStore.currentRecord().lifetimeReclaimedBytes == 8192)
+    #expect(reloadedStore.currentRecord().lifetimeReclaimedBytes == 65_536 + 8_192)
 }
 
-@Test("SystemOptimizationCoordinator fails closed on saved states when running app inspection fails")
-func optimizationCoordinatorFailsClosed() throws {
+@Test("SystemOptimizationCoordinator gracefully falls back when user cancels admin auth and fails closed on saved states")
+func optimizationCoordinatorUnauthorizedFallbackAndFailClosed() throws {
     let root = try makeIsolatedTempDir("failclosed")
     defer { try? FileManager.default.removeItem(at: root) }
 
-    let savedDir = root.appendingPathComponent("SavedState", isDirectory: true)
-    let diagDir = root.appendingPathComponent("Diag", isDirectory: true)
+    let fakeHome = root.appendingPathComponent("Home", isDirectory: true)
+    let savedDir = fakeHome.appendingPathComponent("Library/Saved Application State", isDirectory: true)
+    let diagDir = fakeHome.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+    let logsDir = fakeHome.appendingPathComponent("Library/Logs", isDirectory: true)
     try FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
 
@@ -957,12 +1081,19 @@ func optimizationCoordinatorFailsClosed() throws {
         ofItemAtPath: stale.path
     )
 
+    let runner = MockOptimizationRunner()
+    runner.privilegedAuthorized = false
+
     let coordinator = SystemOptimizationCoordinator(
-        commandRunner: MockOptimizationRunner(),
+        commandRunner: runner,
         runningAppsProvider: MockRunningAppsProvider(ids: nil),
+        memoryReader: SequenceMemoryReader(samples: [MemoryFootprintSample(usedBytes: 8_000_000_000, cachedBytes: 2_000_000_000)]),
+        homeDirectory: fakeHome,
         savedStateDirectory: savedDir,
         diagnosticReportsDirectory: diagDir,
-        cooldownSeconds: 0
+        userLogsDirectory: logsDir,
+        cooldownSeconds: 0,
+        postPurgeSettleSeconds: 0
     )
 
     let done = DispatchSemaphore(value: 0)
@@ -971,6 +1102,7 @@ func optimizationCoordinatorFailsClosed() throws {
 
     _ = coordinator.startIfEligible(
         now: .now,
+        locale: .en,
         onStateChange: { _ in },
         onCompleted: {
             box.summary = $0
@@ -979,26 +1111,48 @@ func optimizationCoordinatorFailsClosed() throws {
     )
     #expect(done.wait(timeout: .now() + 5.0) == .success)
     let summary = try #require(box.summary)
-    #expect(summary.succeededSteps == 4)
-    #expect(summary.totalSteps == 5)
+    // User-space DNS fallback ran cleanly; savedStates failed-closed safely -> 5/6
+    #expect(summary.memoryPurgeAuthorized == false)
+    #expect(summary.reclaimedMemoryBytes == 0)
+    #expect(summary.succeededSteps == 5)
+    #expect(summary.totalSteps == 6)
     #expect(FileManager.default.fileExists(atPath: stale.path))
+    #expect(runner.recordedCalls().contains { $0.executable == "/usr/bin/dscacheutil" && $0.arguments == ["-flushcache"] })
 }
 
-@Test("Server handles one-click optimize-now asynchronously without popups and switches locales live")
+@Test("Server handles one-click optimize-now asynchronously, displays dual disk+RAM summary, and switches locales live")
 func serverOneClickOptimizeAndBilingual() throws {
     let root = try makeIsolatedTempDir("server-opt")
     defer { try? FileManager.default.removeItem(at: root) }
-    let emptyDir = root.appendingPathComponent("Empty", isDirectory: true)
+    let fakeHome = root.appendingPathComponent("Home", isDirectory: true)
+    let brewDir = fakeHome.appendingPathComponent("Library/Caches/Homebrew", isDirectory: true)
+    let emptyDir = fakeHome.appendingPathComponent("Empty", isDirectory: true)
+    try FileManager.default.createDirectory(at: brewDir, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+
+    let cachedArchive = brewDir.appendingPathComponent("pkg.tar.gz")
+    try Data(repeating: 0x11, count: 2_097_152).write(to: cachedArchive) // 2 MB
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date.now.addingTimeInterval(-3600)],
+        ofItemAtPath: cachedArchive.path
+    )
 
     let t0 = Date.now
     let mockCollector = MockCollector(snapshot: makeFixtureSnapshot(now: t0))
+    let memReader = SequenceMemoryReader(samples: [
+        MemoryFootprintSample(usedBytes: 12_000_000_000, cachedBytes: 3_000_000_000),
+        MemoryFootprintSample(usedBytes: 11_500_000_000, cachedBytes: 1_889_387_264), // ~1.50 GiB freed
+    ])
     let coordinator = SystemOptimizationCoordinator(
         commandRunner: MockOptimizationRunner(),
         runningAppsProvider: MockRunningAppsProvider(ids: []),
+        memoryReader: memReader,
+        homeDirectory: fakeHome,
         savedStateDirectory: emptyDir,
         diagnosticReportsDirectory: emptyDir,
-        cooldownSeconds: 0
+        userLogsDirectory: emptyDir,
+        cooldownSeconds: 0,
+        postPurgeSettleSeconds: 0
     )
     let captured = CapturedMessages()
     let server = MacMonitorServer(
@@ -1040,15 +1194,31 @@ func serverOneClickOptimizeAndBilingual() throws {
         Thread.sleep(forTimeInterval: 0.02)
     }
 
-    // Completed banner omits awkward "0 KB" when nothing stale existed
+    // Completed banner shows BOTH real disk freed and RAM reclaimed
     server.handleMessageSync(["id": "p1", "method": "page.render", "params": [:]], now: .now)
     let page1 = try #require(captured.all().first { ($0["id"] as? String) == "p1" }?["result"] as? [String: Any])
     let blocks1 = try #require(page1["blocks"] as? [[String: Any]])
     let doneBanner = try #require(blocks1.first { ($0["id"] as? String) == "opt-status" })
     #expect(doneBanner["tone"] as? String == "success")
     let msg = try #require(doneBanner["message"] as? String)
-    #expect(msg.contains("5/5"))
-    #expect(!msg.contains("0 KB"))
+    #expect(msg.contains("释放磁盘 2 MB"))
+    #expect(msg.contains("回收内存"))
+
+    // Live switch to English via plugin.localeChanged -> banner & actions switch immediately
+    server.handleMessageSync([
+        "method": "plugin.localeChanged",
+        "params": ["locale": "en"],
+    ], now: .now)
+    server.handleMessageSync(["id": "p_en", "method": "page.render", "params": [:]], now: .now)
+    let pageEN = try #require(captured.all().first { ($0["id"] as? String) == "p_en" }?["result"] as? [String: Any])
+    #expect(pageEN["title"] as? String == "Mac Monitor")
+    let enActions = try #require(pageEN["headerActions"] as? [[String: Any]])
+    #expect(enActions.first { ($0["id"] as? String) == "optimize-now" }?["title"] as? String == "Optimize")
+    let enBlocks = try #require(pageEN["blocks"] as? [[String: Any]])
+    let enBanner = try #require(enBlocks.first { ($0["id"] as? String) == "opt-status" })
+    let enMsg = try #require(enBanner["message"] as? String)
+    #expect(enMsg.contains("Freed 2 MB disk"))
+    #expect(enMsg.contains("RAM"))
 
     // Dismiss hides banner immediately
     server.handleMessageSync([
@@ -1059,15 +1229,4 @@ func serverOneClickOptimizeAndBilingual() throws {
     let dismissedDoc = try #require(captured.all().first { ($0["id"] as? String) == "a2" }?["result"] as? [String: Any])
     let dismissedBlocks = try #require(dismissedDoc["blocks"] as? [[String: Any]])
     #expect(dismissedBlocks.contains { ($0["id"] as? String) == "opt-status" } == false)
-
-    // Live switch to English via plugin.localeChanged
-    server.handleMessageSync([
-        "method": "plugin.localeChanged",
-        "params": ["locale": "en"],
-    ], now: .now)
-    server.handleMessageSync(["id": "p_en", "method": "page.render", "params": [:]], now: .now)
-    let pageEN = try #require(captured.all().first { ($0["id"] as? String) == "p_en" }?["result"] as? [String: Any])
-    #expect(pageEN["title"] as? String == "Mac Monitor")
-    let enActions = try #require(pageEN["headerActions"] as? [[String: Any]])
-    #expect(enActions.first { ($0["id"] as? String) == "optimize-now" }?["title"] as? String == "Optimize")
 }
