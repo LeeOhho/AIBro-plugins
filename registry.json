@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T07:19:34Z",
+  "updatedAt": "2026-12-06T07:29:20Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -106,14 +106,15 @@
       "id": "com.aibro.plugin.mac-monitor",
       "name": "Mac 状态监控",
       "nameEn": "Mac Monitor",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "minHostVersion": "1.1.0",
-      "summary": "实时监控 Mac 网速曲线、代理/VPN、CPU/GPU 温度与各核心柱阵、风扇转速、内存与 Swap、磁盘读写与 SMART、本机电源/功耗、蓝牙外设电量与应用级高占用进程，纯只读不执行任何清理。",
-      "summaryEn": "Real-time read-only telemetry for network throughput, VPN/proxy, CPU/GPU temperature & per-core load, fan speed, memory & swap, disk I/O & SMART, power/SMC watts, Bluetooth battery, and app-grouped processes.",
+      "summary": "实时监控 Mac 网速、CPU/GPU 温度与各核心柱阵、风扇转速、内存与 Swap、磁盘读写、功耗、蓝牙电量与应用级进程，并支持免密静默一键优化。",
+      "summaryEn": "Real-time telemetry for network, CPU/GPU temperature & per-core load, fan speed, memory & swap, disk I/O, power, Bluetooth battery, app-grouped processes, plus silent one-click maintenance.",
+      "icon": "cpu",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v1.4.0/mac-monitor-1.4.0-darwin-arm64.tar.gz",
-      "sha256": "3639dd0fd03602cd1ee0e458938e54eb0428615711c3fd6ba332728ad4ae2175",
-      "sizeBytes": 257123,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v1.5.0/mac-monitor-1.5.0-darwin-arm64.tar.gz",
+      "sha256": "70ece99fe0ea1b6e6ed3cd4cb5be40f897682e2f03dca7edaf4a2bd35b924939",
+      "sizeBytes": 332520,
       "capabilities": [
         "companion",
         "ui.page",
@@ -135,7 +136,11 @@
       "permissions": [
         {
           "kind": "system.telemetry",
-          "reason": "只读读取本机 CPU、GPU、内存/Swap、网卡流量与代理状态、磁盘容量/读写/SMART、本机电源/SMC 功耗、蓝牙外设电量与进程占用，不执行任何清理或文件修改"
+          "reason": "只读读取本机 CPU、GPU、内存/Swap、网卡流量与代理状态、磁盘容量/读写/SMART、本机电源/SMC 功耗、蓝牙外设电量与进程占用"
+        },
+        {
+          "kind": "system.maintenance",
+          "reason": "仅在你主动点击「一键优化」时，免密刷新 DNS/QuickLook/LaunchServices 缓存并清理过期应用窗口状态与诊断日志，绝不后台自动执行或删除个人文件"
         },
         {
           "kind": "host.notifications",
