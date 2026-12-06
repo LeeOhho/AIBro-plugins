@@ -78,6 +78,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
             ("WorkBuddy", commands.contains(where: TaskSession.workbuddyHostIsOpen), false, { WorkBuddySessionStore.load(home: self.homePath) }),
             ("OpenCode", commands.contains(where: TaskSession.opencodeHostIsOpen), true, { OpenCodeSessionStore.load(home: self.homePath) }),
             ("MiniMax", commands.contains(where: TaskSession.minimaxHostIsOpen), true, { MiniMaxSessionStore.load(home: self.homePath) }),
+            ("Hermes", commands.contains(where: TaskSession.hermesHostIsOpen), false, { HermesSessionStore.load(home: self.homePath) }),
         ]
         for (toolName, open, replaceWhenEmpty, load) in overlays where open {
             current = TaskSession.applyingToolSessions(
@@ -149,6 +150,13 @@ enum AntigravitySessionStore {
                   WHEN title IS NULL OR length(trim(title)) > 48
                     OR instr(title, char(10)) > 0 OR instr(title, char(31)) > 0 THEN ''
                   ELSE trim(title)
+                END,
+                ifnull(step_count, ''),
+                \(SessionSQL.text("agent_name", 24)),
+                CASE
+                  WHEN parent_conversation_id IS NOT NULL AND trim(parent_conversation_id) != ''
+                    AND ifnull(nesting_depth, 0) > 0 THEN '1'
+                  ELSE ''
                 END
                 FROM conversation_summaries
                 WHERE status = 'CASCADE_RUN_STATUS_RUNNING' AND ifnull(killed, 0) = 0
@@ -194,7 +202,10 @@ enum CodexSessionStore {
                       WHEN name IS NULL OR length(trim(name)) > 48
                         OR instr(name, char(10)) > 0 OR instr(name, char(31)) > 0 THEN ''
                       ELSE trim(name)
-                    END
+                    END,
+                    \(SessionSQL.text("model", 40)),
+                    \(SessionSQL.text("reasoning_effort", 16)),
+                    \(SessionSQL.text("git_branch", 40))
                     FROM threads WHERE ifnull(archived, 0) = 0 AND id IN (\(identifiers))
                     """,
                 ]
@@ -202,7 +213,12 @@ enum CodexSessionStore {
             return sessions
         }
         let metadata = TaskSession.parseCodexProjects(projects, home: home)
-        return TaskSession.assignCodexProjects(sessions, projects: metadata.projects, titles: metadata.titles)
+        return TaskSession.assignCodexProjects(
+            sessions,
+            projects: metadata.projects,
+            titles: metadata.titles,
+            facts: metadata.facts
+        )
     }
 
     private static func latestSQLite(in directory: String, prefix: String) -> String? {
@@ -221,6 +237,18 @@ enum CodexSessionStore {
         let quoted = identifiers.map { "'" + $0 + "'" }
         guard !quoted.isEmpty else { return nil }
         return quoted.joined(separator: ",")
+    }
+}
+
+enum SessionSQL {
+    static func text(_ expr: String, _ limit: Int) -> String {
+        """
+        CASE WHEN \(expr) IS NULL OR length(trim(\(expr))) = 0 OR length(trim(\(expr))) > \(limit) OR instr(\(expr), char(10)) > 0 OR instr(\(expr), char(31)) > 0 THEN '' ELSE trim(\(expr)) END
+        """
+    }
+
+    static func count(_ expr: String) -> String {
+        "CASE WHEN \(expr) IS NULL OR \(expr) < 0 THEN '' ELSE CAST(\(expr) AS INTEGER) END"
     }
 }
 
@@ -265,8 +293,32 @@ enum ZCodeSessionStore {
                 '', 'completed', 'complete', 'done', 'cancelled', 'canceled',
                 'error', 'failed', 'aborted', 'interrupted', 'discarded', 'promoted'
               ) THEN 'running'
+              WHEN lower(ifnull((
+                SELECT status FROM turn_usage t WHERE t.session_id = p.session_id ORDER BY started_at DESC LIMIT 1
+              ), '')) IN ('error', 'failed')
+                AND ifnull((
+                  SELECT completed_at FROM turn_usage t WHERE t.session_id = p.session_id ORDER BY started_at DESC LIMIT 1
+                ), 0) > (strftime('%s','now') * 1000 - 1800000)
+              THEN 'failed'
               ELSE 'idle'
-            END
+            END,
+            \(SessionSQL.text("(SELECT model_id FROM model_usage m WHERE m.session_id = p.session_id ORDER BY started_at DESC LIMIT 1)", 40)),
+            '',
+            '',
+            CASE WHEN ifnull(s.summary_files, 0) > 0 THEN s.summary_files ELSE '' END,
+            CASE WHEN ifnull(s.summary_additions, 0) > 0 THEN s.summary_additions ELSE '' END,
+            CASE WHEN ifnull(s.summary_deletions, 0) > 0 THEN s.summary_deletions ELSE '' END,
+            \(SessionSQL.text("(SELECT tool_name FROM tool_usage u WHERE u.session_id = p.session_id AND ifnull(u.completed_at, 0) = 0 AND lower(ifnull(u.status, '')) NOT IN ('completed', 'complete', 'done', 'error', 'failed', 'cancelled', 'canceled') ORDER BY started_at DESC LIMIT 1)", 32)),
+            CASE WHEN (
+              SELECT COUNT(*) FROM todo d
+              WHERE d.session_id = p.session_id AND lower(ifnull(d.status, '')) IN ('pending', 'in_progress', 'inprogress', 'open', 'running')
+            ) > 0 THEN (
+              SELECT COUNT(*) FROM todo d
+              WHERE d.session_id = p.session_id AND lower(ifnull(d.status, '')) IN ('pending', 'in_progress', 'inprogress', 'open', 'running')
+            ) ELSE '' END,
+            '',
+            '',
+            ''
             FROM session_runtime_presence p
             JOIN session s ON s.id = p.session_id
             WHERE ifnull(s.time_archived, 0) = 0 AND ifnull(s.time_deleted, 0) = 0
@@ -298,7 +350,10 @@ enum WorkBuddySessionStore {
                 'needs_approval', 'pending_approval', 'ask', 'asking'
               ) THEN 'attention'
               ELSE 'running'
-            END
+            END,
+            \(SessionSQL.text("model", 40)),
+            \(SessionSQL.text("thought_level", 16)),
+            '', '', '', '', '', '', '', '', ''
             FROM sessions
             WHERE deleted_at IS NULL
               AND lower(status) IN (
@@ -327,7 +382,15 @@ enum OpenCodeSessionStore {
             END,
             ifnull(directory, ''),
             ifnull(time_busy, ''),
-            'running'
+            'running',
+            \(SessionSQL.text("model", 40)),
+            '',
+            '',
+            CASE WHEN ifnull(summary_files, 0) > 0 THEN summary_files ELSE '' END,
+            CASE WHEN ifnull(summary_additions, 0) > 0 THEN summary_additions ELSE '' END,
+            CASE WHEN ifnull(summary_deletions, 0) > 0 THEN summary_deletions ELSE '' END,
+            '', '', '', '',
+            \(SessionSQL.text("agent", 24))
             FROM session_v2
             WHERE time_archived IS NULL
               AND time_busy IS NOT NULL
@@ -354,18 +417,45 @@ enum MiniMaxSessionStore {
         guard let text = SessionDatabase.query(
             database: database,
             sql: """
-            SELECT session_id, '', '', ifnull(updated_at_ms, ''), 'running'
+            SELECT session_id, '', '', ifnull(updated_at_ms, ''), 'running',
+            '', '', '', '', '', '', '', '', '', '', \(SessionSQL.text("agent_name", 24))
             FROM local_runtime_sessions
             WHERE ifnull(archived, 0) = 0
               AND lower(ifnull(status, '')) IN (
                 'running', 'working', 'active', 'processing', 'streaming', 'in_progress', 'inprogress'
               )
             UNION ALL
-            SELECT request_id, '', '', ifnull(created_at, ''), 'attention'
+            SELECT request_id, '', '', ifnull(created_at, ''), 'attention',
+            '', '', '', '', '', '', '', '', '', '', ''
             FROM questionnaire_requests
             WHERE lower(ifnull(status, '')) IN (
               'pending', 'waiting', 'asked', 'open', 'awaiting', 'unanswered'
             )
+            """
+        ) else { return nil }
+        return TaskSession.parseIndexedSessions(text, home: home)
+    }
+}
+
+enum HermesSessionStore {
+    /// A session still open whose last activity is within half an hour.
+    static func load(home: String) -> [AntigravitySession]? {
+        guard let text = SessionDatabase.query(
+            database: SessionDatabase.homeFile(home, ".hermes/state.db"),
+            sql: """
+            SELECT id,
+            \(SessionSQL.text("title", 48)),
+            ifnull(cwd, ''),
+            ifnull(last_activity_at, ''),
+            'running',
+            \(SessionSQL.text("model", 40)),
+            '',
+            \(SessionSQL.text("git_branch", 40)),
+            '', '', '', '', '', '', '', ''
+            FROM sessions
+            WHERE ended_at IS NULL
+              AND ifnull(archived, 0) = 0
+              AND last_activity_at > (strftime('%s','now') - 1800)
             """
         ) else { return nil }
         return TaskSession.parseIndexedSessions(text, home: home)

@@ -5,6 +5,24 @@ enum AITaskPhase: String, Equatable, Sendable {
     case waiting
     /// The turn is blocked on a person: an approval or a question.
     case attention
+    /// The current turn failed and the session is still the live one.
+    case failed
+}
+
+struct TaskFacts: Equatable, Sendable {
+    var model: String?
+    var effort: String?
+    var branch: String?
+    var fileCount: Int?
+    var additions: Int?
+    var deletions: Int?
+    var currentTool: String?
+    var openTodos: Int?
+    var stepCount: Int?
+    var nested: Bool = false
+    var agentName: String?
+
+    static let empty = TaskFacts()
 }
 
 struct AITask: Equatable, Sendable, Identifiable {
@@ -17,6 +35,7 @@ struct AITask: Equatable, Sendable, Identifiable {
     var resident: Bool = false
     /// Short session name from a status index. Prompts are never stored here.
     var title: String? = nil
+    var facts: TaskFacts = .empty
 
     var id: String { "pid-\(pid)" }
 }
@@ -48,6 +67,7 @@ struct AntigravitySession: Equatable, Sendable {
     var startedAt: Date?
     var title: String? = nil
     var phase: AITaskPhase = .running
+    var facts: TaskFacts = .empty
 }
 
 struct ResidentMemory: Equatable, Sendable {
@@ -180,6 +200,10 @@ enum TaskSession {
 
     static func opencodeHostIsOpen(command: String) -> Bool {
         basename(firstToken(command)) == "opencode" && !command.lowercased().contains(".app/")
+    }
+
+    static func hermesHostIsOpen(command: String) -> Bool {
+        basename(firstToken(command)) == "hermes" && !command.lowercased().contains(".app/")
     }
 
     static func minimaxHostIsOpen(command: String) -> Bool {
@@ -322,7 +346,8 @@ enum TaskSession {
                 elapsedSeconds: elapsed,
                 phase: session.phase,
                 project: session.project,
-                title: session.title
+                title: session.title,
+                facts: session.facts
             )
         }
         return refineOrder(kept + extras)
@@ -345,7 +370,8 @@ enum TaskSession {
                 elapsedSeconds: elapsed,
                 phase: session.phase,
                 project: session.project,
-                title: session.title
+                title: session.title,
+                facts: session.facts
             )
         }
         return refineOrder(kept + extras)
@@ -396,7 +422,8 @@ enum TaskSession {
                 elapsedSeconds: elapsed,
                 phase: session.phase,
                 project: session.project,
-                title: session.title
+                title: session.title,
+                facts: session.facts
             )
         }
         return refineOrder(kept + extras)
@@ -405,7 +432,8 @@ enum TaskSession {
     static func assignCodexProjects(
         _ sessions: [AntigravitySession],
         projects: [String: String],
-        titles: [String: String] = [:]
+        titles: [String: String] = [:],
+        facts: [String: TaskFacts] = [:]
     ) -> [AntigravitySession] {
         sessions.map { session in
             AntigravitySession(
@@ -413,14 +441,16 @@ enum TaskSession {
                 project: projects[session.id] ?? session.project,
                 startedAt: session.startedAt,
                 title: titles[session.id] ?? session.title,
-                phase: session.phase
+                phase: session.phase,
+                facts: facts[session.id] ?? session.facts
             )
         }
     }
 
-    static func parseCodexProjects(_ text: String, home: String) -> (projects: [String: String], titles: [String: String]) {
+    static func parseCodexProjects(_ text: String, home: String) -> (projects: [String: String], titles: [String: String], facts: [String: TaskFacts]) {
         var projects: [String: String] = [:]
         var titles: [String: String] = [:]
+        var facts: [String: TaskFacts] = [:]
         for raw in text.split(whereSeparator: \.isNewline) {
             let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
             guard fields.count >= 2 else { continue }
@@ -432,11 +462,16 @@ enum TaskSession {
             if titles[id] == nil, fields.count >= 3, let title = sessionTitle(fields[2]) {
                 titles[id] = title
             }
+            if facts[id] == nil {
+                facts[id] = parseFacts(fields, start: 3)
+            }
         }
-        return (projects, titles)
+        return (projects, titles, facts)
     }
 
-    /// Rows are id, short title, directory, start time, and `running` or `attention`.
+    /// Rows are id, short title, directory, start time, and `running`, `attention`, or `failed`.
+    /// Optional columns after that are model, effort, branch, file count, additions, deletions,
+    /// current tool, open todos, steps, nested flag, and agent name.
     static func parseIndexedSessions(_ text: String, home: String) -> [AntigravitySession] {
         var sessions: [AntigravitySession] = []
         var seen = Set<String>()
@@ -445,17 +480,58 @@ enum TaskSession {
             guard fields.count >= 5 else { continue }
             let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
             let token = fields[4].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isSessionKey(id), seen.insert(id).inserted, token == "running" || token == "attention" else { continue }
+            guard isSessionKey(id), seen.insert(id).inserted, token == "running" || token == "attention" || token == "failed" else { continue }
             let startedAt = parseUnixTimestamp(fields[3]) ?? parseTimestamp(fields[3])
+            let phase: AITaskPhase = switch token {
+            case "attention": .attention
+            case "failed": .failed
+            default: .running
+            }
             sessions.append(AntigravitySession(
                 id: id,
                 project: projectBasename(cwd: fields[2], home: home),
                 startedAt: startedAt,
                 title: sessionTitle(fields[1]),
-                phase: token == "attention" ? .attention : .running
+                phase: phase,
+                facts: parseFacts(fields, start: 5)
             ))
         }
         return sessions.sorted { $0.id < $1.id }
+    }
+
+    /// Short labels and counters. Empty columns stay empty. Zero is kept so a deletion count can be zero beside a positive addition.
+    static func parseFacts(_ fields: [String], start: Int) -> TaskFacts {
+        func text(_ offset: Int, _ limit: Int) -> String? {
+            guard fields.count > start + offset else { return nil }
+            return shortLabel(fields[start + offset], limit: limit)
+        }
+        func number(_ offset: Int) -> Int? {
+            guard fields.count > start + offset else { return nil }
+            let raw = fields[start + offset].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let value = Int(raw), (0..<1_000_000).contains(value) else { return nil }
+            return value
+        }
+        let nested = fields.count > start + 9 && fields[start + 9].trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        return TaskFacts(
+            model: text(0, 40),
+            effort: text(1, 16),
+            branch: text(2, 40),
+            fileCount: number(3),
+            additions: number(4),
+            deletions: number(5),
+            currentTool: text(6, 32),
+            openTodos: number(7),
+            stepCount: number(8),
+            nested: nested,
+            agentName: text(10, 24)
+        )
+    }
+
+    static func shortLabel(_ raw: String, limit: Int) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...limit).contains(trimmed.count) else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { $0.value < 32 }) else { return nil }
+        return trimmed
     }
 
     /// A display name, never a prompt. One line, at most 48 characters.
@@ -477,7 +553,17 @@ enum TaskSession {
             let project = projectName(fromWorkspaceURIs: fields[1], home: home)
             let startedAt = parseTimestamp(fields[2])
             let title = fields.count >= 4 ? sessionTitle(fields[3]) : nil
-            sessions.append(AntigravitySession(id: id, project: project, startedAt: startedAt, title: title))
+            var facts = TaskFacts()
+            if fields.count >= 5, let steps = Int(fields[4].trimmingCharacters(in: .whitespacesAndNewlines)), (0..<1_000_000).contains(steps) {
+                facts.stepCount = steps
+            }
+            if fields.count >= 6 {
+                facts.agentName = shortLabel(fields[5], limit: 24)
+            }
+            if fields.count >= 7 {
+                facts.nested = fields[6].trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+            }
+            sessions.append(AntigravitySession(id: id, project: project, startedAt: startedAt, title: title, facts: facts))
         }
         return sessions
     }
@@ -516,7 +602,8 @@ enum TaskSession {
                     phase: .running,
                     project: task.project,
                     resident: true,
-                    title: task.title
+                    title: task.title,
+                    facts: task.facts
                 ))
             } else if let previous = memory[task.pid],
                       now.timeIntervalSince(previous.lastRunningAt) <= residentGrace {
@@ -528,7 +615,8 @@ enum TaskSession {
                     phase: .waiting,
                     project: task.project,
                     resident: true,
-                    title: task.title
+                    title: task.title,
+                    facts: task.facts
                 ))
             }
         }
@@ -685,8 +773,9 @@ enum TaskSession {
     private static func phaseRank(_ phase: AITaskPhase) -> Int {
         switch phase {
         case .attention: return 0
-        case .running: return 1
-        case .waiting: return 2
+        case .failed: return 1
+        case .running: return 2
+        case .waiting: return 3
         }
     }
 

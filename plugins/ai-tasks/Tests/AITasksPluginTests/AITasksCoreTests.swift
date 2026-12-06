@@ -308,16 +308,24 @@ func codexTurnsSplit() {
     """
     var sessions = TaskSession.parseCodexTurns(text)
     let metadata = TaskSession.parseCodexProjects(
-        "01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}Checkout\n",
+        "01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}Checkout\u{1f}gpt-5.2\u{1f}high\u{1f}main\n",
         home: "/Users/lee"
     )
-    sessions = TaskSession.assignCodexProjects(sessions, projects: metadata.projects, titles: metadata.titles)
+    sessions = TaskSession.assignCodexProjects(
+        sessions,
+        projects: metadata.projects,
+        titles: metadata.titles,
+        facts: metadata.facts
+    )
     #expect(sessions.map(\.id) == [
         "01a24713-53a8-7323-aa5b-86a30c6df5ce",
         "01a24715-8e03-7221-b4d6-8f77ee6f550e",
     ])
     #expect(sessions[0].project == "AIBro")
     #expect(sessions[0].title == "Checkout")
+    #expect(sessions[0].facts.model == "gpt-5.2")
+    #expect(sessions[0].facts.effort == "high")
+    #expect(sessions[0].facts.branch == "main")
 
     let process = AITask(pid: 20, toolName: "Codex", elapsedSeconds: 90_000, phase: .waiting, project: nil)
     let other = AITask(pid: 21, toolName: "Gemini", elapsedSeconds: 12, phase: .running, project: nil)
@@ -384,6 +392,59 @@ func indexedSessionTitles() {
     )
     #expect(menu["needsAttention"] as? Bool == true)
     #expect(menu["tone"] as? String == "warning")
+}
+
+@Test("status facts stay on the row and tools group only when several are live")
+func sessionFactsAndGroups() {
+    let line = "sess_fact01\u{1f}Checkout\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}1796492000000\u{1f}failed\u{1f}gpt-5.2\u{1f}high\u{1f}main\u{1f}4\u{1f}12\u{1f}3\u{1f}Bash\u{1f}2\u{1f}9\u{1f}1\u{1f}planner"
+    let sessions = TaskSession.parseIndexedSessions(line, home: "/Users/lee")
+    #expect(sessions.count == 1)
+    #expect(sessions[0].phase == .failed)
+    #expect(sessions[0].facts.model == "gpt-5.2")
+    #expect(sessions[0].facts.branch == "main")
+    #expect(sessions[0].facts.currentTool == "Bash")
+    #expect(sessions[0].facts.fileCount == 4)
+    #expect(sessions[0].facts.additions == 12)
+    #expect(sessions[0].facts.openTodos == 2)
+    #expect(sessions[0].facts.stepCount == 9)
+    #expect(sessions[0].facts.nested)
+    #expect(sessions[0].facts.agentName == "planner")
+
+    let antigravity = "e638a7f5-1111-2222-3333-444444444444\u{1f}[\"file:///Users/lee/Desktop/work/AIBro\"]\u{1f}2026-12-06T07:15:07.000Z\u{1f}AI 订阅\u{1f}12\u{1f}Cascade\u{1f}1"
+    let parsed = TaskSession.parseAntigravitySessions(antigravity, home: "/Users/lee")
+    #expect(parsed.first?.facts.stepCount == 12)
+    #expect(parsed.first?.facts.agentName == "Cascade")
+    #expect(parsed.first?.facts.nested == true)
+    #expect(parsed.first?.title == "AI 订阅")
+
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let tasks = TaskSession.applyingToolSessions(
+        tasks: [],
+        toolName: "zCode",
+        sessions: sessions,
+        now: now,
+        replaceWhenEmpty: false
+    )
+    let page = TaskPresenter.pageDocument(snapshot: AITaskSnapshot(collectedAt: now, tasks: tasks), options: TaskOptions())
+    let rows = ((page["blocks"] as? [[String: Any]])?.first { ($0["type"] as? String) == "list" }?["rows"] as? [[String: Any]]) ?? []
+    #expect(rows.first?["badge"] as? String == "出错")
+    #expect(rows.first?["badgeTone"] as? String == "critical")
+    #expect(rows.first?["indentLevel"] == nil)
+    let subtitle = rows.first?["subtitle"] as? String ?? ""
+    #expect(subtitle.contains("Bash"))
+    #expect(subtitle.contains("gpt-5.2"))
+    #expect(subtitle.contains("+12 -3"))
+    let items = ((page["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "task-summary" }?["items"] as? [[String: Any]]) ?? []
+    #expect(items.last?["detail"] as? String == "zCode")
+
+    let other = AITask(pid: 2, toolName: "Codex", elapsedSeconds: 10, phase: .running, project: "watch")
+    let mixed = TaskPresenter.pageDocument(
+        snapshot: AITaskSnapshot(collectedAt: now, tasks: tasks + [other]),
+        options: TaskOptions()
+    )
+    let mixedRows = ((mixed["blocks"] as? [[String: Any]])?.first { ($0["type"] as? String) == "list" }?["rows"] as? [[String: Any]]) ?? []
+    #expect(mixedRows.contains { ($0["title"] as? String) == "zCode" && ($0["indentLevel"] as? Int) == nil })
+    #expect(mixedRows.contains { ($0["indentLevel"] as? Int) == 1 })
 }
 
 @Test("handshake speaks protocol version 1 and follows locale")

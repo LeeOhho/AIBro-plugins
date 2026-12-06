@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.ai-tasks",
   "name": "AI 任务",
   "nameEn": "AI Tasks",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "minHostVersion": "1.2.2",
-  "summary": "只读列出正在进行的 AI 回合：短标题、已进行时长，以及正在等你决定的回合。不读正文，不审批。",
-  "summaryEn": "Read-only list of live AI turns: short title, elapsed time, and turns waiting on you. No prompts, no approvals.",
+  "summary": "只读列出正在进行的 AI 回合：短标题、时长、模型、分支、文件计数和当前工具。待决定和出错单独标出。不读正文，不审批。",
+  "summaryEn": "Read-only list of live AI turns: short title, elapsed time, model, branch, file counts, and the current tool. Decisions and failures are marked. No prompts, no approvals.",
   "icon": "timer",
   "runtime": {
     "kind": "executable",
