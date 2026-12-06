@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.ai-tasks",
   "name": "AI任务",
   "nameEn": "AI Tasks",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "minHostVersion": "1.2.2",
-  "summary": "只读显示正在运行的 AI 代理进程、已运行时长与工作目录名。进程退出即消失。Antigravity 按会话状态把同时运行的对话分开显示，只读状态与目录名，不读取正文或项目文件，不保留历史。",
-  "summaryEn": "Read-only list of running AI agent processes, elapsed time, and the working directory name. A task disappears when its process exits. AntiGravity splits concurrent conversations by session status, reading only that status and the directory name. No history, prompts, or project files.",
+  "summary": "只读显示正在进行的 AI 任务、已运行时长与目录名。一轮结束即消失。Antigravity 与 Codex 按会话状态把同时进行的回合分开，应用开着但不在回合中不算任务。只读状态、开始时间与目录名，不读取正文，不审批，不保留历史。",
+  "summaryEn": "Read-only list of AI turns in progress, elapsed time, and the directory name. A task disappears when the turn ends. AntiGravity and Codex split concurrent turns by session status; an open app between turns is not a task. Reads only status, start time, and the directory name. No prompts, approvals, or history.",
   "icon": "timer",
   "runtime": {
     "kind": "executable",

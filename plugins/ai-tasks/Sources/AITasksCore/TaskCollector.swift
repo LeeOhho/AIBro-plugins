@@ -57,8 +57,14 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
             process.pid != selfPID && TaskSession.antigravityDesktopIsOpen(command: process.command)
         }
         let sessions = desktopOpen ? AntigravitySessionStore.load(home: homePath) : nil
-        let merged = TaskSession.applyingAntigravitySessions(tasks: named, sessions: sessions, now: Date())
-        return AITaskSnapshot(collectedAt: .now, tasks: merged)
+        let now = Date()
+        let merged = TaskSession.applyingAntigravitySessions(tasks: named, sessions: sessions, now: now)
+        let codexOpen = processes.contains { process in
+            process.pid != selfPID && TaskSession.codexHostIsOpen(command: process.command)
+        }
+        let codexSessions = codexOpen ? CodexSessionStore.load(home: homePath) : nil
+        let withCodex = TaskSession.applyingCodexSessions(tasks: merged, sessions: codexSessions, now: now)
+        return AITaskSnapshot(collectedAt: .now, tasks: withCodex)
     }
 
     private func projectNames(for pids: [Int32]) -> [Int32: String] {
@@ -123,6 +129,60 @@ enum AntigravitySessionStore {
             return nil
         }
         return TaskSession.parseAntigravitySessions(text, home: home)
+    }
+}
+
+enum CodexSessionStore {
+    /// Reads open-turn status, start time, and the working directory name.
+    /// Titles, prompts, and turn items stay in the database.
+    static func load(home: String) -> [AntigravitySession]? {
+        let directory = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent(".codex", isDirectory: true)
+            .path
+        guard let history = latestSQLite(in: directory, prefix: "thread_history_") else { return nil }
+        guard let turns = BoundedProcessProbe.runText(
+            executable: "/usr/bin/sqlite3",
+            arguments: [
+                "-readonly", "-batch", "-noheader", "-separator", "\u{1f}",
+                history,
+                "SELECT thread_id, ifnull(started_at, '') FROM thread_turns WHERE status = 'inProgress'",
+            ]
+        ) else {
+            return nil
+        }
+        let sessions = TaskSession.parseCodexTurns(turns)
+        guard !sessions.isEmpty,
+              let state = latestSQLite(in: directory, prefix: "state_"),
+              let identifiers = sqlList(sessions.map(\.id)),
+              let projects = BoundedProcessProbe.runText(
+                executable: "/usr/bin/sqlite3",
+                arguments: [
+                    "-readonly", "-batch", "-noheader", "-separator", "\u{1f}",
+                    state,
+                    "SELECT id, ifnull(cwd, '') FROM threads WHERE ifnull(archived, 0) = 0 AND id IN (\(identifiers))",
+                ]
+              ) else {
+            return sessions
+        }
+        return TaskSession.assignCodexProjects(sessions, projects: TaskSession.parseCodexProjects(projects, home: home))
+    }
+
+    private static func latestSQLite(in directory: String, prefix: String) -> String? {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return nil }
+        let ranked: [(Int, String)] = names.compactMap { name in
+            guard name.hasPrefix(prefix), name.hasSuffix(".sqlite") else { return nil }
+            let middle = name.dropFirst(prefix.count).dropLast(".sqlite".count)
+            guard let number = Int(middle) else { return nil }
+            return (number, name)
+        }
+        guard let best = ranked.max(by: { $0.0 < $1.0 }) else { return nil }
+        return URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(best.1).path
+    }
+
+    private static func sqlList(_ identifiers: [String]) -> String? {
+        let quoted = identifiers.map { "'" + $0 + "'" }
+        guard !quoted.isEmpty else { return nil }
+        return quoted.joined(separator: ",")
     }
 }
 

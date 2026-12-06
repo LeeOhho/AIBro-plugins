@@ -279,6 +279,41 @@ func antigravitySessionsSplit() {
     #expect(fallback.map(\.pid) == [10, 8])
 }
 
+@Test("an open Codex turn replaces the app process, and an idle host does not")
+func codexTurnsSplit() {
+    #expect(TaskSession.codexHostIsOpen(command: "/opt/homebrew/bin/codex") == true)
+    #expect(TaskSession.codexHostIsOpen(command: "/Applications/Codex.app/Contents/MacOS/Codex") == true)
+    #expect(TaskSession.codexHostIsOpen(command: "/Applications/ChatGPT.app/Contents/MacOS/Codex --type=renderer") == true)
+    #expect(TaskSession.codexHostIsOpen(command: "/Applications/Safari.app/Contents/MacOS/Safari") == false)
+
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let text = """
+    01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}1796488778
+    01a24715-8e03-7221-b4d6-8f77ee6f550e\u{1f}1796492000
+    not-valid\u{1f}1
+    """
+    var sessions = TaskSession.parseCodexTurns(text)
+    let projects = TaskSession.parseCodexProjects(
+        "01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}/Users/lee/Desktop/work/AIBro\n",
+        home: "/Users/lee"
+    )
+    sessions = TaskSession.assignCodexProjects(sessions, projects: projects)
+    #expect(sessions.count == 2)
+    #expect(sessions[0].project == "AIBro")
+
+    let process = AITask(pid: 20, toolName: "Codex", elapsedSeconds: 90_000, phase: .waiting, project: nil)
+    let other = AITask(pid: 21, toolName: "Gemini", elapsedSeconds: 12, phase: .running, project: nil)
+    let tasks = TaskSession.applyingCodexSessions(tasks: [process, other], sessions: sessions, now: now)
+    #expect(tasks.filter { $0.toolName == "Codex" }.count == 2)
+    #expect(tasks.contains { $0.pid == 20 } == false)
+    #expect(tasks.contains { $0.toolName == "Gemini" })
+
+    let idle = TaskSession.applyingCodexSessions(tasks: [process, other], sessions: [], now: now)
+    #expect(idle.map(\.toolName) == ["Gemini"])
+    let fallback = TaskSession.applyingCodexSessions(tasks: [process], sessions: nil, now: now)
+    #expect(fallback.map(\.pid) == [20])
+}
+
 @Test("handshake speaks protocol version 1 and follows locale")
 func handshakeAndLocale() {
     let collector = StubCollector()

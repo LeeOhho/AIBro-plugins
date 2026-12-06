@@ -162,6 +162,14 @@ enum TaskSession {
         isAntigravityApp(command: command, executablePath: "")
     }
 
+    /// Codex CLI, Codex.app, or the Codex binary hosted inside ChatGPT.app.
+    static func codexHostIsOpen(command: String) -> Bool {
+        let lowered = command.lowercased()
+        if lowered.contains("/codex.app/") { return true }
+        if lowered.contains("chatgpt.app/"), lowered.contains("codex") { return true }
+        return basename(firstToken(command)) == "codex" && !lowered.contains(".app/")
+    }
+
     static func mightMatch(command: String) -> Bool {
         let lowered = command.lowercased()
         if isAntigravityApp(command: lowered, executablePath: "") || lowered.contains("antigravity-codex-daemon") {
@@ -283,6 +291,62 @@ enum TaskSession {
             )
         }
         return refineOrder(kept + extras)
+    }
+
+    /// Codex keeps one row per open turn. An open app with no turn is not a task.
+    /// `nil` keeps the process fallback.
+    static func applyingCodexSessions(
+        tasks: [AITask],
+        sessions: [AntigravitySession]?,
+        now: Date
+    ) -> [AITask] {
+        guard let sessions else { return tasks }
+        let kept = tasks.filter { $0.toolName != "Codex" }
+        let extras = sessions.map { session in
+            let elapsed = session.startedAt.map { max(0, Int(now.timeIntervalSince($0))) } ?? 0
+            return AITask(
+                pid: syntheticPID(for: "codex-" + session.id),
+                toolName: "Codex",
+                elapsedSeconds: elapsed,
+                phase: .running,
+                project: session.project,
+                resident: false
+            )
+        }
+        return refineOrder(kept + extras)
+    }
+
+    static func parseCodexTurns(_ text: String) -> [AntigravitySession] {
+        var sessions: [AntigravitySession] = []
+        var seen = Set<String>()
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 2 else { continue }
+            let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isTrackID(id), seen.insert(id).inserted else { continue }
+            sessions.append(AntigravitySession(id: id, project: nil, startedAt: parseUnixTimestamp(fields[1])))
+        }
+        return sessions
+    }
+
+    static func assignCodexProjects(_ sessions: [AntigravitySession], projects: [String: String]) -> [AntigravitySession] {
+        sessions.map { session in
+            AntigravitySession(id: session.id, project: projects[session.id] ?? session.project, startedAt: session.startedAt)
+        }
+    }
+
+    static func parseCodexProjects(_ text: String, home: String) -> [String: String] {
+        var projects: [String: String] = [:]
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 2 else { continue }
+            let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isTrackID(id), projects[id] == nil else { continue }
+            if let name = projectBasename(cwd: fields[1], home: home) {
+                projects[id] = name
+            }
+        }
+        return projects
     }
 
     static func parseAntigravitySessions(_ text: String, home: String) -> [AntigravitySession] {
@@ -436,6 +500,18 @@ enum TaskSession {
             current = parents[parent]
         }
         return false
+    }
+
+    static func parseUnixTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(trimmed), value > 0 else { return nil }
+        let seconds = value > 10_000_000_000 ? value / 1000 : value
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    private static func isTrackID(_ value: String) -> Bool {
+        guard (16...80).contains(value.count) else { return false }
+        return value.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-").contains($0) }
     }
 
     private static func isConversationID(_ value: String) -> Bool {
