@@ -8,7 +8,7 @@ enum UsageAdditionalLogs {
         let message = object["message"] as? [String: Any] ?? [:]
         let payload = object["payload"] as? [String: Any] ?? [:]
         let data = object["data"] as? [String: Any] ?? [:]
-        if let project = UsageValue.project(object["cwd"] ?? object["directory"] ?? (object["directories"] as? [String])?.first) { cursor.project = project }
+        if let project = UsageValue.project(object["lastCwd"] ?? object["cwd"] ?? object["directory"] ?? (object["directories"] as? [String])?.first) { cursor.project = project }
         if let id = UsageValue.string(object["sessionId"] ?? object["session_id"]) { cursor.session = usageHash(id) }
         if type == "session", let id = UsageValue.string(object["id"]) {
             cursor.session = usageHash(id)
@@ -18,7 +18,7 @@ enum UsageAdditionalLogs {
         let rawTime = object["timestamp"] ?? object["time"] ?? object["ts"] ?? object["createdAt"] ?? object["createTime"] ??
             object["created_at"] ?? message["createdAt"]
         let eventTime = try? UsageValue.date(rawTime)
-        if let time = eventTime { cursor.lastTime = time }
+        if let time = eventTime, source != .droid { cursor.lastTime = time }
         func eventID(_ identifier: Any?, suffix: String = "") -> String {
             usageHash(cursor.session + "|" + (UsageValue.string(identifier) ?? String(cursor.position ?? 0)) + "|" + suffix)
         }
@@ -214,15 +214,61 @@ enum UsageAdditionalLogs {
                 }
             }
         case .droid:
-            if type == "message", let role = UsageActivity.Role(rawValue: message["role"] as? String ?? ""), [.user, .assistant].contains(role) {
-                if cursor.firstTime == nil { cursor.firstTime = eventTime }
-                activity(role, id: object["id"])
+            if type == "session_start" {
+                if let calling = UsageValue.string(object["callingSessionId"]), !calling.isEmpty {
+                    cursor.session = usageHash(calling)
+                }
+                if let forked = UsageValue.string(object["forkedAtMessageId"]), !forked.isEmpty {
+                    cursor.droidForkUntil = forked
+                }
+                return result
+            }
+            if type == "message" {
+                if let forkUntil = cursor.droidForkUntil {
+                    if UsageValue.string(object["id"]) == forkUntil {
+                        cursor.droidForkUntil = nil
+                    }
+                    return result
+                }
+                if let time = eventTime {
+                    if cursor.firstTime == nil { cursor.firstTime = time }
+                    if let prev = cursor.lastTime {
+                        if time > prev { cursor.lastTime = time }
+                    } else {
+                        cursor.lastTime = time
+                    }
+                }
+                if let role = UsageActivity.Role(rawValue: message["role"] as? String ?? ""), [.user, .assistant].contains(role) {
+                    activity(role, id: object["id"])
+                }
             }
         case .pi, .omp, .craftAgent, .openclaw:
             if type == "message", message["role"] as? String == "user" { activity(.user, id: object["id"]) }
             if type == "message", message["role"] as? String == "assistant" { activity(.assistant, id: object["id"]) }
             if var record = try UsageLogParser.parse(object, source: source, cursor: &cursor) {
                 record.project = cursor.project; record.session = cursor.session; result.records.append(record)
+                // Magpie `calls_pi.go`: omp / pi record explicit `ttft` and `duration`/`durationMs` (ms) on assistant messages.
+                if type == "message", message["role"] as? String == "assistant", record.tokens.output > 0,
+                   let ttftNum = (message["ttft"] as? NSNumber)?.doubleValue, ttftNum.isFinite, ttftNum > 0 {
+                    let durMs = max(
+                        (message["durationMs"] as? NSNumber)?.doubleValue ?? 0,
+                        (message["duration"] as? NSNumber)?.doubleValue ?? 0
+                    )
+                    if durMs.isFinite, durMs > ttftNum {
+                        let ttftMs = max(Int64(1), Int64(ttftNum.rounded()))
+                        let decodeMs = max(Int64(1), Int64((durMs - ttftNum).rounded()))
+                        result.speed.append(UsageSpeedRow(
+                            id: usageHash("pi-speed|" + record.eventID),
+                            source: source,
+                            date: record.date,
+                            model: record.model,
+                            session: cursor.session.isEmpty ? nil : cursor.session,
+                            outputTokens: record.tokens.output,
+                            decodeMilliseconds: decodeMs,
+                            firstTokenMilliseconds: ttftMs
+                        ))
+                    }
+                }
             }
         case .codex:
             if type == "event_msg", !cursor.excluded, (cursor.tokenPosition ?? 0) >= (cursor.replaySkip ?? 0) {

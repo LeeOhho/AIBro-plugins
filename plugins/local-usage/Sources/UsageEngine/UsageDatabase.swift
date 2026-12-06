@@ -14,6 +14,9 @@ struct UsageCommitItem: Sendable {
     var cursor: UsageLogCursor
     var id: String
     var replace: Bool = true
+    /// Bypasses `usesMaxEventUpsert` so full-file authoritative replays or schema upgrades can lower
+    /// previously over-counted values or update normalized model IDs.
+    var forceReplace: Bool = false
     var activities: [UsageActivity] = []
     var credits: [UsageCredit] = []
     var speed: [UsageSpeedRow] = []
@@ -375,7 +378,7 @@ final class UsageDatabase {
                         guard archivedCode == SQLITE_DONE else { throw UsageReadError.storage }
 
                         let eventStmt: OpaquePointer
-                        if item.replace && Self.usesMaxEventUpsert(record.source) {
+                        if item.replace && !item.forceReplace && Self.usesMaxEventUpsert(record.source) {
                             eventStmt = insertEventMax
                         } else {
                             eventStmt = item.replace ? insertEventReplace : insertEventKeep

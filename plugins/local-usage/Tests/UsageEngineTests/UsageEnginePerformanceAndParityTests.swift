@@ -153,14 +153,14 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
 
         let first = try await monitor.collect()
         XCTAssertTrue(first.pendingSources.isEmpty, "260 rows across 2 DBs should drain in a single collect round")
-        XCTAssertEqual(first.summary(days: 7).tokens.total, 260 * 155)
+        // input(100) + cacheRead(30) + output(20, which already includes thinking=5 per AntiGravity/Magpie contract) = 150
+        XCTAssertEqual(first.summary(days: 7).tokens.total, 260 * 150)
 
         // Update trailing row & append 5 more rows in db1 (streaming growth + new rows)
         try writeAntiGravityDB(db1, prefix: "conv1", count: 255, output: 40, ownTimestamp: true)
         let updated = try await monitor.collect()
         XCTAssertTrue(updated.pendingSources.isEmpty)
-        // Only the last 4 rechecked rows (246..249) + 5 new rows (250..254) get output=40 (+20 each on 4 rows, +175 on 5 new rows)
-        XCTAssertGreaterThanOrEqual(updated.summary(days: 7).tokens.total, 260 * 155 + 5 * 175)
+        XCTAssertGreaterThanOrEqual(updated.summary(days: 7).tokens.total, 260 * 150 + 5 * 170)
         await monitor.stopDiscovery()
     }
 
@@ -459,10 +459,13 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertTrue(dash7.models.contains { $0.model == "old-model" })
         XCTAssertEqual(dash7.totalTokens.total, 1_710_000 + 51_000)
 
-        // 3. Verify Magpie page document (no cost estimation, default 24h primary, model bars + telemetry)
-        let page = UsageDeclarativePresenter.pageDocument(summary: dash24, mode: .overview, locale: "zh-Hans")
+        // 3. Verify minimalist Magpie page document (zero headerActions, no incomplete warning banner, no cost estimation, default 24h primary)
+        let page = UsageDeclarativePresenter.pageDocument(summary: dash24, locale: "zh-Hans")
         XCTAssertEqual(page["title"] as? String, "AI用量")
+        let headerActions = try XCTUnwrap(page["headerActions"] as? [[String: Any]])
+        XCTAssertTrue(headerActions.isEmpty, "Minimalist page must not clutter toolbar with custom settings/source buttons")
         let pageBlocks = try XCTUnwrap(page["blocks"] as? [[String: Any]])
+        XCTAssertFalse(pageBlocks.contains { ($0["id"] as? String) == "page-incomplete" })
         let actionsBlock = try XCTUnwrap(pageBlocks.first { ($0["id"] as? String) == "usage-window-actions" })
         let actionItems = try XCTUnwrap(actionsBlock["items"] as? [[String: Any]])
         XCTAssertEqual(actionItems.first?["id"] as? String, "window.24h")
@@ -501,6 +504,261 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertEqual(menuBarEn["pluginName"] as? String, "AI Usage")
         XCTAssertEqual(menuBarEn["standardText"] as? String, "24h 1.7M")
 
+        await monitor.stopDiscovery()
+    }
+
+    // MARK: - Magpie Collector Alignment Tests
+
+    func testAntiGravityMagpieStepsSpeedCacheWriteModelNormalizationAndInsiders() async throws {
+        let root = try makeTempRoot("ag-magpie"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let stableDB = home.appendingPathComponent(".gemini/antigravity/conversations/c1.db")
+        let insidersDB = home.appendingPathComponent(".gemini/antigravity-insiders/conversations/c1.db")
+        try FileManager.default.createDirectory(at: stableDB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: insidersDB.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let now = Date.now
+        let t0 = UInt64(now.timeIntervalSince1970) - 60
+
+        func writeDB(_ path: URL, modelF19: String, modelF21: String, includeStepsOnly: Bool) throws {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(sqlite3_exec(db, """
+                CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+                CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);
+                """, nil, nil, nil), SQLITE_OK)
+            // gen 0: model only (no usage in gen_metadata to verify steps-primary!)
+            let genBlob = pbBytes(1, pbBytes(19, Data(modelF19.utf8)) + pbBytes(21, Data(modelF21.utf8)))
+            var stmt: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, "INSERT INTO gen_metadata VALUES(0,?)", -1, &stmt, nil), SQLITE_OK)
+            _ = genBlob.withUnsafeBytes { sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32(genBlob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+            sqlite3_finalize(stmt)
+
+            // Multi-step response sharing "resp-shared":
+            // step 1: began=t0, first=t0+2s, ended=t0+4s, partial output=100
+            let u1 = pbScalar(2, 1000) + pbScalar(3, 100) + pbScalar(4, 200) + pbScalar(5, 3000) + pbScalar(9, 40) + pbBytes(11, Data("resp-shared".utf8))
+            let s1 = pbBytes(1, pbScalar(1, t0)) + pbBytes(6, pbScalar(1, t0 + 2)) + pbBytes(7, pbScalar(1, t0 + 4)) + pbBytes(9, u1)
+            // step 2: later step of same "resp-shared": ended=t0+7s, final output=500 (includes thinking=150), cacheWrite=200
+            let u2 = pbScalar(2, 1000) + pbScalar(3, 500) + pbScalar(4, 200) + pbScalar(5, 3000) + pbScalar(9, 150) + pbBytes(11, Data("resp-shared".utf8))
+            let s2 = pbBytes(1, pbScalar(1, t0 + 3)) + pbBytes(7, pbScalar(1, t0 + 7)) + pbBytes(9, u2) + pbBytes(20, pbScalar(3, 0))
+
+            var stStmt: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, "INSERT INTO steps VALUES(?,?)", -1, &stStmt, nil), SQLITE_OK)
+            defer { sqlite3_finalize(stStmt) }
+            for (idx, blob) in [(1, s1), (2, s2)] {
+                sqlite3_reset(stStmt)
+                sqlite3_bind_int(stStmt, 1, Int32(idx))
+                _ = blob.withUnsafeBytes { sqlite3_bind_blob(stStmt, 2, $0.baseAddress, Int32(blob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+                XCTAssertEqual(sqlite3_step(stStmt), SQLITE_DONE)
+            }
+
+            if includeStepsOnly {
+                // Compaction step with no gen_metadata usage and no viewable_at/ended_at (untimed)
+                let u3 = pbScalar(2, 400) + pbScalar(3, 100) + pbScalar(5, 5000) + pbBytes(11, Data("resp-compact".utf8))
+                let s3 = pbBytes(1, pbScalar(1, t0 + 10)) + pbBytes(9, u3)
+                sqlite3_reset(stStmt)
+                sqlite3_bind_int(stStmt, 1, 3)
+                _ = s3.withUnsafeBytes { sqlite3_bind_blob(stStmt, 2, $0.baseAddress, Int32(s3.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+                XCTAssertEqual(sqlite3_step(stStmt), SQLITE_DONE)
+            }
+        }
+
+        // Stable uses deployment suffix `gemini-3.8-flash-n` -> normalized to `gemini-3.8-flash`
+        try writeDB(stableDB, modelF19: "gemini-3.8-flash-n", modelF21: "Gemini 3.8 Flash (High)", includeStepsOnly: true)
+        // Insiders shares the same `resp-shared` ID, must stay distinct!
+        try writeDB(insidersDB, modelF19: "gemini-4-neon", modelF21: "Gemini 4 Neon (XHigh)", includeStepsOnly: false)
+
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        for src in UsageSource.allCases where src != .antigravity { _ = try await monitor.setEnabled(false, source: src) }
+        let snap = try await monitor.collect()
+        let status = try XCTUnwrap(snap.sources.first { $0.source == .antigravity })
+        XCTAssertEqual(status.incomplete, false)
+
+        let dash = try await monitor.dashboardSummary(window: .hours24, now: now)
+        // Stable: resp-shared (in=1000+3000+200=4200, out=500 -> 4700) + resp-compact (in=5400, out=100 -> 5500) = 10200
+        // Insiders: resp-shared (4700) -> grand total = 14900
+        XCTAssertEqual(dash.totalTokens.total, 14_900)
+        XCTAssertEqual(dash.totalTokens.cacheWrite, 400)
+        XCTAssertEqual(dash.models.map(\.model), ["gemini-3.8-flash", "gemini-4-neon"])
+
+        // Merged multi-step speed: began=t0, first=t0+2s (TTFT=2000ms), ended=t0+7s (total=7000ms, decode=5000ms), output=500 => 100 tok/s
+        let flash = try XCTUnwrap(dash.models.first { $0.model == "gemini-3.8-flash" })
+        let flashSpeed = try XCTUnwrap(flash.speed)
+        XCTAssertEqual(flashSpeed.samples, 1)
+        XCTAssertEqual(flashSpeed.outputTokens, 500)
+        XCTAssertEqual(flashSpeed.decodeMilliseconds, 5_000)
+        XCTAssertEqual(flashSpeed.ttftSumMilliseconds, 2_000)
+        XCTAssertEqual(Int((flashSpeed.tokensPerSecond ?? 0).rounded()), 100)
+
+        await monitor.stopDiscovery()
+    }
+
+    func testOpenCodeV2SchemaCompactionInheritanceSpeedAndMigration() async throws {
+        let root = try makeTempRoot("opencode-v2"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let ocDir = home.appendingPathComponent(".local/share/opencode", isDirectory: true)
+        try FileManager.default.createDirectory(at: ocDir, withIntermediateDirectories: true)
+        let dbFile = ocDir.appendingPathComponent("opencode.db")
+
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1_000) - 30_000
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbFile.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER);
+            CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+            CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+            INSERT INTO kv VALUES('migration.v1-v2', '{"phase":"completed"}');
+            INSERT INTO session VALUES('s1', '/work/legacy', \(nowMs), \(nowMs));
+            INSERT INTO message VALUES('m-old', 's1', \(nowMs), \(nowMs), '{"role":"assistant","modelID":"should-ignore-migrated","tokens":{"input":99999,"output":1}}');
+            INSERT INTO session_v2 VALUES('s1', NULL, '/work/repo', 'v2 session', \(nowMs), \(nowMs + 5000));
+            INSERT INTO session_message VALUES('m1', 's1', 'user', 1, \(nowMs), \(nowMs), '{"time":{"created":\(nowMs)}}');
+            INSERT INTO session_message VALUES('m2', 's1', 'assistant', 2, \(nowMs + 1000), \(nowMs + 4000), '{"model":{"id":"gemini-3.8-flash","providerID":"opencode"},"tokens":{"input":1000,"output":200,"reasoning":100,"cache":{"read":500,"write":50}},"time":{"created":\(nowMs + 1000),"firstToken":\(nowMs + 2000),"completed":\(nowMs + 4000)}}');
+            INSERT INTO session_message VALUES('m3', 's1', 'compaction', 3, \(nowMs + 5000), \(nowMs + 5000), '{"tokens":{"input":400,"output":0,"reasoning":50,"cache":{"read":100,"write":0}},"time":{"created":\(nowMs + 5000)}}');
+            """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        for src in UsageSource.allCases where src != .opencode { _ = try await monitor.setEnabled(false, source: src) }
+        let snap = try await monitor.collect()
+        let status = try XCTUnwrap(snap.sources.first { $0.source == .opencode })
+        XCTAssertEqual(status.incomplete, false)
+
+        let dash = try await monitor.dashboardSummary(window: .hours24, now: Date.now)
+        // m2: input(1000+500+50=1550) + output(200+100=300) = 1850
+        // m3 compaction inherits "gemini-3.8-flash": input(400+100=500) + output(0+50=50) = 550
+        // Total = 2400; legacy m-old ignored because migration.v1-v2 is completed!
+        XCTAssertEqual(dash.totalTokens.total, 2_400)
+        XCTAssertEqual(dash.models.map(\.model), ["gemini-3.8-flash"])
+        XCTAssertEqual(dash.models[0].requests, 2)
+        let speed = try XCTUnwrap(dash.models[0].speed)
+        XCTAssertEqual(speed.samples, 1)
+        XCTAssertEqual(speed.outputTokens, 300)
+        XCTAssertEqual(speed.decodeMilliseconds, 2_000)
+        XCTAssertEqual(speed.ttftSumMilliseconds, 1_000)
+        await monitor.stopDiscovery()
+    }
+
+    func testZCodeForkDeduplicationAndAdaptiveReasoningAndMiniMaxSymlinkDedup() async throws {
+        let root = try makeTempRoot("zcode-mcode"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let zcDir = home.appendingPathComponent(".zcode/cli/db", isDirectory: true)
+        let mmDir = home.appendingPathComponent(".minimax/v2/sqlite", isDirectory: true)
+        try FileManager.default.createDirectory(at: zcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mmDir, withIntermediateDirectories: true)
+        // Symlink alias `~/.mavis -> ~/.minimax` must NOT mark mcode incomplete!
+        try FileManager.default.createSymbolicLink(
+            atPath: home.appendingPathComponent(".mavis").path,
+            withDestinationPath: home.appendingPathComponent(".minimax").path
+        )
+
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1_000) - 20_000
+        var zdb: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(zcDir.appendingPathComponent("db.sqlite").path, &zdb), SQLITE_OK)
+        defer { sqlite3_close(zdb) }
+        XCTAssertEqual(sqlite3_exec(zdb, """
+            CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            INSERT INTO message VALUES('orig-1', 's1', \(nowMs), \(nowMs), '{"role":"assistant","modelId":"glm-5","tokens":{"input":1000,"output":200,"reasoning":50,"cache":{"read":400,"write":0}}}');
+            INSERT INTO message VALUES('fork-1', 's2', \(nowMs), \(nowMs), '{"role":"assistant","modelId":"glm-5","tokens":{"input":1000,"output":200,"reasoning":50,"cache":{"read":400,"write":0}},"metadata":{"forkOrigin":{"sessionId":"s1","messageId":"orig-1"}}}');
+            INSERT INTO message VALUES('reas-gt-out', 's1', \(nowMs + 1000), \(nowMs + 1000), '{"role":"assistant","model":{"id":"glm-5"},"tokens":{"input":500,"output":10,"reasoning":80,"cache":{"read":100,"write":0}}}');
+            """, nil, nil, nil), SQLITE_OK)
+
+        var mdb: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(mmDir.appendingPathComponent("runtime-state.sqlite").path, &mdb), SQLITE_OK)
+        defer { sqlite3_close(mdb) }
+        XCTAssertEqual(sqlite3_exec(mdb, """
+            CREATE TABLE local_runtime_sessions(session_id TEXT PRIMARY KEY, project_workspace_dir TEXT, workspace_dir TEXT);
+            CREATE TABLE local_runtime_token_usage(id INTEGER PRIMARY KEY, session_id TEXT, model TEXT, ts INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER);
+            INSERT INTO local_runtime_token_usage VALUES(1, 'ms1', 'MiniMax-M2', \(nowMs), 300, 100, 0, 200, 0);
+            """, nil, nil, nil), SQLITE_OK)
+
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        for src in UsageSource.allCases where src != .zcode && src != .mcode { _ = try await monitor.setEnabled(false, source: src) }
+        let snap = try await monitor.collect()
+
+        let zcStatus = try XCTUnwrap(snap.sources.first { $0.source == .zcode })
+        let mmStatus = try XCTUnwrap(snap.sources.first { $0.source == .mcode })
+        XCTAssertEqual(zcStatus.incomplete, false, "zCode adaptive reasoning + forkOrigin dedup must be complete")
+        XCTAssertEqual(mmStatus.incomplete, false, "MiniMax ~/.mavis symlink alias must not mark incomplete")
+
+        let dash = try await monitor.dashboardSummary(window: .hours24, now: Date.now)
+        // orig-1: in=1000, out=200 => 1200 (fork-1 excluded!)
+        // reas-gt-out: in=500, out=10+80=90 => 590 (model.id fallback -> glm-5)
+        // mcode: in=300+200=500, out=100 => 600
+        let zcTool = try XCTUnwrap(dash.tools.first { $0.source == .zcode })
+        XCTAssertEqual(zcTool.tokens.total, 1_790)
+        XCTAssertEqual(zcTool.requests, 2)
+        let mmTool = try XCTUnwrap(dash.tools.first { $0.source == .mcode })
+        XCTAssertEqual(mmTool.tokens.total, 600)
+        await monitor.stopDiscovery()
+    }
+
+    func testDroidMagpieLastTimeForkSkipCustomModelAndPiCompactionSpeed() async throws {
+        let root = try makeTempRoot("droid-pi-magpie"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let factoryRoot = home.appendingPathComponent(".factory", isDirectory: true)
+        let droidDir = factoryRoot.appendingPathComponent("sessions/-work-proj", isDirectory: true)
+        let piDir = home.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: droidDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+
+        // Global Factory settings.json with JSONC comment + customModels mapping
+        try Data("""
+            {
+              // Custom relay entry
+              "customModels": [
+                {"id": "custom:Kimi-K3-[Relay]-0", "model": "kimi-k3-resolved"}
+              ]
+            }
+            """.utf8).write(to: factoryRoot.appendingPathComponent("settings.json"))
+
+        let now = Date.now
+        let iso = ISO8601DateFormatter()
+        let oldTime = iso.string(from: now.addingTimeInterval(-3 * 86_400))
+        let recentTime = iso.string(from: now.addingTimeInterval(-1_800))
+
+        // Forked Droid session: copied message from 3 days ago + real message 30m ago -> must show in 24h!
+        try Data("""
+            {"type":"session_start","id":"fork-sess","cwd":"/work/old","lastCwd":"/work/current","forkedAtMessageId":"copied-1"}
+            {"type":"message","id":"copied-1","timestamp":"\(oldTime)","message":{"role":"user"}}
+            {"type":"message","id":"real-1","timestamp":"\(recentTime)","message":{"role":"assistant"}}
+            """.utf8 + Data([10])).write(to: droidDir.appendingPathComponent("fork-sess.jsonl"))
+        try Data("""
+            {"model":"custom:Kimi-K3-[Relay]-0","tokenUsage":{"inputTokens":1000,"outputTokens":400,"cacheCreationTokens":100,"cacheReadTokens":2000,"thinkingTokens":150}}
+            """.utf8).write(to: droidDir.appendingPathComponent("fork-sess.settings.json"))
+
+        // Pi/OMP session with model_change, compaction usage, and assistant message with ttft + duration
+        try Data("""
+            {"type":"session","id":"pi-s1","cwd":"/work/pi"}
+            {"type":"model_change","model":"relay/deepseek-v4"}
+            {"type":"message","id":"pm1","timestamp":"\(recentTime)","message":{"role":"assistant","model":"deepseek-v4","usage":{"input":500,"output":250,"cacheRead":100,"cacheWrite":0},"duration":6000,"ttft":1000}}
+            {"type":"compaction","id":"pc1","timestamp":"\(recentTime)","usage":{"input":300,"output":50,"cacheRead":0,"cacheWrite":0}}
+            """.utf8 + Data([10])).write(to: piDir.appendingPathComponent("pi-s1.jsonl"))
+
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        for src in UsageSource.allCases where src != .droid && src != .pi { _ = try await monitor.setEnabled(false, source: src) }
+        let snap = try await monitor.collect()
+        XCTAssertEqual(snap.sources.first { $0.source == .droid }?.incomplete, false)
+        XCTAssertEqual(snap.sources.first { $0.source == .pi }?.incomplete, false)
+
+        let dash = try await monitor.dashboardSummary(window: .hours24, now: now)
+        let droidModel = try XCTUnwrap(dash.models.first { $0.model == "kimi-k3-resolved" })
+        // Droid: in=1000+2000+100=3100, out=400 (includes thinking=150) => 3500
+        XCTAssertEqual(droidModel.tokens.total, 3_500)
+        XCTAssertTrue(snap.records.contains { $0.source == .droid && ($0.project?.hasPrefix("current") == true) })
+
+        let piModel = try XCTUnwrap(dash.models.first { $0.model == "deepseek-v4" })
+        // Pi: pm1(600+250=850) + pc1 compaction(300+50=350) = 1200
+        XCTAssertEqual(piModel.tokens.total, 1_200)
+        XCTAssertEqual(piModel.requests, 2)
+        let piSpeed = try XCTUnwrap(piModel.speed)
+        XCTAssertEqual(piSpeed.samples, 1)
+        XCTAssertEqual(piSpeed.decodeMilliseconds, 5_000)
+        XCTAssertEqual(piSpeed.ttftSumMilliseconds, 1_000)
         await monitor.stopDiscovery()
     }
 }

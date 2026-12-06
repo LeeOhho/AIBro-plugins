@@ -15,10 +15,11 @@ struct UsageJSONProjection {
     private static let keys: Set<String> = [
         "type", "role", "id", "uuid", "sessionId", "session_id", "sessionID", "parentSession", "seedLength", "inherited",
         "timestamp", "time", "ts", "createdAt", "createTime", "created_at", "created", "completedAt", "completed_at",
-        "cwd", "directory", "directories", "gitRoot", "root", "path", "context", "model", "modelId", "modelID",
+        "cwd", "lastCwd", "directory", "directories", "gitRoot", "root", "path", "context", "model", "modelId", "modelID", "provider",
         "model_name", "requestModelId", "requestModelName", "status", "state", "message", "payload", "data", "params",
         "update", "sessionUpdate", "turnId", "message_id", "seq", "providerData", "source", "info", "subagent",
-        "thread_spawn", "parent_thread_id", "forked_from_id", "usage", "rawUsage", "usageMetadata", "tokens", "token_usage",
+        "thread_spawn", "parent_thread_id", "forked_from_id", "callingSessionId", "forkedAtMessageId", "durationMs", "duration", "ttft",
+        "usage", "rawUsage", "usageMetadata", "tokens", "token_usage",
         "total_token_usage", "last_token_usage", "modelMetrics", "modelUsage", "say", "agent_start", "agent_end",
         "tags", "key", "value", "startTime", "spanID", "commandName", "output", "usageBreakdownList", "usageBreakdowns",
         "resourceType", "unit", "currentUsageWithPrecision", "currentUsage", "freeTrialInfo", "freeTrialUsage",

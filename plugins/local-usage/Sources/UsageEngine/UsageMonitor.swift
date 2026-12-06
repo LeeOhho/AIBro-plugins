@@ -85,7 +85,6 @@ public actor UsageMonitor {
     var remainingFiles: [UsageSource: Set<URL>] = [:]
     var roundIncomplete: [UsageSource: Bool] = [:]
     var partialLogs: [String: UsagePartialLog] = [:]
-    var antiGravityTiming: (file: URL, fingerprint: String, dates: [String: Date], incomplete: Bool)?
     private var demandDrivenQueries = false
     public func useDemandDrivenQueries() { demandDrivenQueries = true }
     public func queryMetrics() -> UsageQueryMetrics { database.queryMetrics }
@@ -358,7 +357,7 @@ public actor UsageMonitor {
                     companion = try companionFingerprint(file, source: source)
                         + (source == .codex ? "canonical-v4-pages|cruise-v1|" : "")
                         + (source == .dsh ? "speed-v1|" : "")
-                        + (source == .droid ? "droid-v2|" : "")
+                        + (source == .droid ? "droid-v3|" : "")
                         + (codexReplay[file]?.fingerprint ?? "")
                 } catch {
                     incomplete = true
@@ -638,7 +637,7 @@ public actor UsageMonitor {
             let readEnd = partial?.readOffset ?? cursor.offset
             let finished = readEnd >= size
             if source == .droid, finished {
-                try Self.appendDroidUsageStatic(file, cursor: cursor, result: &decoded)
+                try Self.appendDroidUsageStatic(file, cursor: cursor, fileModified: modified > 0 ? Date(timeIntervalSince1970: modified) : nil, result: &decoded)
             }
             let commitItem = UsageCommitItem(
                 records: decoded.records,

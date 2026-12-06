@@ -10,10 +10,11 @@ private struct AntiGravityFileResult: Sendable {
     var pending: Bool = false
     var didRead: Bool = false
     var failed: Bool = false
-    var cachedTiming: (file: URL, fingerprint: String, dates: [String: Date], incomplete: Bool)?
 }
 
 extension UsageMonitor {
+    private static let antiGravityLayer = "antigravity-magpie-v3"
+
     func collectAntiGravity(deadline: UInt64) async throws -> UsageCollectionState {
         let inventory = try discoverFiles(.antigravity, deadline: deadline)
         if inventory.pending { return .completed(incomplete: inventory.incomplete, pending: true, success: "") }
@@ -25,27 +26,27 @@ extension UsageMonitor {
         let horizonCutoff = horizonFastSkipCutoff()
 
         // Sort pending files largest-first (Magpie strategy) so big DBs start immediately on workers.
-        var candidates: [(file: URL, key: String, cursor: UsageLogCursor, size: UInt64)] = []
+        var candidates: [(file: URL, key: String, cursor: UsageLogCursor, size: UInt64, upgraded: Bool)] = []
         candidates.reserveCapacity(outstanding.count)
         for file in files where outstanding.contains(file) {
             let key = usageHash("antigravity|" + file.path)
             var cursor = try database.readCursor(key) ?? UsageLogCursor()
-            if cursor.layer != "antigravity-response-time-v2" {
-                cursor = UsageLogCursor(); cursor.layer = "antigravity-response-time-v2"
+            let upgraded = cursor.layer != Self.antiGravityLayer
+            if upgraded {
+                cursor = UsageLogCursor()
+                cursor.layer = Self.antiGravityLayer
             }
             let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.uint64Value ?? 0
-            candidates.append((file, key, cursor, size))
+            candidates.append((file, key, cursor, size, upgraded))
         }
         candidates.sort { $0.size > $1.size }
 
-        let savedTiming = antiGravityTiming
         let workerCount = min(Self.parallelReaderLimit, max(1, candidates.count))
 
         var batchCommits: [UsageCommitItem] = []
         batchCommits.reserveCapacity(candidates.count)
         var nonCommitObservations: [(id: String, complete: Bool, changed: Bool, pending: Bool)] = []
         var nextIndex = 0
-        var updatedTiming = savedTiming
 
         // Process pending DBs in bounded parallel waves off the actor, then commit together in one SQLite tx.
         while nextIndex < candidates.count {
@@ -60,8 +61,8 @@ extension UsageMonitor {
                 waveResults = slice.map { item in
                     Self.readAntiGravityFile(
                         item.file, key: item.key, initialCursor: item.cursor,
-                        deadline: deadline, horizonCutoff: horizonCutoff,
-                        isRebuilding: database.isRebuilding, cachedTiming: updatedTiming
+                        upgraded: item.upgraded, deadline: deadline,
+                        horizonCutoff: horizonCutoff, isRebuilding: database.isRebuilding
                     )
                 }
             } else {
@@ -72,12 +73,11 @@ extension UsageMonitor {
                     while launched < min(workerCount, slice.count) {
                         let idx = launched
                         let item = slice[idx]
-                        let timingForFile = updatedTiming?.file == item.file ? updatedTiming : nil
                         group.addTask(priority: .utility) {
                             let res = Self.readAntiGravityFile(
                                 item.file, key: item.key, initialCursor: item.cursor,
-                                deadline: deadline, horizonCutoff: horizonCutoff,
-                                isRebuilding: isRebuilding, cachedTiming: timingForFile
+                                upgraded: item.upgraded, deadline: deadline,
+                                horizonCutoff: horizonCutoff, isRebuilding: isRebuilding
                             )
                             return (idx, res)
                         }
@@ -88,12 +88,11 @@ extension UsageMonitor {
                         if launched < slice.count && DispatchTime.now().uptimeNanoseconds < deadline {
                             let nextIdx = launched
                             let item = slice[nextIdx]
-                            let timingForFile = updatedTiming?.file == item.file ? updatedTiming : nil
                             group.addTask(priority: .utility) {
                                 let r = Self.readAntiGravityFile(
                                     item.file, key: item.key, initialCursor: item.cursor,
-                                    deadline: deadline, horizonCutoff: horizonCutoff,
-                                    isRebuilding: isRebuilding, cachedTiming: timingForFile
+                                    upgraded: item.upgraded, deadline: deadline,
+                                    horizonCutoff: horizonCutoff, isRebuilding: isRebuilding
                                 )
                                 return (nextIdx, r)
                             }
@@ -113,8 +112,6 @@ extension UsageMonitor {
                 }
                 incomplete = incomplete || res.incomplete
                 if !res.pending { outstanding.remove(res.file) }
-                if let t = res.cachedTiming { updatedTiming = t }
-                else if updatedTiming?.file == res.file && !res.pending { updatedTiming = nil }
 
                 if var commitItem = res.commitItem {
                     commitItem.observeSource = .antigravity
@@ -135,7 +132,6 @@ extension UsageMonitor {
             if DispatchTime.now().uptimeNanoseconds >= deadline { break }
         }
 
-        antiGravityTiming = updatedTiming
         if !batchCommits.isEmpty {
             try database.commitBatch(batchCommits)
         }
@@ -151,10 +147,10 @@ extension UsageMonitor {
         _ file: URL,
         key: String,
         initialCursor: UsageLogCursor,
+        upgraded: Bool,
         deadline: UInt64,
         horizonCutoff: Double?,
-        isRebuilding: Bool,
-        cachedTiming: (file: URL, fingerprint: String, dates: [String: Date], incomplete: Bool)?
+        isRebuilding: Bool
     ) -> AntiGravityFileResult {
         do {
             var cursor = initialCursor
@@ -203,150 +199,222 @@ extension UsageMonitor {
                 return AntiGravityFileResult(file: file, key: key, incomplete: cursor.incomplete, pending: true, didRead: false)
             }
 
-            let canIncrementalResume = cursor.offset == 0
-                && !cursor.incomplete
-                && cursor.ledgerIdentity == mainIdentity
-                && mainSize >= (cursor.ledgerSize ?? 0)
-                && cursor.position != nil
-
             let queryDeadline = max(deadline, DispatchTime.now().uptimeNanoseconds + 600_000_000)
             let reader = try UsageReadOnlySQLite(file: file, deadline: queryDeadline, maximumBlobBytes: 32 * 1_024 * 1_024)
 
-            let startIdx: Int64
-            if cursor.offset > 0 {
-                startIdx = Int64(cursor.offset)
-            } else if canIncrementalResume, let lastPos = cursor.position {
-                // O(1) B-tree check: skip completely if gen_metadata didn't advance, or only scan trailing window.
-                let maxStmt = try reader.prepare("SELECT MAX(idx) FROM gen_metadata")
-                defer { sqlite3_finalize(maxStmt) }
-                if sqlite3_step(maxStmt) == SQLITE_ROW, sqlite3_column_type(maxStmt, 0) != SQLITE_NULL {
-                    let maxIdx = sqlite3_column_int64(maxStmt, 0)
-                    if maxIdx >= Int64(lastPos) {
-                        // Re-read the last 4 rows so any in-flight streaming response updates cleanly via max-upsert.
-                        startIdx = max(0, Int64(lastPos) - 3)
-                    } else {
-                        startIdx = 0
+            let isInsiders = file.path.contains("/antigravity-insiders/")
+            let nsPrefix = isInsiders ? "insiders|" : ""
+            let sessionID = usageHash(nsPrefix + file.deletingPathExtension().lastPathComponent)
+
+            cursor.incomplete = false
+
+            // Pass 1 (Magpie `antigravityRead`): read `gen_metadata` for generator->model map,
+            // and keep partial rows as fallback for legacy DBs where `steps` lacks usage fields.
+            var modelsByGen: [Int64: String] = [:]
+            var fallbackPartials: [AntiGravityUsageDecoder.PartialDecodedRecord] = []
+            var highestGenIdx: Int64 = -1
+            if try !reader.columns("gen_metadata").isEmpty {
+                let gmStmt = try reader.prepare("SELECT idx,data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx")
+                defer { sqlite3_finalize(gmStmt) }
+                while true {
+                    if Task.isCancelled { return AntiGravityFileResult(file: file, key: key, pending: true) }
+                    let step = sqlite3_step(gmStmt)
+                    if step == SQLITE_DONE { break }
+                    if step == SQLITE_INTERRUPT {
+                        return AntiGravityFileResult(file: file, key: key, incomplete: initialCursor.incomplete, pending: true, didRead: false)
                     }
-                } else {
-                    // Empty gen_metadata table
-                    cursor.offset = 0
-                    cursor.signature = fingerprint
-                    cursor.boundaryHash = ""
-                    cursor.ledgerIdentity = mainIdentity
-                    cursor.ledgerSize = mainSize
-                    return AntiGravityFileResult(
-                        file: file, key: key,
-                        commitItem: UsageCommitItem(cursor: cursor, id: key, replace: true),
-                        incomplete: cursor.incomplete, pending: false, didRead: true
-                    )
-                }
-            } else {
-                startIdx = 0
-            }
-
-            if cursor.offset == 0 {
-                cursor.boundaryHash = fingerprint
-                if !canIncrementalResume { cursor.incomplete = false }
-            }
-
-            let sessionID = usageHash(file.deletingPathExtension().lastPathComponent)
-            let statement = try reader.prepare("SELECT idx,data FROM gen_metadata WHERE idx>=? ORDER BY idx")
-            defer { sqlite3_finalize(statement) }
-            sqlite3_bind_int64(statement, 1, startIdx)
-
-            var records: [UsageRecord] = []
-            var activities: [UsageActivity] = []
-            var needingStepTime: [AntiGravityUsageDecoder.PartialDecodedRecord] = []
-            var highestIdx: Int64 = cursor.position.map(Int64.init) ?? -1
-            var count = 0
-            var finished = true
-
-            while true {
-                if Task.isCancelled { return AntiGravityFileResult(file: file, key: key, pending: true) }
-                if count > 0 && (count & 63) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
-                    // Hit slice deadline cleanly after decoding at least one batch; resume from next row.
-                    cursor.offset = UInt64(highestIdx + 1)
-                    finished = false
-                    break
-                }
-                let step = sqlite3_step(statement)
-                if step == SQLITE_DONE { break }
-                if step == SQLITE_INTERRUPT {
-                    if count > 0 {
-                        cursor.offset = UInt64(highestIdx + 1)
-                        finished = false
-                        break
-                    }
-                    return AntiGravityFileResult(file: file, key: key, incomplete: cursor.incomplete, pending: true, didRead: false)
-                }
-                guard step == SQLITE_ROW else { throw UsageReadError.incompatible }
-                let index = sqlite3_column_int64(statement, 0)
-                guard index >= 0 else { throw UsageReadError.incompatible }
-                highestIdx = max(highestIdx, index)
-                count += 1
-                do {
-                    guard let data = try reader.blob(statement, 1) else { throw UsageReadError.incompatible }
-                    if let partial = try AntiGravityUsageDecoder.decodePartial(data) {
-                        if let ts = partial.date {
-                            let record = UsageRecord(
-                                source: .antigravity, eventID: partial.eventID, date: ts,
-                                model: partial.model, tokens: partial.tokens, session: sessionID
-                            )
-                            activities.append(UsageActivity(source: .antigravity, id: record.eventID, session: sessionID, date: ts, role: .assistant))
-                            records.append(record)
-                        } else {
-                            needingStepTime.append(partial)
+                    guard step == SQLITE_ROW else { throw UsageReadError.incompatible }
+                    let idx = sqlite3_column_int64(gmStmt, 0)
+                    guard idx >= 0 else { throw UsageReadError.incompatible }
+                    highestGenIdx = max(highestGenIdx, idx)
+                    do {
+                        guard let data = try reader.blob(gmStmt, 1) else { continue }
+                        if let modelName = try AntiGravityUsageDecoder.decodeModel(data) {
+                            modelsByGen[idx] = modelName
                         }
-                    }
-                } catch {
-                    cursor.incomplete = true
-                }
-            }
-
-            // Lazy steps scan: ONLY read `steps.metadata` when a generator row lacks its own timestamp!
-            var resultTiming: (file: URL, fingerprint: String, dates: [String: Date], incomplete: Bool)?
-            if !needingStepTime.isEmpty {
-                let timing: (dates: [String: Date], incomplete: Bool)
-                if let cached = cachedTiming, cached.file == file, cached.fingerprint == fingerprint {
-                    timing = (cached.dates, cached.incomplete)
-                } else {
-                    timing = try antiGravityResponseTimes(reader)
-                }
-                cursor.incomplete = cursor.incomplete || timing.incomplete
-                for partial in needingStepTime {
-                    if let ts = timing.dates[partial.eventID] {
-                        let record = UsageRecord(
-                            source: .antigravity, eventID: partial.eventID, date: ts,
-                            model: partial.model, tokens: partial.tokens, session: sessionID
-                        )
-                        activities.append(UsageActivity(source: .antigravity, id: record.eventID, session: sessionID, date: ts, role: .assistant))
-                        records.append(record)
-                    } else {
+                        if let partial = try AntiGravityUsageDecoder.decodePartial(data) {
+                            fallbackPartials.append(partial)
+                        }
+                    } catch {
                         cursor.incomplete = true
                     }
                 }
-                if !finished {
-                    resultTiming = (file, fingerprint, timing.dates, timing.incomplete)
+            }
+
+            // Pass 2 (Magpie `antigravityRead`): read `steps.metadata` in order, merging multi-step
+            // responses by response ID (preserving earliest `began` & `first`, updating `ended` & tokens),
+            // and collecting both token records (including steps-only compaction calls) and TTFT/decode speed.
+            struct MergedCall {
+                var stepIndex: Int64
+                var responseID: String?
+                var model: String
+                var at: Date
+                var began: Date
+                var first: Date?
+                var ended: Date?
+                var tokens: UsageTokens
+            }
+
+            var stepCalls: [MergedCall] = []
+            var callIndexByResponse: [String: Int] = [:]
+            var stepResponseDates: [String: Date] = [:]
+            var stepDateConflicts = Set<String>()
+
+            if try !reader.columns("steps").isEmpty {
+                let stepStmt = try reader.prepare("SELECT idx,metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx")
+                defer { sqlite3_finalize(stepStmt) }
+                while true {
+                    if Task.isCancelled { return AntiGravityFileResult(file: file, key: key, pending: true) }
+                    let code = sqlite3_step(stepStmt)
+                    if code == SQLITE_DONE { break }
+                    if code == SQLITE_INTERRUPT {
+                        return AntiGravityFileResult(file: file, key: key, incomplete: initialCursor.incomplete, pending: true, didRead: false)
+                    }
+                    guard code == SQLITE_ROW else { throw UsageReadError.incompatible }
+                    let idx = sqlite3_column_int64(stepStmt, 0)
+                    do {
+                        guard let meta = try reader.blob(stepStmt, 1) else { continue }
+                        let (decodedStep, fallbackDate) = try AntiGravityUsageDecoder.decodeStep(meta, stepIndex: idx)
+                        if decodedStep == nil, let fb = fallbackDate {
+                            let h = usageHash(fb.rawID)
+                            if let prev = stepResponseDates[h], prev != fb.date {
+                                stepDateConflicts.insert(h)
+                            }
+                            stepResponseDates[h] = fb.date
+                        }
+                        guard let s = decodedStep else { continue }
+                        let resolvedModel = modelsByGen[s.genIndex] ?? "antigravity"
+                        if let rid = s.responseID, !rid.isEmpty, let existingIdx = callIndexByResponse[rid] {
+                            let prev = stepCalls[existingIdx]
+                            let mergedModel = modelsByGen[s.genIndex] ?? prev.model
+                            stepCalls[existingIdx] = MergedCall(
+                                stepIndex: s.stepIndex,
+                                responseID: rid,
+                                model: mergedModel,
+                                at: s.at,
+                                began: prev.began,
+                                first: prev.first ?? s.first,
+                                ended: s.ended ?? prev.ended,
+                                tokens: s.tokens
+                            )
+                        } else {
+                            let call = MergedCall(
+                                stepIndex: s.stepIndex,
+                                responseID: s.responseID,
+                                model: resolvedModel,
+                                at: s.at,
+                                began: s.began,
+                                first: s.first,
+                                ended: s.ended,
+                                tokens: s.tokens
+                            )
+                            if let rid = s.responseID, !rid.isEmpty {
+                                callIndexByResponse[rid] = stepCalls.count
+                            }
+                            stepCalls.append(call)
+                        }
+                    } catch {
+                        cursor.incomplete = true
+                    }
+                }
+            }
+            for conflict in stepDateConflicts { stepResponseDates.removeValue(forKey: conflict) }
+
+            var records: [UsageRecord] = []
+            var activities: [UsageActivity] = []
+            var speedRows: [UsageSpeedRow] = []
+            records.reserveCapacity(max(stepCalls.count, fallbackPartials.count))
+            activities.reserveCapacity(max(stepCalls.count, fallbackPartials.count))
+            var seenRawResponses = Set<String>()
+
+            for call in stepCalls {
+                let rawKey: String
+                let eventID: String
+                if let rid = call.responseID, !rid.isEmpty {
+                    seenRawResponses.insert(rid)
+                    rawKey = "\(nsPrefix)\(rid)"
+                    eventID = usageHash(rawKey)
+                } else {
+                    rawKey = "antigravity-step|\(nsPrefix)\(sessionID)|\(call.stepIndex)"
+                    eventID = usageHash(rawKey)
+                }
+                let modelName = String(call.model.prefix(160))
+                let record = UsageRecord(
+                    source: .antigravity,
+                    eventID: eventID,
+                    date: call.at,
+                    model: modelName,
+                    tokens: call.tokens,
+                    session: sessionID
+                )
+                records.append(record)
+                activities.append(UsageActivity(source: .antigravity, id: eventID, session: sessionID, date: call.at, role: .assistant))
+
+                // Magpie `stepTimesOf` / `timesFrom`: TTFT = first - began, decode = ended - first.
+                // Require explicit `first` (viewable_at) within [began, ended] and positive decode duration
+                // so decode TPS is never diluted by prompt prefill / TTFT wait.
+                if let ended = call.ended, ended >= call.began,
+                   let first = call.first, first >= call.began, first <= ended,
+                   call.tokens.output > 0 {
+                    let totalMs = max(Int64(1), Int64((ended.timeIntervalSince(call.began) * 1_000.0).rounded()))
+                    let ttftMs = max(Int64(1), Int64((first.timeIntervalSince(call.began) * 1_000.0).rounded()))
+                    let decodeMs = totalMs - ttftMs
+                    if decodeMs > 0 {
+                        speedRows.append(UsageSpeedRow(
+                            id: usageHash("antigravity-speed|" + rawKey),
+                            source: .antigravity,
+                            date: ended,
+                            model: modelName,
+                            session: sessionID,
+                            outputTokens: call.tokens.output,
+                            decodeMilliseconds: decodeMs,
+                            firstTokenMilliseconds: ttftMs
+                        ))
+                    }
                 }
             }
 
-            if finished {
-                cursor.offset = 0
-                cursor.signature = cursor.boundaryHash
-                cursor.boundaryHash = ""
-                cursor.ledgerIdentity = mainIdentity
-                cursor.ledgerSize = mainSize
-                if highestIdx >= 0 { cursor.position = Int(highestIdx) }
+            // Fallback: include any `gen_metadata` calls whose response ID did not appear with usage in `steps`.
+            for partial in fallbackPartials where !seenRawResponses.contains(partial.rawResponseID) {
+                guard let ts = partial.date ?? stepResponseDates[partial.eventID] else {
+                    cursor.incomplete = true
+                    continue
+                }
+                let eventID = isInsiders ? usageHash("\(nsPrefix)\(partial.rawResponseID)") : partial.eventID
+                let record = UsageRecord(
+                    source: .antigravity,
+                    eventID: eventID,
+                    date: ts,
+                    model: String(partial.model.prefix(160)),
+                    tokens: partial.tokens,
+                    session: sessionID
+                )
+                records.append(record)
+                activities.append(UsageActivity(source: .antigravity, id: eventID, session: sessionID, date: ts, role: .assistant))
             }
+
+            cursor.offset = 0
+            cursor.signature = fingerprint
+            cursor.boundaryHash = ""
+            cursor.ledgerIdentity = mainIdentity
+            cursor.ledgerSize = mainSize
+            if highestGenIdx >= 0 { cursor.position = Int(highestGenIdx) }
 
             return AntiGravityFileResult(
                 file: file,
                 key: key,
-                commitItem: UsageCommitItem(records: records, cursor: cursor, id: key, replace: true, activities: activities),
+                commitItem: UsageCommitItem(
+                    records: records,
+                    cursor: cursor,
+                    id: key,
+                    replace: true,
+                    forceReplace: upgraded || !stepCalls.isEmpty,
+                    activities: activities,
+                    speed: speedRows
+                ),
                 incomplete: cursor.incomplete,
-                pending: !finished,
-                didRead: true,
-                cachedTiming: resultTiming
+                pending: false,
+                didRead: true
             )
         } catch UsageReadError.interrupted {
             return AntiGravityFileResult(file: file, key: key, incomplete: initialCursor.incomplete, pending: true, didRead: false, failed: false)
@@ -355,30 +423,6 @@ extension UsageMonitor {
         } catch {
             return AntiGravityFileResult(file: file, key: key, incomplete: true, pending: false, didRead: false, failed: true)
         }
-    }
-
-    private nonisolated static func antiGravityResponseTimes(_ reader: UsageReadOnlySQLite) throws -> (dates: [String: Date], incomplete: Bool) {
-        // Generator and step indexes have different sequences. Only the response ID identifies the same call.
-        let statement = try reader.prepare("SELECT metadata FROM steps WHERE metadata IS NOT NULL")
-        defer { sqlite3_finalize(statement) }
-        var dates: [String: Date] = [:]
-        var conflicts = Set<String>()
-        var incomplete = false
-        while true {
-            try Task.checkCancellation()
-            let code = sqlite3_step(statement)
-            if code == SQLITE_DONE { break }
-            if code == SQLITE_INTERRUPT { throw UsageReadError.interrupted }
-            guard code == SQLITE_ROW else { throw UsageReadError.incompatible }
-            do {
-                guard let metadata = try reader.blob(statement, 0),
-                      let response = try AntiGravityUsageDecoder.responseTimestamp(metadata) else { continue }
-                if let previous = dates[response.id], previous != response.date { conflicts.insert(response.id) }
-                dates[response.id] = response.date
-            } catch { incomplete = true }
-        }
-        for id in conflicts { dates.removeValue(forKey: id) }
-        return (dates, incomplete || !conflicts.isEmpty)
     }
 }
 

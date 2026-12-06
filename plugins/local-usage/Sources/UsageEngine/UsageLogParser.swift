@@ -85,6 +85,8 @@ struct UsageLogCursor: Codable, Sendable {
     var codexTurnOutputs: [String: Int64]?
     /// Codex：task_complete 一次只出一份样本；重复 resume 不再追加。
     var codexTurnsCompleted: Set<String>?
+    /// Droid：分叉会话复制的父会话消息截止 ID；未越过前不计入本会话时间与活动。
+    var droidForkUntil: String?
 }
 
 enum UsageLogParser {
@@ -289,11 +291,40 @@ enum UsageLogParser {
             cursor.session = usageHash(id)
             return nil
         }
+        if type == "model_change" {
+            if let modelId = UsageValue.string(item["modelId"]), !modelId.isEmpty {
+                cursor.model = String(modelId.prefix(160))
+            } else if let raw = UsageValue.string(item["model"]), !raw.isEmpty {
+                let id = raw.split(separator: "/", maxSplits: 1).last.map(String.init) ?? raw
+                if !id.isEmpty { cursor.model = String(id.prefix(160)) }
+            }
+            return nil
+        }
+        if let type, ["usage", "model_usage", "compaction", "branch_summary"].contains(type) {
+            guard !cursor.session.isEmpty, let usage = item["usage"] as? [String: Any] else { return nil }
+            let id = UsageValue.string(item["id"]) ?? "line-\(cursor.position ?? 0)"
+            let rawModel = UsageValue.string(item["model"] ?? item["modelId"])
+            let model = (rawModel?.isEmpty == false ? rawModel! : cursor.model)
+            let input = try count(usage, "input")
+            let output = try count(usage, "output")
+            let cacheRead = try count(usage, "cacheRead", optional: true)
+            let cacheWrite = try count(usage, "cacheWrite", optional: true)
+            let reasoningKey = usage["reasoning"] == nil ? "reasoningTokens" : "reasoning"
+            let reasoning = try usage[reasoningKey] == nil ? nil : count(usage, reasoningKey)
+            let totalOutput = (reasoning ?? 0) <= output ? output : output + (reasoning ?? 0)
+            let tokens = UsageTokens(input: input + cacheRead + cacheWrite, output: totalOutput,
+                                     cacheRead: cacheRead, cacheWrite: cacheWrite, reasoning: reasoning)
+            guard tokens.total > 0 else { return nil }
+            return UsageRecord(source: source, eventID: usageHash(cursor.session + "|" + id),
+                               date: try UsageValue.date(item["timestamp"]),
+                               model: String(model.prefix(160)), tokens: tokens)
+        }
         guard type == "message", let message = item["message"] as? [String: Any],
               message["role"] as? String == "assistant" else { return nil }
         guard !cursor.session.isEmpty, let usage = message["usage"] as? [String: Any] else { throw UsageReadError.incompatible }
         let id = UsageValue.string(item["id"] ?? message["id"]) ?? "line-\(cursor.position ?? 0)"
-        let model = UsageValue.string(message["model"] ?? message["modelId"] ?? item["model"] ?? item["modelId"]) ?? "未标注模型"
+        let model = UsageValue.string(message["model"] ?? message["modelId"] ?? item["model"] ?? item["modelId"]) ?? cursor.model
+        if model != "未标注模型" { cursor.model = String(model.prefix(160)) }
         let input = try count(usage, "input")
         let output = try count(usage, "output")
         let cacheRead = try count(usage, "cacheRead", optional: true)

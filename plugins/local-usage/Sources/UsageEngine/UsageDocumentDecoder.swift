@@ -214,13 +214,102 @@ extension UsageMonitor {
         }
     }
 
-    func appendDroidUsage(_ file: URL, cursor: UsageLogCursor, result: inout UsageDecoded) throws {
-        try Self.appendDroidUsageStatic(file, cursor: cursor, result: &result)
+    func appendDroidUsage(_ file: URL, cursor: UsageLogCursor, fileModified: Date? = nil, result: inout UsageDecoded) throws {
+        try Self.appendDroidUsageStatic(file, cursor: cursor, fileModified: fileModified, result: &result)
     }
 
-    nonisolated static func appendDroidUsageStatic(_ file: URL, cursor: UsageLogCursor, result: inout UsageDecoded) throws {
+    /// Resolves Factory Droid custom model IDs (`custom:<id>`) aligned with Magpie's `droidModelName`:
+    /// looks up `customModels[].model` in `<factoryRoot>/settings.json`, else strips `custom:` and trailing slot suffix.
+    nonisolated static func resolveDroidModelName(_ raw: String, sessionFile: URL) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "droid" }
+        guard trimmed.hasPrefix("custom:") else { return trimmed }
+
+        // Locate `<factoryRoot>/settings.json` relative to the session file (`<factoryRoot>/sessions/...`)
+        var dir = sessionFile.deletingLastPathComponent()
+        var factoryRoot: URL?
+        for _ in 0..<4 {
+            if dir.lastPathComponent == "sessions" {
+                factoryRoot = dir.deletingLastPathComponent()
+                break
+            }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path { break }
+            dir = parent
+        }
+        if let factoryRoot {
+            let globalSettings = factoryRoot.appendingPathComponent("settings.json")
+            if FileManager.default.fileExists(atPath: globalSettings.path),
+               let rawData = try? readUsageDataStatic(globalSettings),
+               let jsonObj = (try? JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+                    ?? (try? JSONSerialization.jsonObject(with: stripJSONCComments(rawData)) as? [String: Any]),
+               let customModels = jsonObj["customModels"] as? [[String: Any]] {
+                for entry in customModels {
+                    if let id = entry["id"] as? String, id == trimmed,
+                       let model = (entry["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !model.isEmpty {
+                        return model
+                    }
+                }
+            }
+        }
+
+        let withoutPrefix = String(trimmed.dropFirst("custom:".count))
+        if let regex = try? NSRegularExpression(pattern: #"(\-\[[^\]]*\])?\-\d+$"#) {
+            let range = NSRange(withoutPrefix.startIndex..<withoutPrefix.endIndex, in: withoutPrefix)
+            let stripped = regex.stringByReplacingMatches(in: withoutPrefix, range: range, withTemplate: "")
+            if !stripped.isEmpty { return stripped }
+        }
+        return withoutPrefix.isEmpty ? trimmed : withoutPrefix
+    }
+
+    private nonisolated static func stripJSONCComments(_ data: Data) -> Data {
+        guard let text = String(data: data, encoding: .utf8) else { return data }
+        var out = ""
+        out.reserveCapacity(text.count)
+        let chars = Array(text)
+        var i = 0
+        var inString = false
+        var escaped = false
+        while i < chars.count {
+            let c = chars[i]
+            if inString {
+                out.append(c)
+                if escaped { escaped = false }
+                else if c == "\\" { escaped = true }
+                else if c == "\"" { inString = false }
+                i += 1
+                continue
+            }
+            if c == "\"" {
+                inString = true
+                out.append(c)
+                i += 1
+                continue
+            }
+            if c == "/" && i + 1 < chars.count && chars[i + 1] == "/" {
+                i += 2
+                while i < chars.count && chars[i] != "\n" { i += 1 }
+                continue
+            }
+            if c == "/" && i + 1 < chars.count && chars[i + 1] == "*" {
+                i += 2
+                while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
+                i = min(chars.count, i + 2)
+                continue
+            }
+            out.append(c)
+            i += 1
+        }
+        return Data(out.utf8)
+    }
+
+    nonisolated static func appendDroidUsageStatic(_ file: URL, cursor: UsageLogCursor, fileModified: Date? = nil, result: inout UsageDecoded) throws {
         let settings = file.deletingPathExtension().appendingPathExtension("settings.json")
-        guard FileManager.default.fileExists(atPath: settings.path), let date = cursor.firstTime ?? cursor.lastTime else { return }
+        guard FileManager.default.fileExists(atPath: settings.path) else { return }
+        // Magpie `calls_droid.go`: attribute the session's running total to its last message timestamp (fallback file mtime),
+        // so ongoing multi-day sessions show up in rolling 24h.
+        guard let date = cursor.lastTime ?? cursor.firstTime ?? fileModified else { return }
         guard let object = try readUsageDocumentStatic(settings) as? [String: Any], let usage = object["tokenUsage"] as? [String: Any] else { return }
         let output = try UsageValue.count(usage, "outputTokens")
         let thinking = (usage["thinkingTokens"] == nil || usage["thinkingTokens"] is NSNull)
@@ -238,8 +327,11 @@ extension UsageMonitor {
             outputIncludesReasoning: outputIncludesReasoning
         )
         if tokens.total > 0 {
-            result.records.append(UsageRecord(source: .droid, eventID: usageHash(cursor.session + "|summary"), date: date,
-                model: cursor.model, tokens: tokens, project: cursor.project, session: cursor.session))
+            let rawModel = UsageValue.string(object["model"]) ?? cursor.model
+            let resolvedModel = String(resolveDroidModelName(rawModel, sessionFile: file).prefix(160))
+            let transcriptID = usageHash(file.deletingPathExtension().lastPathComponent)
+            result.records.append(UsageRecord(source: .droid, eventID: usageHash(transcriptID + "|summary"), date: date,
+                model: resolvedModel, tokens: tokens, project: cursor.project, session: cursor.session))
         }
     }
 }

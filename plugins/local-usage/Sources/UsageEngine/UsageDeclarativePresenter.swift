@@ -22,23 +22,6 @@ public struct LocalUsageOptions: Equatable, Sendable {
     }
 }
 
-public enum LocalUsagePageMode: String, Sendable {
-    case overview
-    case sources
-}
-
-public struct LocalUsageBanner: Equatable, Sendable {
-    public var title: String
-    public var message: String
-    public var tone: String // neutral | accent | success | warning | critical
-
-    public init(title: String, message: String, tone: String = "neutral") {
-        self.title = title
-        self.message = message
-        self.tone = tone
-    }
-}
-
 /// Builds Host-First native declarative documents (`PluginPageDocument`, `PluginPopoverDocument`, `PluginMenuBarPayload`)
 /// for `com.aibro.plugin.local-usage` (AI用量 v1.1.3+):
 /// - Defaults to rolling 24-hour window instead of calendar "today".
@@ -46,7 +29,7 @@ public struct LocalUsageBanner: Equatable, Sendable {
 /// - Menu bar popover follows Tool-icon header -> indented nested Models hierarchy for instant 380pt scanability.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.1.3"
+    public static let pluginVersion = "1.1.4"
 
     // MARK: - Formatting
 
@@ -321,40 +304,6 @@ public enum UsageDeclarativePresenter {
         ]
     }
 
-    private static func addRootAction(locale: String) -> [String: Any] {
-        let choices: [[String: String]] = UsageSource.allCases.map { src in
-            ["value": src.rawValue, "label": src.title]
-        }
-        return [
-            "id": "root.add",
-            "title": t("添加目录", "Add Folder", locale: locale),
-            "systemImage": "folder.badge.plus",
-            "style": "secondary",
-            "form": [
-                "title": t("添加自定义记录目录", "Add Custom Usage Folder", locale: locale),
-                "subtitle": t("仅只读扫描所选工具的本机用量元数据，不读取对话正文。", "Read-only scan of local usage metadata; prompts are never read.", locale: locale),
-                "submitTitle": t("添加", "Add", locale: locale),
-                "fields": [
-                    [
-                        "key": "source",
-                        "label": t("目标工具", "Tool", locale: locale),
-                        "kind": "choice",
-                        "defaultValue": UsageSource.codex.rawValue,
-                        "required": true,
-                        "choices": choices,
-                    ],
-                    [
-                        "key": "path",
-                        "label": t("目录路径", "Folder Path", locale: locale),
-                        "kind": "text",
-                        "placeholder": "~/.factory/sessions",
-                        "required": true,
-                    ],
-                ],
-            ],
-        ]
-    }
-
     // MARK: - Menu Bar Payload (`menubar.render` & `host.menubar.push`)
 
     public static func menuBarPayload(
@@ -547,15 +496,13 @@ public enum UsageDeclarativePresenter {
         ]
     }
 
-    // MARK: - Main Page Document (`page.render`, Magpie-Inspired Quality)
+    // MARK: - Main Page Document (`page.render`, Minimalist Magpie-Inspired Quality)
 
     public static func pageDocument(
         summary: UsageDashboardSummary,
-        mode: LocalUsagePageMode = .overview,
         locale: String = "zh-Hans",
         supportsBarsBlock: Bool = true,
-        isRefreshing: Bool = false,
-        banner: LocalUsageBanner? = nil
+        isRefreshing: Bool = false
     ) -> [String: Any] {
         let name = t("AI用量", "AI Usage", locale: locale)
         let iso = ISO8601DateFormatter()
@@ -564,13 +511,6 @@ public enum UsageDeclarativePresenter {
         let subtitle: String
         if isRefreshing {
             subtitle = t("正在增量采集本机 AI 工具日志…", "Incrementally scanning local AI tool logs…", locale: locale)
-        } else if mode == .sources {
-            let enabledCount = summary.sources.filter(\.enabled).count
-            subtitle = t(
-                "已启用 \(enabledCount)/\(summary.sources.count) 个本机来源 · 只读元数据，不读正文、不上传",
-                "\(enabledCount)/\(summary.sources.count) local sources enabled · Metadata only, never uploads",
-                locale: locale
-            )
         } else {
             var parts = [
                 windowLongLabel(summary.window, locale: locale),
@@ -583,54 +523,12 @@ public enum UsageDeclarativePresenter {
             subtitle = parts.joined(separator: " · ")
         }
 
-        var headerActions: [[String: Any]] = []
-        if mode == .sources {
-            headerActions.append([
-                "id": "view.overview",
-                "title": t("返回用量", "Back", locale: locale),
-                "style": "secondary",
-            ])
-            headerActions.append(addRootAction(locale: locale))
-            headerActions.append([
-                "id": "reindex",
-                "title": t("重新索引", "Reindex", locale: locale),
-                "style": "secondary",
-            ])
-        } else {
-            headerActions.append([
-                "id": "view.sources",
-                "title": t("采集来源", "Sources", locale: locale),
-                "style": "secondary",
-            ])
-            headerActions.append(addRootAction(locale: locale))
-        }
-
-        var blocks: [[String: Any]] = []
-        if let banner {
-            blocks.append([
-                "type": "callout",
-                "id": "usage-banner",
-                "title": banner.title,
-                "message": banner.message,
-                "tone": banner.tone,
-                "action": [
-                    "id": "banner.dismiss",
-                    "title": t("知道了", "Dismiss", locale: locale),
-                    "style": "quiet",
-                ],
-            ])
-        }
-
-        if mode == .sources {
-            blocks.append(contentsOf: buildSourcesModeBlocks(summary: summary, locale: locale))
-        } else {
-            blocks.append(contentsOf: buildOverviewBlocks(summary: summary, locale: locale, supportsBarsBlock: supportsBarsBlock))
-        }
+        let blocks = buildOverviewBlocks(summary: summary, locale: locale, supportsBarsBlock: supportsBarsBlock)
 
         return [
             "title": name,
             "subtitle": subtitle,
-            "headerActions": headerActions,
+            "headerActions": [] as [[String: Any]],
             "blocks": blocks,
             "refreshedAt": iso.string(from: summary.generatedAt),
         ]
@@ -652,25 +550,6 @@ public enum UsageDeclarativePresenter {
                 "title": t("正在补齐历史记录", "Syncing Historical Logs", locale: locale),
                 "message": t("\(names) 正在后台增量同步，数值将自动刷新。", "Syncing \(names) in background; totals update automatically.", locale: locale),
                 "tone": "neutral",
-                "action": [
-                    "id": "view.sources",
-                    "title": t("查看来源", "View Sources", locale: locale),
-                    "style": "quiet",
-                ],
-            ])
-        } else if !summary.incompleteSources.isEmpty {
-            let names = summary.incompleteSources.prefix(4).map(\.source.title).joined(separator: "、")
-            blocks.append([
-                "type": "callout",
-                "id": "page-incomplete",
-                "title": t("部分来源读取受限", "Partial Collection", locale: locale),
-                "message": t("\(names) 存在格式不支持或缺少依赖（如 DSH 需本机 zstd）。", "\(names) had unsupported entries or missing dependencies.", locale: locale),
-                "tone": "warning",
-                "action": [
-                    "id": "view.sources",
-                    "title": t("查看来源", "Sources", locale: locale),
-                    "style": "quiet",
-                ],
             ])
         }
 
@@ -764,10 +643,11 @@ public enum UsageDeclarativePresenter {
                 "id": "page-empty",
                 "systemImage": "chart.bar",
                 "title": t("\(windowLongLabel(summary.window, locale: locale))暂无用量记录", "No Usage in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
-                "message": t("可切换到 7 天 / 30 天，或在「采集来源」确认工具目录。", "Switch to 7d / 30d or inspect configured tools in Sources.", locale: locale),
+                "message": t("可切换到 7 天 / 30 天或点击刷新检查最新本机日志。", "Switch to 7d / 30d or refresh to scan local logs.", locale: locale),
                 "action": [
-                    "id": "view.sources",
-                    "title": t("管理采集来源", "Manage Sources", locale: locale),
+                    "id": "refresh",
+                    "title": t("刷新", "Refresh", locale: locale),
+                    "systemImage": "arrow.clockwise",
                     "style": "secondary",
                 ],
             ])
@@ -856,102 +736,6 @@ public enum UsageDeclarativePresenter {
             "layout": "compact",
             "rows": groupedRows,
         ])
-
-        return blocks
-    }
-
-    private static func buildSourcesModeBlocks(
-        summary: UsageDashboardSummary,
-        locale: String
-    ) -> [[String: Any]] {
-        var blocks: [[String: Any]] = []
-        let activeTotalsBySource = Dictionary(uniqueKeysWithValues: summary.tools.map { ($0.source, $0.tokens.total) })
-
-        // Partition into detected/active sources first, then undetected sources
-        let sortedSources = summary.sources.sorted { lhs, rhs in
-            let lActive = activeTotalsBySource[lhs.source] ?? 0
-            let rActive = activeTotalsBySource[rhs.source] ?? 0
-            if lActive != rActive { return lActive > rActive }
-            let lFound = !(lhs.message.contains("未找到数据目录"))
-            let rFound = !(rhs.message.contains("未找到数据目录"))
-            if lFound != rFound { return lFound }
-            return lhs.source.title < rhs.source.title
-        }
-
-        let detected = sortedSources.filter { (activeTotalsBySource[$0.source] ?? 0) > 0 || !$0.message.contains("未找到数据目录") }
-        let others = sortedSources.filter { (activeTotalsBySource[$0.source] ?? 0) == 0 && $0.message.contains("未找到数据目录") }
-
-        func makeSourceRow(_ status: UsageSourceStatus) -> [String: Any] {
-            let activeTokens = activeTotalsBySource[status.source] ?? 0
-            let valueText = activeTokens > 0 ? formatCompactTokens(activeTokens) : (status.enabled ? t("已开启", "On", locale: locale) : t("已关闭", "Off", locale: locale))
-            let tone: String
-            if !status.enabled { tone = "neutral" }
-            else if status.incomplete == true { tone = "warning" }
-            else if activeTokens > 0 { tone = "success" }
-            else { tone = "neutral" }
-            return [
-                "id": "src-\(status.source.rawValue)",
-                "title": status.source.title,
-                "subtitle": status.message,
-                "symbol": toolSymbol(for: status.source),
-                "value": valueText,
-                "badgeTone": tone,
-                "action": [
-                    "id": "source.toggle",
-                    "title": status.enabled ? t("停用", "Disable", locale: locale) : t("启用", "Enable", locale: locale),
-                    "style": "quiet",
-                    "payload": [
-                        "source": status.source.rawValue,
-                        "enabled": !status.enabled,
-                    ],
-                ],
-            ]
-        }
-
-        if !detected.isEmpty {
-            blocks.append([
-                "type": "list",
-                "id": "sources-detected",
-                "title": t("已检测到的本机工具", "Detected Local Tools", locale: locale),
-                "layout": "compact",
-                "rows": detected.map(makeSourceRow),
-            ])
-        }
-
-        if !summary.roots.isEmpty {
-            let rootRows: [[String: Any]] = summary.roots.map { root in
-                [
-                    "id": "root-\(root.id.uuidString)",
-                    "title": "\(root.source.title) · \(root.name)",
-                    "subtitle": t("用户添加的只读目录", "User-added read-only folder", locale: locale),
-                    "symbol": "folder",
-                    "badgeTone": "accent",
-                    "action": [
-                        "id": "root.remove",
-                        "title": t("移除", "Remove", locale: locale),
-                        "style": "destructive",
-                        "payload": ["id": root.id.uuidString],
-                    ],
-                ]
-            }
-            blocks.append([
-                "type": "list",
-                "id": "sources-custom-roots",
-                "title": t("自定义目录", "Custom Folders", locale: locale),
-                "layout": "compact",
-                "rows": rootRows,
-            ])
-        }
-
-        if !others.isEmpty {
-            blocks.append([
-                "type": "list",
-                "id": "sources-other",
-                "title": t("其他支持的工具（共 \(summary.sources.count) 项）", "Other Supported Tools (\(summary.sources.count) total)", locale: locale),
-                "layout": "compact",
-                "rows": others.map(makeSourceRow),
-            ])
-        }
 
         return blocks
     }

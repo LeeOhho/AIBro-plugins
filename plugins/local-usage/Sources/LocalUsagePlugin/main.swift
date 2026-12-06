@@ -127,8 +127,6 @@ private actor LocalUsageCoordinator {
     private var hostCapabilities: Set<String> = []
     private var options = LocalUsageOptions()
     private var activeWindow: UsageDashboardWindow = .hours24
-    private var pageMode: LocalUsagePageMode = .overview
-    private var banner: LocalUsageBanner?
     private var isRefreshing = false
     private var lastCollectedAt: Date = .distantPast
     private var lastPushedRevision: Int64 = -1
@@ -327,19 +325,16 @@ private actor LocalUsageCoordinator {
                 let summary = try await owner.dashboardSummary(window: activeWindow)
                 let doc = UsageDeclarativePresenter.pageDocument(
                     summary: summary,
-                    mode: pageMode,
                     locale: locale,
                     supportsBarsBlock: supportsBarsBlock(),
-                    isRefreshing: isRefreshing,
-                    banner: banner
+                    isRefreshing: isRefreshing
                 )
                 writer.writeResponse(id: id, result: doc)
 
             case "page.action":
                 let actionID = params["actionId"] as? String ?? ""
-                let payload = params["payload"] as? [String: Any] ?? [:]
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let updatedDoc = try await handlePageAction(actionID: actionID, payload: payload, monitor: owner)
+                let updatedDoc = try await handlePageAction(actionID: actionID, monitor: owner)
                 writer.writeResponse(id: id, result: updatedDoc)
 
             // MARK: Legacy `usage.*` JSON-RPC methods (preserved for full host compatibility)
@@ -414,28 +409,15 @@ private actor LocalUsageCoordinator {
 
     private func handlePageAction(
         actionID: String,
-        payload: [String: Any],
         monitor: UsageMonitor
     ) async throws -> [String: Any] {
-        let isEn = locale.lowercased().hasPrefix("en")
         switch actionID {
         case "window.24h":
             activeWindow = .hours24
-            banner = nil
         case "window.7d":
             activeWindow = .days7
-            banner = nil
         case "window.30d":
             activeWindow = .days30
-            banner = nil
-        case "view.sources":
-            pageMode = .sources
-            banner = nil
-        case "view.overview":
-            pageMode = .overview
-            banner = nil
-        case "banner.dismiss":
-            banner = nil
         case "refresh":
             isRefreshing = true
             defer { isRefreshing = false }
@@ -446,64 +428,6 @@ private actor LocalUsageCoordinator {
                 rounds += 1
                 if snap.pendingSources.isEmpty { break }
             }
-            banner = nil
-        case "source.toggle":
-            if let rawSource = payload["source"] as? String,
-               let source = UsageSource(rawValue: rawSource),
-               let enabled = payload["enabled"] as? Bool {
-                _ = try await monitor.setEnabled(enabled, source: source)
-                if enabled {
-                    _ = try? await monitor.collect(scheduled: false)
-                    lastCollectedAt = .now
-                }
-            }
-        case "root.add":
-            let values = payload["values"] as? [String: Any] ?? payload
-            let rawSource = (values["source"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawPath = (values["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let source = UsageSource(rawValue: rawSource), !rawPath.isEmpty else {
-                banner = LocalUsageBanner(
-                    title: isEn ? "Invalid Folder" : "目录参数无效",
-                    message: isEn ? "Select a tool and provide a valid local folder path." : "请选择目标工具并填写有效的本机目录路径。",
-                    tone: "warning"
-                )
-                break
-            }
-            let expanded = NSString(string: rawPath).expandingTildeInPath
-            do {
-                _ = try await monitor.addRoot(URL(fileURLWithPath: expanded, isDirectory: true), source: source)
-                _ = try? await monitor.collect(scheduled: false)
-                lastCollectedAt = .now
-                banner = LocalUsageBanner(
-                    title: isEn ? "Folder Added" : "已添加目录",
-                    message: "\(source.title): \(expanded)",
-                    tone: "success"
-                )
-            } catch {
-                banner = LocalUsageBanner(
-                    title: isEn ? "Failed to Add Folder" : "添加目录失败",
-                    message: error.localizedDescription,
-                    tone: "warning"
-                )
-            }
-        case "root.remove":
-            if let rawID = payload["id"] as? String, let uuid = UUID(uuidString: rawID) {
-                _ = try await monitor.removeRoot(uuid)
-                banner = LocalUsageBanner(
-                    title: isEn ? "Folder Removed" : "已移除自定义目录",
-                    message: isEn ? "Removed from future scans." : "后续采集不再扫描该目录。",
-                    tone: "neutral"
-                )
-            }
-        case "reindex":
-            _ = try await monitor.reindex()
-            _ = try? await monitor.collect(scheduled: false)
-            lastCollectedAt = .now
-            banner = LocalUsageBanner(
-                title: isEn ? "Reindex Started" : "已开始重新索引",
-                message: isEn ? "Rebuilding local usage history incrementally." : "正在后台增量重建本机用量历史。",
-                tone: "accent"
-            )
         default:
             break
         }
@@ -512,11 +436,9 @@ private actor LocalUsageCoordinator {
         pushMenuBarAndInvalidate(target: "popover", summary: summary)
         return UsageDeclarativePresenter.pageDocument(
             summary: summary,
-            mode: pageMode,
             locale: locale,
             supportsBarsBlock: supportsBarsBlock(),
-            isRefreshing: isRefreshing,
-            banner: banner
+            isRefreshing: isRefreshing
         )
     }
 }

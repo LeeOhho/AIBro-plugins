@@ -9,7 +9,7 @@ enum UsageSourcePaths {
         case .zcode: paths = [".zcode/cli/db"]
         case .openclaw: paths = [".openclaw/agents"]
         case .pi: paths = [".pi/agent/sessions"]
-        case .antigravity: paths = [".gemini/antigravity/conversations", ".gemini/antigravity-cli/conversations"]
+        case .antigravity: paths = [".gemini/antigravity/conversations", ".gemini/antigravity-insiders/conversations", ".gemini/antigravity-cli/conversations"]
         case .claudeCode: paths = [".claude/projects", ".claude/transcripts", "Library/Application Support/Claude/local-agent-mode-sessions"]
         case .grok: paths = [".grok/sessions"]
         case .copilot: paths = [".copilot/session-state"]
@@ -47,6 +47,53 @@ enum UsageSourcePaths {
                 }
             }
         }
+        if source == .antigravity {
+            // Magpie `calls_agy.go`: discover T3 Code Antigravity ACP conversation stores if present.
+            let env = ProcessInfo.processInfo.environment
+            let t3Base: URL = {
+                if let custom = env["T3CODE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                    return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+                }
+                return home.appendingPathComponent(".t3")
+            }()
+            for state in ["userdata", "dev"] {
+                let providersDir = t3Base.appendingPathComponent("\(state)/providers/antigravity")
+                if let profiles = try? FileManager.default.contentsOfDirectory(atPath: providersDir.path) {
+                    for profile in profiles.prefix(256) {
+                        let convDir = providersDir.appendingPathComponent("\(profile)/antigravity-acp/conversations")
+                        if FileManager.default.fileExists(atPath: convDir.path) {
+                            roots.append(convDir)
+                        }
+                    }
+                }
+            }
+        }
+        if source == .droid {
+            if let override = ProcessInfo.processInfo.environment["FACTORY_HOME_OVERRIDE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !override.isEmpty {
+                let expanded = (override as NSString).expandingTildeInPath
+                roots.append(URL(fileURLWithPath: expanded).appendingPathComponent(".factory/sessions"))
+            }
+        }
+        if source == .opencode {
+            let env = ProcessInfo.processInfo.environment
+            if let xdg = env["XDG_DATA_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !xdg.isEmpty {
+                roots.append(URL(fileURLWithPath: (xdg as NSString).expandingTildeInPath).appendingPathComponent("opencode"))
+            }
+            if let dbPath = env["OPENCODE_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !dbPath.isEmpty, dbPath != ":memory:" {
+                let resolved = dbPath.hasPrefix("/")
+                    ? URL(fileURLWithPath: dbPath)
+                    : home.appendingPathComponent(".local/share/opencode").appendingPathComponent(dbPath)
+                roots.append(resolved.deletingLastPathComponent())
+            }
+        }
+        if source == .kimi {
+            if let kimiHome = ProcessInfo.processInfo.environment["KIMI_CODE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !kimiHome.isEmpty {
+                roots.append(URL(fileURLWithPath: (kimiHome as NSString).expandingTildeInPath).appendingPathComponent("sessions"))
+            }
+        }
         if source == .mcode {
             // MiniMax 新版 CLI 可重定位家目录（MINIMAX_DATA_DIR/MAVIS_DATA_DIR/MCODE_HOME），
             // 也可能生成 ~/.minimax-<profile> 分配置；各家的 v2/sqlite 一并扫描，
@@ -70,9 +117,23 @@ enum UsageSourcePaths {
                 roots.append(home.appendingPathComponent("Library/Application Support/\(host)/User/globalStorage/\(storage)"))
             }
         }
-        // 同一路径只保留一次（默认目录与重定位目录可能重合）。
+        // 同一路径只保留一次；若内置别名目录（如 ~/.mavis -> ~/.minimax）指向已收录的真实目录，直接去重避免软链接误报。
         var seen = Set<String>()
-        return roots.filter { seen.insert($0.standardizedFileURL.path).inserted }
+        var seenResolved = Set<String>()
+        var filtered: [URL] = []
+        for url in roots {
+            let stdPath = url.standardizedFileURL.path
+            guard seen.insert(stdPath).inserted else { continue }
+            if FileManager.default.fileExists(atPath: stdPath) {
+                let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+                if resolved != stdPath, seenResolved.contains(resolved) {
+                    continue
+                }
+                seenResolved.insert(resolved)
+            }
+            filtered.append(url)
+        }
+        return filtered
     }
 
     static func accepts(_ file: URL, source: UsageSource) -> Bool {
@@ -90,7 +151,14 @@ enum UsageSourcePaths {
         case .trae: return name == "traces.jsonl" || name == "events.jsonl"
         case .cline, .roo: return name == "ui_messages.json" && parts.contains("tasks")
         case .amp: return name.hasPrefix("T-") && ext == "json"
-        case .opencode: return name == "opencode.db" || (ext == "json" && parts.contains("message"))
+        case .opencode:
+            if name == "opencode.db" || (ext == "json" && parts.contains("message")) { return true }
+            if let custom = ProcessInfo.processInfo.environment["OPENCODE_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !custom.isEmpty, custom != ":memory:",
+               name == URL(fileURLWithPath: custom).lastPathComponent {
+                return true
+            }
+            return false
         case .zcode: return name == "db.sqlite"
         case .mimocode: return name == "mimocode.db"
         case .alma: return name == "chat_threads.db"

@@ -53,6 +53,193 @@ extension UsageMonitor {
         return rows
     }
 
+    /// OpenCode 2.x (`session_v2` + `session_message`) reader aligned with Magpie's `ocV2DB` & `calls_opencode.go`.
+    /// Checks `kv` key `'migration.v1-v2'` (`phase == "completed"`) or absence of v1 `message` table;
+    /// when a v1-to-v2 migration is still in progress, also reads un-migrated v1 rows without double counting.
+    private func collectOpenCodeV2(
+        _ reader: UsageReadOnlySQLite,
+        file: URL,
+        key: String,
+        cursor initialCursor: UsageLogCursor,
+        fingerprint: String,
+        deadline: UInt64
+    ) throws -> UsageReadBatch {
+        var cursor = initialCursor
+        let hasV1Messages = try !reader.columns("message").isEmpty
+        let hasV1Sessions = try !reader.columns("session").isEmpty
+        let v1Migrated = !hasV1Messages || !hasV1Sessions || Self.openCodeV1Migrated(reader)
+        let v2Columns = try reader.columns("session_message")
+        let incremental = v1Migrated && v2Columns.contains("time_updated")
+
+        if cursor.offset == 0 {
+            cursor.boundaryHash = fingerprint
+            if !incremental { cursor.incomplete = false }
+        }
+
+        let pageLimit = 8_000
+        let v2ModelExpr = """
+            COALESCE(
+                NULLIF(TRIM(json_extract(m.data,'$.model.id')),''),
+                CASE WHEN m.type='compaction' THEN (
+                    SELECT NULLIF(TRIM(json_extract(prev.data,'$.model.id')),'')
+                    FROM session_message prev
+                    WHERE prev.session_id=m.session_id AND prev.type='assistant' AND prev.seq<m.seq
+                    AND NULLIF(TRIM(json_extract(prev.data,'$.model.id')),'') IS NOT NULL
+                    ORDER BY prev.seq DESC LIMIT 1
+                ) END
+            )
+            """
+        let v2TimeExpr = "COALESCE(json_extract(m.data,'$.time.completed'),json_extract(m.data,'$.time.created'),m.time_created)"
+        let v2RoleExpr = "CASE WHEN m.type='compaction' THEN 'assistant' ELSE m.type END"
+        let v2Where = incremental
+            ? "WHERE m.type IN ('user','assistant','compaction') AND (m.time_updated>? OR (m.time_updated=? AND m.rowid>?))"
+            : "WHERE m.type IN ('user','assistant','compaction')"
+
+        let sql: String
+        if v1Migrated {
+            let watermark = incremental ? ",m.time_updated,m.rowid" : ""
+            let ordering = incremental ? "m.time_updated,m.rowid" : "m.time_created,m.id"
+            sql = """
+                SELECT m.id,\(v2TimeExpr),\(v2ModelExpr),json_extract(m.data,'$.tokens'),
+                s.directory,m.session_id,\(v2RoleExpr),json_extract(m.data,'$.time')\(watermark)
+                FROM session_message m LEFT JOIN session_v2 s ON s.id=m.session_id
+                \(v2Where) ORDER BY \(ordering)
+                """
+        } else {
+            let v1Cols = try reader.columns("message")
+            let v1Session = v1Cols.contains("session_id") ? "m.session_id" : "json_extract(m.data,'$.sessionID')"
+            sql = """
+                SELECT m.id,\(v2TimeExpr),\(v2ModelExpr),json_extract(m.data,'$.tokens'),
+                s.directory,m.session_id,\(v2RoleExpr),json_extract(m.data,'$.time')
+                FROM session_message m LEFT JOIN session_v2 s ON s.id=m.session_id
+                WHERE m.type IN ('user','assistant','compaction')
+                UNION ALL
+                SELECT m.id,m.time_created,json_extract(m.data,'$.modelID'),json_extract(m.data,'$.tokens'),
+                COALESCE(json_extract(m.data,'$.path.root'),json_extract(m.data,'$.path.cwd')),
+                \(v1Session),json_extract(m.data,'$.role'),json_extract(m.data,'$.time')
+                FROM message m
+                WHERE \(v1Session) NOT IN (SELECT id FROM session_v2)
+                ORDER BY 2,1
+                """
+        }
+
+        let statement = try reader.prepare(sql + (incremental ? " LIMIT \(pageLimit + 1)" : " LIMIT \(pageLimit + 1) OFFSET ?"))
+        defer { sqlite3_finalize(statement) }
+
+        var records: [UsageRecord] = []
+        var activities: [UsageActivity] = []
+        var speedRows: [UsageSpeedRow] = []
+        var totalBytes = 0
+        var finished = false
+
+        while true {
+            try Task.checkCancellation()
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+            if incremental {
+                sqlite3_bind_double(statement, 1, cursor.modified)
+                sqlite3_bind_double(statement, 2, cursor.modified)
+                sqlite3_bind_int64(statement, 3, Int64(cursor.offset))
+            } else {
+                sqlite3_bind_int64(statement, 1, Int64(cursor.offset))
+            }
+            var pageRows = 0
+            var pageFinished = true
+            var interrupted = false
+            while true {
+                try Task.checkCancellation()
+                let code = sqlite3_step(statement)
+                if code == SQLITE_DONE { break }
+                if code == SQLITE_INTERRUPT {
+                    pageFinished = false
+                    interrupted = true
+                    break
+                }
+                guard code == SQLITE_ROW else { throw UsageReadError.incompatible }
+                if pageRows == pageLimit { pageFinished = false; break }
+                pageRows += 1
+                if incremental {
+                    cursor.modified = sqlite3_column_double(statement, 8)
+                    cursor.offset = UInt64(sqlite3_column_int64(statement, 9))
+                }
+                do {
+                    func text(_ column: Int32) -> String? {
+                        guard sqlite3_column_type(statement, column) != SQLITE_NULL else { return nil }
+                        return database.text(statement, column)
+                    }
+                    guard let identifier = text(0), let stamp = text(1) else { throw UsageReadError.incompatible }
+                    let timestamp: Date
+                    if let number = Double(stamp) { timestamp = try UsageValue.date(number) }
+                    else { timestamp = try UsageValue.date(stamp) }
+                    let model = text(2) ?? "未标注模型"
+                    let project = UsageValue.project(text(4))
+                    let session = text(5).map(usageHash)
+                    let role = text(6)
+                    let id = usageHash("opencode||" + identifier)
+                    if let session, let role, let activityRole = UsageActivity.Role(rawValue: role), [.user, .assistant].contains(activityRole) {
+                        activities.append(UsageActivity(source: .opencode, id: id, session: session, project: project, date: timestamp, role: activityRole))
+                    }
+                    guard role == nil || role == "assistant" else { continue }
+                    guard let raw = text(3) else { continue }
+                    totalBytes += raw.utf8.count
+                    guard let usage = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else { throw UsageReadError.incompatible }
+                    let tokens = try UsageLedgerSchema.tokens(usage, source: .opencode)
+                    guard tokens.total > 0 else { continue }
+                    let trimmedModel = String(model.prefix(160))
+                    records.append(UsageRecord(source: .opencode, eventID: id, date: timestamp, model: trimmedModel,
+                        tokens: tokens, project: project, session: session))
+
+                    // OpenCode 2 records explicit `time.created`, `time.firstToken`, `time.completed` (ms) on streamed responses.
+                    if tokens.output > 0, let rawTime = text(7),
+                       let timeObj = try? JSONSerialization.jsonObject(with: Data(rawTime.utf8)) as? [String: Any],
+                       let created = (timeObj["created"] as? NSNumber)?.int64Value,
+                       let firstToken = (timeObj["firstToken"] as? NSNumber)?.int64Value,
+                       let completed = (timeObj["completed"] as? NSNumber)?.int64Value,
+                       created > 0, firstToken >= created, completed > firstToken {
+                        speedRows.append(UsageSpeedRow(
+                            id: usageHash("opencode-speed|" + identifier),
+                            source: .opencode,
+                            date: Date(timeIntervalSince1970: Double(completed) / 1_000.0),
+                            model: trimmedModel,
+                            session: session,
+                            outputTokens: tokens.output,
+                            decodeMilliseconds: completed - firstToken,
+                            firstTokenMilliseconds: max(0, firstToken - created)
+                        ))
+                    }
+                } catch { cursor.incomplete = true }
+            }
+            if !incremental { cursor.offset += UInt64(pageRows) }
+            if pageFinished {
+                finished = true
+                break
+            }
+            if interrupted || DispatchTime.now().uptimeNanoseconds >= deadline || records.count + activities.count >= 16_000 {
+                break
+            }
+        }
+        if finished {
+            cursor.offset = 0
+            cursor.signature = cursor.boundaryHash
+            cursor.boundaryHash = ""
+            if incremental { cursor.modified = max(0, cursor.modified - 1) }
+        }
+        try database.commit(records, cursor: cursor, id: key, replace: true, activities: activities, speed: speedRows)
+        return UsageReadBatch(bytes: totalBytes, incomplete: cursor.incomplete, pending: !finished, didRead: true)
+    }
+
+    private static func openCodeV1Migrated(_ reader: UsageReadOnlySQLite) -> Bool {
+        guard let cols = try? reader.columns("kv"), cols.contains("key"), cols.contains("value"),
+              let stmt = try? reader.prepare("SELECT value FROM kv WHERE key='migration.v1-v2' LIMIT 1") else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW, let ptr = sqlite3_column_text(stmt, 0) else { return false }
+        let raw = String(cString: ptr)
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else { return false }
+        return (obj["phase"] as? String) == "completed"
+    }
+
     func collectLedger(_ file: URL, source: UsageSource, deadline: UInt64 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000) throws -> UsageReadBatch {
         try UsageDatabase.checkPath(file)
         var fingerprint = ""
@@ -78,9 +265,15 @@ extension UsageMonitor {
         if source == .mcode, cursor.layer != "mcode-message-model-v1" {
             cursor = UsageLogCursor(); cursor.layer = "mcode-message-model-v1"
         }
-        // v2 层：在模型字段合同上叠加 zCode 速度明细；一次性重放补齐历史、行内幂等不双计。
-        if source == .zcode, cursor.layer != "zcode-message-model-v2" {
-            cursor = UsageLogCursor(); cursor.layer = "zcode-message-model-v2"
+        if source == .opencode, cursor.layer != "opencode-v2-schema-v1" {
+            cursor = UsageLogCursor(); cursor.layer = "opencode-v2-schema-v1"
+        }
+        // v3 层：对齐 Magpie zCode forkOrigin 复制消息去重与自适应 reasoning 契约；
+        // 首次升级触发全量重放 + 成员清扫（sweep），把历史重复计入的 fork 副本从 usage_events 移除。
+        if source == .zcode, cursor.layer != "zcode-message-model-v3" {
+            cursor = UsageLogCursor()
+            cursor.layer = "zcode-message-model-v3"
+            cursor.generation = UUID().uuidString
         }
         cursor.ledgerIdentity = identity; cursor.ledgerSize = size
         if cursor.signature == fingerprint, cursor.offset == 0 { return UsageReadBatch(incomplete: cursor.incomplete) }
@@ -94,11 +287,22 @@ extension UsageMonitor {
         }
         let queryDeadline = max(deadline, DispatchTime.now().uptimeNanoseconds + 600_000_000)
         let reader = try UsageReadOnlySQLite(file: file, deadline: queryDeadline)
+
+        // OpenCode 2.x uses `session_v2` + `session_message` instead of legacy `session` + `message`.
+        if source == .opencode {
+            let hasSessionV2 = (try? !reader.columns("session_v2").isEmpty) == true
+                && (try? !reader.columns("session_message").isEmpty) == true
+            if hasSessionV2 {
+                return try collectOpenCodeV2(reader, file: file, key: key, cursor: cursor, fingerprint: fingerprint, deadline: deadline)
+            }
+        }
+
+        let isFullSweepReplay = cursor.generation != nil
         let incremental: Bool
         let sql: String
         let statement: OpaquePointer
         do {
-            incremental = try [.zcode, .opencode, .mimocode].contains(source) && reader.columns("message").contains("time_updated")
+            incremental = try !isFullSweepReplay && [.zcode, .opencode, .mimocode].contains(source) && reader.columns("message").contains("time_updated")
             if cursor.offset == 0 {
                 cursor.boundaryHash = fingerprint
                 if !incremental { cursor.incomplete = false }
@@ -199,9 +403,21 @@ extension UsageMonitor {
                 break
             }
         }
+        var shouldSweep = false
         if finished {
             cursor.offset = 0; cursor.signature = cursor.boundaryHash; cursor.boundaryHash = ""
-            if incremental { cursor.modified = max(0, cursor.modified - 1) }
+            if incremental {
+                cursor.modified = max(0, cursor.modified - 1)
+            } else if isFullSweepReplay {
+                shouldSweep = !cursor.incomplete
+                if source == .zcode,
+                   let maxStmt = try? reader.prepare("SELECT MAX(time_updated) FROM message"),
+                   sqlite3_step(maxStmt) == SQLITE_ROW {
+                    let maxUpdated = sqlite3_column_double(maxStmt, 0)
+                    sqlite3_finalize(maxStmt)
+                    cursor.modified = max(0, maxUpdated - 1)
+                }
+            }
         }
         var speedRows: [UsageSpeedRow] = []
         if source == .zcode, finished {
@@ -211,9 +427,18 @@ extension UsageMonitor {
                 speedRows = try collectZCodeSpeed(reader, file: file)
             } catch UsageReadError.interrupted {
                 finished = false
+                shouldSweep = false
             } catch { cursor.incomplete = true }
         }
-        try database.commit(records, cursor: cursor, id: key, replace: true, activities: activities, speed: speedRows)
+        var savedCursor = cursor
+        if finished && isFullSweepReplay {
+            // Keep generation in the commit item for `sweep`, then clear it for subsequent incremental reads.
+            savedCursor.generation = nil
+        }
+        try database.commit(records, cursor: cursor, id: key, replace: true, activities: activities, speed: speedRows, sweep: shouldSweep)
+        if finished && isFullSweepReplay {
+            try database.save(savedCursor, table: "usage_cursors", id: key)
+        }
         return UsageReadBatch(bytes: totalBytes, incomplete: cursor.incomplete, pending: !finished, didRead: true)
     }
 }
@@ -253,20 +478,35 @@ enum UsageLedgerSchema {
         case .zcode, .opencode, .mimocode:
             let columns = try reader.columns("message")
             let session = columns.contains("session_id") ? "m.session_id" : "json_extract(m.data,'$.sessionID')"
-            var exclusion = ""
+            var conditions: [String] = []
             if source == .mimocode {
                 let check = try reader.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_import'")
                 defer { sqlite3_finalize(check) }
-                if sqlite3_step(check) == SQLITE_ROW { exclusion = " WHERE NOT EXISTS(SELECT 1 FROM external_import e WHERE e.session_id=m.session_id)" }
+                if sqlite3_step(check) == SQLITE_ROW {
+                    conditions.append("NOT EXISTS(SELECT 1 FROM external_import e WHERE e.session_id=m.session_id)")
+                }
             }
-            if incremental { exclusion += (exclusion.isEmpty ? " WHERE " : " AND ") + "(m.time_updated>? OR (m.time_updated=? AND m.rowid>?))" }
+            if source == .zcode {
+                // Magpie `zcDB.copied`: exclude forked/side-chat message copies whose original still exists in `message`.
+                conditions.append("""
+                    NOT (json_type(m.data,'$.metadata.forkOrigin.messageId')='text'
+                         AND NULLIF(TRIM(json_extract(m.data,'$.metadata.forkOrigin.messageId')),'') IS NOT NULL
+                         AND json_extract(m.data,'$.metadata.forkOrigin.messageId')<>m.id
+                         AND EXISTS(SELECT 1 FROM message o WHERE o.id=json_extract(m.data,'$.metadata.forkOrigin.messageId')))
+                    """)
+            }
+            if incremental {
+                conditions.append("(m.time_updated>? OR (m.time_updated=? AND m.rowid>?))")
+            }
+            let exclusion = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
             let watermark = incremental ? ",m.time_updated,m.rowid" : ""
             let ordering = incremental ? "m.time_updated,m.rowid" : "m.time_created,m.id"
-            // Current zCode assistant records use modelId; older records used modelID.
+            // Current zCode assistant records use modelId / model.id; older records used modelID.
             // Read the model from this response, never from the user's or session's current selection.
             let model = source == .zcode ? """
                 COALESCE(CASE WHEN json_type(m.data,'$.modelId')='text' THEN NULLIF(TRIM(json_extract(m.data,'$.modelId')),'') END,
-                         CASE WHEN json_type(m.data,'$.modelID')='text' THEN NULLIF(TRIM(json_extract(m.data,'$.modelID')),'') END)
+                         CASE WHEN json_type(m.data,'$.modelID')='text' THEN NULLIF(TRIM(json_extract(m.data,'$.modelID')),'') END,
+                         CASE WHEN json_type(m.data,'$.model.id')='text' THEN NULLIF(TRIM(json_extract(m.data,'$.model.id')),'') END)
                 """ : "json_extract(m.data,'$.modelID')"
             // zCode has no required session join: path.root/cwd is present in assistant metadata.
             return """
@@ -368,8 +608,13 @@ enum UsageLedgerSchema {
     static func tokens(_ usage: [String: Any], source: UsageSource) throws -> UsageTokens {
         switch source {
         case .zcode:
+            let output = try UsageValue.count(usage, "output")
+            let reasoning = (UsageValue.at(usage, "reasoning") == nil || UsageValue.at(usage, "reasoning") is NSNull)
+                ? nil
+                : try UsageValue.count(usage, "reasoning")
+            let outputIncludesReasoning = (reasoning ?? 0) <= output
             return try UsageValue.tokens(usage, input: "input", output: "output", read: "cache.read", write: "cache.write",
-                reasoning: "reasoning", inputIncludesCache: true)
+                reasoning: "reasoning", inputIncludesCache: true, outputIncludesReasoning: outputIncludesReasoning)
         case .opencode, .mimocode:
             return try UsageValue.tokens(usage, input: "input", output: "output", read: "cache.read", write: "cache.write",
                 reasoning: "reasoning", outputIncludesReasoning: false)
