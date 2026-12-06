@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T02:35:57Z",
+  "updatedAt": "2026-12-06T03:10:26Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -68,21 +68,25 @@
       "id": "com.aibro.plugin.local-usage",
       "name": "AI用量",
       "nameEn": "AI Usage",
-      "version": "1.1.2",
-      "minHostVersion": "1.0.0",
-      "summary": "离线增量统计 30 个本机 AI 开发工具的 Token 用量、缓存命中率、趋势明细与真实调用速度，不读正文、不上传。",
-      "summaryEn": "Offline incremental token usage, cache hit rate, trend breakdown, and real throughput analytics across 30 local AI dev tools — zero prompt reading or uploads.",
+      "version": "1.1.3",
+      "minHostVersion": "1.2.4",
+      "summary": "离线增量统计 30 个本机 AI 开发工具的 24 小时与历史 Token 用量、缓存命中率、工具模型分布与真实生成速度，不读正文、不上传。",
+      "summaryEn": "Offline incremental 24h and historical token usage, cache hit rate, grouped tool-to-model breakdown, and measured decode speed across 30 local AI tools — zero prompt reading or uploads.",
       "icon": "chart.bar",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/local-usage-v1.1.2/local-usage-1.1.2-darwin-arm64.tar.gz",
-      "sha256": "169e35eff9444d13781a9094b14e692efcbf60498efc1dfc8c237e7ae8225eda",
-      "sizeBytes": 732186,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/local-usage-v1.1.3/local-usage-1.1.3-darwin-arm64.tar.gz",
+      "sha256": "4544cd6575102db07401b85680c275553fc9bf42d22cc3e275389ebacedd1af2",
+      "sizeBytes": 814500,
       "capabilities": [
-        "local.usage"
+        "local.usage",
+        "ui.page",
+        "ui.popover",
+        "host.events"
       ],
       "slots": {
-        "menuBarMetrics": false,
-        "overviewCard": true,
+        "menuBarMetrics": true,
+        "overviewCard": false,
+        "popoverCard": true,
         "sidebarPage": {
           "id": "usage",
           "title": "AI用量",
