@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T08:38:36Z",
+  "updatedAt": "2026-12-06T08:39:04Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -104,17 +104,17 @@
     },
     {
       "id": "com.aibro.plugin.mac-monitor",
-      "name": "Mac 状态监控",
+      "name": "本机监控",
       "nameEn": "Mac Monitor",
-      "version": "1.6.0",
+      "version": "1.6.1",
       "minHostVersion": "1.1.0",
-      "summary": "实时监控 Mac 网速、CPU/GPU 温度与各核心柱阵、风扇转速、内存与 Swap、磁盘读写、功耗、蓝牙电量与应用级进程，并支持一键内存回收与可重建大缓存瘦身。",
-      "summaryEn": "Real-time telemetry for network, CPU/GPU temperature & per-core load, fan speed, memory & swap, disk I/O, power, Bluetooth battery, app-grouped processes, plus one-click RAM purge & safe cache cleanup.",
+      "summary": "实时监测网速、CPU/GPU、内存、磁盘、功耗与高占用应用，支持一键内存回收与安全缓存清理。",
+      "summaryEn": "Real-time Mac telemetry for network, CPU/GPU, memory, disk, power, and top apps, with one-click RAM purge and safe cache cleanup.",
       "icon": "cpu",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v1.6.0/mac-monitor-1.6.0-darwin-arm64.tar.gz",
-      "sha256": "28ccff276f7b85107829883e72b7a2f4a1eb621d936edeb6c5ed9c1b6921bca6",
-      "sizeBytes": 350697,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v1.6.1/mac-monitor-1.6.1-darwin-arm64.tar.gz",
+      "sha256": "9aa1120dc2a11c519af35e5ca034c4f030a91c5f08c236caa1ea123e226d76d5",
+      "sizeBytes": 344886,
       "capabilities": [
         "companion",
         "ui.page",
@@ -136,15 +136,15 @@
       "permissions": [
         {
           "kind": "system.telemetry",
-          "reason": "只读读取本机 CPU、GPU、内存/Swap、网卡流量与代理状态、磁盘容量/读写/SMART、本机电源/SMC 功耗、蓝牙外设电量与进程占用"
+          "reason": "只读读取本机 CPU、GPU、内存、网络、磁盘、功耗、蓝牙电量与进程占用。"
         },
         {
           "kind": "system.maintenance",
-          "reason": "仅在你主动点击「一键优化」时，请求原生管理员授权执行内存缓存回收（purge）与系统 DNS 刷新，并清理浏览器/Electron 渲染缓存、开发工具可重建缓存与过期日志，绝不触碰登录态、Cookie 或个人文件"
+          "reason": "仅在手动点击「一键优化」时请求管理员授权回收内存、刷新 DNS 并清理可重建缓存，不触碰登录态或个人文件。"
         },
         {
           "kind": "host.notifications",
-          "reason": "当磁盘 SMART 异常、系统盘空间严重不足、进程持续高 CPU 或蓝牙外设电量低于 20% 时发送低频桌面提醒"
+          "reason": "在磁盘异常、空间不足、持续高负载或蓝牙低电量时推送低频提醒。"
         }
       ]
     },
