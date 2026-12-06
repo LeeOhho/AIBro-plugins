@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.plugin.ai-tasks",
+  "name": "AI任务",
+  "nameEn": "AI Tasks",
+  "version": "1.0.0",
+  "minHostVersion": "1.2.2",
+  "summary": "只读显示正在运行的 AI 代理进程、已运行时长与工作目录名。进程退出即消失，不保留历史，不读取正文或项目文件。",
+  "summaryEn": "Read-only list of running AI agent processes, elapsed time, and the working directory name. A task disappears when its process exits. No history, prompts, or project files.",
+  "icon": "timer",
+  "runtime": {
+    "kind": "executable",
+    "entry": "bin/aibro-plugin-ai-tasks",
+    "transport": "stdio-jsonrpc",
+    "lifecycle": "resident"
+  },
+  "capabilities": [
+    "companion",
+    "ui.page",
+    "ui.popover",
+    "host.events"
+  ],
+  "slots": {
+    "menuBarMetrics": true,
+    "overviewCard": false,
+    "popoverCard": true,
+    "sidebarPage": {
+      "id": "ai-tasks",
+      "title": "AI任务",
+      "titleEn": "AI Tasks",
+      "systemImage": "timer",
+      "order": 20
+    }
+  },
+  "permissions": [
+    {
+      "kind": "process.aiSessions",
+      "reason": "只读识别正在运行的 AI 代理进程、已运行时长与工作目录名，不读取正文或项目文件"
+    }
+  ],
+  "optionsSchema": [
+    {
+      "key": "refreshSeconds",
+      "title": "采样间隔",
+      "description": "后台查看代理进程的刷新周期",
+      "kind": "choice",
+      "defaultValue": "3",
+      "choices": [
+        { "value": "2", "label": "2 秒" },
+        { "value": "3", "label": "3 秒（推荐）" },
+        { "value": "5", "label": "5 秒" },
+        { "value": "10", "label": "10 秒" }
+      ]
+    },
+    {
+      "key": "showProject",
+      "title": "显示目录名",
+      "description": "在任务行显示工作目录的最后一段名称",
+      "kind": "toggle",
+      "defaultValue": true
+    }
+  ]
+}

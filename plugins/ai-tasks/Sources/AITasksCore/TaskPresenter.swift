@@ -1,0 +1,192 @@
+import Foundation
+
+struct TaskOptions: Sendable, Equatable {
+    var refreshSeconds: Double = 3
+    var showProject: Bool = true
+    var english: Bool = false
+
+    mutating func apply(raw: [String: Any]) {
+        if let value = raw["refreshSeconds"] as? String, let seconds = Double(value) {
+            refreshSeconds = min(30, max(2, seconds))
+        } else if let value = raw["refreshSeconds"] as? NSNumber {
+            refreshSeconds = min(30, max(2, value.doubleValue))
+        }
+        if let value = raw["showProject"] as? Bool {
+            showProject = value
+        } else if let value = raw["showProject"] as? NSNumber {
+            showProject = value.boolValue
+        }
+        if let locale = raw["locale"] as? String {
+            english = TaskPresenter.isEnglish(locale)
+        }
+    }
+}
+
+enum TaskPresenter {
+    static let pluginID = "com.aibro.plugin.ai-tasks"
+    static let pluginVersion = "1.0.0"
+
+    static func isEnglish(_ locale: String) -> Bool {
+        locale.lowercased().hasPrefix("en")
+    }
+
+    static func menuBarPayload(snapshot: AITaskSnapshot, options: TaskOptions) -> [String: Any] {
+        let english = options.english
+        let name = english ? "AI Tasks" : "AI任务"
+        let lead = snapshot.tasks.first
+        let symbol = "timer"
+        let compact: String
+        let standard: String
+        let detailed: String
+        let tone: String
+        if snapshot.tasks.isEmpty {
+            let idle = english ? "Idle" : "空闲"
+            compact = idle
+            standard = idle
+            detailed = idle
+            tone = "neutral"
+        } else if snapshot.tasks.count == 1, let lead {
+            let elapsed = TaskSession.formatElapsed(lead.elapsedSeconds)
+            compact = "\(lead.toolName) \(elapsed)"
+            if let project = menuProject(lead.project) {
+                standard = "\(lead.toolName) \(elapsed) · \(project)"
+                detailed = "\(lead.toolName) · \(elapsed) · \(project)"
+            } else {
+                standard = compact
+                detailed = "\(lead.toolName) · \(elapsed)"
+            }
+            tone = "healthy"
+        } else {
+            let count = snapshot.tasks.count
+            compact = "\(count)"
+            standard = english ? "\(count) tasks" : "\(count) 任务"
+            if let lead {
+                let elapsed = TaskSession.formatElapsed(lead.elapsedSeconds)
+                detailed = "\(standard) · \(lead.toolName) \(elapsed)"
+            } else {
+                detailed = standard
+            }
+            tone = "healthy"
+        }
+        return [
+            "pluginID": pluginID,
+            "pluginName": name,
+            "symbol": symbol,
+            "compactText": compact,
+            "standardText": standard,
+            "detailedText": detailed,
+            "tone": tone,
+            "tooltip": detailed,
+            "needsAttention": false,
+        ]
+    }
+
+    static func popoverDocument(snapshot: AITaskSnapshot, options: TaskOptions) -> [String: Any] {
+        let english = options.english
+        return [
+            "title": english ? "AI Tasks" : "AI任务",
+            "blocks": blocks(snapshot: snapshot, options: options, rowLimit: 6),
+        ]
+    }
+
+    static func pageDocument(snapshot: AITaskSnapshot, options: TaskOptions) -> [String: Any] {
+        let english = options.english
+        let interval = Int(options.refreshSeconds.rounded())
+        var document: [String: Any] = [
+            "title": english ? "AI Tasks" : "AI任务",
+            "subtitle": english ? "Every \(interval)s" : "每 \(interval) 秒",
+            "headerActions": [
+                [
+                    "id": "refresh",
+                    "title": english ? "Refresh" : "刷新",
+                    "systemImage": "arrow.clockwise",
+                    "style": "secondary",
+                ],
+            ],
+            "blocks": blocks(snapshot: snapshot, options: options, rowLimit: 24),
+        ]
+        let formatter = ISO8601DateFormatter()
+        document["refreshedAt"] = formatter.string(from: snapshot.collectedAt == .distantPast ? .now : snapshot.collectedAt)
+        return document
+    }
+
+    private static func blocks(snapshot: AITaskSnapshot, options: TaskOptions, rowLimit: Int) -> [[String: Any]] {
+        let english = options.english
+        let runningCount = snapshot.tasks.filter { $0.phase == .running }.count
+        let waitingCount = snapshot.tasks.count - runningCount
+        var countCard: [String: Any] = [
+            "id": "task-count",
+            "label": english ? "Tasks" : "任务",
+            "symbol": "timer",
+            "value": "\(snapshot.tasks.count)",
+            "tone": runningCount > 0 ? "accent" : "neutral",
+        ]
+        if runningCount > 0 && waitingCount > 0 {
+            countCard["detail"] = english ? "\(runningCount) running" : "\(runningCount) 个进行中"
+        } else if waitingCount > 0 && runningCount == 0 && !snapshot.tasks.isEmpty {
+            countCard["detail"] = english ? "Waiting" : "等待"
+        }
+        var longestCard: [String: Any] = [
+            "id": "task-longest",
+            "label": english ? "Longest" : "最久",
+            "symbol": "clock",
+            "value": snapshot.tasks.first.map { TaskSession.formatElapsed($0.elapsedSeconds) } ?? "—",
+            "tone": "neutral",
+        ]
+        if let lead = snapshot.tasks.first {
+            longestCard["detail"] = lead.toolName
+        }
+        var blocks: [[String: Any]] = [
+            [
+                "type": "metrics",
+                "id": "task-summary",
+                "style": "bento",
+                "items": [countCard, longestCard],
+            ],
+        ]
+        if snapshot.tasks.isEmpty {
+            blocks.append([
+                "type": "empty",
+                "id": "task-empty",
+                "systemImage": "timer",
+                "title": english ? "No running tasks" : "没有进行中的任务",
+                "message": english ? "Leaves when the agent process exits" : "进程退出后即消失",
+            ])
+            return blocks
+        }
+        let rows: [[String: Any]] = snapshot.tasks.prefix(rowLimit).map { task in
+            var row: [String: Any] = [
+                "id": task.id,
+                "title": task.toolName,
+                "symbol": "terminal",
+                "value": TaskSession.formatElapsed(task.elapsedSeconds),
+                "badge": phaseLabel(task.phase, english: english),
+                "badgeTone": task.phase == .running ? "accent" : "neutral",
+            ]
+            if let project = task.project {
+                row["subtitle"] = project
+            }
+            return row
+        }
+        blocks.append([
+            "type": "list",
+            "id": "task-list",
+            "title": english ? "Live" : "当前任务",
+            "layout": "compact",
+            "rows": rows,
+        ])
+        return blocks
+    }
+
+    private static func phaseLabel(_ phase: AITaskPhase, english: Bool) -> String {
+        switch phase {
+        case .running: english ? "Running" : "进行中"
+        case .waiting: english ? "Waiting" : "等待"
+        }
+    }
+
+    private static func menuProject(_ project: String?) -> String? {
+        guard let project, !project.isEmpty, project.count <= 16 else { return nil }
+        return project
+    }
+}

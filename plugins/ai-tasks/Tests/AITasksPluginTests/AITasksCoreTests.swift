@@ -1,0 +1,248 @@
+import Foundation
+import Testing
+@testable import AITasksCore
+
+private func process(
+    pid: Int32,
+    ppid: Int32 = 1,
+    elapsed: Int = 30,
+    state: String = "S",
+    cpu: Double = 0,
+    command: String
+) -> ListedProcess {
+    ListedProcess(pid: pid, ppid: ppid, elapsedSeconds: elapsed, state: state, cpuPercent: cpu, command: command)
+}
+
+@Test("ps parser reads etime, state, and the remainder as the command")
+func parseProcessList() {
+    let text = """
+      42  7 01:02:03 R  12.5 /opt/homebrew/bin/claude --resume
+      9  1 1-02:00:00 S  0.0 /usr/bin/login
+      3  1 00:04 Z  0.0 <defunct>
+    """
+    let parsed = TaskSession.parseProcessList(text)
+    #expect(parsed.count == 2)
+    #expect(parsed[0].pid == 42)
+    #expect(parsed[0].ppid == 7)
+    #expect(parsed[0].elapsedSeconds == 3_723)
+    #expect(parsed[0].state == "R")
+    #expect(parsed[0].cpuPercent == 12.5)
+    #expect(parsed[0].command == "/opt/homebrew/bin/claude --resume")
+    #expect(parsed[1].elapsedSeconds == 93_600)
+}
+
+@Test("elapsed formatting stays short")
+func formatElapsed() {
+    #expect(TaskSession.formatElapsed(8) == "8s")
+    #expect(TaskSession.formatElapsed(125) == "2m")
+    #expect(TaskSession.formatElapsed(3_700) == "1h 1m")
+    #expect(TaskSession.formatElapsed(90_000) == "1d 1h")
+    #expect(TaskSession.formatElapsed(-1) == "—")
+}
+
+@Test("known agent executables match and GUI apps do not")
+func matchAgents() {
+    #expect(TaskSession.toolName(command: "claude", executablePath: "/opt/homebrew/bin/claude") == "Claude Code")
+    #expect(TaskSession.toolName(command: "codex exec", executablePath: "/usr/local/bin/codex") == "Codex")
+    #expect(TaskSession.toolName(
+        command: "node /Users/lee/.npm/@anthropic-ai/claude-code/cli.js",
+        executablePath: "/usr/local/bin/node"
+    ) == "Claude Code")
+    #expect(TaskSession.toolName(
+        command: "/Applications/Cursor.app/Contents/MacOS/Cursor",
+        executablePath: "/Applications/Cursor.app/Contents/MacOS/Cursor"
+    ) == nil)
+    #expect(TaskSession.toolName(
+        command: "node server.js",
+        executablePath: "/usr/local/bin/node"
+    ) == nil)
+    #expect(TaskSession.toolName(command: "pi", executablePath: "/usr/bin/pi") == nil)
+    #expect(TaskSession.toolName(command: "pi", executablePath: "/opt/homebrew/bin/pi") == "PI")
+    #expect(TaskSession.toolName(
+        command: "/opt/homebrew/bin/aibro-plugin-ai-tasks",
+        executablePath: "/opt/homebrew/bin/aibro-plugin-ai-tasks"
+    ) == nil)
+    #expect(TaskSession.toolName(
+        command: "copilot-language-server",
+        executablePath: "/opt/homebrew/bin/copilot-language-server"
+    ) == nil)
+}
+
+@Test("child agents collapse into the parent session")
+func collapseChildren() {
+    let processes = [
+        process(pid: 10, state: "S", cpu: 0.2, command: "/opt/homebrew/bin/claude"),
+        process(pid: 11, ppid: 10, state: "R", cpu: 40, command: "node /opt/claude-code/cli.js"),
+    ]
+    let paths: [Int32: String] = [
+        10: "/opt/homebrew/bin/claude",
+        11: "/usr/local/bin/node",
+    ]
+    let tasks = TaskSession.assemble(processes: processes, executablePaths: paths, projectNames: [:], showProject: true, selfPID: 1)
+    #expect(tasks.map(\.pid) == [10])
+    #expect(tasks[0].toolName == "Claude Code")
+    #expect(tasks[0].phase == .running)
+}
+
+@Test("running agents sort ahead of idle ones")
+func sortRunningFirst() {
+    let processes = [
+        process(pid: 2, elapsed: 500, state: "S", cpu: 0, command: "codex"),
+        process(pid: 3, elapsed: 20, state: "R", cpu: 10, command: "gemini"),
+    ]
+    let paths: [Int32: String] = [2: "/opt/homebrew/bin/codex", 3: "/opt/homebrew/bin/gemini"]
+    let tasks = TaskSession.assemble(processes: processes, executablePaths: paths, projectNames: [:], showProject: false, selfPID: 99)
+    #expect(tasks.map(\.toolName) == ["Gemini", "Codex"])
+}
+
+@Test("project names keep only the last path component")
+func projectNames() {
+    #expect(TaskSession.projectBasename(cwd: "/Users/lee/Desktop/work/AIBro", home: "/Users/lee") == "AIBro")
+    #expect(TaskSession.projectBasename(cwd: "/Users/lee", home: "/Users/lee") == nil)
+    #expect(TaskSession.projectBasename(cwd: "/opt/homebrew/bin", home: "/Users/lee") == nil)
+    #expect(TaskSession.projectBasename(cwd: "/Users/lee/.codex", home: "/Users/lee") == nil)
+    #expect(TaskSession.projectBasename(cwd: "/Users/lee/Library/Application Support/AI Bro", home: "/Users/lee") == nil)
+    #expect(TaskSession.parseLsofCwd("p42\nfcwd\nn/Users/lee/Desktop/work/AIBro\n")[42] == "/Users/lee/Desktop/work/AIBro")
+}
+
+@Test("menu bar is idle with no tasks and names the single running agent")
+func menuBarCopy() {
+    let idle = TaskPresenter.menuBarPayload(snapshot: .empty, options: TaskOptions())
+    #expect(idle["compactText"] as? String == "空闲")
+    #expect(idle["tone"] as? String == "neutral")
+    #expect(idle["gaugeFraction"] == nil)
+
+    var english = TaskOptions()
+    english.english = true
+    let idleEn = TaskPresenter.menuBarPayload(snapshot: .empty, options: english)
+    #expect(idleEn["compactText"] as? String == "Idle")
+
+    let snapshot = AITaskSnapshot(collectedAt: .now, tasks: [
+        AITask(pid: 7, toolName: "Codex", elapsedSeconds: 720, phase: .running, project: "AIBro"),
+    ])
+    let payload = TaskPresenter.menuBarPayload(snapshot: snapshot, options: TaskOptions())
+    #expect(payload["compactText"] as? String == "Codex 12m")
+    #expect(payload["standardText"] as? String == "Codex 12m · AIBro")
+    #expect(payload["tone"] as? String == "healthy")
+
+    let many = AITaskSnapshot(collectedAt: .now, tasks: [
+        AITask(pid: 7, toolName: "Codex", elapsedSeconds: 720, phase: .running, project: nil),
+        AITask(pid: 8, toolName: "Gemini", elapsedSeconds: 30, phase: .waiting, project: nil),
+    ])
+    let manyPayload = TaskPresenter.menuBarPayload(snapshot: many, options: english)
+    #expect(manyPayload["compactText"] as? String == "2")
+    #expect(manyPayload["standardText"] as? String == "2 tasks")
+}
+
+@Test("empty page uses an empty block and a real zero, not a fake progress")
+func pageEmptyAndList() throws {
+    let page = TaskPresenter.pageDocument(snapshot: .empty, options: TaskOptions())
+    let blocks = try #require(page["blocks"] as? [[String: Any]])
+    #expect(blocks.contains { ($0["type"] as? String) == "empty" })
+    let metrics = try #require(blocks.first { ($0["id"] as? String) == "task-summary" })
+    let items = try #require(metrics["items"] as? [[String: Any]])
+    #expect(items[0]["value"] as? String == "0")
+    #expect(items[0]["progress"] == nil)
+    #expect(items[1]["value"] as? String == "—")
+
+    let snapshot = AITaskSnapshot(collectedAt: .now, tasks: [
+        AITask(pid: 4, toolName: "Claude Code", elapsedSeconds: 5, phase: .running, project: "AIBro"),
+    ])
+    let live = TaskPresenter.pageDocument(snapshot: snapshot, options: TaskOptions())
+    let liveBlocks = try #require(live["blocks"] as? [[String: Any]])
+    #expect(!liveBlocks.contains { ($0["type"] as? String) == "empty" })
+    let list = try #require(liveBlocks.first { ($0["type"] as? String) == "list" })
+    let rows = try #require(list["rows"] as? [[String: Any]])
+    #expect(rows[0]["title"] as? String == "Claude Code")
+    #expect(rows[0]["subtitle"] as? String == "AIBro")
+    #expect(rows[0]["value"] as? String == "5s")
+    let actions = try #require(live["headerActions"] as? [[String: Any]])
+    #expect(actions.count == 1)
+    #expect(actions[0]["style"] as? String == "secondary")
+}
+
+@Test("resident Cursor helpers stay hidden until they are actually busy")
+func residentCursorHelper() {
+    let now = Date(timeIntervalSince1970: 1_000)
+    let idle = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .waiting, project: "AIBro")
+    let cli = AITask(pid: 6, toolName: "Codex", elapsedSeconds: 40, phase: .waiting, project: nil)
+    var memory: [Int32: ResidentMemory] = [:]
+    let hidden = TaskSession.refineResident(tasks: [idle, cli], now: now, memory: &memory)
+    #expect(hidden.map(\.pid) == [6])
+    #expect(memory.isEmpty)
+
+    let busy = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .running, project: "AIBro")
+    let started = TaskSession.refineResident(tasks: [busy], now: now, memory: &memory)
+    #expect(started.map(\.elapsedSeconds) == [0])
+    let later = TaskSession.refineResident(tasks: [busy], now: now.addingTimeInterval(9), memory: &memory)
+    #expect(later.map(\.elapsedSeconds) == [9])
+
+    let paused = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .waiting, project: "AIBro")
+    let grace = TaskSession.refineResident(tasks: [paused], now: now.addingTimeInterval(15), memory: &memory)
+    #expect(grace.map(\.phase) == [.waiting])
+    let gone = TaskSession.refineResident(tasks: [paused], now: now.addingTimeInterval(30), memory: &memory)
+    #expect(gone.isEmpty)
+}
+
+@Test("handshake speaks protocol version 1 and follows locale")
+func handshakeAndLocale() {
+    let collector = StubCollector()
+    collector.snapshot = AITaskSnapshot(collectedAt: .now, tasks: [
+        AITask(pid: 4, toolName: "Codex", elapsedSeconds: 10, phase: .waiting, project: "AIBro"),
+    ])
+    let box = ResponseBox()
+    let server = AITasksServer(collector: collector, writer: { box.append($0) }, enableTimer: false)
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "plugin.handshake",
+        "params": ["protocolVersion": 1, "locale": "zh-Hans", "options": ["refreshSeconds": "5"]],
+    ])
+    let handshake = box.messages.first { $0["id"] as? Int == 1 }
+    let result = handshake?["result"] as? [String: Any]
+    #expect(result?["protocolVersion"] as? Int == 1)
+    #expect(result?["pluginID"] as? String == "com.aibro.plugin.ai-tasks")
+
+    box.clear()
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "method": "plugin.localeChanged",
+        "params": ["locale": "en"],
+    ])
+    let pushed = box.messages.first { ($0["method"] as? String) == "host.menubar.push" }
+    let params = pushed?["params"] as? [String: Any]
+    #expect(params?["pluginName"] as? String == "AI Tasks")
+    #expect(params?["compactText"] as? String == "Codex 10s")
+
+    box.clear()
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "page.render",
+    ])
+    let page = (box.messages.first { $0["id"] as? Int == 2 }?["result"] as? [String: Any])
+    #expect(page?["title"] as? String == "AI Tasks")
+    #expect(page?["subtitle"] as? String == "Every 5s")
+}
+
+private final class StubCollector: AgentProcessCollecting, @unchecked Sendable {
+    var snapshot = AITaskSnapshot.empty
+    func collect(showProject: Bool) -> AITaskSnapshot? { snapshot }
+}
+
+private final class ResponseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [[String: Any]] = []
+
+    func append(_ message: [String: Any]) {
+        lock.withLock { storage.append(message) }
+    }
+
+    var messages: [[String: Any]] {
+        lock.withLock { storage }
+    }
+
+    func clear() {
+        lock.withLock { storage.removeAll() }
+    }
+}
