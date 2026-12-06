@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T08:16:56Z",
+  "updatedAt": "2026-12-06T08:38:36Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "minHostVersion": "1.2.2",
-      "summary": "只读自动检测本机已登录 AI 工具可用额度（Codex、MiniMax Code、Droid、Grok Build、WorkBuddy、ZCode、Claude Code、Kimi Code、Copilot 等，探测不到自动隐藏），并支持自定义多 Key API 额度监控。",
-      "summaryEn": "Read-only auto-detection of local signed-in AI tool quotas (Codex, MiniMax Code, Droid, Grok Build, WorkBuddy, ZCode, Claude Code, Kimi Code, Copilot — auto-hidden when unavailable) plus custom multi-key API quota monitoring.",
+      "summary": "只读监测本机 AI 订阅与自定义 API 额度。",
+      "summaryEn": "Track local AI subscriptions and custom API quotas.",
       "icon": "key.horizontal",
       "replaces": [
         "com.aibro.plugin.codex-quota",
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.4.0/ai-subscriptions-1.4.0-darwin-arm64.tar.gz",
-      "sha256": "03ce249e69966051879735a979e3fed7a6b482c9ab059f6c2650bb44b4337c62",
-      "sizeBytes": 7004360,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.4.1/ai-subscriptions-1.4.1-darwin-arm64.tar.gz",
+      "sha256": "b2ef690577671889966e8367d840fae58f888685430d47dbfe78f1d1c5ce4178",
+      "sizeBytes": 7021863,
       "capabilities": [
         "quota.codex",
         "quota.api",
