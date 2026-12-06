@@ -43,23 +43,8 @@ func (e *Engine) RenderPage() PageDocument {
 		})
 	}
 
-	// 1. Primary Bento Small-Card Grid (Codex + merged 1-card-per-URL API cards; zero bars/hero/list!)
+	// 1. Primary Bento Small-Card Grid (auto-detected local subscriptions that have readable quota + merged API cards)
 	topCards, periodGroups := buildSubscriptionCards(st, opts, supportsRings, false)
-
-	// Avoid stretching a lone card across the entire window width when no APIs are configured yet.
-	if len(topCards) == 1 && len(st.Providers) == 0 {
-		topCards = append(topCards,
-			UIMetricItem{
-				ID:     "card-api-empty-hint",
-				Label:  "自定义 API",
-				Value:  "0 个服务",
-				Detail: "点击右上角「新增」录入",
-				Tone:   "neutral",
-				Symbol: "key.horizontal",
-			},
-			buildMenuBarFocusSmallCard(st, opts),
-		)
-	}
 
 	if len(topCards) > 0 {
 		blocks = append(blocks, buildPageSubscriptionBlocks(topCards, supportsRings)...)
@@ -96,14 +81,14 @@ func (e *Engine) RenderPage() PageDocument {
 		breakdownCount++
 	}
 
-	// 4. Empty onboarding card when user has not added any custom API services yet
-	if len(st.Providers) == 0 {
+	// 4. Empty onboarding card when user has neither detected local subscriptions nor custom API services
+	if len(topCards) == 0 && len(periodGroups) == 0 && len(st.Providers) == 0 {
 		blocks = append(blocks, UIBlock{
 			Type:        "empty",
 			ID:          "api-empty",
 			SystemImage: "key.horizontal",
-			Title:       "暂无自定义 API 服务",
-			Message:     "为每个 API 地址命名，支持同一地址一次录入或追加多把 Key，全部经基座 AES-GCM 加密保管。",
+			Title:       "暂无可用订阅额度",
+			Message:     "登录本机 AI 工具后将自动只读探测额度；也可点击右上角「新增」录入自定义 API 服务。",
 			Action:      addProviderAction("添加 API 服务", "primary"),
 		})
 	}
@@ -117,6 +102,8 @@ func (e *Engine) RenderPage() PageDocument {
 			*headerAddKeysAction(st.Providers),
 			*headerManageSubscriptionAction(st, opts),
 		)
+	} else if countSwitchableFocusTargets(st, opts) >= 2 {
+		headerActions = append(headerActions, *headerManageSubscriptionAction(st, opts))
 	}
 	headerActions = append(headerActions, UIAction{
 		ID:          "refresh.all",
@@ -154,6 +141,15 @@ func buildSubscriptionCards(
 	if opts.EnableCodex {
 		metricCards = append(metricCards, buildCodexSmallCards(st, supportsRings, compact)...)
 	}
+	if opts.EnableLocalAutoDetect {
+		for _, ls := range st.LocalSubs {
+			mItems, barBlock := buildLocalSubCardRepresentation(ls, st.Focus, supportsRings, compact)
+			metricCards = append(metricCards, mItems...)
+			if barBlock != nil {
+				barCards = append(barCards, *barBlock)
+			}
+		}
+	}
 
 	for _, p := range st.Providers {
 		mItems, barBlock := buildProviderCardRepresentation(p, st.Focus, supportsRings, compact)
@@ -166,26 +162,21 @@ func buildSubscriptionCards(
 	return metricCards, barCards
 }
 
+func isCodexVisible(cx store.CodexSnapshot) bool {
+	return cx.Status == "available" && (cx.FiveHourPercent != nil || cx.SevenDayPercent != nil)
+}
+
+func isLocalSubVisible(ls store.LocalSubSnapshot) bool {
+	return ls.Status == "available" && len(ls.Quotas) > 0
+}
+
 func buildCodexSmallCards(st store.State, supportsRings bool, compact bool) []UIMetricItem {
 	cx := st.Codex
-	isFocused := st.Focus.Kind == "codex"
-
-	if cx.Status != "available" {
-		tone := "neutral"
-		if cx.Status == "signedOut" || cx.Status == "unavailable" {
-			tone = "warning"
-		}
-		return []UIMetricItem{{
-			ID:        "card-codex-status",
-			Label:     "Codex",
-			Value:     codexHeroValue(cx),
-			Detail:    codexPopoverSubtitle(cx),
-			Tone:      tone,
-			Symbol:    "chevron.left.forwardslash.chevron.right",
-			Badge:     codexBadgeText(isFocused, cx.Status),
-			BadgeTone: tone,
-		}}
+	if !isCodexVisible(cx) {
+		// Auto-hide when not logged in or quota cannot be probed (zero placeholder clutter).
+		return nil
 	}
+	isFocused := st.Focus.Kind == "codex"
 
 	codexQuotas := codexQuotaItems(cx)
 	if supportsRings && len(codexQuotas) > 0 {
@@ -317,6 +308,184 @@ func hasSparklineVariation(vals []float64) bool {
 		}
 	}
 	return maxV-minV >= 0.005
+}
+
+func buildLocalSubCardRepresentation(
+	ls store.LocalSubSnapshot,
+	focus store.FocusTarget,
+	supportsRings bool,
+	compact bool,
+) ([]UIMetricItem, *UIBlock) {
+	if !isLocalSubVisible(ls) {
+		return nil, nil
+	}
+	isFocused := focus.Kind == "local" && focus.LocalID == ls.ID
+	periodic := extractPeriodicQuotas(ls.Quotas)
+	numeric := extractNumericQuotas(ls.Quotas)
+	frac := fractionFromQuota(ls.Quotas)
+
+	badge := "正常"
+	badgeTone := "success"
+	if isFocused {
+		badge = "盯盘"
+		badgeTone = "accent"
+	} else if frac != nil && *frac < 0.15 {
+		badge = "告急"
+		badgeTone = "critical"
+	} else if frac != nil && *frac < 0.40 {
+		badge = "偏低"
+		badgeTone = "warning"
+	} else if p := strings.TrimSpace(ls.Plan); p != "" && len([]rune(p)) <= 8 {
+		badge = p
+		badgeTone = "neutral"
+	}
+
+	var detailParts []string
+	if r := firstPeriodicResetClock(ls.Quotas); r != "" {
+		detailParts = append(detailParts, r)
+	}
+	if !compact {
+		if t := formatShortClock(ls.LastCheckedAt); t != "" {
+			detailParts = append(detailParts, t)
+		}
+	}
+	detail := strings.Join(detailParts, " · ")
+
+	sym := ls.Symbol
+	if sym == "" {
+		sym = "gauge.with.dots.needle.67percent"
+	}
+
+	// Periodic windows -> ring gauge card (or multi-card on older hosts; ZERO vertical bars!)
+	if len(periodic) >= 2 {
+		if supportsRings {
+			val := formatPercent(mostConstrainedPercent(periodic))
+			if len(numeric) > 0 {
+				val = formatQuotaList(numeric)
+			}
+			return []UIMetricItem{{
+				ID:        "card-local-" + ls.ID,
+				Label:     ls.Name,
+				Value:     val,
+				Detail:    detail,
+				Tone:      uiToneForFraction(frac),
+				Symbol:    sym,
+				Badge:     badge,
+				BadgeTone: badgeTone,
+				Rings:     buildRingsForQuotas("local-"+ls.ID, periodic),
+			}}, nil
+		}
+		if compact {
+			val := formatPercent(mostConstrainedPercent(periodic))
+			if len(numeric) > 0 {
+				val = formatQuotaList(numeric)
+			}
+			var wParts []string
+			for _, q := range periodic {
+				wParts = append(wParts, fmt.Sprintf("%s %s", windowShortLabel(q.Window), formatPercent(q.Amount)))
+			}
+			return []UIMetricItem{{
+				ID:        "card-local-" + ls.ID,
+				Label:     ls.Name,
+				Value:     val,
+				Detail:    strings.Join(wParts, " · "),
+				Progress:  frac,
+				Tone:      uiToneForFraction(frac),
+				Symbol:    sym,
+				Badge:     badge,
+				BadgeTone: badgeTone,
+			}}, nil
+		}
+		periodCards := make([]UIMetricItem, 0, len(periodic))
+		for idx, q := range periodic {
+			f := clampUnitFraction(q.Amount / 100.0)
+			fCopy := f
+			wDetail := formatResetClock(q.ResetAt)
+			cBadge, cBadgeTone := "", ""
+			if idx == 0 {
+				cBadge, cBadgeTone = badge, badgeTone
+			}
+			periodCards = append(periodCards, UIMetricItem{
+				ID:        fmt.Sprintf("lcard-%s-%s", ls.ID, emptyWindowID(q.Window)),
+				Label:     fmt.Sprintf("%s · %s", ls.Name, windowShortLabel(q.Window)),
+				Value:     formatPercent(q.Amount),
+				Detail:    wDetail,
+				Progress:  &fCopy,
+				Tone:      uiToneForFraction(&fCopy),
+				Symbol:    sym,
+				Badge:     cBadge,
+				BadgeTone: cBadgeTone,
+			})
+		}
+		periodBlock := &UIBlock{
+			Type:  "metrics",
+			ID:    "card-local-periods-" + ls.ID,
+			Title: ls.Name,
+			Style: "bento",
+			Items: periodCards,
+		}
+		if len(numeric) > 0 {
+			return []UIMetricItem{{
+				ID:        "card-local-num-" + ls.ID,
+				Label:     ls.Name,
+				Value:     formatQuotaList(numeric),
+				Detail:    detail,
+				Tone:      "success",
+				Symbol:    providerNumericSymbol(numeric),
+				Badge:     badge,
+				BadgeTone: badgeTone,
+			}}, periodBlock
+		}
+		return nil, periodBlock
+	}
+
+	if len(periodic) == 1 {
+		q := periodic[0]
+		f := clampUnitFraction(q.Amount / 100.0)
+		fCopy := f
+		val := formatPercent(q.Amount)
+		if len(numeric) > 0 {
+			val = formatQuotaList(numeric)
+		}
+		item := UIMetricItem{
+			ID:        "card-local-" + ls.ID,
+			Label:     ls.Name,
+			Value:     val,
+			Detail:    detail,
+			Tone:      uiToneForFraction(&fCopy),
+			Symbol:    sym,
+			Badge:     badge,
+			BadgeTone: badgeTone,
+		}
+		if supportsRings {
+			item.Rings = buildRingsForQuotas("local-"+ls.ID, periodic)
+		} else {
+			item.Progress = &fCopy
+		}
+		return []UIMetricItem{item}, nil
+	}
+
+	// Pure numeric / credits balance -> clean centered numeric Bento card (ZERO progress bar!)
+	return []UIMetricItem{{
+		ID:        "card-local-" + ls.ID,
+		Label:     ls.Name,
+		Value:     formatQuotaList(numeric),
+		Detail:    detail,
+		Tone:      "success",
+		Symbol:    sym,
+		Badge:     badge,
+		BadgeTone: badgeTone,
+	}}, nil
+}
+
+func clampUnitFraction(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
 
 func codexQuotaItems(cx store.CodexSnapshot) []store.QuotaItem {
@@ -846,17 +1015,32 @@ func chunkMetricsBlocks(idPrefix, title string, items []UIMetricItem, chunkSize 
 
 func buildPageSubtitle(st store.State, opts Options, isRefreshing bool) string {
 	var parts []string
-	if opts.EnableCodex {
-		if st.Codex.Status == "available" && st.Codex.SevenDayPercent != nil {
+	localCount := 0
+	if opts.EnableCodex && isCodexVisible(st.Codex) {
+		localCount++
+		if st.Codex.SevenDayPercent != nil {
 			parts = append(parts, "Codex 周剩 "+formatPercent(*st.Codex.SevenDayPercent))
-		} else if st.Codex.Status == "available" && st.Codex.FiveHourPercent != nil {
+		} else if st.Codex.FiveHourPercent != nil {
 			parts = append(parts, "Codex 5H剩 "+formatPercent(*st.Codex.FiveHourPercent))
-		} else {
-			parts = append(parts, "Codex 官方订阅")
 		}
 	}
-	totalKeys := st.TotalCredentialCount()
-	parts = append(parts, fmt.Sprintf("%d 个 API 服务 · %d 把 Key", len(st.Providers), totalKeys))
+	if opts.EnableLocalAutoDetect {
+		for _, ls := range st.LocalSubs {
+			if isLocalSubVisible(ls) {
+				localCount++
+			}
+		}
+	}
+	if localCount > 1 || (localCount == 1 && len(parts) == 0) {
+		parts = append(parts, fmt.Sprintf("本机 %d 项订阅", localCount))
+	}
+	if len(st.Providers) > 0 {
+		totalKeys := st.TotalCredentialCount()
+		parts = append(parts, fmt.Sprintf("%d 个 API 服务 · %d 把 Key", len(st.Providers), totalKeys))
+	}
+	if len(parts) == 0 {
+		return "只读自动检测本机额度与自定义 API"
+	}
 	_ = isRefreshing
 	return strings.Join(parts, " · ")
 }
@@ -998,12 +1182,23 @@ func headerAddKeysAction(providers []store.ProviderRecord) *UIAction {
 }
 
 func headerManageSubscriptionAction(st store.State, opts Options) *UIAction {
-	targets := make([]OptionChoice, 0, st.TotalCredentialCount()+1)
-	if opts.EnableCodex {
+	targets := make([]OptionChoice, 0, st.TotalCredentialCount()+len(st.LocalSubs)+1)
+	if opts.EnableCodex && isCodexVisible(st.Codex) {
 		targets = append(targets, OptionChoice{
 			Value: "codex",
 			Label: "Codex 官方订阅" + optionalSuffix("（", st.Codex.MaskedEmail, "）"),
 		})
+	}
+	if opts.EnableLocalAutoDetect {
+		for _, ls := range st.LocalSubs {
+			if !isLocalSubVisible(ls) {
+				continue
+			}
+			targets = append(targets, OptionChoice{
+				Value: "local:" + ls.ID,
+				Label: fmt.Sprintf("%s（%s）", ls.Name, formatQuotaList(ls.Quotas)),
+			})
+		}
 	}
 	for _, p := range st.Providers {
 		if len(p.Credentials) == 0 {
@@ -1121,8 +1316,8 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Type:        "empty",
 			ID:          "pop-empty",
 			SystemImage: "key.horizontal",
-			Title:       "暂无监控订阅",
-			Message:     "打开主窗口「AI 订阅」添加 API 服务或开启 Codex 监控。",
+			Title:       "暂无可用额度",
+			Message:     "登录本机 AI 工具或在主窗口添加 API 服务。",
 		})
 	} else {
 		if supportsRings && len(metricCards) > 1 {
@@ -1130,15 +1325,6 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		}
 		if len(metricCards) > 6 {
 			metricCards = metricCards[:6]
-		}
-		if len(metricCards) == 1 && len(barCards) == 0 {
-			metricCards = append(metricCards, UIMetricItem{
-				ID:     "pop-api-count",
-				Label:  "自定义 API",
-				Value:  fmt.Sprintf("%d 个服务", len(st.Providers)),
-				Detail: fmt.Sprintf("共 %d 把加密 Key", st.TotalCredentialCount()),
-				Tone:   "neutral",
-			})
 		}
 		if len(metricCards) > 0 {
 			blocks = append(blocks, UIBlock{
@@ -1195,8 +1381,15 @@ func (e *Engine) RenderPopover() PopoverDocument {
 
 func countSwitchableFocusTargets(st store.State, opts Options) int {
 	n := 0
-	if opts.EnableCodex {
+	if opts.EnableCodex && isCodexVisible(st.Codex) {
 		n++
+	}
+	if opts.EnableLocalAutoDetect {
+		for _, ls := range st.LocalSubs {
+			if isLocalSubVisible(ls) {
+				n++
+			}
+		}
 	}
 	for _, p := range st.Providers {
 		if providerHasEnabledCredential(p) {
@@ -1215,39 +1408,50 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 	e.mu.RUnlock()
 
 	if st.Focus.Kind == "provider" || st.Focus.Kind == "credential" {
-		p := resolveFocusedProvider(st)
-		if p == nil {
-			return MenuBarPayload{
-				PluginID:       PluginID,
-				PluginName:     PluginName,
-				Symbol:         "key.horizontal",
-				CompactText:    "!",
-				StandardText:   "来源已移除",
-				DetailedText:   "所选 API 服务已移除",
-				Tone:           "warning",
-				Tooltip:        "AI 订阅 · 所选 API 服务已移除，请在面板重新选择盯盘来源",
-				NeedsAttention: true,
+		if p := resolveFocusedProvider(st); p != nil {
+			return renderProviderMenuBar(*p)
+		}
+	}
+	if st.Focus.Kind == "local" && opts.EnableLocalAutoDetect {
+		if ls := resolveFocusedLocalSub(st); ls != nil && isLocalSubVisible(*ls) {
+			return renderLocalSubMenuBar(*ls)
+		}
+	}
+	if st.Focus.Kind == "codex" && opts.EnableCodex && isCodexVisible(st.Codex) {
+		return renderCodexMenuBar(st.Codex)
+	}
+
+	// Auto-fallback to the first visible subscription so unavailable/logged-out local tools never clutter the menu bar.
+	if opts.EnableCodex && isCodexVisible(st.Codex) {
+		return renderCodexMenuBar(st.Codex)
+	}
+	if opts.EnableLocalAutoDetect {
+		for _, ls := range st.LocalSubs {
+			if isLocalSubVisible(ls) {
+				return renderLocalSubMenuBar(ls)
 			}
 		}
-		return renderProviderMenuBar(*p)
 	}
-
-	// Default focus: Codex
-	if !opts.EnableCodex {
-		return MenuBarPayload{
-			PluginID:       PluginID,
-			PluginName:     PluginName,
-			Symbol:         "key.horizontal",
-			CompactText:    "—",
-			StandardText:   "AI 订阅",
-			DetailedText:   "已关闭 Codex 监控",
-			Tone:           "neutral",
-			Tooltip:        "AI 订阅 · 点击切换其他 API 服务盯盘",
-			NeedsAttention: false,
+	for _, p := range st.Providers {
+		if providerHasEnabledCredential(p) {
+			return renderProviderMenuBar(p)
 		}
 	}
 
-	cx := st.Codex
+	return MenuBarPayload{
+		PluginID:       PluginID,
+		PluginName:     PluginName,
+		Symbol:         "key.horizontal",
+		CompactText:    "—",
+		StandardText:   "AI 订阅",
+		DetailedText:   "暂无可用额度",
+		Tone:           "neutral",
+		Tooltip:        "AI 订阅",
+		NeedsAttention: false,
+	}
+}
+
+func renderCodexMenuBar(cx store.CodexSnapshot) MenuBarPayload {
 	var weeklyFrac, fiveHourFrac *float64
 	if cx.SevenDayPercent != nil {
 		weeklyFrac = floatPtr(*cx.SevenDayPercent / 100.0)
@@ -1260,54 +1464,24 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 		primaryFrac = fiveHourFrac
 	}
 
-	needsAttention := cx.Status == "signedOut" || cx.Status == "unavailable"
 	compact := "—"
 	standard := "Codex —"
 	detailed := "Codex —"
-
-	switch cx.Status {
-	case "available":
-		if cx.SevenDayPercent != nil {
-			compact = formatPercent(*cx.SevenDayPercent)
-			standard = "Codex 周" + compact
-			if cx.FiveHourPercent != nil {
-				detailed = fmt.Sprintf("Codex 周 %s · 5H %s", compact, formatPercent(*cx.FiveHourPercent))
-			} else {
-				detailed = standard
-			}
-		} else if cx.FiveHourPercent != nil {
-			compact = formatPercent(*cx.FiveHourPercent)
-			standard = "Codex 5H " + compact
+	if cx.SevenDayPercent != nil {
+		compact = formatPercent(*cx.SevenDayPercent)
+		standard = "Codex 周" + compact
+		if cx.FiveHourPercent != nil {
+			detailed = fmt.Sprintf("Codex 周 %s · 5H %s", compact, formatPercent(*cx.FiveHourPercent))
+		} else {
 			detailed = standard
 		}
-	case "signedOut":
-		compact = "登录"
-		standard = "Codex 未登录"
-		detailed = "Codex 尚未登录"
-	case "applicationMissing":
-		compact = "—"
-		standard = "Codex 未安装"
-		detailed = "未找到官方 ChatGPT.app"
-	case "idle":
-		compact = "…"
-		standard = "Codex 读取中"
-		detailed = "正在读取 Codex 额度"
-	default:
-		compact = "!"
-		standard = "Codex 异常"
-		detailed = "暂时无法读取 Codex 额度"
+	} else if cx.FiveHourPercent != nil {
+		compact = formatPercent(*cx.FiveHourPercent)
+		standard = "Codex 5H " + compact
+		detailed = standard
 	}
 
-	tone := menuBarToneForFraction(primaryFrac)
-	if needsAttention {
-		tone = "warning"
-	}
-	tooltip := "AI 订阅 · Codex"
-	if cx.MaskedEmail != "" {
-		tooltip += " (" + cx.MaskedEmail + ")"
-	}
-	tooltip += "\n" + detailed
-
+	tooltip := "AI 订阅 · Codex\n" + detailed
 	return MenuBarPayload{
 		PluginID:               PluginID,
 		PluginName:             PluginName,
@@ -1317,25 +1491,92 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 		DetailedText:           detailed,
 		GaugeFraction:          primaryFrac,
 		SecondaryGaugeFraction: fiveHourFrac,
-		Tone:                   tone,
+		Tone:                   menuBarToneForFraction(primaryFrac),
 		Tooltip:                tooltip,
-		NeedsAttention:         needsAttention,
+		NeedsAttention:         primaryFrac != nil && *primaryFrac < 0.15,
 	}
 }
 
-// ComputeBadge counts subscriptions/services needing attention for the sidebar badge.
+func resolveFocusedLocalSub(st store.State) *store.LocalSubSnapshot {
+	if st.Focus.Kind != "local" || st.Focus.LocalID == "" {
+		return nil
+	}
+	for i := range st.LocalSubs {
+		if st.LocalSubs[i].ID == st.Focus.LocalID {
+			cp := st.LocalSubs[i]
+			return &cp
+		}
+	}
+	return nil
+}
+
+func renderLocalSubMenuBar(ls store.LocalSubSnapshot) MenuBarPayload {
+	shortName := truncateRunes(ls.Name, 12)
+	frac := fractionFromQuota(ls.Quotas)
+	primary := mostConstrainedMetric(ls.Quotas)
+	var secondaryFrac *float64
+	if primary != nil && primary.Kind == store.QuotaKindPercent && primary.Window != "fiveHour" {
+		for _, q := range ls.Quotas {
+			if q.Kind == store.QuotaKindPercent && q.Window == "fiveHour" {
+				secondaryFrac = floatPtr(q.Amount / 100.0)
+				break
+			}
+		}
+	}
+
+	compact := "—"
+	standard := shortName + " —"
+	detailed := ls.Name + " —"
+	if primary != nil {
+		if primary.Kind == store.QuotaKindPercent {
+			compact = formatPercent(primary.Amount)
+		} else {
+			compact = formatQuotaCompact(*primary)
+		}
+		standard = shortName + " " + formatQuotaCompact(*primary)
+		detailed = fmt.Sprintf("%s %s", ls.Name, formatQuotaList(ls.Quotas))
+	}
+
+	sym := ls.Symbol
+	if sym == "" {
+		sym = "key.horizontal"
+	}
+	return MenuBarPayload{
+		PluginID:               PluginID,
+		PluginName:             PluginName,
+		Symbol:                 sym,
+		CompactText:            compact,
+		StandardText:           standard,
+		DetailedText:           detailed,
+		GaugeFraction:          frac,
+		SecondaryGaugeFraction: secondaryFrac,
+		Tone:                   menuBarToneForFraction(frac),
+		Tooltip:                fmt.Sprintf("AI 订阅 · %s\n%s", ls.Name, emptyFallback(formatQuotaList(ls.Quotas), "—")),
+		NeedsAttention:         frac != nil && *frac < 0.15,
+	}
+}
+
+// ComputeBadge counts visible subscriptions/services needing attention for the sidebar badge.
 func (e *Engine) ComputeBadge() *BadgePayload {
 	e.mu.RLock()
 	st := cloneState(e.state)
 	enableCodex := e.options.EnableCodex
+	enableLocal := e.options.EnableLocalAutoDetect
 	e.mu.RUnlock()
 
 	issues := 0
-	if enableCodex {
-		if st.Codex.Status == "signedOut" || st.Codex.Status == "unavailable" {
+	if enableCodex && isCodexVisible(st.Codex) {
+		if frac := codexPrimaryFraction(st.Codex); frac != nil && *frac < 0.20 {
 			issues++
-		} else if frac := codexPrimaryFraction(st.Codex); frac != nil && *frac < 0.20 {
-			issues++
+		}
+	}
+	if enableLocal {
+		for _, ls := range st.LocalSubs {
+			if isLocalSubVisible(ls) {
+				if frac := fractionFromQuota(ls.Quotas); frac != nil && *frac < 0.20 {
+					issues++
+				}
+			}
 		}
 	}
 	for _, p := range st.Providers {

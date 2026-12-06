@@ -14,6 +14,7 @@ import (
 	"aibro.plugins/ai-subscriptions/internal/codex"
 	"aibro.plugins/ai-subscriptions/internal/config"
 	"aibro.plugins/ai-subscriptions/internal/hostrpc"
+	"aibro.plugins/ai-subscriptions/internal/localsubs"
 	"aibro.plugins/ai-subscriptions/internal/probe"
 	"aibro.plugins/ai-subscriptions/internal/service"
 	"google.golang.org/protobuf/proto"
@@ -83,6 +84,7 @@ func main() {
 	probeSvc := probe.NewService()
 	codexReader := codex.NewReader("aibro-plugin-ai-subscriptions", service.PluginVersion)
 	engine := service.NewEngine(rpcClient, codexReader, probeSvc)
+	engine.SetLocalScanner(localsubs.NewDefaultScanner())
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer func() {

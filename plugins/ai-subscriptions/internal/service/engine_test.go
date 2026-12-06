@@ -979,3 +979,123 @@ func TestMenuBarAggregatesMultiKeyProviderAndCyclesByProvider(t *testing.T) {
 		t.Fatalf("expected remaining 2-key sum '$778.73' after deleting Key 1, got %+v", mbAfterDel)
 	}
 }
+
+type fakeLocalScanner struct {
+	snaps []store.LocalSubSnapshot
+}
+
+func (f *fakeLocalScanner) ScanAll(context.Context) []store.LocalSubSnapshot {
+	out := make([]store.LocalSubSnapshot, 0, len(f.snaps))
+	for _, s := range f.snaps {
+		if s.Status == "available" && len(s.Quotas) > 0 {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (f *fakeLocalScanner) ScanOne(_ context.Context, id string) (store.LocalSubSnapshot, bool) {
+	for _, s := range f.snaps {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return store.LocalSubSnapshot{}, false
+}
+
+func TestAutoDetectLocalSubscriptionsAndHideUnavailable(t *testing.T) {
+	host := newFakeHost()
+	eng := NewEngine(host, nil, nil)
+	eng.ApplyHostCapabilities([]string{"ui.rings", "ui.bentoMetrics"})
+	eng.EnsureLoaded(context.Background())
+
+	// 1. When Codex is signedOut / unavailable and no local subs or APIs exist -> Codex card is HIDDEN,
+	//    no warning badge, clean empty state instead of "Codex 未登录".
+	eng.mu.Lock()
+	eng.state.Codex = store.CodexSnapshot{Status: "signedOut"}
+	eng.mu.Unlock()
+
+	emptyPage := eng.RenderPage()
+	for _, b := range emptyPage.Blocks {
+		if b.Type == "metrics" {
+			t.Fatalf("signedOut Codex must be hidden, not rendered as a metrics card: %+v", b)
+		}
+	}
+	if badge := eng.ComputeBadge(); badge != nil {
+		t.Fatalf("hidden/signedOut Codex must not produce an attention badge, got %+v", badge)
+	}
+	emptyMenu := eng.RenderMenuBar()
+	if emptyMenu.NeedsAttention || strings.Contains(emptyMenu.StandardText, "未登录") {
+		t.Fatalf("menu bar must stay calm when Codex is hidden, got %+v", emptyMenu)
+	}
+
+	// 2. Attach read-only local scanner returning MiniMax Code (credits) + Droid (5H/周 rings),
+	//    while absent tools (WorkBuddy/ZCode) are excluded.
+	scanner := &fakeLocalScanner{
+		snaps: []store.LocalSubSnapshot{
+			{
+				ID:     "minimax-code",
+				Name:   "MiniMax Code",
+				Symbol: "sparkles",
+				Status: "available",
+				Quotas: []store.QuotaItem{{Kind: store.QuotaKindPoints, Amount: 4600}},
+			},
+			{
+				ID:     "droid",
+				Name:   "Droid",
+				Symbol: "cpu",
+				Status: "available",
+				Quotas: []store.QuotaItem{
+					{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 75},
+					{Kind: store.QuotaKindPercent, Window: "sevenDay", Amount: 60},
+				},
+			},
+			{
+				ID:     "workbuddy",
+				Name:   "WorkBuddy",
+				Status: "absent",
+			},
+		},
+	}
+	eng.SetLocalScanner(scanner)
+	eng.RefreshLocalSubs(context.Background())
+
+	// Menu bar auto-falls-back from hidden Codex to first available local subscription (MiniMax Code).
+	mbFallback := eng.RenderMenuBar()
+	if mbFallback.CompactText != "4.6K 积分" || !strings.Contains(mbFallback.StandardText, "MiniMax Code") {
+		t.Fatalf("expected menu bar fallback to MiniMax Code 4.6K 积分, got %+v", mbFallback)
+	}
+
+	// Page & popover render ONLY available local subs (MiniMax Code + Droid), NEVER signedOut Codex or absent WorkBuddy!
+	page := eng.RenderPage()
+	rawPage, _ := json.Marshal(page)
+	pageStr := string(rawPage)
+	if strings.Contains(pageStr, "Codex") || strings.Contains(pageStr, "WorkBuddy") {
+		t.Fatalf("unavailable tools (Codex/WorkBuddy) must stay completely hidden, got %s", pageStr)
+	}
+	if !strings.Contains(pageStr, "MiniMax Code") || !strings.Contains(pageStr, "4.6K 积分") || !strings.Contains(pageStr, "Droid") {
+		t.Fatalf("expected available MiniMax Code and Droid cards on page, got %s", pageStr)
+	}
+
+	// focus.next cycles strictly across available local subs (MiniMax Code -> Droid -> MiniMax Code), skipping hidden Codex!
+	_ = eng.HandleAction(context.Background(), "focus.next", nil)
+	if eng.state.Focus.Kind != "local" || eng.state.Focus.LocalID != "minimax-code" {
+		t.Fatalf("expected focus on minimax-code, got %+v", eng.state.Focus)
+	}
+	_ = eng.HandleAction(context.Background(), "focus.next", nil)
+	if eng.state.Focus.Kind != "local" || eng.state.Focus.LocalID != "droid" {
+		t.Fatalf("expected focus on droid, got %+v", eng.state.Focus)
+	}
+	mbDroid := eng.RenderMenuBar()
+	if mbDroid.CompactText != "60%" || mbDroid.GaugeFraction == nil || mbDroid.SecondaryGaugeFraction == nil {
+		t.Fatalf("expected dual-gauge periodic menu bar for Droid (7D 60%%, 5H 75%%), got %+v", mbDroid)
+	}
+
+	// Disabling enableLocalAutoDetect hides local subs immediately.
+	eng.ApplyOptions(map[string]any{"enableLocalAutoDetect": false})
+	offPage := eng.RenderPage()
+	rawOff, _ := json.Marshal(offPage)
+	if strings.Contains(string(rawOff), "MiniMax Code") || strings.Contains(string(rawOff), "Droid") {
+		t.Fatalf("expected local subs hidden when enableLocalAutoDetect=false, got %s", string(rawOff))
+	}
+}

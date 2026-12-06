@@ -101,21 +101,36 @@ type CodexSnapshot struct {
 	HistorySevenDay []float64 `json:"historySevenDay,omitempty"`
 }
 
+// LocalSubSnapshot stores a strictly read-only, non-secret quota snapshot detected from a local AI tool
+// (e.g., MiniMax Code, Droid, Grok Build, WorkBuddy, ZCode, Claude Code, Kimi Code, GitHub Copilot).
+// Tools that are absent, Keychain-locked, or report no quota remain hidden.
+type LocalSubSnapshot struct {
+	ID            string      `json:"id"`
+	Name          string      `json:"name"`
+	Symbol        string      `json:"symbol"`
+	Status        string      `json:"status"` // available | absent
+	Plan          string      `json:"plan,omitempty"`
+	Quotas        []QuotaItem `json:"quotas,omitempty"`
+	LastCheckedAt string      `json:"lastCheckedAt,omitempty"`
+}
+
 // FocusTarget identifies which subscription drives the menu bar.
 // API focus operates at the provider (URL) level so multi-key services display their aggregated sum.
 type FocusTarget struct {
-	Kind         string `json:"kind"` // codex | provider (legacy "credential" is upgraded to "provider")
+	Kind         string `json:"kind"` // codex | local | provider (legacy "credential" is upgraded to "provider")
+	LocalID      string `json:"localId,omitempty"`
 	ProviderID   string `json:"providerId,omitempty"`
 	CredentialID string `json:"credentialId,omitempty"`
 }
 
 // State is the complete non-secret persisted state stored via host.storage.
 type State struct {
-	SchemaVersion  int              `json:"schemaVersion"`
-	LegacyMigrated bool             `json:"legacyMigrated,omitempty"`
-	Codex          CodexSnapshot    `json:"codex"`
-	Providers      []ProviderRecord `json:"providers"`
-	Focus          FocusTarget      `json:"focus"`
+	SchemaVersion  int                `json:"schemaVersion"`
+	LegacyMigrated bool               `json:"legacyMigrated,omitempty"`
+	Codex          CodexSnapshot      `json:"codex"`
+	LocalSubs      []LocalSubSnapshot `json:"localSubs,omitempty"`
+	Providers      []ProviderRecord   `json:"providers"`
+	Focus          FocusTarget        `json:"focus"`
 }
 
 // NewDefaultState creates an empty initial state with Codex as default focus.
@@ -123,6 +138,7 @@ func NewDefaultState() State {
 	return State{
 		SchemaVersion: 1,
 		Codex:         CodexSnapshot{Status: "idle"},
+		LocalSubs:     []LocalSubSnapshot{},
 		Providers:     []ProviderRecord{},
 		Focus:         FocusTarget{Kind: "codex"},
 	}
@@ -166,8 +182,11 @@ func LoadState(ctx context.Context, host hostrpc.HostClient) (State, error) {
 			Kind:       "provider",
 			ProviderID: st.Focus.ProviderID,
 		}
-	} else if st.Focus.Kind != "codex" && st.Focus.Kind != "provider" {
+	} else if st.Focus.Kind != "codex" && st.Focus.Kind != "provider" && !(st.Focus.Kind == "local" && st.Focus.LocalID != "") {
 		st.Focus = FocusTarget{Kind: "codex"}
+	}
+	if st.LocalSubs == nil {
+		st.LocalSubs = []LocalSubSnapshot{}
 	}
 	if st.Providers == nil {
 		st.Providers = []ProviderRecord{}

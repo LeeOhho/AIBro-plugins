@@ -14,12 +14,19 @@ import (
 	"aibro.plugins/ai-subscriptions/internal/codex"
 	"aibro.plugins/ai-subscriptions/internal/config"
 	"aibro.plugins/ai-subscriptions/internal/hostrpc"
+	"aibro.plugins/ai-subscriptions/internal/localsubs"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
 // CodexReader abstracts official Codex quota reads for testability.
 type CodexReader interface {
 	Read(ctx context.Context) codex.ReadResponse
+}
+
+// LocalSubsScanner abstracts strictly read-only auto-detection of local AI tool quotas.
+type LocalSubsScanner interface {
+	ScanAll(ctx context.Context) []store.LocalSubSnapshot
+	ScanOne(ctx context.Context, id string) (store.LocalSubSnapshot, bool)
 }
 
 // APIProber abstracts probe.Service for testability.
@@ -32,12 +39,14 @@ type APIProber interface {
 type Options struct {
 	RefreshIntervalSeconds int
 	EnableCodex            bool
+	EnableLocalAutoDetect  bool
 }
 
 func DefaultOptions() Options {
 	return Options{
 		RefreshIntervalSeconds: 300,
 		EnableCodex:            true,
+		EnableLocalAutoDetect:  true,
 	}
 }
 
@@ -49,22 +58,24 @@ type statusBanner struct {
 
 // Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
 type Engine struct {
-	host   hostrpc.HostClient
-	codex  CodexReader
-	prober APIProber
-	now    func() time.Time
+	host         hostrpc.HostClient
+	codex        CodexReader
+	prober       APIProber
+	localScanner LocalSubsScanner
+	now          func() time.Time
 
 	mu               sync.RWMutex
 	state            store.State
 	options          Options
 	hostCapabilities map[string]bool
 	banner           *statusBanner
-	loadOnce    sync.Once
-	loadedCh    chan struct{}
-	refreshing  bool
-	codexBusy   bool
-	busyCredIDs map[string]bool
-	lastUpdated time.Time
+	loadOnce         sync.Once
+	loadedCh         chan struct{}
+	refreshing       bool
+	codexBusy        bool
+	localBusy        bool
+	busyCredIDs      map[string]bool
+	lastUpdated      time.Time
 
 	sem         chan struct{}
 	optionsCh   chan struct{}
@@ -88,6 +99,13 @@ func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProbe
 		sem:              make(chan struct{}, 4),
 		optionsCh:        make(chan struct{}, 1),
 	}
+}
+
+// SetLocalScanner attaches a strictly read-only scanner for local AI tools (MiniMax Code, Droid, Grok Build, etc.).
+func (e *Engine) SetLocalScanner(scanner LocalSubsScanner) {
+	e.mu.Lock()
+	e.localScanner = scanner
+	e.mu.Unlock()
 }
 
 // ApplyHostCapabilities records capabilities advertised by the host during plugin.handshake
@@ -131,6 +149,9 @@ func (e *Engine) ApplyOptions(raw map[string]any) {
 	}
 	if v, ok := raw["enableCodex"].(bool); ok {
 		e.options.EnableCodex = v
+	}
+	if v, ok := raw["enableLocalAutoDetect"].(bool); ok {
+		e.options.EnableLocalAutoDetect = v
 	}
 	e.mu.Unlock()
 
@@ -460,6 +481,7 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 	}
 	e.refreshing = true
 	enableCodex := e.options.EnableCodex
+	enableLocal := e.options.EnableLocalAutoDetect && e.localScanner != nil
 	providerIDs := make([]string, 0, len(e.state.Providers))
 	for _, p := range e.state.Providers {
 		providerIDs = append(providerIDs, p.ID)
@@ -482,6 +504,13 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 			e.RefreshCodex(ctx)
 		}()
 	}
+	if enableLocal {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.RefreshLocalSubs(ctx)
+		}()
+	}
 	for _, pid := range providerIDs {
 		wg.Add(1)
 		go func(providerID string) {
@@ -490,6 +519,77 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 		}(pid)
 	}
 	wg.Wait()
+}
+
+// RefreshLocalSubs probes all supported local AI tools in strictly read-only mode (zero Keychain, zero mutations).
+// Only tools that return readable quotas are retained; absent or unavailable tools stay completely hidden.
+func (e *Engine) RefreshLocalSubs(ctx context.Context) {
+	e.mu.Lock()
+	scanner := e.localScanner
+	if !e.options.EnableLocalAutoDetect || e.localBusy || scanner == nil {
+		e.mu.Unlock()
+		return
+	}
+	e.localBusy = true
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		e.localBusy = false
+		e.mu.Unlock()
+	}()
+
+	qCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+
+	found := scanner.ScanAll(qCtx)
+	e.mu.Lock()
+	e.state.LocalSubs = found
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
+}
+
+// RefreshSingleLocalSub probes one detected local tool by ID.
+func (e *Engine) RefreshSingleLocalSub(ctx context.Context, localID string) {
+	e.mu.RLock()
+	scanner := e.localScanner
+	enabled := e.options.EnableLocalAutoDetect
+	e.mu.RUnlock()
+	if !enabled || scanner == nil {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	snap, matched := scanner.ScanOne(qCtx, localID)
+	if !matched {
+		return
+	}
+	e.mu.Lock()
+	var updated []store.LocalSubSnapshot
+	replaced := false
+	for _, cur := range e.state.LocalSubs {
+		if cur.ID == localID {
+			if snap.Status == "available" && len(snap.Quotas) > 0 {
+				updated = append(updated, snap)
+			}
+			replaced = true
+			continue
+		}
+		updated = append(updated, cur)
+	}
+	if !replaced && snap.Status == "available" && len(snap.Quotas) > 0 {
+		updated = append(updated, snap)
+	}
+	e.state.LocalSubs = updated
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = store.SaveState(ctx, e.host, snapshot)
+	e.pushLiveUpdates()
 }
 
 // RefreshCodex performs a read-only official Codex quota query.
@@ -514,10 +614,28 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 	resp := e.codex.Read(qCtx)
 	nowISO := e.now().UTC().Format(time.RFC3339)
 
+	// Read-only CLI fallback: when ChatGPT.app is missing/signedOut, try ~/.codex/auth.json
+	// strictly read-only (access_token only, NEVER refreshes tokens) if local auto-detect is active.
+	var fallbackFiveH, fallbackSevenD *float64
+	var fallbackFiveReset, fallbackSevenReset string
+	usedFallback := false
+	if resp.Status != "available" {
+		e.mu.RLock()
+		allowFallback := e.options.EnableLocalAutoDetect && e.localScanner != nil
+		e.mu.RUnlock()
+		if allowFallback {
+			if f5, f7, r5, r7, ok := localsubs.ProbeCodexAuthJSON(qCtx, localsubs.Env{}, ""); ok {
+				fallbackFiveH, fallbackSevenD = f5, f7
+				fallbackFiveReset, fallbackSevenReset = r5, r7
+				usedFallback = true
+			}
+		}
+	}
+
 	e.mu.Lock()
-	e.state.Codex.Status = resp.Status
 	e.state.Codex.LastCheckedAt = nowISO
 	if resp.Status == "available" && resp.Account != nil {
+		e.state.Codex.Status = "available"
 		if resp.Account.MaskedEmail != nil {
 			e.state.Codex.MaskedEmail = *resp.Account.MaskedEmail
 		}
@@ -547,7 +665,20 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 				e.state.Codex.SevenDayResetAt = ts.UTC().Format(time.RFC3339)
 			}
 		}
-	} else if resp.Status == "signedOut" || resp.Status == "applicationMissing" {
+	} else if usedFallback {
+		e.state.Codex.Status = "available"
+		e.state.Codex.FiveHourPercent = fallbackFiveH
+		e.state.Codex.SevenDayPercent = fallbackSevenD
+		e.state.Codex.FiveHourResetAt = fallbackFiveReset
+		e.state.Codex.SevenDayResetAt = fallbackSevenReset
+		if fallbackFiveH != nil {
+			e.state.Codex.HistoryFiveHour = store.AppendHistory(e.state.Codex.HistoryFiveHour, *fallbackFiveH/100.0)
+		}
+		if fallbackSevenD != nil {
+			e.state.Codex.HistorySevenDay = store.AppendHistory(e.state.Codex.HistorySevenDay, *fallbackSevenD/100.0)
+		}
+	} else {
+		e.state.Codex.Status = resp.Status
 		e.state.Codex.MaskedEmail = ""
 		e.state.Codex.FiveHourPercent = nil
 		e.state.Codex.SevenDayPercent = nil
@@ -831,6 +962,7 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 type actionPayload struct {
 	ProviderID   string         `json:"providerId,omitempty"`
 	CredentialID string         `json:"credentialId,omitempty"`
+	LocalID      string         `json:"localId,omitempty"`
 	FocusKind    string         `json:"focusKind,omitempty"`
 	Values       map[string]any `json:"values,omitempty"`
 }
@@ -926,6 +1058,13 @@ func (e *Engine) handleFocusSet(ctx context.Context, p actionPayload) {
 	switch p.FocusKind {
 	case "codex":
 		e.state.Focus = store.FocusTarget{Kind: "codex"}
+	case "local":
+		if p.LocalID != "" {
+			e.state.Focus = store.FocusTarget{
+				Kind:    "local",
+				LocalID: p.LocalID,
+			}
+		}
 	case "provider", "credential":
 		if p.ProviderID != "" {
 			e.state.Focus = store.FocusTarget{
@@ -943,8 +1082,18 @@ func (e *Engine) handleFocusSet(ctx context.Context, p actionPayload) {
 func (e *Engine) handleFocusNext(ctx context.Context) {
 	e.mu.Lock()
 	var targets []store.FocusTarget
-	if e.options.EnableCodex {
+	if e.options.EnableCodex && isCodexVisible(e.state.Codex) {
 		targets = append(targets, store.FocusTarget{Kind: "codex"})
+	}
+	if e.options.EnableLocalAutoDetect {
+		for _, ls := range e.state.LocalSubs {
+			if isLocalSubVisible(ls) {
+				targets = append(targets, store.FocusTarget{
+					Kind:    "local",
+					LocalID: ls.ID,
+				})
+			}
+		}
 	}
 	for _, p := range e.state.Providers {
 		if providerHasEnabledCredential(p) {
@@ -1018,6 +1167,9 @@ func sameFocusTarget(a, b store.FocusTarget) bool {
 	if a.Kind == "codex" && b.Kind == "codex" {
 		return true
 	}
+	if a.Kind == "local" && b.Kind == "local" {
+		return a.LocalID != "" && a.LocalID == b.LocalID
+	}
 	aIsProvider := a.Kind == "provider" || a.Kind == "credential"
 	bIsProvider := b.Kind == "provider" || b.Kind == "credential"
 	return aIsProvider && bIsProvider && a.ProviderID != "" && a.ProviderID == b.ProviderID
@@ -1044,6 +1196,25 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 			})
 		default:
 			e.setBanner(&statusBanner{Title: "提示", Message: "Codex 官方订阅支持「设为菜单栏盯盘」与「立即刷新」，开关请在右上角插件设置中调整。", Tone: "neutral"})
+		}
+		return
+	}
+
+	if strings.HasPrefix(target, "local:") {
+		localID := strings.TrimPrefix(target, "local:")
+		switch op {
+		case "focus":
+			e.handleFocusSet(ctx, actionPayload{FocusKind: "local", LocalID: localID})
+			e.setBanner(&statusBanner{Title: "已切换菜单栏盯盘", Message: "已将本机订阅设为菜单栏盯盘。", Tone: "success"})
+			e.pushLiveUpdates()
+		case "refresh":
+			e.setBanner(nil)
+			e.launchBackground(func(bgCtx context.Context) {
+				e.RefreshSingleLocalSub(bgCtx, localID)
+				e.pushLiveUpdates()
+			})
+		default:
+			e.setBanner(&statusBanner{Title: "提示", Message: "本机只读订阅支持「设为菜单栏盯盘」与「立即刷新」。", Tone: "neutral"})
 		}
 		return
 	}
@@ -1740,6 +1911,12 @@ func cloneState(st store.State) store.State {
 	}
 	cp.Codex.HistoryFiveHour = append([]float64(nil), st.Codex.HistoryFiveHour...)
 	cp.Codex.HistorySevenDay = append([]float64(nil), st.Codex.HistorySevenDay...)
+	cp.LocalSubs = make([]store.LocalSubSnapshot, len(st.LocalSubs))
+	for i, ls := range st.LocalSubs {
+		lsCopy := ls
+		lsCopy.Quotas = append([]store.QuotaItem(nil), ls.Quotas...)
+		cp.LocalSubs[i] = lsCopy
+	}
 	cp.Providers = make([]store.ProviderRecord, len(st.Providers))
 	for i, p := range st.Providers {
 		pCopy := p

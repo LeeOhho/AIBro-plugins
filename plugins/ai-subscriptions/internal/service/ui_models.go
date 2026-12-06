@@ -14,7 +14,7 @@ import (
 const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
-	PluginVersion = "1.3.3"
+	PluginVersion = "1.4.0"
 )
 
 // MARK: - AI Bro v1.2.2 Declarative UI & Menu Bar Wire Models
