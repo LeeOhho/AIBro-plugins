@@ -30,7 +30,7 @@ Usage:
 Active catalog plugins:
   ai-subscriptions | local-usage | mac-monitor
 
-Legacy plugins (explicit slug only):
+Legacy plugins (explicit slug only, source under _archive/):
   codex-quota | api-quota
 
 Notes:
@@ -143,7 +143,7 @@ fi
 resolve_go_bin() {
   local candidate="${AIBRO_GO_BIN:-$(command -v go || true)}"
   if [[ -z "${candidate}" || ! -x "${candidate}" ]]; then
-    for fallback in "${ROOT}/../AIBro/.aibro-local/toolchains/"*/go/bin/go; do
+    for fallback in "${ROOT}/../.aibro-local/toolchains/"*/go/bin/go "${ROOT}/../AIBro/.aibro-local/toolchains/"*/go/bin/go; do
       if [[ -x "${fallback}" ]]; then
         candidate="${fallback}"
         break
@@ -157,9 +157,18 @@ resolve_go_bin() {
   echo "${candidate}"
 }
 
+# Retired plugins keep their source under _archive/ and are only built by explicit slug.
+plugin_source_dir() {
+  case "$1" in
+    codex-quota|api-quota) echo "${ROOT}/_archive/$1" ;;
+    *) echo "${ROOT}/plugins/$1" ;;
+  esac
+}
+
 build_plugin_binary() {
   local slug="$1"
-  local plugin_dir="${ROOT}/plugins/${slug}"
+  local plugin_dir
+  plugin_dir="$(plugin_source_dir "${slug}")"
 
   case "${slug}" in
     ai-subscriptions)
@@ -208,8 +217,10 @@ build_plugin_binary() {
 package_plugin() {
   local slug="$1"
   local bin_name="aibro-plugin-${slug}"
-  local bin_src="${ROOT}/plugins/${slug}/.build/release/${bin_name}"
-  local manifest_src="${ROOT}/plugins/${slug}/manifest.json"
+  local source_dir
+  source_dir="$(plugin_source_dir "${slug}")"
+  local bin_src="${source_dir}/.build/release/${bin_name}"
+  local manifest_src="${source_dir}/manifest.json"
 
   local pkg_version
   pkg_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "${manifest_src}")"
@@ -249,6 +260,15 @@ package_plugin() {
 
   echo "Packaged ${slug} v${pkg_version} -> ${out_dir}"
 }
+
+# Fail closed unless every active target builds against the latest host contract.
+contract_slugs=()
+for slug in "${TARGET_SLUGS[@]}"; do
+  [[ -d "${ROOT}/plugins/${slug}" ]] && contract_slugs+=("${slug}")
+done
+if [[ "${#contract_slugs[@]}" -gt 0 ]]; then
+  python3 "${SCRIPT_DIR}/lib/contract_tool.py" check "${contract_slugs[@]}"
+fi
 
 for slug in "${TARGET_SLUGS[@]}"; do
   build_plugin_binary "${slug}"

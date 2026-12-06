@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.12
 // 	protoc        v7.34.1
-// source: Protocol/aibro_gateway.proto
+// source: proto/aibro_gateway.proto
 
 package gatewayv1
 
@@ -57,11 +57,11 @@ func (x UpstreamProtocol) String() string {
 }
 
 func (UpstreamProtocol) Descriptor() protoreflect.EnumDescriptor {
-	return file_Protocol_aibro_gateway_proto_enumTypes[0].Descriptor()
+	return file_proto_aibro_gateway_proto_enumTypes[0].Descriptor()
 }
 
 func (UpstreamProtocol) Type() protoreflect.EnumType {
-	return &file_Protocol_aibro_gateway_proto_enumTypes[0]
+	return &file_proto_aibro_gateway_proto_enumTypes[0]
 }
 
 func (x UpstreamProtocol) Number() protoreflect.EnumNumber {
@@ -70,7 +70,7 @@ func (x UpstreamProtocol) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use UpstreamProtocol.Descriptor instead.
 func (UpstreamProtocol) EnumDescriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{0}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{0}
 }
 
 type QuotaMetricKind int32
@@ -112,11 +112,11 @@ func (x QuotaMetricKind) String() string {
 }
 
 func (QuotaMetricKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_Protocol_aibro_gateway_proto_enumTypes[1].Descriptor()
+	return file_proto_aibro_gateway_proto_enumTypes[1].Descriptor()
 }
 
 func (QuotaMetricKind) Type() protoreflect.EnumType {
-	return &file_Protocol_aibro_gateway_proto_enumTypes[1]
+	return &file_proto_aibro_gateway_proto_enumTypes[1]
 }
 
 func (x QuotaMetricKind) Number() protoreflect.EnumNumber {
@@ -125,7 +125,7 @@ func (x QuotaMetricKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuotaMetricKind.Descriptor instead.
 func (QuotaMetricKind) EnumDescriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{1}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{1}
 }
 
 type QuotaBackend int32
@@ -176,11 +176,11 @@ func (x QuotaBackend) String() string {
 }
 
 func (QuotaBackend) Descriptor() protoreflect.EnumDescriptor {
-	return file_Protocol_aibro_gateway_proto_enumTypes[2].Descriptor()
+	return file_proto_aibro_gateway_proto_enumTypes[2].Descriptor()
 }
 
 func (QuotaBackend) Type() protoreflect.EnumType {
-	return &file_Protocol_aibro_gateway_proto_enumTypes[2]
+	return &file_proto_aibro_gateway_proto_enumTypes[2]
 }
 
 func (x QuotaBackend) Number() protoreflect.EnumNumber {
@@ -189,7 +189,7 @@ func (x QuotaBackend) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuotaBackend.Descriptor instead.
 func (QuotaBackend) EnumDescriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{2}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{2}
 }
 
 type QuotaWindow int32
@@ -231,11 +231,11 @@ func (x QuotaWindow) String() string {
 }
 
 func (QuotaWindow) Descriptor() protoreflect.EnumDescriptor {
-	return file_Protocol_aibro_gateway_proto_enumTypes[3].Descriptor()
+	return file_proto_aibro_gateway_proto_enumTypes[3].Descriptor()
 }
 
 func (QuotaWindow) Type() protoreflect.EnumType {
-	return &file_Protocol_aibro_gateway_proto_enumTypes[3]
+	return &file_proto_aibro_gateway_proto_enumTypes[3]
 }
 
 func (x QuotaWindow) Number() protoreflect.EnumNumber {
@@ -244,7 +244,7 @@ func (x QuotaWindow) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuotaWindow.Descriptor instead.
 func (QuotaWindow) EnumDescriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{3}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{3}
 }
 
 type InvocationCheckState int32
@@ -280,11 +280,11 @@ func (x InvocationCheckState) String() string {
 }
 
 func (InvocationCheckState) Descriptor() protoreflect.EnumDescriptor {
-	return file_Protocol_aibro_gateway_proto_enumTypes[4].Descriptor()
+	return file_proto_aibro_gateway_proto_enumTypes[4].Descriptor()
 }
 
 func (InvocationCheckState) Type() protoreflect.EnumType {
-	return &file_Protocol_aibro_gateway_proto_enumTypes[4]
+	return &file_proto_aibro_gateway_proto_enumTypes[4]
 }
 
 func (x InvocationCheckState) Number() protoreflect.EnumNumber {
@@ -293,7 +293,7 @@ func (x InvocationCheckState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InvocationCheckState.Descriptor instead.
 func (InvocationCheckState) EnumDescriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{4}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{4}
 }
 
 // Version 27: private, bounded API inspection only.
@@ -314,7 +314,7 @@ type ControlRequest struct {
 
 func (x *ControlRequest) Reset() {
 	*x = ControlRequest{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[0]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -326,7 +326,7 @@ func (x *ControlRequest) String() string {
 func (*ControlRequest) ProtoMessage() {}
 
 func (x *ControlRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[0]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -339,7 +339,7 @@ func (x *ControlRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlRequest.ProtoReflect.Descriptor instead.
 func (*ControlRequest) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{0}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *ControlRequest) GetProtocolVersion() uint32 {
@@ -429,7 +429,7 @@ type ControlResponse struct {
 
 func (x *ControlResponse) Reset() {
 	*x = ControlResponse{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[1]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -441,7 +441,7 @@ func (x *ControlResponse) String() string {
 func (*ControlResponse) ProtoMessage() {}
 
 func (x *ControlResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[1]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -454,7 +454,7 @@ func (x *ControlResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlResponse.ProtoReflect.Descriptor instead.
 func (*ControlResponse) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{1}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *ControlResponse) GetProtocolVersion() uint32 {
@@ -550,7 +550,7 @@ type StatusRequest struct {
 
 func (x *StatusRequest) Reset() {
 	*x = StatusRequest{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[2]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -562,7 +562,7 @@ func (x *StatusRequest) String() string {
 func (*StatusRequest) ProtoMessage() {}
 
 func (x *StatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[2]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -575,7 +575,7 @@ func (x *StatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusRequest.ProtoReflect.Descriptor instead.
 func (*StatusRequest) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{2}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{2}
 }
 
 type StatusResponse struct {
@@ -587,7 +587,7 @@ type StatusResponse struct {
 
 func (x *StatusResponse) Reset() {
 	*x = StatusResponse{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[3]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -599,7 +599,7 @@ func (x *StatusResponse) String() string {
 func (*StatusResponse) ProtoMessage() {}
 
 func (x *StatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[3]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -612,7 +612,7 @@ func (x *StatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusResponse.ProtoReflect.Descriptor instead.
 func (*StatusResponse) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{3}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *StatusResponse) GetStatus() *GatewayStatus {
@@ -631,7 +631,7 @@ type GatewayStatus struct {
 
 func (x *GatewayStatus) Reset() {
 	*x = GatewayStatus{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[4]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -643,7 +643,7 @@ func (x *GatewayStatus) String() string {
 func (*GatewayStatus) ProtoMessage() {}
 
 func (x *GatewayStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[4]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -656,7 +656,7 @@ func (x *GatewayStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayStatus.ProtoReflect.Descriptor instead.
 func (*GatewayStatus) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{4}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *GatewayStatus) GetReady() bool {
@@ -674,7 +674,7 @@ type ShutdownRequest struct {
 
 func (x *ShutdownRequest) Reset() {
 	*x = ShutdownRequest{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[5]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -686,7 +686,7 @@ func (x *ShutdownRequest) String() string {
 func (*ShutdownRequest) ProtoMessage() {}
 
 func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[5]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -699,7 +699,7 @@ func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownRequest.ProtoReflect.Descriptor instead.
 func (*ShutdownRequest) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{5}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{5}
 }
 
 type ShutdownResponse struct {
@@ -711,7 +711,7 @@ type ShutdownResponse struct {
 
 func (x *ShutdownResponse) Reset() {
 	*x = ShutdownResponse{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[6]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -723,7 +723,7 @@ func (x *ShutdownResponse) String() string {
 func (*ShutdownResponse) ProtoMessage() {}
 
 func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[6]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -736,7 +736,7 @@ func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownResponse.ProtoReflect.Descriptor instead.
 func (*ShutdownResponse) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{6}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ShutdownResponse) GetAccepted() bool {
@@ -762,7 +762,7 @@ type UpstreamSource struct {
 
 func (x *UpstreamSource) Reset() {
 	*x = UpstreamSource{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[7]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -774,7 +774,7 @@ func (x *UpstreamSource) String() string {
 func (*UpstreamSource) ProtoMessage() {}
 
 func (x *UpstreamSource) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[7]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -787,7 +787,7 @@ func (x *UpstreamSource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpstreamSource.ProtoReflect.Descriptor instead.
 func (*UpstreamSource) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{7}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *UpstreamSource) GetId() string {
@@ -852,7 +852,7 @@ type ProbeSourceRequest struct {
 
 func (x *ProbeSourceRequest) Reset() {
 	*x = ProbeSourceRequest{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[8]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -864,7 +864,7 @@ func (x *ProbeSourceRequest) String() string {
 func (*ProbeSourceRequest) ProtoMessage() {}
 
 func (x *ProbeSourceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[8]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -877,7 +877,7 @@ func (x *ProbeSourceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProbeSourceRequest.ProtoReflect.Descriptor instead.
 func (*ProbeSourceRequest) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{8}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ProbeSourceRequest) GetSource() *UpstreamSource {
@@ -928,7 +928,7 @@ type ProbeSourceResponse struct {
 
 func (x *ProbeSourceResponse) Reset() {
 	*x = ProbeSourceResponse{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[9]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -940,7 +940,7 @@ func (x *ProbeSourceResponse) String() string {
 func (*ProbeSourceResponse) ProtoMessage() {}
 
 func (x *ProbeSourceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[9]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -953,7 +953,7 @@ func (x *ProbeSourceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProbeSourceResponse.ProtoReflect.Descriptor instead.
 func (*ProbeSourceResponse) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{9}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ProbeSourceResponse) GetReachable() bool {
@@ -1053,7 +1053,7 @@ type ModelInvocationCheck struct {
 
 func (x *ModelInvocationCheck) Reset() {
 	*x = ModelInvocationCheck{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[10]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1065,7 +1065,7 @@ func (x *ModelInvocationCheck) String() string {
 func (*ModelInvocationCheck) ProtoMessage() {}
 
 func (x *ModelInvocationCheck) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[10]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1078,7 +1078,7 @@ func (x *ModelInvocationCheck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelInvocationCheck.ProtoReflect.Descriptor instead.
 func (*ModelInvocationCheck) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{10}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ModelInvocationCheck) GetModel() string {
@@ -1126,7 +1126,7 @@ type QuotaProbeHint struct {
 
 func (x *QuotaProbeHint) Reset() {
 	*x = QuotaProbeHint{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[11]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1138,7 +1138,7 @@ func (x *QuotaProbeHint) String() string {
 func (*QuotaProbeHint) ProtoMessage() {}
 
 func (x *QuotaProbeHint) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[11]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1151,7 +1151,7 @@ func (x *QuotaProbeHint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuotaProbeHint.ProtoReflect.Descriptor instead.
 func (*QuotaProbeHint) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{11}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *QuotaProbeHint) GetBackend() QuotaBackend {
@@ -1181,7 +1181,7 @@ type QuotaMetric struct {
 
 func (x *QuotaMetric) Reset() {
 	*x = QuotaMetric{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[12]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1193,7 +1193,7 @@ func (x *QuotaMetric) String() string {
 func (*QuotaMetric) ProtoMessage() {}
 
 func (x *QuotaMetric) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[12]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1206,7 +1206,7 @@ func (x *QuotaMetric) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuotaMetric.ProtoReflect.Descriptor instead.
 func (*QuotaMetric) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{12}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *QuotaMetric) GetKind() QuotaMetricKind {
@@ -1254,7 +1254,7 @@ type ControlError struct {
 
 func (x *ControlError) Reset() {
 	*x = ControlError{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[13]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1266,7 +1266,7 @@ func (x *ControlError) String() string {
 func (*ControlError) ProtoMessage() {}
 
 func (x *ControlError) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[13]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1279,7 +1279,7 @@ func (x *ControlError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlError.ProtoReflect.Descriptor instead.
 func (*ControlError) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{13}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ControlError) GetCode() string {
@@ -1308,7 +1308,7 @@ type InvocationCheckResult struct {
 
 func (x *InvocationCheckResult) Reset() {
 	*x = InvocationCheckResult{}
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[14]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1320,7 +1320,7 @@ func (x *InvocationCheckResult) String() string {
 func (*InvocationCheckResult) ProtoMessage() {}
 
 func (x *InvocationCheckResult) ProtoReflect() protoreflect.Message {
-	mi := &file_Protocol_aibro_gateway_proto_msgTypes[14]
+	mi := &file_proto_aibro_gateway_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1333,7 +1333,7 @@ func (x *InvocationCheckResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InvocationCheckResult.ProtoReflect.Descriptor instead.
 func (*InvocationCheckResult) Descriptor() ([]byte, []int) {
-	return file_Protocol_aibro_gateway_proto_rawDescGZIP(), []int{14}
+	return file_proto_aibro_gateway_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *InvocationCheckResult) GetState() InvocationCheckState {
@@ -1364,11 +1364,11 @@ func (x *InvocationCheckResult) GetLatencyMs() uint32 {
 	return 0
 }
 
-var File_Protocol_aibro_gateway_proto protoreflect.FileDescriptor
+var File_proto_aibro_gateway_proto protoreflect.FileDescriptor
 
-const file_Protocol_aibro_gateway_proto_rawDesc = "" +
+const file_proto_aibro_gateway_proto_rawDesc = "" +
 	"\n" +
-	"\x1cProtocol/aibro_gateway.proto\x12\x10aibro.gateway.v1\"\xb8\x02\n" +
+	"\x19proto/aibro_gateway.proto\x12\x10aibro.gateway.v1\"\xb8\x02\n" +
 	"\x0eControlRequest\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x1d\n" +
 	"\n" +
@@ -1490,20 +1490,20 @@ const file_Protocol_aibro_gateway_proto_rawDesc = "" +
 	"\x1dINVOCATION_CHECK_STATE_FAILED\x10\x02B4Z2aibro.local/gateway/gen/aibro/gateway/v1;gatewayv1b\x06proto3"
 
 var (
-	file_Protocol_aibro_gateway_proto_rawDescOnce sync.Once
-	file_Protocol_aibro_gateway_proto_rawDescData []byte
+	file_proto_aibro_gateway_proto_rawDescOnce sync.Once
+	file_proto_aibro_gateway_proto_rawDescData []byte
 )
 
-func file_Protocol_aibro_gateway_proto_rawDescGZIP() []byte {
-	file_Protocol_aibro_gateway_proto_rawDescOnce.Do(func() {
-		file_Protocol_aibro_gateway_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_Protocol_aibro_gateway_proto_rawDesc), len(file_Protocol_aibro_gateway_proto_rawDesc)))
+func file_proto_aibro_gateway_proto_rawDescGZIP() []byte {
+	file_proto_aibro_gateway_proto_rawDescOnce.Do(func() {
+		file_proto_aibro_gateway_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_aibro_gateway_proto_rawDesc), len(file_proto_aibro_gateway_proto_rawDesc)))
 	})
-	return file_Protocol_aibro_gateway_proto_rawDescData
+	return file_proto_aibro_gateway_proto_rawDescData
 }
 
-var file_Protocol_aibro_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_Protocol_aibro_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
-var file_Protocol_aibro_gateway_proto_goTypes = []any{
+var file_proto_aibro_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_proto_aibro_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_proto_aibro_gateway_proto_goTypes = []any{
 	(UpstreamProtocol)(0),         // 0: aibro.gateway.v1.UpstreamProtocol
 	(QuotaMetricKind)(0),          // 1: aibro.gateway.v1.QuotaMetricKind
 	(QuotaBackend)(0),             // 2: aibro.gateway.v1.QuotaBackend
@@ -1526,7 +1526,7 @@ var file_Protocol_aibro_gateway_proto_goTypes = []any{
 	(*InvocationCheckResult)(nil), // 19: aibro.gateway.v1.InvocationCheckResult
 	nil,                           // 20: aibro.gateway.v1.UpstreamSource.CustomHeadersEntry
 }
-var file_Protocol_aibro_gateway_proto_depIdxs = []int32{
+var file_proto_aibro_gateway_proto_depIdxs = []int32{
 	7,  // 0: aibro.gateway.v1.ControlRequest.status:type_name -> aibro.gateway.v1.StatusRequest
 	10, // 1: aibro.gateway.v1.ControlRequest.shutdown:type_name -> aibro.gateway.v1.ShutdownRequest
 	13, // 2: aibro.gateway.v1.ControlRequest.probe_source:type_name -> aibro.gateway.v1.ProbeSourceRequest
@@ -1555,17 +1555,17 @@ var file_Protocol_aibro_gateway_proto_depIdxs = []int32{
 	0,  // [0:21] is the sub-list for field type_name
 }
 
-func init() { file_Protocol_aibro_gateway_proto_init() }
-func file_Protocol_aibro_gateway_proto_init() {
-	if File_Protocol_aibro_gateway_proto != nil {
+func init() { file_proto_aibro_gateway_proto_init() }
+func file_proto_aibro_gateway_proto_init() {
+	if File_proto_aibro_gateway_proto != nil {
 		return
 	}
-	file_Protocol_aibro_gateway_proto_msgTypes[0].OneofWrappers = []any{
+	file_proto_aibro_gateway_proto_msgTypes[0].OneofWrappers = []any{
 		(*ControlRequest_Status)(nil),
 		(*ControlRequest_Shutdown)(nil),
 		(*ControlRequest_ProbeSource)(nil),
 	}
-	file_Protocol_aibro_gateway_proto_msgTypes[1].OneofWrappers = []any{
+	file_proto_aibro_gateway_proto_msgTypes[1].OneofWrappers = []any{
 		(*ControlResponse_Status)(nil),
 		(*ControlResponse_Shutdown)(nil),
 		(*ControlResponse_ProbeSource)(nil),
@@ -1575,18 +1575,18 @@ func file_Protocol_aibro_gateway_proto_init() {
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_Protocol_aibro_gateway_proto_rawDesc), len(file_Protocol_aibro_gateway_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_aibro_gateway_proto_rawDesc), len(file_proto_aibro_gateway_proto_rawDesc)),
 			NumEnums:      5,
 			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
-		GoTypes:           file_Protocol_aibro_gateway_proto_goTypes,
-		DependencyIndexes: file_Protocol_aibro_gateway_proto_depIdxs,
-		EnumInfos:         file_Protocol_aibro_gateway_proto_enumTypes,
-		MessageInfos:      file_Protocol_aibro_gateway_proto_msgTypes,
+		GoTypes:           file_proto_aibro_gateway_proto_goTypes,
+		DependencyIndexes: file_proto_aibro_gateway_proto_depIdxs,
+		EnumInfos:         file_proto_aibro_gateway_proto_enumTypes,
+		MessageInfos:      file_proto_aibro_gateway_proto_msgTypes,
 	}.Build()
-	File_Protocol_aibro_gateway_proto = out.File
-	file_Protocol_aibro_gateway_proto_goTypes = nil
-	file_Protocol_aibro_gateway_proto_depIdxs = nil
+	File_proto_aibro_gateway_proto = out.File
+	file_proto_aibro_gateway_proto_goTypes = nil
+	file_proto_aibro_gateway_proto_depIdxs = nil
 }

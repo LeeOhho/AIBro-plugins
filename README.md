@@ -12,7 +12,18 @@ AI Pro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 | `com.aibro.plugin.local-usage` | AI用量 | Swift 可执行插件 | 增量统计 30 个本机 AI 工具用量、缓存命中率与调用速度 |
 | `com.aibro.plugin.mac-monitor` | Mac 状态监控 | Swift 常驻陪伴插件 | 纯只读实时监控网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/SMC 功耗、蓝牙外设电量与失控进程（需 AI Bro v1.1.0+，曲线与柱阵需 v1.2.2+） |
 
-> 注：旧版独立插件 `com.aibro.plugin.codex-quota` 与 `com.aibro.plugin.api-quota` 已合并至 `com.aibro.plugin.ai-subscriptions`（通过 `manifest.replaces` 在安装后自动停用旧版并迁移菜单栏绑定，保留旧版目录数据）。
+> 注：旧版独立插件 `com.aibro.plugin.codex-quota` 与 `com.aibro.plugin.api-quota` 已合并至 `com.aibro.plugin.ai-subscriptions`（通过 `manifest.replaces` 在安装后自动停用旧版并迁移菜单栏绑定，保留旧版目录数据）。旧版源码归档于 `_archive/<slug>/`，只能按显式 slug 构建。
+
+## 目录与基座合同
+
+```text
+plugins/<slug>/   活跃插件，每个插件一个独立子目录（源码、测试、manifest.json）
+_archive/<slug>/  已被合并替代的旧插件源码
+contracts/        AI Bro 基座合同快照（host-contract.json、plugin-protocol.md、proto/），不手改
+scripts/          构建、发布、索引与合同校验工具
+```
+
+本仓库作为 AI Bro 私有工作区的 `Plugins/` 子模块开发。插件始终针对最新基座合同构建：`contracts/` 与 `plugins/local-usage/Sources/AIBroDomain/`、`plugins/ai-subscriptions/gen/` 由基座工作区的 `scripts/workspace.sh contracts sync` 写入；`scripts/build-and-package.sh` 构建前运行 `scripts/lib/contract_tool.py check`，要求快照与 `../Contracts` 一致、`minHostVersion` 不高于基座版本、握手 `protocolVersion` 与基座一致。脱离工作区单独构建默认失败；确需使用已提交快照时显式设置 `AIBRO_ALLOW_SNAPSHOT_CONTRACT=1`。
 
 ## 打包与发布
 
