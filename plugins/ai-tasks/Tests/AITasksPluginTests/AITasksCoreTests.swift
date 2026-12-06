@@ -288,9 +288,11 @@ func codexTurnsSplit() {
 
     let now = Date(timeIntervalSince1970: 1_796_500_000)
     let text = """
-    01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}1796488778
-    01a24715-8e03-7221-b4d6-8f77ee6f550e\u{1f}1796492000
-    not-valid\u{1f}1
+    01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}1796488778\u{1f}inProgress
+    01a24715-8e03-7221-b4d6-8f77ee6f550e\u{1f}1796492000\u{1f}inProgress
+    01a14002-d730-7d51\u{1f}1792241902\u{1f}inProgress
+    01a14002-d730-7d51\u{1f}1792680305\u{1f}completed
+    not-valid\u{1f}1\u{1f}inProgress
     """
     var sessions = TaskSession.parseCodexTurns(text)
     let projects = TaskSession.parseCodexProjects(
@@ -298,7 +300,10 @@ func codexTurnsSplit() {
         home: "/Users/lee"
     )
     sessions = TaskSession.assignCodexProjects(sessions, projects: projects)
-    #expect(sessions.count == 2)
+    #expect(sessions.map(\.id) == [
+        "01a24713-53a8-7323-aa5b-86a30c6df5ce",
+        "01a24715-8e03-7221-b4d6-8f77ee6f550e",
+    ])
     #expect(sessions[0].project == "AIBro")
 
     let process = AITask(pid: 20, toolName: "Codex", elapsedSeconds: 90_000, phase: .waiting, project: nil)

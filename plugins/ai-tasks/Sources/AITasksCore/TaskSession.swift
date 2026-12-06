@@ -316,17 +316,29 @@ enum TaskSession {
         return refineOrder(kept + extras)
     }
 
+    /// Each thread keeps its newest turn. An older row left at `inProgress` is not a live task.
     static func parseCodexTurns(_ text: String) -> [AntigravitySession] {
-        var sessions: [AntigravitySession] = []
-        var seen = Set<String>()
+        struct Row {
+            var startedAt: Date?
+            var status: String
+            var stamp: TimeInterval
+        }
+        var latest: [String: Row] = [:]
         for raw in text.split(whereSeparator: \.isNewline) {
             let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
-            guard fields.count >= 2 else { continue }
+            guard fields.count >= 3 else { continue }
             let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isTrackID(id), seen.insert(id).inserted else { continue }
-            sessions.append(AntigravitySession(id: id, project: nil, startedAt: parseUnixTimestamp(fields[1])))
+            let status = fields[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isTrackID(id), !status.isEmpty else { continue }
+            let startedAt = parseUnixTimestamp(fields[1])
+            let stamp = startedAt?.timeIntervalSince1970 ?? -1
+            if let existing = latest[id], existing.stamp >= stamp { continue }
+            latest[id] = Row(startedAt: startedAt, status: status, stamp: stamp)
         }
-        return sessions
+        return latest.compactMap { id, row in
+            guard row.status == "inProgress" else { return nil }
+            return AntigravitySession(id: id, project: nil, startedAt: row.startedAt)
+        }.sorted { $0.id < $1.id }
     }
 
     static func assignCodexProjects(_ sessions: [AntigravitySession], projects: [String: String]) -> [AntigravitySession] {

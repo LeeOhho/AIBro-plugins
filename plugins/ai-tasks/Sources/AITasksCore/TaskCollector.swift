@@ -145,7 +145,7 @@ enum CodexSessionStore {
             arguments: [
                 "-readonly", "-batch", "-noheader", "-separator", "\u{1f}",
                 history,
-                "SELECT thread_id, ifnull(started_at, '') FROM thread_turns WHERE status = 'inProgress'",
+                "SELECT thread_id, ifnull(started_at, ''), status FROM thread_turns",
             ]
         ) else {
             return nil
