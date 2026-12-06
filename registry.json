@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T06:17:32Z",
+  "updatedAt": "2026-12-06T07:11:29Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -147,15 +147,15 @@
       "id": "com.aibro.plugin.ai-tasks",
       "name": "AI任务",
       "nameEn": "AI Tasks",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "minHostVersion": "1.2.2",
       "summary": "只读显示正在运行的 AI 代理进程、已运行时长与工作目录名。进程退出即消失，不保留历史，不读取正文或项目文件。",
       "summaryEn": "Read-only list of running AI agent processes, elapsed time, and the working directory name. A task disappears when its process exits. No history, prompts, or project files.",
       "icon": "timer",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.0.0/ai-tasks-1.0.0-darwin-arm64.tar.gz",
-      "sha256": "3a4aae9eab87d6bbb7141bf24244549c253bc7a4fa9d7d22770a2da03014d503",
-      "sizeBytes": 77518,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.0.1/ai-tasks-1.0.1-darwin-arm64.tar.gz",
+      "sha256": "5a82b3a3f882bdedea24a104cdf5520b472bd0854bf579a9fd5f9643435f8d38",
+      "sizeBytes": 77545,
       "capabilities": [
         "companion",
         "ui.page",
