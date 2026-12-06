@@ -32,11 +32,18 @@ AI Bro 基座采用 **Braun / Dieter Rams / Leica / Teenage Engineering Field �
 | `item.badge` + `badgeTone` | **`3.5pt` 倒角丝印 LED 徽章**（圆点灯 + 紧凑状态词） | 保持 2–5 字（如 `正常` / `盯盘` / `48°C` / `压力偏高`）；无异常时优先用 `neutral` 灰度，切勿整排铺满彩色 |
 | `list` (`layout: "compact"`) | `28–32pt` 紧凑仪器数据行（左侧 16pt 单色 SF Symbol + 右对齐等宽 `secondaryValue` / `value`） | 明细、外设、服务项、进程列表首选；与 `secondaryValue` 文本相同的 `badge` 会被基座自动去重 |
 | `hero` | 全宽核心遥测面板（大号等宽主值 + 可选双轨示波线 / 16 格 LED 条 + 顶部键帽操作） | 每页至多 1 个，仅当存在唯一绝对核心实时指标（如实时总网速、今日总 Token）时使用 |
-| `headerActions` / `actions` | `4pt` 切削哑光硬件键帽（单行不折行） | 顶栏按钮最多 2–3 个，**每页至多 1 个 `style: "primary"`（信号橙主操作键）**，其余用 `secondary` / `quiet` |
+| `headerActions` / `actions` | `4pt` 切削哑光硬件键帽（单行不折行）；当 `actions` 块含唯一 `primary` 与同排切换项（如 `24小时 / 7天 / 30天 / 刷新`）时，基座自动通过共享 `matchedGeometryEffect` 呈现信号橙滑块阻尼过渡 | 顶栏按钮最多 2–3 个，**每页至多 1 个 `style: "primary"`（信号橙主操作键）**，其余用 `secondary` / `quiet`；互斥时间窗/筛选器请固定使用同一 `actions` 块 ID 并以单个 `primary` 标记当前态 |
 | `PluginUIAction.form` | 基座统一硬件弹窗（`4pt` 输入槽、34×19pt 机械滑块开关、凹槽分段拨片） | 最多 12 字段；敏感密钥字段必须用 `type: "secret"`（原生 `SecureField`），经 `host.secrets.*` 加密落盘 |
 
 > **Bento 卡片中间可视化区渲染优先级**（基座强制固定）：
 > `rings`（1–4 项） > `miniBars`（≥2 项） > `sparkline`（≥2 项） > `progress` > 纯数值居中读数。
+
+### 2.1 精密阻尼动效纪律（Direction A · 零果冻弹跳）
+
+- **全站阻尼缓出曲线**：按压反馈 `120ms`（`cubic-bezier(0.23, 1, 0.32, 1)`，键帽按压缩放 `0.96–0.97`）；滑块选框与侧栏 LED 滑轨 `260ms`（`cubic-bezier(0.22, 1, 0.36, 1)`）；页面/弹层内容入场 `200–220ms`（轻透明度 + `3.5–5pt` 柔和上浮）；弹层高度变更 `240ms` 锚定顶边平滑伸缩；数值变化自动应用 `.contentTransition(.numericText())`。
+- **插件侧配合原则**：
+  - 保持 `PluginUIBlock.id` 与 `PluginUIAction.id` 在刷新前后稳定（勿每次生成随机 UUID），使基座共享滑块、16 格 LED 进度条、12 刻度表盘与数字滚动动画连续衔接；
+  - 严禁使用抖动、弹跳或无限闪烁文案替代基座自身的状态过渡；系统开启「减弱动态效果（Reduce Motion）」时基座自动切换为即时态。
 
 ---
 
