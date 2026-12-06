@@ -19,9 +19,11 @@ AI Pro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 ```text
 plugins/<slug>/   活跃插件，每个插件一个独立子目录（源码、测试、manifest.json）
 _archive/<slug>/  已被合并替代的旧插件源码
-contracts/        AI Bro 基座合同快照（host-contract.json、plugin-protocol.md、proto/），不手改
+contracts/        AI Bro 基座合同快照（host-contract.json、plugin-protocol.md、plugin-visual-spec.md、proto/），不手改
 scripts/          构建、发布、索引与合同校验工具
 ```
+
+> **统一视觉强制规范（所有后续插件必读）**：所有官方与第三方插件必须遵循同步自基座的 [contracts/plugin-visual-spec.md](contracts/plugin-visual-spec.md)（Direction A · 精密工业仪器视觉合同）与 [contracts/plugin-protocol.md](contracts/plugin-protocol.md)，严禁硬编码颜色、Emoji 假图标、毛玻璃假设或自建 WebView。详见 [AGENTS.md](AGENTS.md)。
 
 本仓库作为 AI Bro 私有工作区的 `Plugins/` 子模块开发。插件始终针对最新基座合同构建：`contracts/` 与 `plugins/local-usage/Sources/AIBroDomain/`、`plugins/ai-subscriptions/gen/` 由基座工作区的 `scripts/workspace.sh contracts sync` 写入；`scripts/build-and-package.sh` 构建前运行 `scripts/lib/contract_tool.py check`，要求快照与 `../Contracts` 一致、`minHostVersion` 不高于基座版本、握手 `protocolVersion` 与基座一致。脱离工作区单独构建默认失败；确需使用已提交快照时显式设置 `AIBRO_ALLOW_SNAPSHOT_CONTRACT=1`。
 

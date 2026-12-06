@@ -1,6 +1,6 @@
 # AI Bro 插件协议与基座 UI 遵循规范（v1）
 
-本规范定义 AI Bro 宿主基座与独立插件之间的通信协议（JSON-RPC 2.0 over stdio），以及**基座对所有插件开发的强制性 UI 设计语言、双语、文案与安全要求**。完整视觉令牌与排版规则见 [AI Bro 基座统一 UI 设计语言](../design/DESIGN.md)。
+本规范定义 AI Bro 宿主基座与独立插件之间的通信协议（JSON-RPC 2.0 over stdio），以及**基座对所有插件开发的强制性 UI 设计语言、双语、文案与安全要求**。插件必须同时严格遵守同步至本目录的 [AI Bro 插件统一视觉规范（Direction A · 精密工业仪器）](./plugin-visual-spec.md)；完整基座视觉令牌与排版规则见 [AI Bro 基座统一 UI 设计语言](../design/DESIGN.md)。
 
 ---
 
@@ -8,10 +8,10 @@
 
 所有官方与第三方插件在接入 AI Bro 基座时，必须遵循以下 5 条原则：
 
-1. **以基座 UI 设计语言为唯一权威（Host-First Design Language）**
-   - 插件只输出结构化声明式 JSON（`PluginPageDocument`、`PluginPopoverDocument`、`PluginMenuBarPayload`），所有视觉渲染完全交给基座 `AIBroDesignSystem`。
-   - 优先使用独立 Bento 小卡片（`metrics style="bento"`）、内联多核微柱图（`miniBars`）/ 趋势曲线（`sparkline`）与单行紧凑列表（`list layout="compact"`），确保菜单栏 `380pt` 弹层一屏直读、主页面层次清晰。
-   - 严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建 WebView 或假定浅/深色背景。
+1. **以基座 Direction A（精密工业仪器）视觉规范为唯一权威（Host-First Design Language）**
+   - 插件只输出结构化声明式 JSON（`PluginPageDocument`、`PluginPopoverDocument`、`PluginMenuBarPayload`），所有视觉渲染完全交给基座 `AIBroDesignSystem`（实体哑光阳极表面、`4/5/6pt` 机加工倒角、国际信号橙单主色、12 刻度表盘与 16 格 LED 电平条；零毛玻璃、零圆体字、零紫蓝渐变）。详尽组件映射、布局模板与验收清单见 [plugin-visual-spec.md](./plugin-visual-spec.md)。
+   - 优先使用独立 Bento 模组卡（`metrics style="bento"`）、内联多核 VU 微柱图（`miniBars`）/ 示波趋势线（`sparkline`）与单行紧凑列表（`list layout="compact"`），确保菜单栏 `380pt` 弹层一屏直读、主页面层次清晰。
+   - 严禁硬编码颜色、严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建 WebView 或假定浅/深色背景。
 2. **中英文双语实时跟随（默认简体中文）**
    - 启动时读取 `plugin.handshake` 参数中的 `locale`（`"zh-Hans"` 或 `"en"`），并在收到宿主通知 `plugin.localeChanged`（`{"locale": "zh-Hans" | "en"}`）时立即切换内存语言态并刷新菜单栏、弹层与主页面内容。
    - `manifest.json` 与 `registry.json` 必须补齐 `nameEn`、`summaryEn` 与 `slots.sidebarPage.titleEn`。
@@ -34,7 +34,7 @@
 ```json
 {
   "protocolVersion": 1,
-  "hostVersion": "1.2.6",
+  "hostVersion": "1.2.7",
   "locale": "zh-Hans",
   "pluginID": "com.aibro.plugin.mac-monitor",
   "dataDirectory": "/Users/.../Application Support/AI Bro/plugins/data/com.aibro.plugin.mac-monitor",
@@ -90,7 +90,7 @@
 |---|---|---|---|
 | `id` | `String` | 是 | 块唯一 ID |
 | `title` | `String?` | 否 | 可选区段标题（弹层紧凑标题 / 主页面 `AIBroSectionHeader`） |
-| `style` | `String?` | 否 | `"grouped"`（默认，单面板分割）或 `"bento"`（独立圆角卡片 `LazyVGrid`，弹层 2 列 / 主页面 3 列，间距 8pt，等高对齐） |
+| `style` | `String?` | 否 | `"grouped"`（默认，单面板分割）或 `"bento"`（独立 `6pt` 机加工倒角模组卡 `LazyVGrid`，弹层 2 列 / 主页面 3 列，间距 8pt，等高对齐；纯数值卡自动水平+垂直双居中） |
 | `items` | `[PluginUIMetricItem]` | 是 | 最多 8 项 |
 
 **`PluginUIMetricItem` 字段**：
@@ -99,11 +99,11 @@
 |---|---|---|---|
 | `id` / `label` / `value` | `String` | 是 | 标识、简短标签、主数值 |
 | `symbol` | `String?` | 否 | SF Symbol 头部图标（显示在 `label` 左侧） |
-| `badge` / `badgeTone` | `String?` / `PluginUITone?` | 否 | 卡片首行右上角紧凑状态胶囊（默认 `neutral` 柔和灰） |
-| `rings` | `[PluginUIRingItem]?` | 否 | 卡片内 1–4 个横向并排原生圆环进度（适配 `5H`/`日`/`周`/`月` 多周期额度；单项 `{ id, label, value, fraction, tone, detail? }`，悬浮显示 `detail`；有 `rings` 时不渲染 `progress`，且当 `item.value` 为纯百分比时不重复打印顶部大字百分比，仅含金额/积分余额时保留上方余额） |
-| `miniBars` | `[Double]?` | 否 | 内置多核微柱图（每项 clamp 至 `0...1`，最多前 24 项，高负载自动切换 warning/critical 色） |
-| `sparkline` / `sparklineSecondary` | `[Double]?` | 否 | 单/双趋势曲线（clamp 至 `0...1`，最多最近 60 点） |
-| `progress` | `Double?` | 否 | 线性进度条（clamp 至 `0...1`） |
+| `badge` / `badgeTone` | `String?` / `PluginUITone?` | 否 | 卡片首行右上角 `3.5pt` 倒角丝印 LED 徽章（默认 `neutral` 哑光灰） |
+| `rings` | `[PluginUIRingItem]?` | 否 | 卡片内 1–4 个横向并排 12 刻度精密环形表盘（适配 `5H`/`日`/`周`/`月` 多周期额度；单项 `{ id, label, value, fraction, tone, detail? }`，悬浮显示 `detail`；有 `rings` 时不渲染 `progress`，且当 `item.value` 为纯百分比时不重复打印顶部大字百分比，仅含金额/积分余额时保留上方余额） |
+| `miniBars` | `[Double]?` | 否 | 内置多核 `1.5pt` 切削矩形 VU 微柱图（每项 clamp 至 `0...1`，最多前 24 项，高负载自动切换 warning/critical 色） |
+| `sparkline` / `sparklineSecondary` | `[Double]?` | 否 | 单/双示波趋势曲线（clamp 至 `0...1`，最多最近 60 点） |
+| `progress` | `Double?` | 否 | 16 格分段 LED 电平条（clamp 至 `0...1`） |
 | `detail` | `String?` | 否 | 底部单行简短元信息 |
 | `tone` | `PluginUITone` | 否 | 语义色：`neutral` / `accent` / `success` / `warning` / `critical` |
 
@@ -124,7 +124,7 @@
 ### 3.3 其他内置声明式块
 
 - `type: "hero"`：核心摘要大卡片，支持可选 `sparkline` / `sparklineSecondary` / `progress` 与头部 `actions`。
-- `type: "bars"`：独立多核心竖向胶囊柱阵（最多 32 项，带底部等宽核心标签与悬浮读数）。
+- `type: "bars"`：独立多核心竖向 `1.5pt` 切削矩形 VU 柱阵（最多 32 项，带底部等宽核心标签与悬浮读数）。
 - `type: "callout"` / `"actions"` / `"empty"`：语义提醒条、操作按钮栏与标准空态。
 - `PluginUIAction.form`：原生弹窗表单（支持 `text` / `secret`（原生 `SecureField`）/ `multiline` / `toggle` / `choice`，最多 12 字段）。
 - `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行（`.lineLimit(1)` + `.fixedSize(horizontal: true, vertical: false)`），适配窄窗口多按钮对齐。
@@ -136,5 +136,5 @@
 - [ ] 无任何硬编码颜色、自建 WebView 或 Emoji 假图标，全部使用声明式语义字段与 SF Symbols。
 - [ ] 已完整响应 `plugin.handshake.locale` 与 `plugin.localeChanged`，`manifest.json` / `registry.json` 含 `nameEn` / `summaryEn` / `titleEn`。
 - [ ] 文案已精简：无重复选项含义的副标题、无营销长句、无重复信息徽章。
-- [ ] 弹层采用 `metrics(style: "bento")` + `list(layout: "compact")`，380pt 宽度下浅/深色双模式一屏清晰可读。
+- [ ] 已逐项核对 [plugin-visual-spec.md](./plugin-visual-spec.md)（Direction A 精密工业仪器视觉规范）：单卡有色语义 ≤ 2 种、每页 `primary` 按钮 ≤ 1 个、纯数值卡自动居中不填伪造进度。
 - [ ] 零明文凭据落盘，权限描述精准克制，停用/退出可立即退出整个进程组。
