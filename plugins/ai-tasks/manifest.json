@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.ai-tasks",
   "name": "AI任务",
   "nameEn": "AI Tasks",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "minHostVersion": "1.2.2",
-  "summary": "只读显示正在运行的 AI 代理进程、已运行时长与工作目录名。进程退出即消失，不保留历史，不读取正文或项目文件。",
-  "summaryEn": "Read-only list of running AI agent processes, elapsed time, and the working directory name. A task disappears when its process exits. No history, prompts, or project files.",
+  "summary": "只读显示正在运行的 AI 代理进程、已运行时长与工作目录名。进程退出即消失。Antigravity 按会话状态把同时运行的对话分开显示，只读状态与目录名，不读取正文或项目文件，不保留历史。",
+  "summaryEn": "Read-only list of running AI agent processes, elapsed time, and the working directory name. A task disappears when its process exits. AntiGravity splits concurrent conversations by session status, reading only that status and the directory name. No history, prompts, or project files.",
   "icon": "timer",
   "runtime": {
     "kind": "executable",
@@ -35,7 +35,7 @@
   "permissions": [
     {
       "kind": "process.aiSessions",
-      "reason": "只读识别正在运行的 AI 代理进程、已运行时长与工作目录名，不读取正文或项目文件"
+      "reason": "只读识别正在运行的 AI 代理进程、已运行时长与工作目录名。Antigravity 额外只读会话是否仍在运行以及目录名，不读取正文或项目文件"
     }
   ],
   "optionsSchema": [

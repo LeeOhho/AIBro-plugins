@@ -38,6 +38,12 @@ struct AgentIdentity: Equatable, Sendable {
     var resident: Bool
 }
 
+struct AntigravitySession: Equatable, Sendable {
+    var id: String
+    var project: String?
+    var startedAt: Date?
+}
+
 struct ResidentMemory: Equatable, Sendable {
     var startedAt: Date
     var lastRunningAt: Date
@@ -152,6 +158,10 @@ enum TaskSession {
         return days * 86_400 + seconds
     }
 
+    static func antigravityDesktopIsOpen(command: String) -> Bool {
+        isAntigravityApp(command: command, executablePath: "")
+    }
+
     static func mightMatch(command: String) -> Bool {
         let lowered = command.lowercased()
         if isAntigravityApp(command: lowered, executablePath: "") || lowered.contains("antigravity-codex-daemon") {
@@ -249,6 +259,55 @@ enum TaskSession {
             )
         }
         return refineOrder(tasks)
+    }
+
+    /// The desktop app is one process for every open conversation. When the session
+    /// index is readable, each running conversation is its own task. `nil` keeps the
+    /// process fallback.
+    static func applyingAntigravitySessions(
+        tasks: [AITask],
+        sessions: [AntigravitySession]?,
+        now: Date
+    ) -> [AITask] {
+        guard let sessions else { return tasks }
+        let kept = tasks.filter { !($0.toolName == "AntiGravity" && $0.resident) }
+        let extras = sessions.map { session in
+            let elapsed = session.startedAt.map { max(0, Int(now.timeIntervalSince($0))) } ?? 0
+            return AITask(
+                pid: syntheticPID(for: session.id),
+                toolName: "AntiGravity",
+                elapsedSeconds: elapsed,
+                phase: .running,
+                project: session.project,
+                resident: false
+            )
+        }
+        return refineOrder(kept + extras)
+    }
+
+    static func parseAntigravitySessions(_ text: String, home: String) -> [AntigravitySession] {
+        var sessions: [AntigravitySession] = []
+        var seen = Set<String>()
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 3 else { continue }
+            let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard isConversationID(id), seen.insert(id).inserted else { continue }
+            let project = projectName(fromWorkspaceURIs: fields[1], home: home)
+            let startedAt = parseTimestamp(fields[2])
+            sessions.append(AntigravitySession(id: id, project: project, startedAt: startedAt))
+        }
+        return sessions
+    }
+
+    static func syntheticPID(for sessionID: String) -> Int32 {
+        var hash: UInt32 = 2_166_136_261
+        for byte in sessionID.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 16_777_619
+        }
+        let value = Int32(bitPattern: hash | 0x8000_0000)
+        return value == Int32.min ? -1 : value
     }
 
     /// Resident helpers stay alive between turns. Count one only while it is
@@ -377,6 +436,47 @@ enum TaskSession {
             current = parents[parent]
         }
         return false
+    }
+
+    private static func isConversationID(_ value: String) -> Bool {
+        guard value.count == 36 else { return false }
+        let pieces = value.split(separator: "-")
+        let lengths = pieces.map(\.count)
+        guard lengths == [8, 4, 4, 4, 12] else { return false }
+        return value.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "0123456789abcdef-").contains($0) }
+    }
+
+    static func parseTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.replacingOccurrences(of: " ", with: "T")
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: normalized) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: normalized)
+    }
+
+    private static func projectName(fromWorkspaceURIs text: String, home: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8),
+              let values = try? JSONDecoder().decode([String].self, from: data) else {
+            return nil
+        }
+        for value in values {
+            let path: String
+            if let url = URL(string: value), url.isFileURL {
+                path = url.path
+            } else if value.hasPrefix("/") {
+                path = value
+            } else {
+                continue
+            }
+            if let name = projectBasename(cwd: path, home: home) {
+                return name
+            }
+        }
+        return nil
     }
 
     /// Antigravity's desktop app stays open. GPU and media helpers are chrome, not the agent.

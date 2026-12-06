@@ -53,7 +53,12 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                 resident: task.resident
             )
         }
-        return AITaskSnapshot(collectedAt: .now, tasks: named)
+        let desktopOpen = processes.contains { process in
+            process.pid != selfPID && TaskSession.antigravityDesktopIsOpen(command: process.command)
+        }
+        let sessions = desktopOpen ? AntigravitySessionStore.load(home: homePath) : nil
+        let merged = TaskSession.applyingAntigravitySessions(tasks: named, sessions: sessions, now: Date())
+        return AITaskSnapshot(collectedAt: .now, tasks: merged)
     }
 
     private func projectNames(for pids: [Int32]) -> [Int32: String] {
@@ -88,6 +93,36 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
         guard length > 0 else { return nil }
         let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
         return String(decoding: bytes, as: UTF8.self)
+    }
+}
+
+enum AntigravitySessionStore {
+    /// Reads only the running flag, conversation id, workspace URI, and turn start.
+    /// Titles, previews, and message bodies stay in the database.
+    static func load(home: String) -> [AntigravitySession]? {
+        let database = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent(".gemini/antigravity/conversation_summaries.db", isDirectory: false)
+            .path
+        guard FileManager.default.fileExists(atPath: database) else { return nil }
+        guard let text = BoundedProcessProbe.runText(
+            executable: "/usr/bin/sqlite3",
+            arguments: [
+                "-readonly",
+                "-batch",
+                "-noheader",
+                "-separator",
+                "\u{1f}",
+                database,
+                """
+                SELECT conversation_id, ifnull(workspace_uris, ''), ifnull(last_user_input_time, '')
+                FROM conversation_summaries
+                WHERE status = 'CASCADE_RUN_STATUS_RUNNING' AND ifnull(killed, 0) = 0
+                """,
+            ]
+        ) else {
+            return nil
+        }
+        return TaskSession.parseAntigravitySessions(text, home: home)
     }
 }
 

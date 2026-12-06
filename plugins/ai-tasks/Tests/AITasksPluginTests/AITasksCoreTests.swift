@@ -249,6 +249,36 @@ func antigravityAppBusy() {
     #expect(TaskSession.refineResident(tasks: idle, now: now, memory: &fresh).isEmpty)
 }
 
+@Test("two running AntiGravity conversations stay separate")
+func antigravitySessionsSplit() {
+    let app = AITask(
+        pid: 10,
+        toolName: "AntiGravity",
+        elapsedSeconds: 90_000,
+        phase: .running,
+        project: nil,
+        resident: true
+    )
+    let cli = AITask(pid: 8, toolName: "Codex", elapsedSeconds: 40, phase: .waiting, project: nil)
+    let now = Date(timeIntervalSince1970: 1_767_000_000)
+    let text = """
+    e638a7f5-da2f-468f-a753-578cc5bb2854\u{1f}["file:///Users/lee/Desktop/work/AIBro"]\u{1f}2026-12-06 07:15:07.000000+00:00
+    fd8f672c-8b81-4338-9ccb-4785ece199da\u{1f}["file:///Users/lee/Desktop/work/watch"]\u{1f}2026-12-06 07:12:47.000000+00:00
+    not-a-session\u{1f}[]\u{1f}
+    """
+    let sessions = TaskSession.parseAntigravitySessions(text, home: "/Users/lee")
+    #expect(sessions.map(\.project) == ["AIBro", "watch"])
+    let tasks = TaskSession.applyingAntigravitySessions(tasks: [app, cli], sessions: sessions, now: now)
+    #expect(tasks.map(\.toolName) == ["AntiGravity", "AntiGravity", "Codex"])
+    #expect(tasks.filter { $0.toolName == "AntiGravity" }.map(\.pid).allSatisfy { $0 < 0 })
+    #expect(Set(tasks.map(\.pid)).count == 3)
+    #expect(tasks.contains { $0.project == "AIBro" && $0.phase == .running })
+    #expect(tasks.contains { $0.project == "watch" && $0.phase == .running })
+
+    let fallback = TaskSession.applyingAntigravitySessions(tasks: [app, cli], sessions: nil, now: now)
+    #expect(fallback.map(\.pid) == [10, 8])
+}
+
 @Test("handshake speaks protocol version 1 and follows locale")
 func handshakeAndLocale() {
     let collector = StubCollector()
