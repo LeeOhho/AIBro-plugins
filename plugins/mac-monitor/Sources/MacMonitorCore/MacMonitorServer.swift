@@ -18,6 +18,8 @@ extension MacTelemetryCollector: TelemetryCollecting {}
 ///   process checks when runaway alerts are enabled, and full refresh only when UI is actively viewed.
 /// - `page.render` and `popover.render` reuse a freshly pushed snapshot instead of double-collecting
 ///   right after `host.ui.invalidate`.
+/// - One-click optimization executes asynchronously on its own serial coordinator queue so `page.action`
+///   always responds in <50ms (well within the 15s host RPC timeout).
 public final class MacMonitorServer: @unchecked Sendable {
     public typealias LineWriter = @Sendable ([String: Any]) -> Void
 
@@ -26,10 +28,12 @@ public final class MacMonitorServer: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "com.aibro.plugin.mac-monitor.work", qos: .utility)
 
     private let collector: any TelemetryCollecting
+    private let optimizer: any SystemOptimizing
     private let customWriter: LineWriter?
     private let enableTimer: Bool
 
     private var options = MonitorOptions()
+    private var locale: MonitorLocale = .zhHans
     private var hostVersion: String?
     private var latestSnapshot: MacSystemSnapshot
     private var latestSnapshotAt: Date = .distantPast
@@ -39,11 +43,13 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     public init(
         collector: (any TelemetryCollecting)? = nil,
+        optimizer: (any SystemOptimizing)? = nil,
         writer: LineWriter? = nil,
         enableTimer: Bool = true
     ) {
         let resolvedCollector = collector ?? MacTelemetryCollector()
         self.collector = resolvedCollector
+        self.optimizer = optimizer ?? SystemOptimizationCoordinator()
         self.customWriter = writer
         self.enableTimer = enableTimer
         self.latestSnapshot = resolvedCollector.collect(mode: .fast, processSort: "cpu")
@@ -80,6 +86,7 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     private func beginShutdown() {
         stateLock.withLock { isShuttingDown = true }
+        optimizer.cancel()
         stopTimer()
     }
 
@@ -92,8 +99,13 @@ public final class MacMonitorServer: @unchecked Sendable {
         switch method {
         case "plugin.handshake":
             let incomingHostVersion = params["hostVersion"] as? String
+            let incomingLocale = MonitorLocale(raw: params["locale"] as? String)
+            let incomingDataDir = params["dataDirectory"] as? String
+            optimizer.configureDataDirectory(incomingDataDir)
+
             stateLock.withLock {
                 hostVersion = incomingHostVersion
+                locale = incomingLocale
                 if let opts = params["options"] as? [String: Any] {
                     options.apply(raw: opts)
                 }
@@ -105,8 +117,17 @@ public final class MacMonitorServer: @unchecked Sendable {
                 "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
             ]
             sendResponse(id: reqID, result: result)
-            let barsNote = currentSupportsBarsBlock() ? "，已启用核心柱阵与实时曲线" : ""
-            sendLog(level: "info", message: "Mac 状态监控 v\(MacMonitorPresenter.pluginVersion) 已就绪（采样间隔 \(Int(currentOptions().refreshSeconds))s\(barsNote)）")
+            let loc = currentLocale()
+            let barsNote = currentSupportsBarsBlock()
+                ? loc.text("，已启用核心柱阵与实时曲线", ", per-core bars & sparklines active")
+                : ""
+            sendLog(
+                level: "info",
+                message: loc.text(
+                    "Mac 状态监控 v\(MacMonitorPresenter.pluginVersion) 已就绪（采样间隔 \(Int(currentOptions().refreshSeconds))s\(barsNote)）",
+                    "Mac Monitor v\(MacMonitorPresenter.pluginVersion) ready (interval \(Int(currentOptions().refreshSeconds))s\(barsNote))"
+                )
+            )
             refreshAndPush(now: now, forceProcesses: false)
             if enableTimer {
                 // Warm-up push ~0.85s after startup so live CPU/network/disk I/O deltas & async metadata land quickly.
@@ -116,12 +137,27 @@ public final class MacMonitorServer: @unchecked Sendable {
                 startTimer()
             }
 
+        case "plugin.localeChanged":
+            let incomingLocale = MonitorLocale(raw: params["locale"] as? String)
+            stateLock.withLock { locale = incomingLocale }
+            let snap = currentSnapshot()
+            let opts = currentOptions()
+            sendNotification(
+                method: "host.menubar.push",
+                params: MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts, locale: incomingLocale)
+            )
+            sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+
         case "plugin.optionsChanged":
             stateLock.withLock { options.apply(raw: params) }
             let opts = currentOptions()
+            let loc = currentLocale()
             sendLog(
                 level: "info",
-                message: "配置已更新：菜单栏=\(opts.menuBarMetric)，采样=\(Int(opts.refreshSeconds))s，排序=\(opts.processSort)"
+                message: loc.text(
+                    "配置已更新：菜单栏=\(opts.menuBarMetric)，采样=\(Int(opts.refreshSeconds))s，排序=\(opts.processSort)",
+                    "Options updated: menuBar=\(opts.menuBarMetric), interval=\(Int(opts.refreshSeconds))s, sort=\(opts.processSort)"
+                )
             )
             if enableTimer {
                 startTimer()
@@ -131,34 +167,157 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "menubar.render":
             let snap = currentSnapshot()
             let opts = currentOptions()
-            sendResponse(id: reqID, result: MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts))
+            let loc = currentLocale()
+            sendResponse(
+                id: reqID,
+                result: MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts, locale: loc)
+            )
 
         case "popover.render":
             let opts = currentOptions()
+            let loc = currentLocale()
             let snap = snapshotForUIRequest(now: now, options: opts)
-            sendResponse(id: reqID, result: MacMonitorPresenter.popoverDocument(snapshot: snap, options: opts))
+            let optState = optimizer.currentState(now: now)
+            sendResponse(
+                id: reqID,
+                result: MacMonitorPresenter.popoverDocument(
+                    snapshot: snap,
+                    options: opts,
+                    locale: loc,
+                    optimization: optState,
+                    now: now
+                )
+            )
 
         case "page.render":
             let opts = currentOptions()
+            let loc = currentLocale()
             let snap = snapshotForUIRequest(now: now, options: opts)
+            let optState = optimizer.currentState(now: now)
             sendResponse(
                 id: reqID,
                 result: MacMonitorPresenter.pageDocument(
                     snapshot: snap,
                     options: opts,
-                    supportsBarsBlock: currentSupportsBarsBlock()
+                    supportsBarsBlock: currentSupportsBarsBlock(),
+                    locale: loc,
+                    optimization: optState,
+                    now: now
                 )
             )
 
         case "page.action":
-            let actionID = params["actionId"] as? String ?? ""
+            handlePageAction(reqID: reqID, params: params, now: now)
+
+        case "plugin.shutdown":
+            beginShutdown()
+
+        default:
+            if let reqID {
+                sendError(id: reqID, code: -32601, message: "Unsupported method: \(method)")
+            }
+        }
+    }
+
+    private func handlePageAction(reqID: Any?, params: [String: Any], now: Date) {
+        let actionID = params["actionId"] as? String ?? ""
+        let loc = currentLocale()
+        stateLock.withLock { lastUIRequestAt = now }
+
+        switch actionID {
+        case "optimize-now":
+            let outcome = optimizer.startIfEligible(
+                now: now,
+                onStateChange: { [weak self] _ in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+                },
+                onCompleted: { [weak self] summary in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    let currentLoc = self.currentLocale()
+                    let freed = summary.reclaimedBytes >= 1024
+                        ? currentLoc.text(
+                            "，释放 \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))",
+                            ", freed \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))"
+                        )
+                        : ""
+                    self.sendLog(
+                        level: "info",
+                        message: currentLoc.text(
+                            String(format: "一键优化完成：%d/%d 项成功%@（%.1fs，累计 %d 次）", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns),
+                            String(format: "One-click optimization done: %d/%d tasks succeeded%@ (%.1fs, %d runs)", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns)
+                        )
+                    )
+                    if self.enableTimer {
+                        // Auto-hide the completed banner cleanly after popover (8s) and page (20s) TTLs.
+                        self.workQueue.asyncAfter(deadline: .now() + 8.3) { [weak self] in
+                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                            self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+                        }
+                        self.workQueue.asyncAfter(deadline: .now() + 20.3) { [weak self] in
+                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                            self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                        }
+                    }
+                }
+            )
+
+            switch outcome {
+            case .started:
+                sendLog(
+                    level: "info",
+                    message: loc.text("已启动静默一键优化（5 项安全维护）", "Started silent one-click optimization (5 safe tasks)")
+                )
+            case .alreadyRunning:
+                break
+            case let .coolingDown(remaining):
+                sendLog(
+                    level: "debug",
+                    message: loc.text("刚刚已完成优化（\(remaining)s 冷却中）", "Optimization recently finished (\(remaining)s cooldown)")
+                )
+            }
+
+            let opts = currentOptions()
+            let snap = currentSnapshot()
+            let optState = optimizer.currentState(now: now)
+            sendResponse(
+                id: reqID,
+                result: MacMonitorPresenter.pageDocument(
+                    snapshot: snap,
+                    options: opts,
+                    supportsBarsBlock: currentSupportsBarsBlock(),
+                    locale: loc,
+                    optimization: optState,
+                    now: now
+                )
+            )
+            sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+
+        case "optimize-dismiss":
+            optimizer.dismissBanner()
+            let opts = currentOptions()
+            let snap = currentSnapshot()
+            let optState = optimizer.currentState(now: now)
+            sendResponse(
+                id: reqID,
+                result: MacMonitorPresenter.pageDocument(
+                    snapshot: snap,
+                    options: opts,
+                    supportsBarsBlock: currentSupportsBarsBlock(),
+                    locale: loc,
+                    optimization: optState,
+                    now: now
+                )
+            )
+            sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+
+        default:
             if actionID == "toggle-sort" {
                 stateLock.withLock {
                     options.processSort = options.processSort == "memory" ? "cpu" : "memory"
                 }
             }
             let opts = currentOptions()
-            stateLock.withLock { lastUIRequestAt = now }
             let snap: MacSystemSnapshot
             if collector.processSnapshotAge(now: now) < 5.0 {
                 // Re-sort cached processes instantly with zero extra `ps` spawn
@@ -194,23 +353,19 @@ public final class MacMonitorServer: @unchecked Sendable {
                     latestSnapshotAt = now
                 }
             }
+            let optState = optimizer.currentState(now: now)
             sendResponse(
                 id: reqID,
                 result: MacMonitorPresenter.pageDocument(
                     snapshot: snap,
                     options: opts,
-                    supportsBarsBlock: currentSupportsBarsBlock()
+                    supportsBarsBlock: currentSupportsBarsBlock(),
+                    locale: loc,
+                    optimization: optState,
+                    now: now
                 )
             )
             sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
-
-        case "plugin.shutdown":
-            beginShutdown()
-
-        default:
-            if let reqID {
-                sendError(id: reqID, code: -32601, message: "不支持的方法：\(method)")
-            }
         }
     }
 
@@ -263,7 +418,7 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     public func refreshAndPush(now: Date = .now, forceProcesses: Bool = false) {
         guard !stateLock.withLock({ isShuttingDown }) else { return }
-        let (opts, lastUI) = stateLock.withLock { (options, lastUIRequestAt) }
+        let (opts, lastUI, loc) = stateLock.withLock { (options, lastUIRequestAt, locale) }
 
         let uiActive = now.timeIntervalSince(lastUI) <= max(15.0, opts.refreshSeconds * 4.0)
         let procAge = collector.processSnapshotAge(now: now)
@@ -289,12 +444,12 @@ public final class MacMonitorServer: @unchecked Sendable {
         // Push live menu bar payload + trigger reactive UI updates.
         sendNotification(
             method: "host.menubar.push",
-            params: MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts)
+            params: MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts, locale: loc)
         )
         sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
 
         // Evaluate objective quiet health alerts & sidebar badge.
-        if let alert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts) {
+        if let alert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts, locale: loc) {
             sendNotification(method: "host.notify", params: [
                 "title": alert.title,
                 "body": alert.message,
@@ -314,6 +469,10 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     private func currentOptions() -> MonitorOptions {
         stateLock.withLock { options }
+    }
+
+    private func currentLocale() -> MonitorLocale {
+        stateLock.withLock { locale }
     }
 
     private func currentSupportsBarsBlock() -> Bool {

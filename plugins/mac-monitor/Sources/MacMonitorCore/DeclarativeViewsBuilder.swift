@@ -31,9 +31,13 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "Mac 状态监控"
-    public static let pluginVersion = "1.4.0"
+    public static let pluginVersion = "1.5.0"
 
-    // MARK: Formatting Helpers
+    // MARK: Formatting & Localization Helpers
+
+    public static func localizedPluginName(_ locale: MonitorLocale) -> String {
+        locale.text("Mac 状态监控", "Mac Monitor")
+    }
 
     public static func formatRate(_ bytesPerSec: Double, compact: Bool = false) -> String {
         let clamped = max(0, bytesPerSec)
@@ -51,7 +55,7 @@ public enum MacMonitorPresenter {
         if clamped >= 1_024 {
             let kb = clamped / 1_024.0
             if kb >= 999.5 {
-                return (compact ? "1.0M" : "1.0 MB/s")
+                return compact ? "1.0M" : "1.0 MB/s"
             }
             return String(format: "%.0f", kb) + (compact ? "K" : " KB/s")
         }
@@ -70,7 +74,14 @@ public enum MacMonitorPresenter {
             return String(format: "%.2f GB", gb)
         }
         let mb = Double(bytes) / 1_048_576.0
-        return String(format: "%.0f MB", mb)
+        if mb >= 1 {
+            return String(format: "%.0f MB", mb)
+        }
+        let kb = Double(bytes) / 1_024.0
+        if kb >= 1 {
+            return String(format: "%.0f KB", kb)
+        }
+        return "0 MB"
     }
 
     /// Decimal (base-1000) byte formatting matching macOS Finder & Storage Settings for disk volumes.
@@ -115,6 +126,102 @@ public enum MacMonitorPresenter {
         return "neutral"
     }
 
+    public static func localizedThermal(_ state: ThermalPressureLevel, _ locale: MonitorLocale) -> String {
+        switch state {
+        case .nominal: locale.text("正常", "Nominal")
+        case .fair: locale.text("微热", "Fair")
+        case .serious: locale.text("偏热", "Serious")
+        case .critical: locale.text("过热", "Critical")
+        }
+    }
+
+    public static func localizedPressure(_ level: Int, _ locale: MonitorLocale) -> String {
+        switch level {
+        case 4: locale.text("紧张", "Critical")
+        case 2: locale.text("偏高", "High")
+        default: locale.text("正常", "Normal")
+        }
+    }
+
+    public static func localizedBatteryState(_ power: PowerSnapshot, _ locale: MonitorLocale) -> String {
+        guard power.hasBattery else { return locale.text("外接电源", "AC Power") }
+        if power.isCharging { return locale.text("充电中", "Charging") }
+        if power.isPluggedIn {
+            return (power.batteryPercent ?? 0) >= 99
+                ? locale.text("已充满", "Full")
+                : locale.text("外接电源", "AC Power")
+        }
+        return locale.text("使用电池", "On Battery")
+    }
+
+    public static func localizedNetworkPort(_ displayName: String, _ locale: MonitorLocale) -> String {
+        guard locale.isEnglish else { return displayName }
+        switch displayName {
+        case "以太网": return "Ethernet"
+        case "雷雳网桥": return "Thunderbolt"
+        case "USB 网络": return "USB LAN"
+        default: return displayName
+        }
+    }
+
+    public static func localizedProxyShort(_ proxy: ProxySnapshot, _ locale: MonitorLocale) -> String {
+        guard proxy.enabled else { return locale.text("直连", "Direct") }
+        if proxy.isTunnel {
+            return proxy.host.isEmpty ? "VPN" : "VPN (\(proxy.host))"
+        }
+        return proxy.host.isEmpty
+            ? locale.text("代理 \(proxy.kind)", "Proxy \(proxy.kind)")
+            : locale.text("代理 \(proxy.kind) \(proxy.host)", "\(proxy.kind) \(proxy.host)")
+    }
+
+    public static func localizedSmart(_ status: DiskSmartStatus, _ locale: MonitorLocale) -> String? {
+        switch status {
+        case .verified: locale.text("SMART 正常", "SMART OK")
+        case .failing: locale.text("SMART 异常", "SMART Failing")
+        case .unsupported, .unknown: nil
+        }
+    }
+
+    public static func localizedBluetoothType(_ typeLabel: String, _ locale: MonitorLocale) -> String {
+        guard locale.isEnglish else { return typeLabel }
+        switch typeLabel {
+        case "鼠标": return "Mouse"
+        case "键盘": return "Keyboard"
+        case "触控板": return "Trackpad"
+        case "遥控器": return "Remote"
+        case "耳机": return "Headphones"
+        case "耳机/音箱": return "Audio"
+        case "音箱": return "Speaker"
+        case "手柄": return "Gamepad"
+        case "蓝牙设备", "蓝牙外设": return "Bluetooth"
+        default: return typeLabel
+        }
+    }
+
+    public static func localizedTopology(_ cpu: CPUSnapshot, _ locale: MonitorLocale) -> String {
+        guard locale.isEnglish else { return cpu.topologySummary }
+        guard !cpu.tiers.isEmpty else { return "\(cpu.logicalCores) cores" }
+        let parts = cpu.tiers.map { "\($0.count)\($0.shortCode)" }.joined(separator: "+")
+        return "\(cpu.logicalCores)c (\(parts))"
+    }
+
+    public static func localizedUptime(_ seconds: UInt64, _ locale: MonitorLocale) -> String {
+        guard locale.isEnglish else { return TelemetryAlgorithms.formatUptime(seconds) }
+        let days = seconds / 86_400
+        let hours = (seconds % 86_400) / 3_600
+        let mins = (seconds % 3_600) / 60
+        if days > 0 { return "\(days)d \(hours)h" }
+        if hours > 0 { return "\(hours)h \(mins)m" }
+        return "\(max(1, mins))m"
+    }
+
+    public static func localizedDurationMinutes(_ minutes: Int, _ locale: MonitorLocale) -> String {
+        guard locale.isEnglish else { return TelemetryAlgorithms.formatDurationMinutes(minutes) }
+        let h = minutes / 60
+        let m = minutes % 60
+        return h > 0 ? "\(h)h \(m)m" : "\(m)m"
+    }
+
     public static func bluetoothSymbol(typeLabel: String, name: String) -> String {
         let lower = name.lowercased()
         switch typeLabel {
@@ -148,6 +255,73 @@ public enum MacMonitorPresenter {
         return "accent"
     }
 
+    // MARK: Optimization Status Banner (Ultra-Minimal Single-Line Progress / Result)
+
+    public static func optimizationCalloutBlock(
+        state: OptimizationUIState,
+        now: Date,
+        compact: Bool,
+        locale: MonitorLocale
+    ) -> [String: Any]? {
+        guard state.shouldShowBanner(now: now, compact: compact) else { return nil }
+        let blockID = compact ? "pop-opt-status" : "opt-status"
+
+        switch state.phase {
+        case .idle:
+            return nil
+
+        case let .running(stepIndex, totalSteps, currentStep, _):
+            let title = compact
+                ? locale.text("优化中 (\(stepIndex)/\(totalSteps))", "Optimizing (\(stepIndex)/\(totalSteps))")
+                : locale.text("正在优化（\(stepIndex)/\(totalSteps)）", "Optimizing (\(stepIndex)/\(totalSteps))")
+            return [
+                "type": "callout",
+                "id": blockID,
+                "title": title,
+                "message": currentStep.localizedTitle(locale),
+                "tone": "accent",
+            ]
+
+        case let .finished(summary, dismissed):
+            guard !dismissed else { return nil }
+            let allOK = summary.succeededSteps == summary.totalSteps
+            let title = allOK
+                ? locale.text("已完成优化", "Optimization Complete")
+                : locale.text("优化完成（部分跳过）", "Optimized (Some Skipped)")
+            let elapsed = String(format: "%.1fs", summary.durationSeconds)
+            let runsSuffix = (!compact && summary.totalRuns > 1)
+                ? locale.text(" · 累计 \(summary.totalRuns) 次", " · \(summary.totalRuns) runs")
+                : ""
+            let message: String
+            if summary.reclaimedBytes >= 1024 {
+                message = locale.text(
+                    "\(summary.succeededSteps)/\(summary.totalSteps) 项 · 释放 \(formatBytes(summary.reclaimedBytes)) · \(elapsed)\(runsSuffix)",
+                    "\(summary.succeededSteps)/\(summary.totalSteps) tasks · Freed \(formatBytes(summary.reclaimedBytes)) · \(elapsed)\(runsSuffix)"
+                )
+            } else {
+                message = locale.text(
+                    "\(summary.succeededSteps)/\(summary.totalSteps) 项已刷新 · \(elapsed)\(runsSuffix)",
+                    "\(summary.succeededSteps)/\(summary.totalSteps) tasks refreshed · \(elapsed)\(runsSuffix)"
+                )
+            }
+            var block: [String: Any] = [
+                "type": "callout",
+                "id": blockID,
+                "title": title,
+                "message": message,
+                "tone": allOK ? "success" : "warning",
+            ]
+            if !compact {
+                block["action"] = [
+                    "id": "optimize-dismiss",
+                    "title": locale.text("关闭", "Dismiss"),
+                    "style": "quiet",
+                ]
+            }
+            return block
+        }
+    }
+
     // MARK: Objective Highest-Priority Alert (No Subjective Health Score)
 
     public struct ActiveAlert: Sendable, Equatable {
@@ -160,12 +334,19 @@ public enum MacMonitorPresenter {
         public let cooldownSeconds: Int
     }
 
-    public static func evaluatePrimaryAlert(snapshot: MacSystemSnapshot, options: MonitorOptions) -> ActiveAlert? {
+    public static func evaluatePrimaryAlert(
+        snapshot: MacSystemSnapshot,
+        options: MonitorOptions,
+        locale: MonitorLocale = .zhHans
+    ) -> ActiveAlert? {
         if options.lowDiskAlert, let failing = snapshot.disks.first(where: { $0.smartStatus == .failing }) {
             return ActiveAlert(
                 id: "alert-smart",
-                title: "磁盘 SMART 状态异常",
-                message: "\(failing.name)（\(failing.mountPath)）报告 SMART 故障，请尽快备份重要数据。",
+                title: locale.text("磁盘 SMART 状态异常", "Disk SMART Failure"),
+                message: locale.text(
+                    "\(failing.name)（\(failing.mountPath)）报告 SMART 故障，请尽快备份重要数据。",
+                    "\(failing.name) (\(failing.mountPath)) reports a SMART failure. Back up important data immediately."
+                ),
                 tone: "critical",
                 badgeText: "SMART",
                 dedupeKey: "disk-smart-\(failing.mountPath)",
@@ -174,12 +355,16 @@ public enum MacMonitorPresenter {
         }
 
         if options.lowDiskAlert, let rootDisk = snapshot.disks.first, rootDisk.isCriticalLowSpace {
+            let usedPct = Int((rootDisk.usedFraction * 100).rounded())
             return ActiveAlert(
                 id: "alert-disk",
-                title: "系统盘剩余空间严重不足",
-                message: "\(rootDisk.name) 仅剩 \(formatDiskBytes(rootDisk.availableBytes))（已用 \(Int((rootDisk.usedFraction * 100).rounded()))%），可能影响系统更新与虚拟内存交换。",
+                title: locale.text("系统盘剩余空间严重不足", "Critically Low Disk Space"),
+                message: locale.text(
+                    "\(rootDisk.name) 仅剩 \(formatDiskBytes(rootDisk.availableBytes))（已用 \(usedPct)%），可能影响系统更新与虚拟内存交换。",
+                    "\(rootDisk.name) has only \(formatDiskBytes(rootDisk.availableBytes)) free (\(usedPct)% used)."
+                ),
                 tone: "critical",
-                badgeText: "空间低",
+                badgeText: locale.text("空间低", "Disk"),
                 dedupeKey: "disk-low-\(rootDisk.mountPath)",
                 cooldownSeconds: 3600
             )
@@ -188,16 +373,13 @@ public enum MacMonitorPresenter {
         if options.runawayProcessAlert, let runaway = snapshot.processAlerts.first {
             return ActiveAlert(
                 id: "alert-runaway-\(runaway.pid)",
-                title: "检测到持续高 CPU 进程",
-                message: String(
-                    format: "%@ (PID %d) 已持续 %d 秒占用 %.0f%% CPU，请关注是否存在异常循环。",
-                    runaway.name,
-                    runaway.pid,
-                    runaway.sustainedSeconds,
-                    runaway.cpuPercent
+                title: locale.text("检测到持续高 CPU 进程", "Sustained High CPU Process"),
+                message: locale.text(
+                    String(format: "%@ (PID %d) 已持续 %d 秒占用 %.0f%% CPU。", runaway.name, runaway.pid, runaway.sustainedSeconds, runaway.cpuPercent),
+                    String(format: "%@ (PID %d) held %.0f%% CPU for %ds.", runaway.name, runaway.pid, runaway.cpuPercent, runaway.sustainedSeconds)
                 ),
                 tone: "warning",
-                badgeText: "高载",
+                badgeText: locale.text("高载", "CPU"),
                 dedupeKey: "runaway-\(runaway.pid)-\(runaway.name)",
                 cooldownSeconds: 900
             )
@@ -206,10 +388,13 @@ public enum MacMonitorPresenter {
         if snapshot.cpu.thermalState == .critical {
             return ActiveAlert(
                 id: "alert-thermal",
-                title: "系统处于过热限频状态",
-                message: "macOS 热压力达到过热级别，当前可能正在降低性能以控制温度。",
+                title: locale.text("系统处于过热限频状态", "Thermal Throttling Active"),
+                message: locale.text(
+                    "macOS 热压力达到过热级别，当前可能正在降低性能以控制温度。",
+                    "macOS thermal pressure is critical; performance may be throttled."
+                ),
                 tone: "critical",
-                badgeText: "过热",
+                badgeText: locale.text("过热", "Hot"),
                 dedupeKey: "thermal-critical",
                 cooldownSeconds: 1800
             )
@@ -218,12 +403,16 @@ public enum MacMonitorPresenter {
         if options.lowBatteryAlert,
            let lowBT = snapshot.bluetoothDevices.first(where: { ($0.batteryPercent ?? 100) < 20 }),
            let pct = lowBT.batteryPercent {
+            let btType = localizedBluetoothType(lowBT.typeLabel, locale)
             return ActiveAlert(
                 id: "alert-bt",
-                title: "蓝牙设备电量低",
-                message: "\(lowBT.name)（\(lowBT.typeLabel)）当前电量仅剩 \(pct)%，请及时充电。",
+                title: locale.text("蓝牙设备电量低", "Low Bluetooth Battery"),
+                message: locale.text(
+                    "\(lowBT.name)（\(btType)）当前电量仅剩 \(pct)%，请及时充电。",
+                    "\(lowBT.name) (\(btType)) is at \(pct)% battery."
+                ),
                 tone: pct <= 10 ? "critical" : "warning",
-                badgeText: "低电",
+                badgeText: locale.text("低电", "Low"),
                 dedupeKey: "bt-low-\(lowBT.name)",
                 cooldownSeconds: 1800
             )
@@ -234,7 +423,11 @@ public enum MacMonitorPresenter {
 
     // MARK: 1. Menu Bar Payload (`menubar.render` & `host.menubar.push`)
 
-    public static func menuBarPayload(snapshot: MacSystemSnapshot, options: MonitorOptions) -> [String: Any] {
+    public static func menuBarPayload(
+        snapshot: MacSystemSnapshot,
+        options: MonitorOptions,
+        locale: MonitorLocale = .zhHans
+    ) -> [String: Any] {
         let rxShort = formatRate(snapshot.network.rxBytesPerSec, compact: true)
         let txShort = formatRate(snapshot.network.txBytesPerSec, compact: true)
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
@@ -242,7 +435,9 @@ public enum MacMonitorPresenter {
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
         let rootDisk = snapshot.disks.first
         let lowestBT = snapshot.bluetoothDevices.first(where: { $0.batteryPercent != nil })
-        let primaryAlert = evaluatePrimaryAlert(snapshot: snapshot, options: options)
+        let primaryAlert = evaluatePrimaryAlert(snapshot: snapshot, options: options, locale: locale)
+        let thermalStr = localizedThermal(snapshot.cpu.thermalState, locale)
+        let portName = localizedNetworkPort(snapshot.network.interfaceDisplayName, locale)
 
         var symbol = "cpu"
         var compactText = ""
@@ -258,7 +453,7 @@ public enum MacMonitorPresenter {
             symbol = "cpu"
             compactText = "\(cpuInt)%"
             standardText = "CPU \(cpuInt)%"
-            detailedText = "CPU \(cpuInt)% · 内存 \(memInt)%"
+            detailedText = locale.text("CPU \(cpuInt)% · 内存 \(memInt)%", "CPU \(cpuInt)% · RAM \(memInt)%")
             gaugeFraction = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
             secondaryFraction = snapshot.memory.usedFraction
             tone = cpuInt >= 85 ? "critical" : (cpuInt >= 65 ? "warning" : "healthy")
@@ -269,7 +464,10 @@ public enum MacMonitorPresenter {
             let gpuStr = gpuInt.map { "\($0)%" } ?? "—"
             compactText = "C\(cpuInt) G\(gpuInt.map(String.init) ?? "-")"
             standardText = "CPU \(cpuInt)% GPU \(gpuStr)"
-            detailedText = "CPU \(cpuInt)% · GPU \(gpuStr) · 内存 \(memInt)%"
+            detailedText = locale.text(
+                "CPU \(cpuInt)% · GPU \(gpuStr) · 内存 \(memInt)%",
+                "CPU \(cpuInt)% · GPU \(gpuStr) · RAM \(memInt)%"
+            )
             let peak = max(snapshot.cpu.usagePercent, snapshot.gpu.deviceUtilization ?? 0)
             gaugeFraction = min(1, max(0, peak / 100.0))
             secondaryFraction = snapshot.gpu.deviceUtilization.map { min(1, max(0, $0 / 100.0)) }
@@ -282,31 +480,39 @@ public enum MacMonitorPresenter {
                 let avail = formatDiskBytes(disk.availableBytes)
                 let usedPct = Int((disk.usedFraction * 100).rounded())
                 compactText = avail.replacingOccurrences(of: " ", with: "")
-                standardText = "余 \(avail)"
-                detailedText = "\(disk.name) 余 \(avail) · 已用 \(usedPct)%"
+                standardText = locale.text("余 \(avail)", "\(avail) free")
+                detailedText = locale.text(
+                    "\(disk.name) 余 \(avail) · 已用 \(usedPct)%",
+                    "\(disk.name) \(avail) free · \(usedPct)% used"
+                )
                 gaugeFraction = disk.freeFraction
                 tone = disk.isCriticalLowSpace || disk.smartStatus == .failing ? "critical"
                     : (disk.isWarningLowSpace ? "warning" : "healthy")
                 needsAttention = needsAttention || disk.isCriticalLowSpace || disk.smartStatus == .failing
             } else {
                 compactText = "—"
-                standardText = "存储 —"
-                detailedText = "存储信息暂不可用"
+                standardText = locale.text("存储 —", "Disk —")
+                detailedText = locale.text("存储信息暂不可用", "Storage unavailable")
                 tone = "neutral"
             }
 
         case "power":
+            let batState = localizedBatteryState(snapshot.power, locale)
             if snapshot.power.hasBattery, let pct = snapshot.power.batteryPercent {
                 symbol = snapshot.power.isCharging ? "battery.100percent.bolt" : "battery.100"
                 compactText = "\(pct)%"
                 if let watts = snapshot.power.systemPowerWatts {
                     standardText = "\(pct)% · \(formatWatts(watts))"
                 } else {
-                    standardText = "\(pct)% \(snapshot.power.batteryStateLabel)"
+                    standardText = "\(pct)% \(batState)"
                 }
-                var detailParts = ["电池 \(pct)%（\(snapshot.power.batteryStateLabel)）"]
-                if let watts = snapshot.power.systemPowerWatts { detailParts.append("整机 \(formatWatts(watts))") }
-                if let health = snapshot.power.healthPercent { detailParts.append("健康 \(health)%") }
+                var detailParts = [locale.text("电池 \(pct)%（\(batState)）", "Battery \(pct)% (\(batState))")]
+                if let watts = snapshot.power.systemPowerWatts {
+                    detailParts.append(locale.text("整机 \(formatWatts(watts))", "System \(formatWatts(watts))"))
+                }
+                if let health = snapshot.power.healthPercent {
+                    detailParts.append(locale.text("健康 \(health)%", "Health \(health)%"))
+                }
                 detailedText = detailParts.joined(separator: " · ")
                 gaugeFraction = Double(pct) / 100.0
                 tone = pct <= 15 && !snapshot.power.isCharging ? "critical"
@@ -316,32 +522,36 @@ public enum MacMonitorPresenter {
                 symbol = "bolt.fill"
                 let shortW = formatWatts(watts).replacingOccurrences(of: " ", with: "")
                 compactText = shortW
-                standardText = "功耗 \(formatWatts(watts))"
-                detailedText = "整机 \(formatWatts(watts)) · CPU \(cpuInt)% · 温控\(snapshot.cpu.thermalState.label)"
+                standardText = locale.text("功耗 \(formatWatts(watts))", "Power \(formatWatts(watts))")
+                detailedText = locale.text(
+                    "整机 \(formatWatts(watts)) · CPU \(cpuInt)% · 温控\(thermalStr)",
+                    "System \(formatWatts(watts)) · CPU \(cpuInt)% · Thermal \(thermalStr)"
+                )
                 gaugeFraction = min(1, max(0, watts / 100.0))
                 tone = snapshot.cpu.thermalState == .critical ? "critical"
                     : (snapshot.cpu.thermalState == .serious ? "warning" : "healthy")
             } else {
                 symbol = "bolt"
                 compactText = "AC"
-                standardText = "外接电源"
-                detailedText = "外接电源 · 温控\(snapshot.cpu.thermalState.label)"
+                standardText = locale.text("外接电源", "AC Power")
+                detailedText = locale.text("外接电源 · 温控\(thermalStr)", "AC Power · Thermal \(thermalStr)")
                 tone = "neutral"
             }
 
         case "bluetooth":
             symbol = "battery.100"
             if let bt = lowestBT, let pct = bt.batteryPercent {
+                let btType = localizedBluetoothType(bt.typeLabel, locale)
                 compactText = "\(pct)%"
                 standardText = "\(bt.name) \(pct)%"
-                detailedText = "\(bt.name) \(pct)% (\(bt.typeLabel))"
+                detailedText = "\(bt.name) \(pct)% (\(btType))"
                 gaugeFraction = Double(pct) / 100.0
                 tone = pct <= 15 ? "critical" : (pct <= 25 ? "warning" : "healthy")
                 needsAttention = needsAttention || pct <= 20
             } else {
-                compactText = "无外设"
-                standardText = "蓝牙无电量"
-                detailedText = "未检测到带电量的已连接蓝牙设备"
+                compactText = locale.text("无外设", "None")
+                standardText = locale.text("蓝牙无电量", "No BT")
+                detailedText = locale.text("未检测到带电量的已连接蓝牙设备", "No Bluetooth battery devices connected")
                 tone = "neutral"
             }
 
@@ -354,39 +564,64 @@ public enum MacMonitorPresenter {
             tone = cpuInt >= 85 ? "warning" : "healthy"
         }
 
+        let proxyBit = snapshot.network.proxy.enabled ? " · \(localizedProxyShort(snapshot.network.proxy, locale))" : ""
+        let pressureStr = localizedPressure(snapshot.memory.pressureLevel, locale)
         var tooltipLines = [
             "\(snapshot.hardware.modelName) · \(snapshot.hardware.chipName)",
-            "网速：↓ \(formatRate(snapshot.network.rxBytesPerSec)) · ↑ \(formatRate(snapshot.network.txBytesPerSec)) (\(snapshot.network.interfaceDisplayName)\(snapshot.network.proxy.enabled ? " · \(snapshot.network.proxy.shortLabel)" : ""))",
-            "CPU：\(cpuInt)% (\(snapshot.cpu.topologySummary))"
-                + (snapshot.sensors.cpuTempCelsius.map { " · \(formatTemp($0))" } ?? "")
-                + " · 温控：\(snapshot.cpu.thermalState.label)",
-            "内存：\(formatBytes(snapshot.memory.usedBytes))/\(formatBytes(snapshot.memory.totalBytes)) (\(snapshot.memory.pressureLabel))"
-                + (snapshot.memory.swapUsedBytes > 0 ? " · Swap \(formatBytes(snapshot.memory.swapUsedBytes))" : ""),
-            "GPU：\(snapshot.gpu.modelName) \(gpuInt.map { "\($0)%" } ?? "空闲")"
-                + (snapshot.sensors.gpuTempCelsius.map { " · \(formatTemp($0))" } ?? ""),
+            locale.text(
+                "网速：↓ \(formatRate(snapshot.network.rxBytesPerSec)) · ↑ \(formatRate(snapshot.network.txBytesPerSec)) (\(portName)\(proxyBit))",
+                "Network: ↓ \(formatRate(snapshot.network.rxBytesPerSec)) · ↑ \(formatRate(snapshot.network.txBytesPerSec)) (\(portName)\(proxyBit))"
+            ),
+            locale.text(
+                "CPU：\(cpuInt)% (\(localizedTopology(snapshot.cpu, locale)))"
+                    + (snapshot.sensors.cpuTempCelsius.map { " · \(formatTemp($0))" } ?? "")
+                    + " · 温控：\(thermalStr)",
+                "CPU: \(cpuInt)% (\(localizedTopology(snapshot.cpu, locale)))"
+                    + (snapshot.sensors.cpuTempCelsius.map { " · \(formatTemp($0))" } ?? "")
+                    + " · Thermal: \(thermalStr)"
+            ),
+            locale.text(
+                "内存：\(formatBytes(snapshot.memory.usedBytes))/\(formatBytes(snapshot.memory.totalBytes)) (\(pressureStr))"
+                    + (snapshot.memory.swapUsedBytes > 0 ? " · Swap \(formatBytes(snapshot.memory.swapUsedBytes))" : ""),
+                "Memory: \(formatBytes(snapshot.memory.usedBytes))/\(formatBytes(snapshot.memory.totalBytes)) (\(pressureStr))"
+                    + (snapshot.memory.swapUsedBytes > 0 ? " · Swap \(formatBytes(snapshot.memory.swapUsedBytes))" : "")
+            ),
+            locale.text(
+                "GPU：\(snapshot.gpu.modelName) \(gpuInt.map { "\($0)%" } ?? "空闲")"
+                    + (snapshot.sensors.gpuTempCelsius.map { " · \(formatTemp($0))" } ?? ""),
+                "GPU: \(snapshot.gpu.modelName) \(gpuInt.map { "\($0)%" } ?? "Idle")"
+                    + (snapshot.sensors.gpuTempCelsius.map { " · \(formatTemp($0))" } ?? "")
+            ),
         ]
         if let fan = snapshot.sensors.fans.first {
-            tooltipLines.append("风扇：\(formatRPM(fan.actualRPM)) RPM（转速 \(fan.speedPercent)%）")
+            tooltipLines.append(locale.text(
+                "风扇：\(formatRPM(fan.actualRPM)) RPM（转速 \(fan.speedPercent)%）",
+                "Fan: \(formatRPM(fan.actualRPM)) RPM (\(fan.speedPercent)%)"
+            ))
         }
         if let disk = rootDisk {
-            tooltipLines.append(
-                "存储：剩余 \(formatDiskBytes(disk.availableBytes)) / \(formatDiskBytes(disk.totalBytes)) · 读 \(formatRate(snapshot.diskIO.readBytesPerSec)) / 写 \(formatRate(snapshot.diskIO.writeBytesPerSec))"
-            )
+            tooltipLines.append(locale.text(
+                "存储：剩余 \(formatDiskBytes(disk.availableBytes)) / \(formatDiskBytes(disk.totalBytes)) · 读 \(formatRate(snapshot.diskIO.readBytesPerSec)) / 写 \(formatRate(snapshot.diskIO.writeBytesPerSec))",
+                "Storage: \(formatDiskBytes(disk.availableBytes)) free / \(formatDiskBytes(disk.totalBytes)) · R \(formatRate(snapshot.diskIO.readBytesPerSec)) / W \(formatRate(snapshot.diskIO.writeBytesPerSec))"
+            ))
         }
         if snapshot.power.hasBattery, let pct = snapshot.power.batteryPercent {
-            var line = "电池：\(pct)%（\(snapshot.power.batteryStateLabel)）"
-            if let watts = snapshot.power.systemPowerWatts { line += " · 整机 \(formatWatts(watts))" }
+            let batState = localizedBatteryState(snapshot.power, locale)
+            var line = locale.text("电池：\(pct)%（\(batState)）", "Battery: \(pct)% (\(batState))")
+            if let watts = snapshot.power.systemPowerWatts {
+                line += locale.text(" · 整机 \(formatWatts(watts))", " · System \(formatWatts(watts))")
+            }
             tooltipLines.append(line)
         } else if let watts = snapshot.power.systemPowerWatts {
-            tooltipLines.append("功耗：整机 \(formatWatts(watts))")
+            tooltipLines.append(locale.text("功耗：整机 \(formatWatts(watts))", "Power: System \(formatWatts(watts))"))
         }
         if let bt = lowestBT, let pct = bt.batteryPercent {
-            tooltipLines.append("蓝牙：\(bt.name) \(pct)%")
+            tooltipLines.append(locale.text("蓝牙：\(bt.name) \(pct)%", "Bluetooth: \(bt.name) \(pct)%"))
         }
 
         var result: [String: Any] = [
             "pluginID": pluginID,
-            "pluginName": pluginName,
+            "pluginName": localizedPluginName(locale),
             "symbol": symbol,
             "compactText": compactText,
             "standardText": standardText,
@@ -402,15 +637,24 @@ public enum MacMonitorPresenter {
 
     // MARK: 2. Menu Bar Popover Document (`popover.render` — Compact 380pt 2-Column Bento Cards)
 
-    public static func popoverDocument(snapshot: MacSystemSnapshot, options: MonitorOptions) -> [String: Any] {
+    public static func popoverDocument(
+        snapshot: MacSystemSnapshot,
+        options: MonitorOptions,
+        locale: MonitorLocale = .zhHans,
+        optimization: OptimizationUIState = .idle,
+        now: Date = .now
+    ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
         let gpuInt = snapshot.gpu.deviceUtilization.map { Int($0.rounded()) }
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
+        let portName = localizedNetworkPort(snapshot.network.interfaceDisplayName, locale)
 
         var blocks: [[String: Any]] = []
 
-        // Optional single top alert callout (only when a real abnormal condition is active)
-        if let alert = evaluatePrimaryAlert(snapshot: snapshot, options: options) {
+        // Optimization live progress / transient result banner (auto-hides after 8s)
+        if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: true, locale: locale) {
+            blocks.append(optBanner)
+        } else if let alert = evaluatePrimaryAlert(snapshot: snapshot, options: options, locale: locale) {
             blocks.append([
                 "type": "callout",
                 "id": "pop-\(alert.id)",
@@ -425,13 +669,13 @@ public enum MacMonitorPresenter {
         if snapshot.network.proxy.enabled {
             netDetailParts.append(snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind)
         } else {
-            netDetailParts.append(snapshot.network.interfaceDisplayName)
+            netDetailParts.append(portName)
         }
         var popNetCard: [String: Any] = [
             "id": "pm-net",
-            "label": "网络",
+            "label": locale.text("网络", "Network"),
             "symbol": "network",
-            "badge": snapshot.network.interfaceDisplayName,
+            "badge": portName,
             "badgeTone": "neutral",
             "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
             "detail": netDetailParts.joined(separator: " · "),
@@ -445,8 +689,9 @@ public enum MacMonitorPresenter {
         }
 
         let cpuTempStr = snapshot.sensors.cpuTempCelsius.map(formatTemp)
-        let cpuDetail = cpuTempStr.map { "\($0) · \(snapshot.cpu.logicalCores) 核" }
-            ?? String(format: "Load %.2f · %d 核", snapshot.cpu.load1, snapshot.cpu.logicalCores)
+        let coresStr = locale.text("\(snapshot.cpu.logicalCores) 核", "\(snapshot.cpu.logicalCores) cores")
+        let cpuDetail = cpuTempStr.map { "\($0) · \(coresStr)" }
+            ?? String(format: "Load %.2f · %@", snapshot.cpu.load1, coresStr)
         var popCPUCard: [String: Any] = [
             "id": "pm-cpu",
             "label": "CPU",
@@ -468,13 +713,13 @@ public enum MacMonitorPresenter {
         }
 
         let gpuTempStr = snapshot.sensors.gpuTempCelsius.map(formatTemp)
-        let gpuVramStr = snapshot.gpu.inUseMemoryBytes.map { "显存 \(formatBytes($0))" }
+        let gpuVramStr = snapshot.gpu.inUseMemoryBytes.map { locale.text("显存 \(formatBytes($0))", "VRAM \(formatBytes($0))") }
         let gpuDetail = [gpuTempStr, gpuVramStr ?? snapshot.gpu.modelName].compactMap { $0 }.joined(separator: " · ")
         var popGPUCard: [String: Any] = [
             "id": "pm-gpu",
             "label": "GPU",
             "symbol": "cpu.fill",
-            "value": gpuInt.map { "\($0)%" } ?? "空闲",
+            "value": gpuInt.map { "\($0)%" } ?? locale.text("空闲", "Idle"),
             "detail": gpuDetail,
             "progress": (snapshot.gpu.deviceUtilization ?? 0) / 100.0,
             "tone": loadTone(percent: snapshot.gpu.deviceUtilization ?? 0),
@@ -488,14 +733,15 @@ public enum MacMonitorPresenter {
         }
 
         let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "success")
+        let pressureStr = localizedPressure(snapshot.memory.pressureLevel, locale)
         let memDetail = snapshot.memory.swapUsedBytes > 0
             ? "\(formatBytes(snapshot.memory.usedBytes)) · Swap \(formatBytes(snapshot.memory.swapUsedBytes))"
             : "\(formatBytes(snapshot.memory.usedBytes)) / \(formatBytes(snapshot.memory.totalBytes))"
         let popMemCard: [String: Any] = [
             "id": "pm-mem",
-            "label": "内存",
+            "label": locale.text("内存", "Memory"),
             "symbol": "memorychip",
-            "badge": "压力\(snapshot.memory.pressureLabel)",
+            "badge": locale.text("压力\(pressureStr)", pressureStr),
             "badgeTone": memTone,
             "value": "\(memInt)%",
             "detail": memDetail,
@@ -507,11 +753,17 @@ public enum MacMonitorPresenter {
 
         if let rootDisk = snapshot.disks.first {
             let ioText = (snapshot.diskIO.readBytesPerSec + snapshot.diskIO.writeBytesPerSec) >= 102_400
-                ? "读 \(formatRate(snapshot.diskIO.readBytesPerSec, compact: true)) · 写 \(formatRate(snapshot.diskIO.writeBytesPerSec, compact: true))"
-                : "已用 \(Int((rootDisk.usedFraction * 100).rounded()))%"
+                ? locale.text(
+                    "读 \(formatRate(snapshot.diskIO.readBytesPerSec, compact: true)) · 写 \(formatRate(snapshot.diskIO.writeBytesPerSec, compact: true))",
+                    "R \(formatRate(snapshot.diskIO.readBytesPerSec, compact: true)) · W \(formatRate(snapshot.diskIO.writeBytesPerSec, compact: true))"
+                )
+                : locale.text(
+                    "已用 \(Int((rootDisk.usedFraction * 100).rounded()))%",
+                    "\(Int((rootDisk.usedFraction * 100).rounded()))% used"
+                )
             metricItems.append([
                 "id": "pm-disk",
-                "label": "可用空间",
+                "label": locale.text("可用空间", "Free Space"),
                 "symbol": "internaldrive",
                 "badge": formatDiskBytes(rootDisk.totalBytes),
                 "badgeTone": "neutral",
@@ -522,7 +774,7 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        metricItems.append(compactPowerOrFanMetricCard(snapshot: snapshot))
+        metricItems.append(compactPowerOrFanMetricCard(snapshot: snapshot, locale: locale))
 
         blocks.append([
             "type": "metrics",
@@ -531,7 +783,7 @@ public enum MacMonitorPresenter {
             "items": metricItems,
         ])
 
-        // Block 2: Compact Single-Line Bluetooth Battery Strip (shows all battery accessories including CJK remotes cleanly)
+        // Block 2: Compact Single-Line Bluetooth Battery Strip
         let btWithBattery = snapshot.bluetoothDevices.filter { $0.batteryPercent != nil }
         let btDisplay = btWithBattery.isEmpty ? Array(snapshot.bluetoothDevices.prefix(3)) : Array(btWithBattery.prefix(4))
         if !btDisplay.isEmpty {
@@ -540,9 +792,9 @@ public enum MacMonitorPresenter {
                     "id": "pbt-\(dev.name)",
                     "symbol": bluetoothSymbol(typeLabel: dev.typeLabel, name: dev.name),
                     "title": dev.name,
-                    "badge": dev.batteryDetail ?? dev.typeLabel,
+                    "badge": dev.batteryDetail ?? localizedBluetoothType(dev.typeLabel, locale),
                     "badgeTone": dev.batteryPercent.map(batteryTone) ?? "neutral",
-                    "value": dev.batteryPercent.map { "\($0)%" } ?? "已连接",
+                    "value": dev.batteryPercent.map { "\($0)%" } ?? locale.text("已连接", "Connected"),
                 ]
             }
             blocks.append([
@@ -553,7 +805,7 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        // Block 3: Top 5 App-Grouped Processes (compact single-line rows so everything fits without scrolling)
+        // Block 3: Top 5 App-Grouped Processes (compact single-line rows)
         let runawayPIDs = Set(snapshot.processAlerts.map(\.pid))
         let procRows: [[String: Any]] = snapshot.topProcesses.prefix(5).map { proc in
             let cpuStr = String(format: "%.1f%%", proc.cpuPercent)
@@ -564,14 +816,18 @@ public enum MacMonitorPresenter {
             return [
                 "id": "pproc-\(proc.name)-\(proc.pid)",
                 "title": proc.name,
-                "badge": isRunaway ? "持续高载" : secondaryValue,
+                "badge": isRunaway ? locale.text("持续高载", "High CPU") : secondaryValue,
                 "badgeTone": isRunaway ? "critical" : (proc.cpuPercent >= 80 ? "warning" : "neutral"),
                 "secondaryValue": secondaryValue,
                 "value": primaryValue,
             ]
         }
-        let procTitleBase = options.processSort == "memory" ? "高内存应用" : "高占用应用"
-        let procTitle = snapshot.zombieCount > 0 ? "\(procTitleBase) · \(snapshot.zombieCount) 僵尸" : procTitleBase
+        let procTitleBase = options.processSort == "memory"
+            ? locale.text("高内存应用", "Top Memory Apps")
+            : locale.text("高占用应用", "Top Apps")
+        let procTitle = snapshot.zombieCount > 0
+            ? locale.text("\(procTitleBase) · \(snapshot.zombieCount) 僵尸", "\(procTitleBase) · \(snapshot.zombieCount) zombie")
+            : procTitleBase
         blocks.append([
             "type": "list",
             "id": "pop-procs",
@@ -585,8 +841,18 @@ public enum MacMonitorPresenter {
             "id": "pop-actions",
             "items": [
                 [
+                    "id": "optimize-now",
+                    "title": optimization.isRunning
+                        ? locale.text("优化中…", "Optimizing…")
+                        : locale.text("一键优化", "Optimize"),
+                    "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
+                    "style": "secondary",
+                ],
+                [
                     "id": "toggle-sort",
-                    "title": options.processSort == "memory" ? "按 CPU 排序" : "按内存排序",
+                    "title": options.processSort == "memory"
+                        ? locale.text("按 CPU 排序", "Sort by CPU")
+                        : locale.text("按内存排序", "Sort by Memory"),
                     "systemImage": "arrow.up.arrow.down",
                     "style": "quiet",
                 ],
@@ -594,25 +860,31 @@ public enum MacMonitorPresenter {
         ])
 
         return [
-            "title": pluginName,
+            "title": localizedPluginName(locale),
             "badge": cpuTempStr.map { "CPU \(cpuInt)% · \($0)" } ?? "CPU \(cpuInt)%",
             "badgeTone": loadTone(percent: snapshot.cpu.usagePercent),
             "blocks": blocks,
         ]
     }
 
-    private static func compactPowerOrFanMetricCard(snapshot: MacSystemSnapshot) -> [String: Any] {
+    private static func compactPowerOrFanMetricCard(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any] {
         let p = snapshot.power
+        let thermalStr = localizedThermal(snapshot.cpu.thermalState, locale)
         if p.hasBattery, let pct = p.batteryPercent {
+            let batState = localizedBatteryState(p, locale)
             var details: [String] = []
-            if let watts = p.systemPowerWatts { details.append("整机 \(formatWatts(watts))") }
-            if let health = p.healthPercent { details.append("健康 \(health)%") }
-            if details.isEmpty { details.append(p.batteryStateLabel) }
+            if let watts = p.systemPowerWatts {
+                details.append(locale.text("整机 \(formatWatts(watts))", "Sys \(formatWatts(watts))"))
+            }
+            if let health = p.healthPercent {
+                details.append(locale.text("健康 \(health)%", "Health \(health)%"))
+            }
+            if details.isEmpty { details.append(batState) }
             return [
                 "id": "pm-power",
-                "label": "本机电池",
+                "label": locale.text("本机电池", "Battery"),
                 "symbol": p.isCharging ? "battery.100percent.bolt" : "battery.100",
-                "badge": p.batteryStateLabel,
+                "badge": batState,
                 "badgeTone": p.isCharging ? "accent" : batteryTone(percent: pct),
                 "value": "\(pct)%",
                 "detail": details.joined(separator: " · "),
@@ -622,13 +894,15 @@ public enum MacMonitorPresenter {
         }
         if let fan = snapshot.sensors.fans.first {
             var detailParts: [String] = []
-            if let watts = p.systemPowerWatts { detailParts.append("整机 \(formatWatts(watts))") }
-            detailParts.append("转速 \(fan.speedPercent)%")
+            if let watts = p.systemPowerWatts {
+                detailParts.append(locale.text("整机 \(formatWatts(watts))", "Sys \(formatWatts(watts))"))
+            }
+            detailParts.append(locale.text("转速 \(fan.speedPercent)%", "Speed \(fan.speedPercent)%"))
             var card: [String: Any] = [
                 "id": "pm-fan-power",
-                "label": "风扇与功耗",
+                "label": locale.text("风扇与功耗", "Fan & Power"),
                 "symbol": "fan",
-                "badge": "转速 \(fan.speedPercent)%",
+                "badge": locale.text("转速 \(fan.speedPercent)%", "\(fan.speedPercent)%"),
                 "badgeTone": fan.speedPercent >= 75 ? "warning" : "neutral",
                 "value": "\(formatRPM(fan.actualRPM)) RPM",
                 "detail": detailParts.joined(separator: " · "),
@@ -641,14 +915,17 @@ public enum MacMonitorPresenter {
             return card
         }
         if let watts = p.systemPowerWatts {
+            let netMode = snapshot.network.proxy.enabled
+                ? (snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind)
+                : locale.text("直连", "Direct")
             var card: [String: Any] = [
                 "id": "pm-power",
-                "label": "整机功耗",
+                "label": locale.text("整机功耗", "System Power"),
                 "symbol": "bolt.fill",
-                "badge": "温控\(snapshot.cpu.thermalState.label)",
+                "badge": locale.text("温控\(thermalStr)", thermalStr),
                 "badgeTone": snapshot.cpu.thermalState.tone,
                 "value": formatWatts(watts),
-                "detail": "温控\(snapshot.cpu.thermalState.label) · \(snapshot.network.proxy.enabled ? (snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind) : "直连")",
+                "detail": locale.text("温控\(thermalStr) · \(netMode)", "Thermal \(thermalStr) · \(netMode)"),
                 "tone": snapshot.cpu.thermalState == .nominal ? "accent" : snapshot.cpu.thermalState.tone,
             ]
             if snapshot.history.powerWatts.count >= 2 {
@@ -658,10 +935,12 @@ public enum MacMonitorPresenter {
         }
         return [
             "id": "pm-net-proxy",
-            "label": "网络代理",
+            "label": locale.text("网络代理", "Proxy"),
             "symbol": "globe",
-            "value": snapshot.network.proxy.enabled ? (snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind) : "直连",
-            "detail": snapshot.network.ipAddress ?? snapshot.network.interfaceDisplayName,
+            "value": snapshot.network.proxy.enabled
+                ? (snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind)
+                : locale.text("直连", "Direct"),
+            "detail": snapshot.network.ipAddress ?? localizedNetworkPort(snapshot.network.interfaceDisplayName, locale),
             "tone": snapshot.network.proxy.enabled ? "accent" : "neutral",
         ]
     }
@@ -671,39 +950,58 @@ public enum MacMonitorPresenter {
     public static func pageDocument(
         snapshot: MacSystemSnapshot,
         options: MonitorOptions,
-        supportsBarsBlock: Bool = false
+        supportsBarsBlock: Bool = false,
+        locale: MonitorLocale = .zhHans,
+        optimization: OptimizationUIState = .idle,
+        now: Date = .now
     ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
         let gpuInt = snapshot.gpu.deviceUtilization.map { Int($0.rounded()) }
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
+        let portName = localizedNetworkPort(snapshot.network.interfaceDisplayName, locale)
+        let thermalStr = localizedThermal(snapshot.cpu.thermalState, locale)
 
         let cpuTempStr = snapshot.sensors.cpuTempCelsius.map(formatTemp)
-        let coreDetail = [snapshot.cpu.topologySummary, cpuTempStr ?? String(format: "Load %.2f", snapshot.cpu.load1)]
-            .joined(separator: " · ")
+        let coreDetail = [
+            localizedTopology(snapshot.cpu, locale),
+            cpuTempStr ?? String(format: "Load %.2f", snapshot.cpu.load1),
+        ].joined(separator: " · ")
         let gpuDetailParts: [String] = [
             snapshot.sensors.gpuTempCelsius.map(formatTemp),
-            snapshot.gpu.rendererUtilization.map { "渲染 \(Int($0.rounded()))%" },
-            snapshot.gpu.inUseMemoryBytes.map { "显存 \(formatBytes($0))" },
+            snapshot.gpu.rendererUtilization.map { locale.text("渲染 \(Int($0.rounded()))%", "Render \(Int($0.rounded()))%") },
+            snapshot.gpu.inUseMemoryBytes.map { locale.text("显存 \(formatBytes($0))", "VRAM \(formatBytes($0))") },
         ].compactMap { $0 }
 
         var blocks: [[String: Any]] = []
+
+        // One-Click Optimization progress / concise completion callout (only when active/recent)
+        if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: false, locale: locale) {
+            blocks.append(optBanner)
+        }
 
         // Objective Alert Callouts (only when real warning/critical thresholds are breached)
         for failing in snapshot.disks where failing.smartStatus == .failing {
             blocks.append([
                 "type": "callout",
                 "id": "alert-smart-\(failing.mountPath)",
-                "title": "磁盘 SMART 异常",
-                "message": "\(failing.name)（\(failing.mountPath)）检测到 SMART 故障，请立即备份重要文件。",
+                "title": locale.text("磁盘 SMART 异常", "Disk SMART Failure"),
+                "message": locale.text(
+                    "\(failing.name)（\(failing.mountPath)）检测到 SMART 故障，请立即备份重要文件。",
+                    "\(failing.name) (\(failing.mountPath)) detected a SMART failure. Back up important data now."
+                ),
                 "tone": "critical",
             ])
         }
         if let rootDisk = snapshot.disks.first, rootDisk.isCriticalLowSpace {
+            let usedPct = Int((rootDisk.usedFraction * 100).rounded())
             blocks.append([
                 "type": "callout",
                 "id": "alert-disk",
-                "title": "系统盘剩余空间不足",
-                "message": "\(rootDisk.name) 仅剩 \(formatDiskBytes(rootDisk.availableBytes))（已用 \(Int((rootDisk.usedFraction * 100).rounded()))%）。",
+                "title": locale.text("系统盘剩余空间不足", "Low Disk Space"),
+                "message": locale.text(
+                    "\(rootDisk.name) 仅剩 \(formatDiskBytes(rootDisk.availableBytes))（已用 \(usedPct)%）。",
+                    "\(rootDisk.name) has only \(formatDiskBytes(rootDisk.availableBytes)) free (\(usedPct)% used)."
+                ),
                 "tone": "critical",
             ])
         }
@@ -711,13 +1009,10 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "callout",
                 "id": "alert-runaway-\(runaway.pid)",
-                "title": "检测到持续高 CPU 进程",
-                "message": String(
-                    format: "%@ (PID %d) 已连续 %d 秒保持 %.0f%% CPU 占用。",
-                    runaway.name,
-                    runaway.pid,
-                    runaway.sustainedSeconds,
-                    runaway.cpuPercent
+                "title": locale.text("检测到持续高 CPU 进程", "Sustained High CPU Process"),
+                "message": locale.text(
+                    String(format: "%@ (PID %d) 已连续 %d 秒保持 %.0f%% CPU 占用。", runaway.name, runaway.pid, runaway.sustainedSeconds, runaway.cpuPercent),
+                    String(format: "%@ (PID %d) held %.0f%% CPU for %ds.", runaway.name, runaway.pid, runaway.cpuPercent, runaway.sustainedSeconds)
                 ),
                 "tone": "warning",
             ])
@@ -726,31 +1021,35 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "callout",
                 "id": "alert-thermal",
-                "title": "系统热压力：\(snapshot.cpu.thermalState.label)",
+                "title": locale.text("系统热压力：\(thermalStr)", "Thermal Pressure: \(thermalStr)"),
                 "message": snapshot.cpu.thermalState == .critical
-                    ? "当前处于过热限频状态，建议排查高占用进程或改善散热。"
-                    : "系统发热偏高，持续高负载可能触发降频。",
+                    ? locale.text("当前处于过热限频状态，建议排查高占用进程或改善散热。", "Thermal throttling active; check high-CPU apps or cooling.")
+                    : locale.text("系统发热偏高，持续高负载可能触发降频。", "Elevated thermals; sustained load may throttle performance."),
                 "tone": snapshot.cpu.thermalState == .critical ? "critical" : "warning",
             ])
         }
         if let lowBT = snapshot.bluetoothDevices.first(where: { ($0.batteryPercent ?? 100) <= 15 }),
            let pct = lowBT.batteryPercent {
+            let btType = localizedBluetoothType(lowBT.typeLabel, locale)
             blocks.append([
                 "type": "callout",
                 "id": "alert-bt",
-                "title": "蓝牙设备电量过低",
-                "message": "\(lowBT.name)（\(lowBT.typeLabel)）当前电量仅剩 \(pct)%，请及时充电。",
+                "title": locale.text("蓝牙设备电量过低", "Low Bluetooth Battery"),
+                "message": locale.text(
+                    "\(lowBT.name)（\(btType)）当前电量仅剩 \(pct)%，请及时充电。",
+                    "\(lowBT.name) (\(btType)) is down to \(pct)% battery."
+                ),
                 "tone": "warning",
             ])
         }
 
         // Block 1: 3x2 Primary Real-Time Bento Grid (6 Small Cards)
-        let netDetail = "↑ \(formatRate(snapshot.network.txBytesPerSec)) · \(snapshot.network.interfaceDisplayName)"
+        let netDetail = "↑ \(formatRate(snapshot.network.txBytesPerSec)) · \(portName)"
         var netCard: [String: Any] = [
             "id": "m-net",
-            "label": "实时网速",
+            "label": locale.text("实时网速", "Network"),
             "symbol": "network",
-            "badge": snapshot.network.interfaceDisplayName,
+            "badge": portName,
             "badgeTone": "neutral",
             "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
             "detail": netDetail,
@@ -765,7 +1064,7 @@ public enum MacMonitorPresenter {
 
         var cpuCard: [String: Any] = [
             "id": "m-cpu",
-            "label": "CPU 占用",
+            "label": locale.text("CPU 占用", "CPU Load"),
             "symbol": "cpu",
             "value": "\(cpuInt)%",
             "detail": coreDetail,
@@ -785,9 +1084,9 @@ public enum MacMonitorPresenter {
 
         var gpuCard: [String: Any] = [
             "id": "m-gpu",
-            "label": "GPU 占用",
+            "label": locale.text("GPU 占用", "GPU Load"),
             "symbol": "cpu.fill",
-            "value": gpuInt.map { "\($0)%" } ?? "空闲",
+            "value": gpuInt.map { "\($0)%" } ?? locale.text("空闲", "Idle"),
             "detail": gpuDetailParts.isEmpty ? snapshot.gpu.modelName : gpuDetailParts.joined(separator: " · "),
             "progress": (snapshot.gpu.deviceUtilization ?? 0) / 100.0,
             "tone": loadTone(percent: snapshot.gpu.deviceUtilization ?? 0),
@@ -801,14 +1100,15 @@ public enum MacMonitorPresenter {
         }
 
         let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "success")
+        let pressureStr = localizedPressure(snapshot.memory.pressureLevel, locale)
         let memCard: [String: Any] = [
             "id": "m-mem",
-            "label": "物理内存",
+            "label": locale.text("物理内存", "Memory"),
             "symbol": "memorychip",
-            "badge": "压力\(snapshot.memory.pressureLabel)",
+            "badge": locale.text("压力\(pressureStr)", pressureStr),
             "badgeTone": memTone,
             "value": "\(formatBytes(snapshot.memory.usedBytes)) / \(formatBytes(snapshot.memory.totalBytes))",
-            "detail": "占用 \(memInt)% · 压力\(snapshot.memory.pressureLabel)",
+            "detail": locale.text("占用 \(memInt)% · 压力\(pressureStr)", "\(memInt)% used · Pressure \(pressureStr)"),
             "progress": snapshot.memory.usedFraction,
             "tone": memTone,
         ]
@@ -818,17 +1118,23 @@ public enum MacMonitorPresenter {
         if let rootDisk = snapshot.disks.first {
             var diskDetailParts: [String] = []
             if rootDisk.purgeableBytes > 0 {
-                diskDetailParts.append("可清除 \(formatDiskBytes(rootDisk.purgeableBytes))")
+                diskDetailParts.append(locale.text(
+                    "可清除 \(formatDiskBytes(rootDisk.purgeableBytes))",
+                    "Purgeable \(formatDiskBytes(rootDisk.purgeableBytes))"
+                ))
             }
-            if let smartLabel = rootDisk.smartStatus.label {
+            if let smartLabel = localizedSmart(rootDisk.smartStatus, locale) {
                 diskDetailParts.append(smartLabel)
             }
             if diskDetailParts.isEmpty {
-                diskDetailParts.append("共 \(formatDiskBytes(rootDisk.totalBytes))")
+                diskDetailParts.append(locale.text(
+                    "共 \(formatDiskBytes(rootDisk.totalBytes))",
+                    "Total \(formatDiskBytes(rootDisk.totalBytes))"
+                ))
             }
             primaryCards.append([
                 "id": "m-disk",
-                "label": "可用空间",
+                "label": locale.text("可用空间", "Free Space"),
                 "symbol": "internaldrive",
                 "badge": formatDiskBytes(rootDisk.totalBytes),
                 "badgeTone": "neutral",
@@ -839,7 +1145,7 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        primaryCards.append(primarySixthCard(snapshot: snapshot))
+        primaryCards.append(primarySixthCard(snapshot: snapshot, locale: locale))
 
         blocks.append([
             "type": "metrics",
@@ -863,59 +1169,73 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "bars",
                 "id": "page-cpu-cores",
-                "title": "CPU 各核心负载",
-                "subtitle": "\(snapshot.cpu.topologySummary) · 平均 \(cpuInt)%",
+                "title": locale.text("CPU 各核心负载", "Per-Core CPU Load"),
+                "subtitle": locale.text(
+                    "\(localizedTopology(snapshot.cpu, locale)) · 平均 \(cpuInt)%",
+                    "\(localizedTopology(snapshot.cpu, locale)) · Avg \(cpuInt)%"
+                ),
                 "items": coreItems,
             ])
         }
 
-        // Block 3: 3x2 System Details Bento Grid (Memory breakdown, Swap, Disk I/O sparkline, Proxy/VPN, Power/Thermal)
+        // Block 3: 3x2 System Details Bento Grid
         let totalMemDouble = max(1.0, Double(snapshot.memory.totalBytes))
         let appWiredBytes = snapshot.memory.appBytes + snapshot.memory.wiredBytes
         let memAppWiredCard: [String: Any] = [
             "id": "d-mem-app",
-            "label": "应用与联动内存",
+            "label": locale.text("应用与联动内存", "App & Wired Memory"),
             "symbol": "square.stack.3d.up",
             "value": formatBytes(appWiredBytes),
-            "detail": "应用 \(formatBytes(snapshot.memory.appBytes)) · 联动 \(formatBytes(snapshot.memory.wiredBytes))",
+            "detail": locale.text(
+                "应用 \(formatBytes(snapshot.memory.appBytes)) · 联动 \(formatBytes(snapshot.memory.wiredBytes))",
+                "App \(formatBytes(snapshot.memory.appBytes)) · Wired \(formatBytes(snapshot.memory.wiredBytes))"
+            ),
             "progress": min(1.0, Double(appWiredBytes) / totalMemDouble),
             "tone": "accent",
         ]
 
         let memCompressedCard: [String: Any] = [
             "id": "d-mem-comp",
-            "label": "压缩与文件缓存",
+            "label": locale.text("压缩与文件缓存", "Compressed & Cache"),
             "symbol": "archivebox",
             "value": formatBytes(snapshot.memory.compressedBytes),
-            "detail": "压缩 \(formatBytes(snapshot.memory.compressedBytes)) · 缓存 \(formatBytes(snapshot.memory.cachedBytes))",
+            "detail": locale.text(
+                "压缩 \(formatBytes(snapshot.memory.compressedBytes)) · 缓存 \(formatBytes(snapshot.memory.cachedBytes))",
+                "Compressed \(formatBytes(snapshot.memory.compressedBytes)) · Cached \(formatBytes(snapshot.memory.cachedBytes))"
+            ),
             "progress": min(1.0, Double(snapshot.memory.compressedBytes) / totalMemDouble),
             "tone": Double(snapshot.memory.compressedBytes) / totalMemDouble >= 0.35 ? "warning" : "neutral",
         ]
 
         let swapTone = snapshot.memory.swapUsedBytes >= 8 * 1_073_741_824 ? "warning" : "accent"
+        let swapPct = Int((snapshot.memory.swapUsedFraction * 100).rounded())
         let swapCard: [String: Any] = [
             "id": "d-swap",
-            "label": "虚拟内存 Swap",
+            "label": locale.text("虚拟内存 Swap", "Swap Memory"),
             "symbol": "arrow.left.arrow.right",
-            "badge": snapshot.memory.swapTotalBytes > 0 ? "\(Int((snapshot.memory.swapUsedFraction * 100).rounded()))%" : nil,
+            "badge": snapshot.memory.swapTotalBytes > 0 ? "\(swapPct)%" : nil,
             "badgeTone": swapTone,
             "value": snapshot.memory.swapUsedBytes > 0 ? formatBytes(snapshot.memory.swapUsedBytes) : "0 MB",
             "detail": snapshot.memory.swapTotalBytes > 0
-                ? "总量 \(formatBytes(snapshot.memory.swapTotalBytes)) · 占 \(Int((snapshot.memory.swapUsedFraction * 100).rounded()))%"
-                : "未占用加密交换空间",
+                ? locale.text("总量 \(formatBytes(snapshot.memory.swapTotalBytes)) · 占 \(swapPct)%", "Total \(formatBytes(snapshot.memory.swapTotalBytes)) · \(swapPct)%")
+                : locale.text("未占用加密交换空间", "No swap allocated"),
             "progress": snapshot.memory.swapTotalBytes > 0 ? snapshot.memory.swapUsedFraction : 0,
             "tone": snapshot.memory.swapUsedBytes > 0 ? swapTone : "neutral",
         ].compactMapValues { $0 }
 
-        let rootSmartLabel = snapshot.disks.first?.smartStatus.label ?? "内置卷"
+        let rootSmartLabel = snapshot.disks.first.flatMap { localizedSmart($0.smartStatus, locale) }
+            ?? locale.text("内置卷", "Internal")
         var diskIOCard: [String: Any] = [
             "id": "d-disk-io",
-            "label": "磁盘实时读写",
+            "label": locale.text("磁盘实时读写", "Disk I/O"),
             "symbol": "internaldrive",
             "badge": rootSmartLabel,
             "badgeTone": snapshot.disks.first?.smartStatus == .failing ? "critical" : "neutral",
-            "value": "读 \(formatRate(snapshot.diskIO.readBytesPerSec))",
-            "detail": "写 \(formatRate(snapshot.diskIO.writeBytesPerSec)) · \(rootSmartLabel)",
+            "value": locale.text("读 \(formatRate(snapshot.diskIO.readBytesPerSec))", "R \(formatRate(snapshot.diskIO.readBytesPerSec))"),
+            "detail": locale.text(
+                "写 \(formatRate(snapshot.diskIO.writeBytesPerSec)) · \(rootSmartLabel)",
+                "W \(formatRate(snapshot.diskIO.writeBytesPerSec)) · \(rootSmartLabel)"
+            ),
             "tone": "accent",
         ]
         if snapshot.history.diskRead.count >= 2 {
@@ -926,29 +1246,29 @@ public enum MacMonitorPresenter {
         }
 
         let proxyValue: String = if !snapshot.network.proxy.enabled {
-            "直连"
+            locale.text("直连", "Direct")
         } else if snapshot.network.proxy.isTunnel {
-            "VPN 隧道"
+            locale.text("VPN 隧道", "VPN Tunnel")
         } else {
-            "代理 \(snapshot.network.proxy.kind)"
+            locale.text("代理 \(snapshot.network.proxy.kind)", "Proxy \(snapshot.network.proxy.kind)")
         }
         var proxyDetails: [String] = []
         if snapshot.network.proxy.enabled && !snapshot.network.proxy.host.isEmpty {
             proxyDetails.append(snapshot.network.proxy.host)
         }
-        proxyDetails.append(snapshot.network.interfaceDisplayName + (snapshot.network.ipAddress.map { " (\($0))" } ?? ""))
+        proxyDetails.append(portName + (snapshot.network.ipAddress.map { " (\($0))" } ?? ""))
         let proxyCard: [String: Any] = [
             "id": "d-net-proxy",
-            "label": "网络与代理",
+            "label": locale.text("网络与代理", "Network & Proxy"),
             "symbol": "globe",
-            "badge": snapshot.network.interfaceDisplayName,
+            "badge": portName,
             "badgeTone": "neutral",
             "value": proxyValue,
             "detail": proxyDetails.joined(separator: " · "),
             "tone": snapshot.network.proxy.enabled ? "accent" : "neutral",
         ]
 
-        let thermalOrPowerCard = secondaryPowerOrThermalCard(snapshot: snapshot)
+        let thermalOrPowerCard = secondaryPowerOrThermalCard(snapshot: snapshot, locale: locale)
 
         blocks.append([
             "type": "metrics",
@@ -957,20 +1277,30 @@ public enum MacMonitorPresenter {
             "items": [memAppWiredCard, memCompressedCard, swapCard, diskIOCard, proxyCard, thermalOrPowerCard],
         ])
 
-        // Block 4: Multi-Volume Disk Small-Card Grid (only when multiple disks/external drives are mounted)
+        // Block 4: Multi-Volume Disk Small-Card Grid (only when multiple disks are mounted)
         if snapshot.disks.count > 1 {
             let diskCards: [[String: Any]] = snapshot.disks.prefix(6).map { disk in
                 let usedPct = Int((disk.usedFraction * 100).rounded())
-                var subParts = ["已用 \(usedPct)% / \(formatDiskBytes(disk.totalBytes))"]
-                if disk.purgeableBytes > 0 { subParts.append("可清除 \(formatDiskBytes(disk.purgeableBytes))") }
-                if let smartLabel = disk.smartStatus.label { subParts.append(smartLabel) }
+                var subParts = [locale.text(
+                    "已用 \(usedPct)% / \(formatDiskBytes(disk.totalBytes))",
+                    "\(usedPct)% used / \(formatDiskBytes(disk.totalBytes))"
+                )]
+                if disk.purgeableBytes > 0 {
+                    subParts.append(locale.text(
+                        "可清除 \(formatDiskBytes(disk.purgeableBytes))",
+                        "Purgeable \(formatDiskBytes(disk.purgeableBytes))"
+                    ))
+                }
+                if let smartLabel = localizedSmart(disk.smartStatus, locale) {
+                    subParts.append(smartLabel)
+                }
                 return [
                     "id": "disk-\(disk.mountPath)",
                     "label": disk.name,
                     "symbol": disk.isExternal ? "externaldrive" : "internaldrive",
-                    "badge": disk.isExternal ? "外置" : "内置",
+                    "badge": disk.isExternal ? locale.text("外置", "External") : locale.text("内置", "Internal"),
                     "badgeTone": "neutral",
-                    "value": "余 \(formatDiskBytes(disk.availableBytes))",
+                    "value": locale.text("余 \(formatDiskBytes(disk.availableBytes))", "\(formatDiskBytes(disk.availableBytes)) free"),
                     "detail": subParts.joined(separator: " · "),
                     "progress": disk.usedFraction,
                     "tone": diskTone(disk),
@@ -979,7 +1309,7 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "metrics",
                 "id": "page-disks-grid",
-                "title": "磁盘卷",
+                "title": locale.text("磁盘卷", "Volumes"),
                 "style": "bento",
                 "items": diskCards,
             ])
@@ -988,16 +1318,17 @@ public enum MacMonitorPresenter {
         // Block 5: Connected Bluetooth Devices as Multi-Column Small Cards
         if !snapshot.bluetoothDevices.isEmpty {
             let btCards: [[String: Any]] = snapshot.bluetoothDevices.prefix(6).map { dev in
-                var detailParts: [String] = [dev.typeLabel]
+                let btType = localizedBluetoothType(dev.typeLabel, locale)
+                var detailParts: [String] = [btType]
                 if let detail = dev.batteryDetail { detailParts.append(detail) }
                 if let rssi = dev.rssi { detailParts.append("\(rssi) dBm") }
                 var card: [String: Any] = [
                     "id": "bt-\(dev.name)",
                     "label": dev.name,
                     "symbol": bluetoothSymbol(typeLabel: dev.typeLabel, name: dev.name),
-                    "badge": dev.typeLabel,
+                    "badge": btType,
                     "badgeTone": "neutral",
-                    "value": dev.batteryPercent.map { "\($0)%" } ?? "已连接",
+                    "value": dev.batteryPercent.map { "\($0)%" } ?? locale.text("已连接", "Connected"),
                     "detail": detailParts.joined(separator: " · "),
                     "tone": dev.batteryPercent.map(batteryTone) ?? "neutral",
                 ]
@@ -1009,13 +1340,13 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "metrics",
                 "id": "page-bluetooth-grid",
-                "title": "已连接蓝牙外设",
+                "title": locale.text("已连接蓝牙外设", "Bluetooth Devices"),
                 "style": "bento",
                 "items": btCards,
             ])
         }
 
-        // Block 6: Compact App-Grouped High-Usage Processes List (Top 6, zero full-width progress bars)
+        // Block 6: Compact App-Grouped High-Usage Processes List
         let runawayByPID = Dictionary(uniqueKeysWithValues: snapshot.processAlerts.map { ($0.pid, $0) })
         var procRows: [[String: Any]] = snapshot.topProcesses.prefix(6).map { proc in
             let runaway = runawayByPID[proc.pid]
@@ -1024,9 +1355,11 @@ public enum MacMonitorPresenter {
             let memStr = formatBytes(proc.rssBytes)
             let secondaryValue = options.processSort == "memory" ? cpuStr : memStr
             let primaryValue = options.processSort == "memory" ? memStr : cpuStr
-            let countTag = proc.processCount > 1 ? " · \(proc.processCount) 个进程" : " · PID \(proc.pid)"
+            let countTag = proc.processCount > 1
+                ? locale.text(" · \(proc.processCount) 个进程", " · \(proc.processCount) procs")
+                : " · PID \(proc.pid)"
             let badgeText: String = if let alert = runaway {
-                "持续高载 \(alert.sustainedSeconds)s"
+                locale.text("持续高载 \(alert.sustainedSeconds)s", "High \(alert.sustainedSeconds)s")
             } else if options.processSort == "memory" {
                 String(format: "%.0f%% CPU", proc.cpuPercent)
             } else {
@@ -1035,7 +1368,10 @@ public enum MacMonitorPresenter {
             return [
                 "id": "proc-\(proc.name)-\(proc.pid)",
                 "title": proc.name,
-                "subtitle": String(format: "CPU %.1f%% · 内存 %@ (%.1f%%)%@", proc.cpuPercent, memStr, proc.memoryPercent, countTag),
+                "subtitle": locale.text(
+                    String(format: "CPU %.1f%% · 内存 %@ (%.1f%%)%@", proc.cpuPercent, memStr, proc.memoryPercent, countTag),
+                    String(format: "CPU %.1f%% · RAM %@ (%.1f%%)%@", proc.cpuPercent, memStr, proc.memoryPercent, countTag)
+                ),
                 "secondaryValue": secondaryValue,
                 "value": primaryValue,
                 "badge": badgeText,
@@ -1049,16 +1385,22 @@ public enum MacMonitorPresenter {
                 .joined(separator: " · ")
             procRows.append([
                 "id": "proc-zombies",
-                "title": "僵尸进程（Zombie）",
-                "subtitle": parentsText.isEmpty ? "存在未回收子进程" : "父进程：\(parentsText)",
-                "value": "\(snapshot.zombieCount) 个",
-                "badge": "Z 状态",
+                "title": locale.text("僵尸进程（Zombie）", "Zombie Processes"),
+                "subtitle": parentsText.isEmpty
+                    ? locale.text("存在未回收子进程", "Unreaped child processes")
+                    : locale.text("父进程：\(parentsText)", "Parent: \(parentsText)"),
+                "value": locale.text("\(snapshot.zombieCount) 个", "\(snapshot.zombieCount)"),
+                "badge": locale.text("Z 状态", "State Z"),
                 "badgeTone": snapshot.zombieCount >= 5 ? "warning" : "neutral",
             ])
         }
 
-        let procTitleBase = options.processSort == "memory" ? "高占用应用（按内存排序）" : "高占用应用（按 CPU 排序）"
-        let procTitle = snapshot.zombieCount > 0 ? "\(procTitleBase) · \(snapshot.zombieCount) 个僵尸进程" : procTitleBase
+        let procTitleBase = options.processSort == "memory"
+            ? locale.text("高占用应用（按内存排序）", "Top Apps (by Memory)")
+            : locale.text("高占用应用（按 CPU 排序）", "Top Apps (by CPU)")
+        let procTitle = snapshot.zombieCount > 0
+            ? locale.text("\(procTitleBase) · \(snapshot.zombieCount) 个僵尸进程", "\(procTitleBase) · \(snapshot.zombieCount) zombies")
+            : procTitleBase
         blocks.append([
             "type": "list",
             "id": "page-processes",
@@ -1077,18 +1419,31 @@ public enum MacMonitorPresenter {
             subtitleParts.append("\(hz)Hz")
         }
         if snapshot.hardware.uptimeSeconds > 0 {
-            subtitleParts.append("已运行 \(TelemetryAlgorithms.formatUptime(snapshot.hardware.uptimeSeconds))")
+            subtitleParts.append(locale.text(
+                "已运行 \(localizedUptime(snapshot.hardware.uptimeSeconds, locale))",
+                "Up \(localizedUptime(snapshot.hardware.uptimeSeconds, locale))"
+            ))
         }
-        subtitleParts.append("每 \(Int(options.refreshSeconds)) 秒")
+        subtitleParts.append(locale.text("每 \(Int(options.refreshSeconds)) 秒", "Every \(Int(options.refreshSeconds))s"))
 
         let iso = ISO8601DateFormatter()
         return [
-            "title": "本机监控",
+            "title": locale.text("本机监控", "Mac Monitor"),
             "subtitle": subtitleParts.joined(separator: " · "),
             "headerActions": [
                 [
+                    "id": "optimize-now",
+                    "title": optimization.isRunning
+                        ? locale.text("优化中…", "Optimizing…")
+                        : locale.text("一键优化", "Optimize"),
+                    "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
+                    "style": optimization.isRunning ? "secondary" : "primary",
+                ],
+                [
                     "id": "toggle-sort",
-                    "title": options.processSort == "memory" ? "切换按 CPU 排序" : "切换按内存排序",
+                    "title": options.processSort == "memory"
+                        ? locale.text("按 CPU 排序", "Sort by CPU")
+                        : locale.text("按内存排序", "Sort by Memory"),
                     "systemImage": "arrow.up.arrow.down",
                     "style": "secondary",
                 ],
@@ -1098,16 +1453,16 @@ public enum MacMonitorPresenter {
         ]
     }
 
-    private static func primarySixthCard(snapshot: MacSystemSnapshot) -> [String: Any] {
+    private static func primarySixthCard(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any] {
         if let fan = snapshot.sensors.fans.first, !snapshot.power.hasBattery {
             let detail = fan.maxRPM > 0
-                ? "转速 \(fan.speedPercent)% · 上限 \(formatRPM(fan.maxRPM)) RPM"
-                : "由系统自动调节"
+                ? locale.text("转速 \(fan.speedPercent)% · 上限 \(formatRPM(fan.maxRPM)) RPM", "Speed \(fan.speedPercent)% · Max \(formatRPM(fan.maxRPM)) RPM")
+                : locale.text("由系统自动调节", "Auto controlled")
             return [
                 "id": "m-fan",
-                "label": "风扇转速",
+                "label": locale.text("风扇转速", "Fan Speed"),
                 "symbol": "fan",
-                "badge": "转速 \(fan.speedPercent)%",
+                "badge": locale.text("转速 \(fan.speedPercent)%", "\(fan.speedPercent)%"),
                 "badgeTone": fan.speedPercent >= 75 ? "warning" : "neutral",
                 "value": "\(formatRPM(fan.actualRPM)) RPM",
                 "detail": detail,
@@ -1115,25 +1470,35 @@ public enum MacMonitorPresenter {
                 "tone": fan.speedPercent >= 75 ? "warning" : "accent",
             ]
         }
-        return powerOrBluetoothSummaryCard(snapshot: snapshot)
+        return powerOrBluetoothSummaryCard(snapshot: snapshot, locale: locale)
     }
 
-    private static func secondaryPowerOrThermalCard(snapshot: MacSystemSnapshot) -> [String: Any] {
+    private static func secondaryPowerOrThermalCard(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any] {
         let p = snapshot.power
+        let thermalStr = localizedThermal(snapshot.cpu.thermalState, locale)
         if p.hasBattery {
             var details: [String] = []
-            if let cycles = p.cycleCount { details.append("循环 \(cycles) 次") }
-            if let temp = p.batteryTempCelsius { details.append(String(format: "%.1f℃", temp)) }
-            if let fan = snapshot.sensors.fans.first { details.append("风扇 \(formatRPM(fan.actualRPM)) RPM") }
-            if let adapter = p.adapterWatts { details.append(String(format: "适配器 %.0fW", adapter)) }
+            if let cycles = p.cycleCount {
+                details.append(locale.text("循环 \(cycles) 次", "\(cycles) cycles"))
+            }
+            if let temp = p.batteryTempCelsius {
+                details.append(String(format: "%.1f℃", temp))
+            }
+            if let fan = snapshot.sensors.fans.first {
+                details.append(locale.text("风扇 \(formatRPM(fan.actualRPM)) RPM", "Fan \(formatRPM(fan.actualRPM)) RPM"))
+            }
+            if let adapter = p.adapterWatts {
+                details.append(locale.text(String(format: "适配器 %.0fW", adapter), String(format: "Adapter %.0fW", adapter)))
+            }
             var card: [String: Any] = [
                 "id": "d-battery-health",
-                "label": "电池健康与散热",
+                "label": locale.text("电池健康与散热", "Battery & Thermals"),
                 "symbol": "battery.100",
-                "badge": "温控\(snapshot.cpu.thermalState.label)",
+                "badge": locale.text("温控\(thermalStr)", thermalStr),
                 "badgeTone": snapshot.cpu.thermalState.tone,
-                "value": p.healthPercent.map { "健康 \($0)%" } ?? (p.condition ?? "温控\(snapshot.cpu.thermalState.label)"),
-                "detail": details.isEmpty ? "温控\(snapshot.cpu.thermalState.label)" : details.joined(separator: " · "),
+                "value": p.healthPercent.map { locale.text("健康 \($0)%", "Health \($0)%") }
+                    ?? (p.condition ?? locale.text("温控\(thermalStr)", "Thermal \(thermalStr)")),
+                "detail": details.isEmpty ? locale.text("温控\(thermalStr)", "Thermal \(thermalStr)") : details.joined(separator: " · "),
                 "tone": p.condition == "建议维修" ? "critical" : snapshot.cpu.thermalState.tone,
             ]
             if let health = p.healthPercent {
@@ -1144,12 +1509,15 @@ public enum MacMonitorPresenter {
         if let watts = p.systemPowerWatts {
             var card: [String: Any] = [
                 "id": "d-power-thermal",
-                "label": "整机功耗与温控",
+                "label": locale.text("整机功耗与温控", "Power & Thermals"),
                 "symbol": "bolt.fill",
-                "badge": "温控\(snapshot.cpu.thermalState.label)",
+                "badge": locale.text("温控\(thermalStr)", thermalStr),
                 "badgeTone": snapshot.cpu.thermalState.tone,
                 "value": formatWatts(watts),
-                "detail": String(format: "Load %.2f / %.2f / %.2f · 温控%@", snapshot.cpu.load1, snapshot.cpu.load5, snapshot.cpu.load15, snapshot.cpu.thermalState.label),
+                "detail": locale.text(
+                    String(format: "Load %.2f / %.2f / %.2f · 温控%@", snapshot.cpu.load1, snapshot.cpu.load5, snapshot.cpu.load15, thermalStr),
+                    String(format: "Load %.2f / %.2f / %.2f · %@", snapshot.cpu.load1, snapshot.cpu.load5, snapshot.cpu.load15, thermalStr)
+                ),
                 "tone": snapshot.cpu.thermalState == .nominal ? "accent" : snapshot.cpu.thermalState.tone,
             ]
             if snapshot.history.powerWatts.count >= 2 {
@@ -1159,35 +1527,42 @@ public enum MacMonitorPresenter {
         }
         return [
             "id": "d-thermal-load",
-            "label": "温控与系统负载",
+            "label": locale.text("温控与系统负载", "Thermals & Load"),
             "symbol": "thermometer.medium",
-            "badge": "温控\(snapshot.cpu.thermalState.label)",
+            "badge": locale.text("温控\(thermalStr)", thermalStr),
             "badgeTone": snapshot.cpu.thermalState.tone,
-            "value": "温控\(snapshot.cpu.thermalState.label)",
+            "value": locale.text("温控\(thermalStr)", thermalStr),
             "detail": String(
                 format: "Load %.2f / %.2f / %.2f · %@",
                 snapshot.cpu.load1,
                 snapshot.cpu.load5,
                 snapshot.cpu.load15,
-                TelemetryAlgorithms.formatUptime(snapshot.hardware.uptimeSeconds)
+                localizedUptime(snapshot.hardware.uptimeSeconds, locale)
             ),
             "tone": snapshot.cpu.thermalState.tone,
         ]
     }
 
-    private static func powerOrBluetoothSummaryCard(snapshot: MacSystemSnapshot) -> [String: Any] {
+    private static func powerOrBluetoothSummaryCard(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any] {
         let p = snapshot.power
+        let thermalStr = localizedThermal(snapshot.cpu.thermalState, locale)
         if p.hasBattery, let pct = p.batteryPercent {
-            var details: [String] = [p.batteryStateLabel]
-            if let watts = p.systemPowerWatts { details.append("整机 \(formatWatts(watts))") }
+            let batState = localizedBatteryState(p, locale)
+            var details: [String] = [batState]
+            if let watts = p.systemPowerWatts {
+                details.append(locale.text("整机 \(formatWatts(watts))", "Sys \(formatWatts(watts))"))
+            }
             if let rem = p.timeRemainingMinutes {
-                details.append(p.isCharging ? "\(TelemetryAlgorithms.formatDurationMinutes(rem))充满" : "余\(TelemetryAlgorithms.formatDurationMinutes(rem))")
+                let dur = localizedDurationMinutes(rem, locale)
+                details.append(p.isCharging
+                    ? locale.text("\(dur)充满", "\(dur) to full")
+                    : locale.text("余\(dur)", "\(dur) left"))
             }
             return [
                 "id": "m-power",
-                "label": "本机电池",
+                "label": locale.text("本机电池", "Battery"),
                 "symbol": p.isCharging ? "battery.100percent.bolt" : "battery.100",
-                "badge": p.batteryStateLabel,
+                "badge": batState,
                 "badgeTone": p.isCharging ? "accent" : batteryTone(percent: pct),
                 "value": "\(pct)%",
                 "detail": details.joined(separator: " · "),
@@ -1198,12 +1573,12 @@ public enum MacMonitorPresenter {
         if let watts = p.systemPowerWatts {
             var card: [String: Any] = [
                 "id": "m-power",
-                "label": "整机功耗",
+                "label": locale.text("整机功耗", "System Power"),
                 "symbol": "bolt.fill",
-                "badge": "温控\(snapshot.cpu.thermalState.label)",
+                "badge": locale.text("温控\(thermalStr)", thermalStr),
                 "badgeTone": snapshot.cpu.thermalState.tone,
                 "value": formatWatts(watts),
-                "detail": "整机实时功耗 · 温控\(snapshot.cpu.thermalState.label)",
+                "detail": locale.text("整机实时功耗 · 温控\(thermalStr)", "System draw · Thermal \(thermalStr)"),
                 "tone": snapshot.cpu.thermalState == .nominal ? "accent" : snapshot.cpu.thermalState.tone,
             ]
             if snapshot.history.powerWatts.count >= 2 {
@@ -1215,20 +1590,23 @@ public enum MacMonitorPresenter {
         if let lowest = btBatteryList.first, let pct = lowest.batteryPercent {
             return [
                 "id": "m-bt",
-                "label": "蓝牙外设电量",
+                "label": locale.text("蓝牙外设电量", "Bluetooth Battery"),
                 "symbol": bluetoothSymbol(typeLabel: lowest.typeLabel, name: lowest.name),
                 "value": "\(pct)%",
-                "detail": "\(lowest.name) · 共 \(snapshot.bluetoothDevices.count) 台已连接",
+                "detail": locale.text(
+                    "\(lowest.name) · 共 \(snapshot.bluetoothDevices.count) 台已连接",
+                    "\(lowest.name) · \(snapshot.bluetoothDevices.count) connected"
+                ),
                 "progress": Double(pct) / 100.0,
                 "tone": batteryTone(percent: pct),
             ]
         }
         return [
             "id": "m-bt",
-            "label": "蓝牙设备",
+            "label": locale.text("蓝牙设备", "Bluetooth"),
             "symbol": "dot.radiowaves.left.and.right",
-            "value": "\(snapshot.bluetoothDevices.count) 台已连",
-            "detail": snapshot.bluetoothDevices.first?.name ?? "无已连接蓝牙外设",
+            "value": locale.text("\(snapshot.bluetoothDevices.count) 台已连", "\(snapshot.bluetoothDevices.count) connected"),
+            "detail": snapshot.bluetoothDevices.first?.name ?? locale.text("无已连接蓝牙外设", "No Bluetooth devices"),
             "tone": "neutral",
         ]
     }

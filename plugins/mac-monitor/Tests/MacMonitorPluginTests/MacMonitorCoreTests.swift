@@ -524,7 +524,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.4.0 schema")
+@Test("manifest.json is valid JSON with updated v1.5.0 schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -534,9 +534,17 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.4.0")
+    #expect(obj["version"] as? String == "1.5.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
+    #expect(obj["icon"] as? String == "cpu")
+    #expect(obj["nameEn"] as? String == "Mac Monitor")
+    #expect((obj["summaryEn"] as? String)?.isEmpty == false)
+    let perms = try #require(obj["permissions"] as? [[String: Any]])
+    let permKinds = Set(perms.compactMap { $0["kind"] as? String })
+    #expect(permKinds.contains("system.telemetry"))
+    #expect(permKinds.contains("system.maintenance"))
+    #expect(permKinds.contains("host.notifications"))
     let options = try #require(obj["optionsSchema"] as? [[String: Any]])
     let keys = Set(options.compactMap { $0["key"] as? String })
     #expect(keys.contains("menuBarMetric"))
@@ -741,4 +749,325 @@ func networkPortDisplayNames() {
     #expect(TelemetryAlgorithms.localizeNetworkPortName("Wi-Fi", bsdName: "en1", isTunnel: false) == "Wi-Fi")
     #expect(TelemetryAlgorithms.localizeNetworkPortName("Ethernet", bsdName: "en0", isTunnel: false) == "以太网")
     #expect(TelemetryAlgorithms.localizeNetworkPortName(nil, bsdName: "utun4", isTunnel: true) == "VPN")
+}
+
+// MARK: - Silent One-Click Optimization, Safety Guardrails & Bilingual Tests
+
+private final class MockOptimizationRunner: OptimizationCommandRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    var calls: [(executable: String, arguments: [String])] = []
+    var shouldSucceed: @Sendable (String, [String]) -> Bool = { _, _ in true }
+
+    func runCommand(executable: String, arguments: [String], timeoutSeconds: Double) -> Bool {
+        lock.withLock {
+            calls.append((executable, arguments))
+        }
+        return shouldSucceed(executable, arguments)
+    }
+
+    func recordedCalls() -> [(executable: String, arguments: [String])] {
+        lock.withLock { calls }
+    }
+}
+
+private struct MockRunningAppsProvider: RunningAppBundleProviding {
+    let ids: Set<String>?
+    func activeBundleIdentifiers() -> Set<String>? { ids }
+}
+
+private func makeIsolatedTempDir(_ name: String) throws -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mac-monitor-tests-\(name)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+@Test("SafeDirectorySweeper respects age cutoffs, active apps, extension whitelist, and blocks symlink escapes")
+func safeDirectorySweeperGuardrails() throws {
+    let root = try makeIsolatedTempDir("sweeper")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let savedDir = root.appendingPathComponent("Saved Application State", isDirectory: true)
+    let diagDir = root.appendingPathComponent("DiagnosticReports", isDirectory: true)
+    let outsideDir = root.appendingPathComponent("OutsideSecret", isDirectory: true)
+    let fm = FileManager.default
+    try fm.createDirectory(at: savedDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: diagDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let oldDate = now.addingTimeInterval(-45 * 86_400)
+    let recentDate = now.addingTimeInterval(-5 * 86_400)
+
+    // 1. Stale inactive .savedState -> MUST be planned & removed
+    let staleApp = savedDir.appendingPathComponent("com.example.stale.savedState", isDirectory: true)
+    try fm.createDirectory(at: staleApp, withIntermediateDirectories: true)
+    try Data(repeating: 0x41, count: 4096).write(to: staleApp.appendingPathComponent("windows.plist"))
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleApp.path)
+
+    // 2. Old .savedState belonging to currently running app -> MUST be preserved
+    let runningApp = savedDir.appendingPathComponent("com.example.active.savedState", isDirectory: true)
+    try fm.createDirectory(at: runningApp, withIntermediateDirectories: true)
+    try Data(repeating: 0x42, count: 2048).write(to: runningApp.appendingPathComponent("windows.plist"))
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: runningApp.path)
+
+    // 3. Recent inactive .savedState -> MUST be preserved
+    let freshApp = savedDir.appendingPathComponent("com.example.recent.savedState", isDirectory: true)
+    try fm.createDirectory(at: freshApp, withIntermediateDirectories: true)
+    try fm.setAttributes([.modificationDate: recentDate], ofItemAtPath: freshApp.path)
+
+    // 4. Symlink pointing outside base dir -> MUST NEVER be followed or removed
+    let secretFile = outsideDir.appendingPathComponent("important.txt")
+    try Data("keep".utf8).write(to: secretFile)
+    let escapeLink = savedDir.appendingPathComponent("com.evil.escape.savedState")
+    try fm.createSymbolicLink(at: escapeLink, withDestinationURL: outsideDir)
+
+    let savedPlan = SafeDirectorySweeper.planSavedStateCleanup(
+        baseDirectory: savedDir,
+        now: now,
+        minAgeDays: 30,
+        runningBundleIDs: ["com.example.active"]
+    )
+    #expect(savedPlan.targets.count == 1)
+    #expect(savedPlan.targets[0].url.lastPathComponent == "com.example.stale.savedState")
+    #expect(savedPlan.totalBytes == 4096)
+
+    let savedResult = SafeDirectorySweeper.execute(plan: savedPlan, allowedBaseDirectory: savedDir)
+    #expect(savedResult.removedCount == 1)
+    #expect(savedResult.reclaimedBytes == 4096)
+    #expect(!fm.fileExists(atPath: staleApp.path))
+    #expect(fm.fileExists(atPath: runningApp.path))
+    #expect(fm.fileExists(atPath: freshApp.path))
+    #expect(fm.fileExists(atPath: secretFile.path))
+
+    // Diagnostic reports tests
+    let oldIPS = diagDir.appendingPathComponent("app-2026-01-01.ips")
+    let recentCrash = diagDir.appendingPathComponent("app-recent.crash")
+    let unrelatedTxt = diagDir.appendingPathComponent("notes.txt")
+    try Data(repeating: 0x55, count: 3072).write(to: oldIPS)
+    try Data(repeating: 0x56, count: 1024).write(to: recentCrash)
+    try Data(repeating: 0x57, count: 1024).write(to: unrelatedTxt)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldIPS.path)
+    try fm.setAttributes([.modificationDate: recentDate], ofItemAtPath: recentCrash.path)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: unrelatedTxt.path)
+
+    let diagPlan = SafeDirectorySweeper.planDiagnosticReportsCleanup(baseDirectory: diagDir, now: now, minAgeDays: 14)
+    #expect(diagPlan.targets.count == 1)
+    #expect(diagPlan.targets[0].url.lastPathComponent == "app-2026-01-01.ips")
+
+    let diagResult = SafeDirectorySweeper.execute(plan: diagPlan, allowedBaseDirectory: diagDir)
+    #expect(diagResult.removedCount == 1)
+    #expect(diagResult.reclaimedBytes == 3072)
+    #expect(!fm.fileExists(atPath: oldIPS.path))
+    #expect(fm.fileExists(atPath: recentCrash.path))
+    #expect(fm.fileExists(atPath: unrelatedTxt.path))
+}
+
+@Test("SystemOptimizationCoordinator runs fixed 5-step safe pipeline, persists history, and enforces cooldown")
+func optimizationCoordinatorPipelineAndPersistence() throws {
+    let root = try makeIsolatedTempDir("coord")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let savedDir = root.appendingPathComponent("SavedState", isDirectory: true)
+    let diagDir = root.appendingPathComponent("Diag", isDirectory: true)
+    let dataDir = root.appendingPathComponent("PluginData", isDirectory: true)
+    try FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+
+    let oldIPS = diagDir.appendingPathComponent("stale.ips")
+    try Data(repeating: 0x33, count: 8192).write(to: oldIPS)
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date.now.addingTimeInterval(-30 * 86_400)],
+        ofItemAtPath: oldIPS.path
+    )
+
+    let runner = MockOptimizationRunner()
+    let coordinator = SystemOptimizationCoordinator(
+        commandRunner: runner,
+        runningAppsProvider: MockRunningAppsProvider(ids: ["com.apple.finder"]),
+        savedStateDirectory: savedDir,
+        diagnosticReportsDirectory: diagDir,
+        cooldownSeconds: 10.0
+    )
+    coordinator.configureDataDirectory(dataDir.path)
+
+    let done = DispatchSemaphore(value: 0)
+    final class SummaryBox: @unchecked Sendable {
+        let lock = NSLock()
+        var summary: OptimizationSummary?
+        var progressCount = 0
+    }
+    let box = SummaryBox()
+
+    let start = coordinator.startIfEligible(
+        now: .now,
+        onStateChange: { _ in box.lock.withLock { box.progressCount += 1 } },
+        onCompleted: { summary in
+            box.lock.withLock { box.summary = summary }
+            done.signal()
+        }
+    )
+    #expect(start == .started)
+    #expect(done.wait(timeout: .now() + 5.0) == .success)
+
+    let summary = try #require(box.lock.withLock { box.summary })
+    #expect(summary.succeededSteps == 5)
+    #expect(summary.totalSteps == 5)
+    #expect(summary.reclaimedBytes == 8192)
+    #expect(summary.totalRuns == 1)
+    #expect(box.lock.withLock { box.progressCount } >= 5)
+
+    // Verify exact safe system binaries (zero shell, zero killall, zero sudo)
+    let calls = runner.recordedCalls()
+    #expect(calls.count == 4)
+    #expect(calls[0].executable == "/usr/bin/dscacheutil" && calls[0].arguments == ["-flushcache"])
+    #expect(calls[1].executable == "/usr/bin/qlmanage" && calls[1].arguments == ["-r"])
+    #expect(calls[2].executable == "/usr/bin/qlmanage" && calls[2].arguments == ["-r", "cache"])
+    #expect(calls[3].executable.hasSuffix("/lsregister") && calls[3].arguments == ["-gc"])
+    #expect(calls.allSatisfy { !$0.executable.contains("killall") && !$0.executable.contains("sudo") && !$0.executable.contains("/sh") })
+
+    // Cooldown prevents immediate double-tap
+    let second = coordinator.startIfEligible(now: .now, onStateChange: { _ in }, onCompleted: { _ in })
+    if case .coolingDown = second {
+        #expect(true)
+    } else {
+        Issue.record("Expected coolingDown, got \(second)")
+    }
+
+    // History persists across coordinator restart
+    let reloadedStore = OptimizationHistoryStore(dataDirectory: dataDir)
+    #expect(reloadedStore.currentRecord().totalRuns == 1)
+    #expect(reloadedStore.currentRecord().lifetimeReclaimedBytes == 8192)
+}
+
+@Test("SystemOptimizationCoordinator fails closed on saved states when running app inspection fails")
+func optimizationCoordinatorFailsClosed() throws {
+    let root = try makeIsolatedTempDir("failclosed")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let savedDir = root.appendingPathComponent("SavedState", isDirectory: true)
+    let diagDir = root.appendingPathComponent("Diag", isDirectory: true)
+    try FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+
+    let stale = savedDir.appendingPathComponent("com.example.old.savedState", isDirectory: true)
+    try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date.now.addingTimeInterval(-60 * 86_400)],
+        ofItemAtPath: stale.path
+    )
+
+    let coordinator = SystemOptimizationCoordinator(
+        commandRunner: MockOptimizationRunner(),
+        runningAppsProvider: MockRunningAppsProvider(ids: nil),
+        savedStateDirectory: savedDir,
+        diagnosticReportsDirectory: diagDir,
+        cooldownSeconds: 0
+    )
+
+    let done = DispatchSemaphore(value: 0)
+    final class Box: @unchecked Sendable { var summary: OptimizationSummary? }
+    let box = Box()
+
+    _ = coordinator.startIfEligible(
+        now: .now,
+        onStateChange: { _ in },
+        onCompleted: {
+            box.summary = $0
+            done.signal()
+        }
+    )
+    #expect(done.wait(timeout: .now() + 5.0) == .success)
+    let summary = try #require(box.summary)
+    #expect(summary.succeededSteps == 4)
+    #expect(summary.totalSteps == 5)
+    #expect(FileManager.default.fileExists(atPath: stale.path))
+}
+
+@Test("Server handles one-click optimize-now asynchronously without popups and switches locales live")
+func serverOneClickOptimizeAndBilingual() throws {
+    let root = try makeIsolatedTempDir("server-opt")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let emptyDir = root.appendingPathComponent("Empty", isDirectory: true)
+    try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+
+    let t0 = Date.now
+    let mockCollector = MockCollector(snapshot: makeFixtureSnapshot(now: t0))
+    let coordinator = SystemOptimizationCoordinator(
+        commandRunner: MockOptimizationRunner(),
+        runningAppsProvider: MockRunningAppsProvider(ids: []),
+        savedStateDirectory: emptyDir,
+        diagnosticReportsDirectory: emptyDir,
+        cooldownSeconds: 0
+    )
+    let captured = CapturedMessages()
+    let server = MacMonitorServer(
+        collector: mockCollector,
+        optimizer: coordinator,
+        writer: { captured.append($0) },
+        enableTimer: false
+    )
+
+    // Handshake in zh-Hans
+    server.handleMessageSync([
+        "id": "h1",
+        "method": "plugin.handshake",
+        "params": ["hostVersion": "1.2.9", "locale": "zh-Hans", "dataDirectory": root.path],
+    ], now: t0)
+
+    // Idle page has single primary 1-click Optimize action (no form popup!)
+    server.handleMessageSync(["id": "p0", "method": "page.render", "params": [:]], now: t0)
+    let page0 = try #require(captured.all().first { ($0["id"] as? String) == "p0" }?["result"] as? [String: Any])
+    let headerActions0 = try #require(page0["headerActions"] as? [[String: Any]])
+    let optAction = try #require(headerActions0.first { ($0["id"] as? String) == "optimize-now" })
+    #expect(optAction["title"] as? String == "一键优化")
+    #expect(optAction["style"] as? String == "primary")
+    #expect(optAction["form"] == nil)
+
+    // Trigger optimize-now -> returns immediately with running banner
+    server.handleMessageSync([
+        "id": "a1",
+        "method": "page.action",
+        "params": ["actionId": "optimize-now"],
+    ], now: t0)
+    let actionDoc = try #require(captured.all().first { ($0["id"] as? String) == "a1" }?["result"] as? [String: Any])
+    let actionBlocks = try #require(actionDoc["blocks"] as? [[String: Any]])
+    #expect(actionBlocks.contains { ($0["id"] as? String) == "opt-status" })
+
+    // Wait briefly for async mock optimization to finish
+    let deadline = Date.now.addingTimeInterval(3.0)
+    while coordinator.currentState(now: .now).isRunning && Date.now < deadline {
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+
+    // Completed banner omits awkward "0 KB" when nothing stale existed
+    server.handleMessageSync(["id": "p1", "method": "page.render", "params": [:]], now: .now)
+    let page1 = try #require(captured.all().first { ($0["id"] as? String) == "p1" }?["result"] as? [String: Any])
+    let blocks1 = try #require(page1["blocks"] as? [[String: Any]])
+    let doneBanner = try #require(blocks1.first { ($0["id"] as? String) == "opt-status" })
+    #expect(doneBanner["tone"] as? String == "success")
+    let msg = try #require(doneBanner["message"] as? String)
+    #expect(msg.contains("5/5"))
+    #expect(!msg.contains("0 KB"))
+
+    // Dismiss hides banner immediately
+    server.handleMessageSync([
+        "id": "a2",
+        "method": "page.action",
+        "params": ["actionId": "optimize-dismiss"],
+    ], now: .now)
+    let dismissedDoc = try #require(captured.all().first { ($0["id"] as? String) == "a2" }?["result"] as? [String: Any])
+    let dismissedBlocks = try #require(dismissedDoc["blocks"] as? [[String: Any]])
+    #expect(dismissedBlocks.contains { ($0["id"] as? String) == "opt-status" } == false)
+
+    // Live switch to English via plugin.localeChanged
+    server.handleMessageSync([
+        "method": "plugin.localeChanged",
+        "params": ["locale": "en"],
+    ], now: .now)
+    server.handleMessageSync(["id": "p_en", "method": "page.render", "params": [:]], now: .now)
+    let pageEN = try #require(captured.all().first { ($0["id"] as? String) == "p_en" }?["result"] as? [String: Any])
+    #expect(pageEN["title"] as? String == "Mac Monitor")
+    let enActions = try #require(pageEN["headerActions"] as? [[String: Any]])
+    #expect(enActions.first { ($0["id"] as? String) == "optimize-now" }?["title"] as? String == "Optimize")
 }
