@@ -49,7 +49,8 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                 toolName: task.toolName,
                 elapsedSeconds: task.elapsedSeconds,
                 phase: task.phase,
-                project: projects[task.pid]
+                project: projects[task.pid],
+                resident: task.resident
             )
         }
         return AITaskSnapshot(collectedAt: .now, tasks: named)

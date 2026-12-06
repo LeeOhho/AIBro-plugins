@@ -24,7 +24,7 @@ struct TaskOptions: Sendable, Equatable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.0.0"
+    static let pluginVersion = "1.0.1"
 
     static func isEnglish(_ locale: String) -> Bool {
         locale.lowercased().hasPrefix("en")

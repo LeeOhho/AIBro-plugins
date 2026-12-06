@@ -11,6 +11,8 @@ struct AITask: Equatable, Sendable, Identifiable {
     let elapsedSeconds: Int
     let phase: AITaskPhase
     let project: String?
+    /// Stays alive between turns. Shown only while busy, measured from the busy streak.
+    var resident: Bool = false
 
     var id: String { "pid-\(pid)" }
 }
@@ -31,6 +33,11 @@ struct ListedProcess: Equatable, Sendable {
     let command: String
 }
 
+struct AgentIdentity: Equatable, Sendable {
+    var name: String
+    var resident: Bool
+}
+
 struct ResidentMemory: Equatable, Sendable {
     var startedAt: Date
     var lastRunningAt: Date
@@ -39,7 +46,6 @@ struct ResidentMemory: Equatable, Sendable {
 enum TaskSession {
     static let runningCPUThreshold = 3.0
     static let residentGrace: TimeInterval = 12
-    private static let residentTools: Set<String> = ["Cursor Agent"]
 
     private static let strictNames: [String: String] = [
         "claude": "Claude Code",
@@ -148,6 +154,9 @@ enum TaskSession {
 
     static func mightMatch(command: String) -> Bool {
         let lowered = command.lowercased()
+        if isAntigravityApp(command: lowered, executablePath: "") || lowered.contains("antigravity-codex-daemon") {
+            return true
+        }
         if lowered.contains(".app/") || lowered.contains("aibro-plugin") || lowered.contains("language-server") {
             return false
         }
@@ -159,26 +168,33 @@ enum TaskSession {
     }
 
     static func toolName(command: String, executablePath: String) -> String? {
+        identify(command: command, executablePath: executablePath)?.name
+    }
+
+    static func identify(command: String, executablePath: String) -> AgentIdentity? {
         let executable = executablePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let blob = (command + " " + executable).lowercased()
+        if isAntigravityApp(command: command, executablePath: executable) || blob.contains("antigravity-codex-daemon") {
+            return AgentIdentity(name: "AntiGravity", resident: true)
+        }
         if blob.contains(".app/") || blob.contains("aibro-plugin") || blob.contains("language-server") {
             return nil
         }
         let executableBase = basename(executable)
         if let name = strictNames[executableBase] {
-            return name
+            return AgentIdentity(name: name, resident: name == "Cursor Agent")
         }
         let argv0 = basename(firstToken(command))
         if let name = strictNames[argv0] {
-            return name
+            return AgentIdentity(name: name, resident: name == "Cursor Agent")
         }
         if let marker = markers.first(where: { blob.contains($0.0) }) {
-            return marker.1
+            return AgentIdentity(name: marker.1, resident: marker.1 == "Cursor Agent")
         }
         guard executable.contains("/"), !isSystemExecutable(executable), let name = shortNames[executableBase] else {
             return nil
         }
-        return name
+        return AgentIdentity(name: name, resident: false)
     }
 
     static func phase(state: String, cpuPercent: Double) -> AITaskPhase {
@@ -201,14 +217,14 @@ enum TaskSession {
             parentOf[process.pid] = process.ppid
         }
 
-        var matched: [(ListedProcess, String)] = []
+        var matched: [(ListedProcess, AgentIdentity)] = []
         var matchedPIDs = Set<Int32>()
         var ownPhase: [Int32: AITaskPhase] = [:]
         for process in processes where process.pid != selfPID {
             guard mightMatch(command: process.command) else { continue }
             let executable = executablePaths[process.pid] ?? ""
-            guard let name = toolName(command: process.command, executablePath: executable) else { continue }
-            matched.append((process, name))
+            guard let identity = identify(command: process.command, executablePath: executable) else { continue }
+            matched.append((process, identity))
             matchedPIDs.insert(process.pid)
             ownPhase[process.pid] = phase(state: process.state, cpuPercent: process.cpuPercent)
         }
@@ -217,7 +233,7 @@ enum TaskSession {
             runningRoots.insert(rootPID(process.pid, parents: parentOf, matched: matchedPIDs))
         }
 
-        let tasks = matched.compactMap { process, name -> AITask? in
+        let tasks = matched.compactMap { process, identity -> AITask? in
             if hasMatchedAncestor(pid: process.pid, parents: parentOf, matched: matchedPIDs) {
                 return nil
             }
@@ -225,16 +241,17 @@ enum TaskSession {
             let resolvedPhase: AITaskPhase = runningRoots.contains(process.pid) ? .running : (ownPhase[process.pid] ?? .waiting)
             return AITask(
                 pid: process.pid,
-                toolName: name,
+                toolName: identity.name,
                 elapsedSeconds: process.elapsedSeconds,
                 phase: resolvedPhase,
-                project: project
+                project: project,
+                resident: identity.resident
             )
         }
         return refineOrder(tasks)
     }
 
-    /// Cursor's agent helper stays alive between turns. Count it only while it is
+    /// Resident helpers stay alive between turns. Count one only while it is
     /// actually running, and measure that busy streak instead of process uptime.
     static func refineResident(
         tasks: [AITask],
@@ -244,7 +261,7 @@ enum TaskSession {
         var next: [Int32: ResidentMemory] = [:]
         var refined: [AITask] = []
         for task in tasks {
-            guard residentTools.contains(task.toolName) else {
+            guard task.resident else {
                 refined.append(task)
                 continue
             }
@@ -256,7 +273,8 @@ enum TaskSession {
                     toolName: task.toolName,
                     elapsedSeconds: max(0, Int(now.timeIntervalSince(started))),
                     phase: .running,
-                    project: task.project
+                    project: task.project,
+                    resident: true
                 ))
             } else if let previous = memory[task.pid],
                       now.timeIntervalSince(previous.lastRunningAt) <= residentGrace {
@@ -266,7 +284,8 @@ enum TaskSession {
                     toolName: task.toolName,
                     elapsedSeconds: max(0, Int(now.timeIntervalSince(previous.startedAt))),
                     phase: .waiting,
-                    project: task.project
+                    project: task.project,
+                    resident: true
                 ))
             }
         }
@@ -358,6 +377,19 @@ enum TaskSession {
             current = parents[parent]
         }
         return false
+    }
+
+    /// Antigravity's desktop app stays open. GPU and media helpers are chrome, not the agent.
+    private static func isAntigravityApp(command: String, executablePath: String) -> Bool {
+        let executable = executablePath.lowercased()
+        let commandLower = command.lowercased()
+        let bundleSource = executable.isEmpty ? commandLower : executable
+        guard bundleSource.contains("antigravity.app/") else { return false }
+        let blob = commandLower + " " + executable
+        if blob.contains("--type=gpu-process") || blob.contains("--type=utility") {
+            return false
+        }
+        return true
     }
 
     private static func isSystemExecutable(_ path: String) -> Bool {

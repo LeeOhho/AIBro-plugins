@@ -66,6 +66,22 @@ func matchAgents() {
         command: "copilot-language-server",
         executablePath: "/opt/homebrew/bin/copilot-language-server"
     ) == nil)
+    #expect(TaskSession.toolName(
+        command: "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+        executablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+    ) == "AntiGravity")
+    #expect(TaskSession.toolName(
+        command: "/Applications/Antigravity.app/Contents/MacOS/Antigravity Helper --type=gpu-process",
+        executablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity Helper"
+    ) == nil)
+    #expect(TaskSession.identify(
+        command: "node /opt/antigravity/antigravity-codex-daemon.mjs",
+        executablePath: "/usr/local/bin/node"
+    ) == AgentIdentity(name: "AntiGravity", resident: true))
+    #expect(TaskSession.identify(
+        command: "/opt/homebrew/bin/agy",
+        executablePath: "/opt/homebrew/bin/agy"
+    ) == AgentIdentity(name: "AntiGravity", resident: false))
 }
 
 @Test("child agents collapse into the parent session")
@@ -164,24 +180,73 @@ func pageEmptyAndList() throws {
 @Test("resident Cursor helpers stay hidden until they are actually busy")
 func residentCursorHelper() {
     let now = Date(timeIntervalSince1970: 1_000)
-    let idle = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .waiting, project: "AIBro")
+    let idle = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .waiting, project: "AIBro", resident: true)
     let cli = AITask(pid: 6, toolName: "Codex", elapsedSeconds: 40, phase: .waiting, project: nil)
     var memory: [Int32: ResidentMemory] = [:]
     let hidden = TaskSession.refineResident(tasks: [idle, cli], now: now, memory: &memory)
     #expect(hidden.map(\.pid) == [6])
     #expect(memory.isEmpty)
 
-    let busy = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .running, project: "AIBro")
+    let busy = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .running, project: "AIBro", resident: true)
     let started = TaskSession.refineResident(tasks: [busy], now: now, memory: &memory)
     #expect(started.map(\.elapsedSeconds) == [0])
     let later = TaskSession.refineResident(tasks: [busy], now: now.addingTimeInterval(9), memory: &memory)
     #expect(later.map(\.elapsedSeconds) == [9])
 
-    let paused = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .waiting, project: "AIBro")
+    let paused = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .waiting, project: "AIBro", resident: true)
     let grace = TaskSession.refineResident(tasks: [paused], now: now.addingTimeInterval(15), memory: &memory)
     #expect(grace.map(\.phase) == [.waiting])
     let gone = TaskSession.refineResident(tasks: [paused], now: now.addingTimeInterval(30), memory: &memory)
     #expect(gone.isEmpty)
+}
+
+@Test("Antigravity.app counts while a renderer is busy and ignores GPU helpers")
+func antigravityAppBusy() {
+    let app = "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+    let renderer = "/Applications/Antigravity.app/Contents/MacOS/Antigravity Helper (Renderer) --type=renderer"
+    let gpu = "/Applications/Antigravity.app/Contents/MacOS/Antigravity Helper --type=gpu-process"
+    let language = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
+    let paths: [Int32: String] = [
+        10: app,
+        11: "/Applications/Antigravity.app/Contents/MacOS/Antigravity Helper (Renderer)",
+        12: "/Applications/Antigravity.app/Contents/MacOS/Antigravity Helper",
+        13: language,
+    ]
+    let busy = TaskSession.assemble(
+        processes: [
+            process(pid: 10, elapsed: 90_000, state: "S", cpu: 0.1, command: app),
+            process(pid: 11, ppid: 10, elapsed: 80_000, state: "R", cpu: 26, command: renderer),
+            process(pid: 12, ppid: 10, elapsed: 90_000, state: "S", cpu: 42, command: gpu),
+            process(pid: 13, ppid: 10, elapsed: 90_000, state: "S", cpu: 0.4, command: language),
+        ],
+        executablePaths: paths,
+        projectNames: [:],
+        showProject: false,
+        selfPID: 1
+    )
+    #expect(busy.map(\.pid) == [10])
+    #expect(busy[0].toolName == "AntiGravity")
+    #expect(busy[0].phase == .running)
+    #expect(busy[0].resident)
+
+    let now = Date(timeIntervalSince1970: 5_000)
+    var memory: [Int32: ResidentMemory] = [:]
+    let shown = TaskSession.refineResident(tasks: busy, now: now, memory: &memory)
+    #expect(shown.map(\.elapsedSeconds) == [0])
+
+    let idle = TaskSession.assemble(
+        processes: [
+            process(pid: 10, elapsed: 90_000, state: "S", cpu: 0.1, command: app),
+            process(pid: 11, ppid: 10, elapsed: 80_000, state: "S", cpu: 0.2, command: renderer),
+            process(pid: 12, ppid: 10, elapsed: 90_000, state: "S", cpu: 40, command: gpu),
+        ],
+        executablePaths: paths,
+        projectNames: [:],
+        showProject: false,
+        selfPID: 1
+    )
+    var fresh: [Int32: ResidentMemory] = [:]
+    #expect(TaskSession.refineResident(tasks: idle, now: now, memory: &fresh).isEmpty)
 }
 
 @Test("handshake speaks protocol version 1 and follows locale")
