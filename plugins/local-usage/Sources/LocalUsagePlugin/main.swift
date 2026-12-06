@@ -124,6 +124,7 @@ private actor LocalUsageCoordinator {
     private let writer: StdoutLineWriter
     private var monitor: UsageMonitor?
     private var locale: String = "zh-Hans"
+    private var hostVersion: String?
     private var hostCapabilities: Set<String> = []
     private var options = LocalUsageOptions()
     private var activeWindow: UsageDashboardWindow = .hours24
@@ -270,6 +271,9 @@ private actor LocalUsageCoordinator {
         do {
             switch method {
             case "plugin.handshake":
+                if let incomingHostVersion = params["hostVersion"] as? String, !incomingHostVersion.isEmpty {
+                    hostVersion = incomingHostVersion
+                }
                 if let incomingLocale = params["locale"] as? String, !incomingLocale.isEmpty {
                     locale = incomingLocale
                 }
@@ -316,7 +320,8 @@ private actor LocalUsageCoordinator {
                 let doc = UsageDeclarativePresenter.popoverDocument(
                     summary: summary,
                     locale: locale,
-                    isRefreshing: isRefreshing
+                    isRefreshing: isRefreshing,
+                    supportsRowIndent: UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: hostVersion)
                 )
                 writer.writeResponse(id: id, result: doc)
 

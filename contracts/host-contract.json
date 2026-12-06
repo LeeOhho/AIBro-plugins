@@ -58,8 +58,8 @@
     "proto": "proto/aibro_gateway.proto"
   },
   "documents": {
-    "plugin-protocol.md": "7d3244e3185a118e228c322cfd4fc78b98a3c43f97873f676552afa570b4995d",
-    "plugin-visual-spec.md": "dbfe55e83b94fc6f62fa5403ddc02b207b6bd1fc8df56e135b336a43c5b1592e",
+    "plugin-protocol.md": "f09ac712f37486900a20834949b9227b5b49fbe433efe8cec1ff33680e187a2b",
+    "plugin-visual-spec.md": "40ba9f1ff45aecd10ea2c247096ee7d6b9ddf16565bb30b205955b5eba7472aa",
     "proto/aibro_gateway.proto": "67e40fa4fad7a34a44f56e54e42c7b9dae1220db032c57b8263cc2b4a2f3021f",
     "proto/README.md": "a5bbbfb667281f9d0040dcea5f7942b7bb89c1023a858faf9bd4cac7b9dea628"
   },

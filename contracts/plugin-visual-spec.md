@@ -30,7 +30,7 @@ AI Bro 基座采用 **Braun / Dieter Rams / Leica / Teenage Engineering Field �
 | `type: "bars"` (≤32 项) | 独立多核心竖向 VU 电平柱阵 + 底部等宽丝印标签 | 仅用于需要明确标注每个核心/通道标签的硬件或节点矩阵 |
 | `item.sparkline` / `sparklineSecondary` | 纯示波折线（实线主轨 + 虚线次轨，最多 60 点；零渐变填充、零霓虹阴影） | 用于实时速率、吞吐或延迟趋势 |
 | `item.badge` + `badgeTone` | `neutral` 渲染为无框等宽丝印文字；有色语义渲染为无外框丝印 LED 铭牌（活跃运行态自动启用 `2.4s` 柔和呼吸灯） | 保持 2–5 字（如 `盯盘` / `48°C` / `压力偏高`）；**健康/正常默认态保持安静不铺绿色「正常」胶囊**，仅在异常、数值标定或关注态时展示，且严禁在 `detail` 中复读相同词 |
-| `list` (`layout: "compact"`) | `28–32pt` 紧凑仪器数据行（左侧 16pt 单色 SF Symbol + 右对齐等宽 `secondaryValue` / `value` + 可选 `2–3pt` 连续比例细轨） | 明细、外设、服务项、进程列表首选；与 `secondaryValue` 文本相同的 `badge` 会被基座自动去重 |
+| `list` (`layout: "compact"`) | `28–32pt` 紧凑仪器数据行（左侧 16pt 单色 SF Symbol + 右对齐等宽 `secondaryValue` / `value` + 可选 `2–3pt` 连续比例细轨）；当行含 `indentLevel > 0` 时自动启用父子树形层次（同组无分割线、跨组实线分隔，子行按 `level × 24pt` 物理左缩进 + `6pt` 前导圆点 + 等宽降级字阶，副标题与 `2pt` 细轨与标题对齐） | 明细、外设、服务项、进程列表与「工具 → 模型」两级归属首选；与 `secondaryValue` 文本相同的 `badge` 会被基座自动去重 |
 | `hero` | 全宽核心遥测面板（大号等宽主值 + 可选双轨示波线 / 16 格 LED 条 + 顶部键帽操作） | 每页至多 1 个，仅当存在唯一绝对核心实时指标（如实时总网速、今日总 Token）时使用 |
 | `headerActions` / `actions` | `4pt` 切削哑光硬件键帽（单行不折行）；当 `actions` 块含唯一 `primary` 与同排切换项（如 `24 小时 / 7 天 / 30 天`）时，基座自动呈现信号橙滑块光学反色阻尼过渡 | 顶栏 `headerActions` **至多 2 个高频业务动作**，**每页至多 1 个 `style: "primary"`（信号橙主操作键）**，其余用 `secondary` / `quiet`；宿主右上角已内置 `[↻]`（透传 `forceRefresh: true`）与 `[⋯]`（收纳设置/日志/热重载），**插件主页面严禁在 `headerActions` 重复放置「刷新」按钮** |
 | `PluginUIAction.form` | 基座统一硬件弹窗（`4pt` 输入槽、34×19pt 机械滑块开关、凹槽分段拨片） | 最多 12 字段；敏感密钥字段必须用 `type: "secret"`（原生 `SecureField`），经 `host.secrets.*` 加密落盘 |

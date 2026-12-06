@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.local-usage",
   "name": "AI 用量",
   "nameEn": "AI Usage",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "minHostVersion": "1.2.4",
   "summary": "离线统计 30 个本机 AI 工具的 Token 用量、缓存命中率与实测解码速度，不读正文、不上传。",
   "summaryEn": "Offline token usage, cache hit rate, and measured decode speed across 30 local AI tools — zero prompt reading or uploads.",

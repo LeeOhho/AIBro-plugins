@@ -29,7 +29,18 @@ public struct LocalUsageOptions: Equatable, Sendable {
 /// - Menu bar popover follows Tool-icon header -> indented nested Models hierarchy for instant 380pt scanability.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.1.6"
+    public static let pluginVersion = "1.1.7"
+
+    /// Host v1.3.0+ renders native 24pt indented tree rows with a 6pt dot when `indentLevel >= 1`.
+    public static func supportsHierarchicalListRows(hostVersion: String?) -> Bool {
+        guard let raw = hostVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return true
+        }
+        let core = raw.split(separator: "-", maxSplits: 1).first.map(String.init) ?? raw
+        let parts = core.split(separator: ".").compactMap { Int($0) }
+        guard parts.count >= 2 else { return true }
+        return parts[0] > 1 || (parts[0] == 1 && parts[1] >= 3)
+    }
 
     // MARK: - Formatting
 
@@ -215,7 +226,8 @@ public enum UsageDeclarativePresenter {
         locale: String,
         maxTools: Int,
         maxModelsPerTool: Int,
-        compact: Bool
+        compact: Bool,
+        supportsRowIndent: Bool = true
     ) -> [[String: Any]] {
         let visibleTools = Array(tools.prefix(maxTools))
         let maxModelTotal = visibleTools.flatMap(\.models).map(\.tokens.total).max() ?? 1
@@ -246,10 +258,11 @@ public enum UsageDeclarativePresenter {
                 )
                 var item: [String: Any] = [
                     "id": "tool-\(tool.source.rawValue)-model-\(mIdx)",
-                    "title": "↳ \(modelRow.model)",
+                    "title": supportsRowIndent ? modelRow.model : "↳ \(modelRow.model)",
                     "value": formatCompactTokens(modelRow.tokens.total),
                     "badgeTone": tone,
                     "progress": relativeProgress(modelRow.tokens.total, maxTotal: maxModelTotal),
+                    "indentLevel": 1,
                 ]
                 if !telemetry.isEmpty {
                     item["subtitle"] = telemetry
@@ -259,10 +272,12 @@ public enum UsageDeclarativePresenter {
 
             let hiddenCount = tool.models.count - visibleModels.count
             if hiddenCount > 0 {
+                let label = t("其余 \(hiddenCount) 个模型", "\(hiddenCount) more", locale: locale)
                 rows.append([
                     "id": "tool-\(tool.source.rawValue)-more",
-                    "title": t("↳ 其余 \(hiddenCount) 个模型", "↳ \(hiddenCount) more", locale: locale),
+                    "title": supportsRowIndent ? label : "↳ \(label)",
                     "badgeTone": "neutral",
+                    "indentLevel": 1,
                 ])
             }
         }
@@ -418,7 +433,8 @@ public enum UsageDeclarativePresenter {
     public static func popoverDocument(
         summary: UsageDashboardSummary,
         locale: String = "zh-Hans",
-        isRefreshing: Bool = false
+        isRefreshing: Bool = false,
+        supportsRowIndent: Bool = true
     ) -> [String: Any] {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let total = summary.totalTokens.total
@@ -512,7 +528,8 @@ public enum UsageDeclarativePresenter {
                 locale: locale,
                 maxTools: 6,
                 maxModelsPerTool: 4,
-                compact: true
+                compact: true,
+                supportsRowIndent: supportsRowIndent
             )
             blocks.append([
                 "type": "list",

@@ -118,8 +118,8 @@
 | `layout` | `String?` | 否 | `"standard"`（默认）或 `"compact"`（单行紧凑行高约 28–32pt） |
 | `rows` | `[PluginUIRowItem]` | 是 | 最多 100 项 |
 
-**`PluginUIRowItem` 字段**：`id`、`title`、可选 `symbol`（16pt 固定宽度左对齐 SF Symbol）、`subtitle`、`secondaryValue`（右对齐等宽次级数值列，排在 `value` 左侧）、`value`、`badge`、`badgeTone`、`progress`、`action`。
-> 兼容性去重：`layout == "compact"` 且 `secondaryValue != nil` 时，若 `badge == secondaryValue` 宿主自动跳过重复胶囊，仅保留差异状态胶囊（如 `"持续高载"`）。
+**`PluginUIRowItem` 字段**：`id`、`title`、可选 `symbol`（16pt 固定宽度左对齐 SF Symbol）、`subtitle`、`secondaryValue`（右对齐等宽次级数值列，排在 `value` 左侧）、`value`、`badge`、`badgeTone`、`progress`、`action`、`indentLevel`（可选整数 `0...2`，解码自动 clamp；`nil` 或 `0` 为普通行/父分组行，`>= 1` 为缩进子行，向后兼容不升 `protocolVersion`）。
+> 兼容性去重与树形层级：`layout == "compact"` 且 `secondaryValue != nil` 时，若 `badge == secondaryValue` 宿主自动跳过重复胶囊，仅保留差异状态胶囊（如 `"持续高载"`）。当同一 `list` 中存在 `indentLevel > 0` 的行时，宿主自动切换为树形分组渲染：仅在 `indentLevel == 0` 的行上方绘制跨组分割线，子行按 `level * 24pt` 物理左缩进并附 `6pt` 前导圆点（显式 `symbol` 优先），副标题与 `2pt` 进度细轨与子行标题左对齐。
 
 ### 3.3 其他内置声明式块
 

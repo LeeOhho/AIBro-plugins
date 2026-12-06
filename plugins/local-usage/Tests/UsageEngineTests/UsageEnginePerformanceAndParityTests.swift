@@ -482,7 +482,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let pageJSON = String(decoding: pageData, as: UTF8.self)
         XCTAssertFalse(pageJSON.contains("$"), "Must never estimate or display currency costs")
 
-        // 4. Verify grouped Tool -> Nested Model popover layout (natural casing & clean arrow indent)
+        // 4. Verify grouped Tool -> Nested Model popover layout (Host v1.3.0+ native indentLevel tree)
         let popover = UsageDeclarativePresenter.popoverDocument(summary: dash24, locale: "zh-Hans")
         XCTAssertNil(popover["badge"])
         let popBlocks = try XCTUnwrap(popover["blocks"] as? [[String: Any]])
@@ -492,13 +492,43 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let titles = popRows.compactMap { $0["title"] as? String }
         XCTAssertEqual(titles, [
             "Droid",
+            "kimi-k3",
+            "claude-opus-5-5",
+            "Codex",
+            "gpt-6.2-sol",
+        ])
+        XCTAssertNil(popRows[0]["indentLevel"])
+        XCTAssertEqual(popRows[1]["indentLevel"] as? Int, 1)
+        XCTAssertEqual(popRows[2]["indentLevel"] as? Int, 1)
+        XCTAssertNil(popRows[3]["indentLevel"])
+        XCTAssertEqual(popRows[4]["indentLevel"] as? Int, 1)
+        XCTAssertEqual(popRows[0]["symbol"] as? String, "gearshape.2")
+        XCTAssertNil(popRows[1]["symbol"])
+        XCTAssertEqual(popRows[3]["symbol"] as? String, "terminal.fill")
+        XCTAssertNil(popRows[4]["symbol"])
+
+        // Verify legacy host (< 1.3.0) graceful arrow fallback and hostVersion detection
+        XCTAssertTrue(UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: nil))
+        XCTAssertTrue(UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: "1.3.0"))
+        XCTAssertTrue(UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: "1.3.2-dev"))
+        XCTAssertTrue(UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: "2.0.0"))
+        XCTAssertFalse(UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: "1.2.9"))
+        XCTAssertFalse(UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: "1.2.4"))
+        let legacyPopover = UsageDeclarativePresenter.popoverDocument(
+            summary: dash24,
+            locale: "zh-Hans",
+            supportsRowIndent: false
+        )
+        let legacyBlocks = try XCTUnwrap(legacyPopover["blocks"] as? [[String: Any]])
+        let legacyHierarchy = try XCTUnwrap(legacyBlocks.first { ($0["id"] as? String) == "pop-tool-model-hierarchy" })
+        let legacyRows = try XCTUnwrap(legacyHierarchy["rows"] as? [[String: Any]])
+        XCTAssertEqual(legacyRows.compactMap { $0["title"] as? String }, [
+            "Droid",
             "↳ kimi-k3",
             "↳ claude-opus-5-5",
             "Codex",
             "↳ gpt-6.2-sol",
         ])
-        XCTAssertEqual(popRows[0]["symbol"] as? String, "gearshape.2")
-        XCTAssertEqual(popRows[3]["symbol"] as? String, "terminal.fill")
 
         // 5. Verify English locale & menu bar payload (halfwidth punctuation, zero CJK leaks)
         let menuBarEn = UsageDeclarativePresenter.menuBarPayload(summary: dash24, options: LocalUsageOptions(), locale: "en")
