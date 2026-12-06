@@ -3,6 +3,8 @@ import Foundation
 enum AITaskPhase: String, Equatable, Sendable {
     case running
     case waiting
+    /// The turn is blocked on a person: an approval or a question.
+    case attention
 }
 
 struct AITask: Equatable, Sendable, Identifiable {
@@ -13,6 +15,8 @@ struct AITask: Equatable, Sendable, Identifiable {
     let project: String?
     /// Stays alive between turns. Shown only while busy, measured from the busy streak.
     var resident: Bool = false
+    /// Short session name from a status index. Prompts are never stored here.
+    var title: String? = nil
 
     var id: String { "pid-\(pid)" }
 }
@@ -42,6 +46,8 @@ struct AntigravitySession: Equatable, Sendable {
     var id: String
     var project: String?
     var startedAt: Date?
+    var title: String? = nil
+    var phase: AITaskPhase = .running
 }
 
 struct ResidentMemory: Equatable, Sendable {
@@ -159,7 +165,26 @@ enum TaskSession {
     }
 
     static func antigravityDesktopIsOpen(command: String) -> Bool {
-        isAntigravityApp(command: command, executablePath: "")
+        isDesktopBundle(command: command, executablePath: "", marker: "antigravity.app/")
+    }
+
+    static func workbuddyHostIsOpen(command: String) -> Bool {
+        isDesktopBundle(command: command, executablePath: "", marker: "workbuddy.app/")
+            || (basename(firstToken(command)) == "workbuddy" && !command.lowercased().contains(".app/"))
+    }
+
+    static func zcodeHostIsOpen(command: String) -> Bool {
+        isDesktopBundle(command: command, executablePath: "", marker: "zcode.app/")
+            || (basename(firstToken(command)) == "zcode" && !command.lowercased().contains(".app/"))
+    }
+
+    static func opencodeHostIsOpen(command: String) -> Bool {
+        basename(firstToken(command)) == "opencode" && !command.lowercased().contains(".app/")
+    }
+
+    static func minimaxHostIsOpen(command: String) -> Bool {
+        let name = basename(firstToken(command))
+        return (name == "minimax" || name == "mcode") && !command.lowercased().contains(".app/")
     }
 
     /// Codex CLI, Codex.app, or the Codex binary hosted inside ChatGPT.app.
@@ -173,6 +198,10 @@ enum TaskSession {
     static func mightMatch(command: String) -> Bool {
         let lowered = command.lowercased()
         if isAntigravityApp(command: lowered, executablePath: "") || lowered.contains("antigravity-codex-daemon") {
+            return true
+        }
+        if isDesktopBundle(command: lowered, executablePath: "", marker: "workbuddy.app/")
+            || isDesktopBundle(command: lowered, executablePath: "", marker: "zcode.app/") {
             return true
         }
         if lowered.contains(".app/") || lowered.contains("aibro-plugin") || lowered.contains("language-server") {
@@ -194,6 +223,12 @@ enum TaskSession {
         let blob = (command + " " + executable).lowercased()
         if isAntigravityApp(command: command, executablePath: executable) || blob.contains("antigravity-codex-daemon") {
             return AgentIdentity(name: "AntiGravity", resident: true)
+        }
+        if isDesktopBundle(command: command, executablePath: executable, marker: "workbuddy.app/") {
+            return AgentIdentity(name: "WorkBuddy", resident: true)
+        }
+        if isDesktopBundle(command: command, executablePath: executable, marker: "zcode.app/") {
+            return AgentIdentity(name: "zCode", resident: true)
         }
         if blob.contains(".app/") || blob.contains("aibro-plugin") || blob.contains("language-server") {
             return nil
@@ -285,9 +320,9 @@ enum TaskSession {
                 pid: syntheticPID(for: session.id),
                 toolName: "AntiGravity",
                 elapsedSeconds: elapsed,
-                phase: .running,
+                phase: session.phase,
                 project: session.project,
-                resident: false
+                title: session.title
             )
         }
         return refineOrder(kept + extras)
@@ -308,9 +343,9 @@ enum TaskSession {
                 pid: syntheticPID(for: "codex-" + session.id),
                 toolName: "Codex",
                 elapsedSeconds: elapsed,
-                phase: .running,
+                phase: session.phase,
                 project: session.project,
-                resident: false
+                title: session.title
             )
         }
         return refineOrder(kept + extras)
@@ -341,24 +376,94 @@ enum TaskSession {
         }.sorted { $0.id < $1.id }
     }
 
-    static func assignCodexProjects(_ sessions: [AntigravitySession], projects: [String: String]) -> [AntigravitySession] {
+    /// A session index replaces that tool's process rows. An empty index removes them
+    /// only when `replaceWhenEmpty` is set; otherwise the process row stays.
+    static func applyingToolSessions(
+        tasks: [AITask],
+        toolName: String,
+        sessions: [AntigravitySession]?,
+        now: Date,
+        replaceWhenEmpty: Bool
+    ) -> [AITask] {
+        guard let sessions else { return tasks }
+        if sessions.isEmpty, !replaceWhenEmpty { return tasks }
+        let kept = tasks.filter { $0.toolName != toolName }
+        let extras = sessions.map { session in
+            let elapsed = session.startedAt.map { max(0, Int(now.timeIntervalSince($0))) } ?? 0
+            return AITask(
+                pid: syntheticPID(for: toolName + "-" + session.id),
+                toolName: toolName,
+                elapsedSeconds: elapsed,
+                phase: session.phase,
+                project: session.project,
+                title: session.title
+            )
+        }
+        return refineOrder(kept + extras)
+    }
+
+    static func assignCodexProjects(
+        _ sessions: [AntigravitySession],
+        projects: [String: String],
+        titles: [String: String] = [:]
+    ) -> [AntigravitySession] {
         sessions.map { session in
-            AntigravitySession(id: session.id, project: projects[session.id] ?? session.project, startedAt: session.startedAt)
+            AntigravitySession(
+                id: session.id,
+                project: projects[session.id] ?? session.project,
+                startedAt: session.startedAt,
+                title: titles[session.id] ?? session.title,
+                phase: session.phase
+            )
         }
     }
 
-    static func parseCodexProjects(_ text: String, home: String) -> [String: String] {
+    static func parseCodexProjects(_ text: String, home: String) -> (projects: [String: String], titles: [String: String]) {
         var projects: [String: String] = [:]
+        var titles: [String: String] = [:]
         for raw in text.split(whereSeparator: \.isNewline) {
             let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
             guard fields.count >= 2 else { continue }
             let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isTrackID(id), projects[id] == nil else { continue }
-            if let name = projectBasename(cwd: fields[1], home: home) {
+            guard isTrackID(id) else { continue }
+            if projects[id] == nil, let name = projectBasename(cwd: fields[1], home: home) {
                 projects[id] = name
             }
+            if titles[id] == nil, fields.count >= 3, let title = sessionTitle(fields[2]) {
+                titles[id] = title
+            }
         }
-        return projects
+        return (projects, titles)
+    }
+
+    /// Rows are id, short title, directory, start time, and `running` or `attention`.
+    static func parseIndexedSessions(_ text: String, home: String) -> [AntigravitySession] {
+        var sessions: [AntigravitySession] = []
+        var seen = Set<String>()
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 5 else { continue }
+            let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let token = fields[4].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isSessionKey(id), seen.insert(id).inserted, token == "running" || token == "attention" else { continue }
+            let startedAt = parseUnixTimestamp(fields[3]) ?? parseTimestamp(fields[3])
+            sessions.append(AntigravitySession(
+                id: id,
+                project: projectBasename(cwd: fields[2], home: home),
+                startedAt: startedAt,
+                title: sessionTitle(fields[1]),
+                phase: token == "attention" ? .attention : .running
+            ))
+        }
+        return sessions.sorted { $0.id < $1.id }
+    }
+
+    /// A display name, never a prompt. One line, at most 48 characters.
+    static func sessionTitle(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...48).contains(trimmed.count) else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { $0.value < 32 }) else { return nil }
+        return trimmed
     }
 
     static func parseAntigravitySessions(_ text: String, home: String) -> [AntigravitySession] {
@@ -371,7 +476,8 @@ enum TaskSession {
             guard isConversationID(id), seen.insert(id).inserted else { continue }
             let project = projectName(fromWorkspaceURIs: fields[1], home: home)
             let startedAt = parseTimestamp(fields[2])
-            sessions.append(AntigravitySession(id: id, project: project, startedAt: startedAt))
+            let title = fields.count >= 4 ? sessionTitle(fields[3]) : nil
+            sessions.append(AntigravitySession(id: id, project: project, startedAt: startedAt, title: title))
         }
         return sessions
     }
@@ -409,7 +515,8 @@ enum TaskSession {
                     elapsedSeconds: max(0, Int(now.timeIntervalSince(started))),
                     phase: .running,
                     project: task.project,
-                    resident: true
+                    resident: true,
+                    title: task.title
                 ))
             } else if let previous = memory[task.pid],
                       now.timeIntervalSince(previous.lastRunningAt) <= residentGrace {
@@ -420,7 +527,8 @@ enum TaskSession {
                     elapsedSeconds: max(0, Int(now.timeIntervalSince(previous.startedAt))),
                     phase: .waiting,
                     project: task.project,
-                    resident: true
+                    resident: true,
+                    title: task.title
                 ))
             }
         }
@@ -430,7 +538,7 @@ enum TaskSession {
 
     private static func refineOrder(_ tasks: [AITask]) -> [AITask] {
         tasks.sorted { lhs, rhs in
-            if lhs.phase != rhs.phase { return lhs.phase == .running }
+            if lhs.phase != rhs.phase { return phaseRank(lhs.phase) < phaseRank(rhs.phase) }
             if lhs.elapsedSeconds != rhs.elapsedSeconds { return lhs.elapsedSeconds > rhs.elapsedSeconds }
             if lhs.toolName != rhs.toolName { return lhs.toolName < rhs.toolName }
             return lhs.pid < rhs.pid
@@ -521,6 +629,13 @@ enum TaskSession {
         return Date(timeIntervalSince1970: seconds)
     }
 
+    private static func isSessionKey(_ value: String) -> Bool {
+        guard (8...96).contains(value.count) else { return false }
+        return value.unicodeScalars.allSatisfy {
+            CharacterSet(charactersIn: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-").contains($0)
+        }
+    }
+
     private static func isTrackID(_ value: String) -> Bool {
         guard (16...80).contains(value.count) else { return false }
         return value.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-").contains($0) }
@@ -567,12 +682,25 @@ enum TaskSession {
         return nil
     }
 
+    private static func phaseRank(_ phase: AITaskPhase) -> Int {
+        switch phase {
+        case .attention: return 0
+        case .running: return 1
+        case .waiting: return 2
+        }
+    }
+
     /// Antigravity's desktop app stays open. GPU and media helpers are chrome, not the agent.
     private static func isAntigravityApp(command: String, executablePath: String) -> Bool {
+        isDesktopBundle(command: command, executablePath: executablePath, marker: "antigravity.app/")
+    }
+
+    /// A desktop agent stays open. GPU and media helpers are chrome, not the agent.
+    private static func isDesktopBundle(command: String, executablePath: String, marker: String) -> Bool {
         let executable = executablePath.lowercased()
         let commandLower = command.lowercased()
         let bundleSource = executable.isEmpty ? commandLower : executable
-        guard bundleSource.contains("antigravity.app/") else { return false }
+        guard bundleSource.contains(marker) else { return false }
         let blob = commandLower + " " + executable
         if blob.contains("--type=gpu-process") || blob.contains("--type=utility") {
             return false

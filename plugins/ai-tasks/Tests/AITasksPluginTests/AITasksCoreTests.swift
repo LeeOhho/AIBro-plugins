@@ -75,6 +75,18 @@ func matchAgents() {
         executablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity Helper"
     ) == nil)
     #expect(TaskSession.identify(
+        command: "/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy",
+        executablePath: "/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy"
+    ) == AgentIdentity(name: "WorkBuddy", resident: true))
+    #expect(TaskSession.identify(
+        command: "/Applications/ZCode.app/Contents/MacOS/ZCode Helper --type=gpu-process",
+        executablePath: "/Applications/ZCode.app/Contents/MacOS/ZCode Helper"
+    ) == nil)
+    #expect(TaskSession.identify(
+        command: "/Applications/ZCode.app/Contents/MacOS/ZCode",
+        executablePath: "/Applications/ZCode.app/Contents/MacOS/ZCode"
+    ) == AgentIdentity(name: "zCode", resident: true))
+    #expect(TaskSession.identify(
         command: "node /opt/antigravity/antigravity-codex-daemon.mjs",
         executablePath: "/usr/local/bin/node"
     ) == AgentIdentity(name: "AntiGravity", resident: true))
@@ -295,16 +307,17 @@ func codexTurnsSplit() {
     not-valid\u{1f}1\u{1f}inProgress
     """
     var sessions = TaskSession.parseCodexTurns(text)
-    let projects = TaskSession.parseCodexProjects(
-        "01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}/Users/lee/Desktop/work/AIBro\n",
+    let metadata = TaskSession.parseCodexProjects(
+        "01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}Checkout\n",
         home: "/Users/lee"
     )
-    sessions = TaskSession.assignCodexProjects(sessions, projects: projects)
+    sessions = TaskSession.assignCodexProjects(sessions, projects: metadata.projects, titles: metadata.titles)
     #expect(sessions.map(\.id) == [
         "01a24713-53a8-7323-aa5b-86a30c6df5ce",
         "01a24715-8e03-7221-b4d6-8f77ee6f550e",
     ])
     #expect(sessions[0].project == "AIBro")
+    #expect(sessions[0].title == "Checkout")
 
     let process = AITask(pid: 20, toolName: "Codex", elapsedSeconds: 90_000, phase: .waiting, project: nil)
     let other = AITask(pid: 21, toolName: "Gemini", elapsedSeconds: 12, phase: .running, project: nil)
@@ -317,6 +330,60 @@ func codexTurnsSplit() {
     #expect(idle.map(\.toolName) == ["Gemini"])
     let fallback = TaskSession.applyingCodexSessions(tasks: [process], sessions: nil, now: now)
     #expect(fallback.map(\.pid) == [20])
+}
+
+@Test("indexed sessions keep a short title and surface a decision separately")
+func indexedSessionTitles() {
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let text = """
+    sess_live01\u{1f}Checkout\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}1796492000000\u{1f}running
+    sess_ask001\u{1f}Approve the edit\u{1f}/Users/lee/Desktop/work/watch\u{1f}1796491000000\u{1f}attention
+    sess_idle01\u{1f}Old\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}1796490000000\u{1f}idle
+    sess_long1\u{1f}\(String(repeating: "p", count: 49))\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}1796492000000\u{1f}running
+    """
+    let sessions = TaskSession.parseIndexedSessions(text, home: "/Users/lee")
+    #expect(sessions.map(\.id) == ["sess_ask001", "sess_live01", "sess_long1"])
+    #expect(sessions[0].phase == .attention)
+    #expect(sessions[0].title == "Approve the edit")
+    #expect(sessions[1].project == "AIBro")
+    #expect(sessions[2].title == nil)
+    #expect(TaskSession.sessionTitle("line\none") == nil)
+
+    let process = AITask(pid: 30, toolName: "WorkBuddy", elapsedSeconds: 40, phase: .running, project: nil, resident: true)
+    let kept = TaskSession.applyingToolSessions(
+        tasks: [process],
+        toolName: "WorkBuddy",
+        sessions: [],
+        now: now,
+        replaceWhenEmpty: false
+    )
+    #expect(kept.map(\.pid) == [30])
+    let replaced = TaskSession.applyingToolSessions(
+        tasks: [process],
+        toolName: "WorkBuddy",
+        sessions: sessions,
+        now: now,
+        replaceWhenEmpty: false
+    )
+    #expect(replaced.contains { $0.pid == 30 } == false)
+    #expect(replaced.first?.phase == .attention)
+    #expect(replaced.first?.title == "Approve the edit")
+
+    let page = TaskPresenter.pageDocument(
+        snapshot: AITaskSnapshot(collectedAt: now, tasks: replaced),
+        options: TaskOptions()
+    )
+    let blocks = page["blocks"] as? [[String: Any]]
+    let rows = (blocks?.first { ($0["type"] as? String) == "list" }?["rows"] as? [[String: Any]])
+    #expect(rows?.first?["title"] as? String == "Approve the edit")
+    #expect(rows?.first?["badge"] as? String == "待决定")
+    #expect(rows?.first?["badgeTone"] as? String == "warning")
+    let menu = TaskPresenter.menuBarPayload(
+        snapshot: AITaskSnapshot(collectedAt: now, tasks: replaced),
+        options: TaskOptions()
+    )
+    #expect(menu["needsAttention"] as? Bool == true)
+    #expect(menu["tone"] as? String == "warning")
 }
 
 @Test("handshake speaks protocol version 1 and follows locale")

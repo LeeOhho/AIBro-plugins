@@ -64,7 +64,31 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
         }
         let codexSessions = codexOpen ? CodexSessionStore.load(home: homePath) : nil
         let withCodex = TaskSession.applyingCodexSessions(tasks: merged, sessions: codexSessions, now: now)
-        return AITaskSnapshot(collectedAt: .now, tasks: withCodex)
+        let indexed = applyIndexedSessions(tasks: withCodex, processes: processes, now: now)
+        return AITaskSnapshot(collectedAt: .now, tasks: indexed)
+    }
+
+    /// Session indexes that store a short title and a live phase. A missing database
+    /// keeps the process row. Prompts and message bodies are not selected.
+    private func applyIndexedSessions(tasks: [AITask], processes: [ListedProcess], now: Date) -> [AITask] {
+        let commands = processes.filter { $0.pid != selfPID }.map(\.command)
+        var current = tasks
+        let overlays: [(String, Bool, Bool, () -> [AntigravitySession]?)] = [
+            ("zCode", commands.contains(where: TaskSession.zcodeHostIsOpen), false, { ZCodeSessionStore.load(home: self.homePath) }),
+            ("WorkBuddy", commands.contains(where: TaskSession.workbuddyHostIsOpen), false, { WorkBuddySessionStore.load(home: self.homePath) }),
+            ("OpenCode", commands.contains(where: TaskSession.opencodeHostIsOpen), true, { OpenCodeSessionStore.load(home: self.homePath) }),
+            ("MiniMax", commands.contains(where: TaskSession.minimaxHostIsOpen), true, { MiniMaxSessionStore.load(home: self.homePath) }),
+        ]
+        for (toolName, open, replaceWhenEmpty, load) in overlays where open {
+            current = TaskSession.applyingToolSessions(
+                tasks: current,
+                toolName: toolName,
+                sessions: load(),
+                now: now,
+                replaceWhenEmpty: replaceWhenEmpty
+            )
+        }
+        return current
     }
 
     private func projectNames(for pids: [Int32]) -> [Int32: String] {
@@ -103,8 +127,8 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
 }
 
 enum AntigravitySessionStore {
-    /// Reads only the running flag, conversation id, workspace URI, and turn start.
-    /// Titles, previews, and message bodies stay in the database.
+    /// Reads the running flag, conversation id, workspace URI, turn start, and a short title.
+    /// Previews and message bodies stay in the database.
     static func load(home: String) -> [AntigravitySession]? {
         let database = URL(fileURLWithPath: home, isDirectory: true)
             .appendingPathComponent(".gemini/antigravity/conversation_summaries.db", isDirectory: false)
@@ -120,7 +144,12 @@ enum AntigravitySessionStore {
                 "\u{1f}",
                 database,
                 """
-                SELECT conversation_id, ifnull(workspace_uris, ''), ifnull(last_user_input_time, '')
+                SELECT conversation_id, ifnull(workspace_uris, ''), ifnull(last_user_input_time, ''),
+                CASE
+                  WHEN title IS NULL OR length(trim(title)) > 48
+                    OR instr(title, char(10)) > 0 OR instr(title, char(31)) > 0 THEN ''
+                  ELSE trim(title)
+                END
                 FROM conversation_summaries
                 WHERE status = 'CASCADE_RUN_STATUS_RUNNING' AND ifnull(killed, 0) = 0
                 """,
@@ -133,8 +162,8 @@ enum AntigravitySessionStore {
 }
 
 enum CodexSessionStore {
-    /// Reads open-turn status, start time, and the working directory name.
-    /// Titles, prompts, and turn items stay in the database.
+    /// Reads open-turn status, start time, the working directory name, and the short thread name.
+    /// Prompts, previews, and turn items stay in the database.
     static func load(home: String) -> [AntigravitySession]? {
         let directory = URL(fileURLWithPath: home, isDirectory: true)
             .appendingPathComponent(".codex", isDirectory: true)
@@ -159,12 +188,21 @@ enum CodexSessionStore {
                 arguments: [
                     "-readonly", "-batch", "-noheader", "-separator", "\u{1f}",
                     state,
-                    "SELECT id, ifnull(cwd, '') FROM threads WHERE ifnull(archived, 0) = 0 AND id IN (\(identifiers))",
+                    """
+                    SELECT id, ifnull(cwd, ''),
+                    CASE
+                      WHEN name IS NULL OR length(trim(name)) > 48
+                        OR instr(name, char(10)) > 0 OR instr(name, char(31)) > 0 THEN ''
+                      ELSE trim(name)
+                    END
+                    FROM threads WHERE ifnull(archived, 0) = 0 AND id IN (\(identifiers))
+                    """,
                 ]
               ) else {
             return sessions
         }
-        return TaskSession.assignCodexProjects(sessions, projects: TaskSession.parseCodexProjects(projects, home: home))
+        let metadata = TaskSession.parseCodexProjects(projects, home: home)
+        return TaskSession.assignCodexProjects(sessions, projects: metadata.projects, titles: metadata.titles)
     }
 
     private static func latestSQLite(in directory: String, prefix: String) -> String? {
@@ -183,6 +221,154 @@ enum CodexSessionStore {
         let quoted = identifiers.map { "'" + $0 + "'" }
         guard !quoted.isEmpty else { return nil }
         return quoted.joined(separator: ",")
+    }
+}
+
+enum SessionDatabase {
+    static func homeFile(_ home: String, _ relative: String) -> String {
+        URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent(relative).path
+    }
+
+    static func query(database: String, sql: String) -> String? {
+        guard FileManager.default.fileExists(atPath: database) else { return nil }
+        return BoundedProcessProbe.runText(
+            executable: "/usr/bin/sqlite3",
+            arguments: ["-readonly", "-batch", "-noheader", "-separator", "\u{1f}", database, sql]
+        )
+    }
+}
+
+enum ZCodeSessionStore {
+    /// A live attached session. A turn still marked open, or a tool waiting on approval.
+    static func load(home: String) -> [AntigravitySession]? {
+        guard let text = SessionDatabase.query(
+            database: SessionDatabase.homeFile(home, ".zcode/cli/db/db.sqlite"),
+            sql: """
+            SELECT p.session_id,
+            CASE
+              WHEN s.title IS NULL OR length(trim(s.title)) > 48
+                OR instr(s.title, char(10)) > 0 OR instr(s.title, char(31)) > 0 THEN ''
+              ELSE trim(s.title)
+            END,
+            ifnull(s.directory, ''),
+            ifnull((SELECT started_at FROM turn_usage t WHERE t.session_id = p.session_id ORDER BY started_at DESC LIMIT 1), ''),
+            CASE
+              WHEN EXISTS (
+                SELECT 1 FROM tool_usage u
+                WHERE u.session_id = p.session_id
+                  AND ifnull(u.completed_at, 0) = 0
+                  AND lower(ifnull(u.approval_status, '')) NOT IN ('', 'none', 'approved')
+              ) THEN 'attention'
+              WHEN lower(ifnull((
+                SELECT status FROM turn_usage t WHERE t.session_id = p.session_id ORDER BY started_at DESC LIMIT 1
+              ), '')) NOT IN (
+                '', 'completed', 'complete', 'done', 'cancelled', 'canceled',
+                'error', 'failed', 'aborted', 'interrupted', 'discarded', 'promoted'
+              ) THEN 'running'
+              ELSE 'idle'
+            END
+            FROM session_runtime_presence p
+            JOIN session s ON s.id = p.session_id
+            WHERE ifnull(s.time_archived, 0) = 0 AND ifnull(s.time_deleted, 0) = 0
+            """
+        ) else { return nil }
+        return TaskSession.parseIndexedSessions(text, home: home)
+    }
+}
+
+enum WorkBuddySessionStore {
+    /// Live session rows only. A completed or failed session is not a task.
+    static func load(home: String) -> [AntigravitySession]? {
+        guard let text = SessionDatabase.query(
+            database: SessionDatabase.homeFile(home, ".workbuddy/workbuddy.db"),
+            sql: """
+            SELECT id,
+            CASE
+              WHEN length(trim(ifnull(custom_title, ifnull(title, '')))) BETWEEN 1 AND 48
+                AND instr(ifnull(custom_title, ifnull(title, '')), char(10)) = 0
+                AND instr(ifnull(custom_title, ifnull(title, '')), char(31)) = 0
+                THEN trim(ifnull(custom_title, ifnull(title, '')))
+              ELSE ''
+            END,
+            ifnull(cwd, ''),
+            ifnull(last_activity_at, ifnull(created_at, '')),
+            CASE
+              WHEN lower(status) IN (
+                'waiting', 'waiting_for_user', 'waiting_for_permission',
+                'needs_approval', 'pending_approval', 'ask', 'asking'
+              ) THEN 'attention'
+              ELSE 'running'
+            END
+            FROM sessions
+            WHERE deleted_at IS NULL
+              AND lower(status) IN (
+                'running', 'in_progress', 'inprogress', 'streaming', 'tool_executing',
+                'model_streaming', 'model_requesting', 'retrying',
+                'waiting', 'waiting_for_user', 'waiting_for_permission',
+                'needs_approval', 'pending_approval', 'ask', 'asking'
+              )
+            """
+        ) else { return nil }
+        return TaskSession.parseIndexedSessions(text, home: home)
+    }
+}
+
+enum OpenCodeSessionStore {
+    /// Busy when the session's busy mark is newer than its idle mark.
+    static func load(home: String) -> [AntigravitySession]? {
+        guard let text = SessionDatabase.query(
+            database: SessionDatabase.homeFile(home, ".local/share/opencode/opencode.db"),
+            sql: """
+            SELECT id,
+            CASE
+              WHEN title IS NULL OR length(trim(title)) > 48
+                OR instr(title, char(10)) > 0 OR instr(title, char(31)) > 0 THEN ''
+              ELSE trim(title)
+            END,
+            ifnull(directory, ''),
+            ifnull(time_busy, ''),
+            'running'
+            FROM session_v2
+            WHERE time_archived IS NULL
+              AND time_busy IS NOT NULL
+              AND (time_idle IS NULL OR time_busy > time_idle)
+            """
+        ) else { return nil }
+        return TaskSession.parseIndexedSessions(text, home: home)
+    }
+}
+
+enum MiniMaxSessionStore {
+    /// An open runtime status, plus a questionnaire that is still waiting for an answer.
+    static func load(home: String) -> [AntigravitySession]? {
+        let relatives = [
+            ".minimax/v2/sqlite/runtime-state.sqlite",
+            ".mavis/v2/sqlite/runtime-state.sqlite",
+            ".minimax-code/v2/sqlite/runtime-state.sqlite",
+        ]
+        guard let database = relatives
+            .map({ SessionDatabase.homeFile(home, $0) })
+            .first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+            return nil
+        }
+        guard let text = SessionDatabase.query(
+            database: database,
+            sql: """
+            SELECT session_id, '', '', ifnull(updated_at_ms, ''), 'running'
+            FROM local_runtime_sessions
+            WHERE ifnull(archived, 0) = 0
+              AND lower(ifnull(status, '')) IN (
+                'running', 'working', 'active', 'processing', 'streaming', 'in_progress', 'inprogress'
+              )
+            UNION ALL
+            SELECT request_id, '', '', ifnull(created_at, ''), 'attention'
+            FROM questionnaire_requests
+            WHERE lower(ifnull(status, '')) IN (
+              'pending', 'waiting', 'asked', 'open', 'awaiting', 'unanswered'
+            )
+            """
+        ) else { return nil }
+        return TaskSession.parseIndexedSessions(text, home: home)
     }
 }
 

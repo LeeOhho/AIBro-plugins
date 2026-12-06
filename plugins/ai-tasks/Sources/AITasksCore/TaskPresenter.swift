@@ -24,7 +24,7 @@ struct TaskOptions: Sendable, Equatable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.0.6"
+    static let pluginVersion = "1.0.7"
 
     static func isEnglish(_ locale: String) -> Bool {
         locale.lowercased().hasPrefix("en")
@@ -35,6 +35,7 @@ enum TaskPresenter {
         let name = english ? "AI Tasks" : "AI 任务"
         let lead = snapshot.tasks.first
         let hasRunning = snapshot.tasks.contains { $0.phase == .running }
+        let needsDecision = snapshot.tasks.contains { $0.phase == .attention }
         let symbol = "timer"
         let compact: String
         let standard: String
@@ -58,7 +59,7 @@ enum TaskPresenter {
                 standard = compact
                 detailed = "\(lead.toolName) · \(elapsed)"
             }
-            tone = hasRunning ? "healthy" : "neutral"
+            tone = needsDecision ? "warning" : (hasRunning ? "healthy" : "neutral")
             tooltip = detailed
         } else {
             let count = snapshot.tasks.count
@@ -70,14 +71,15 @@ enum TaskPresenter {
             } else {
                 detailed = standard
             }
-            tone = hasRunning ? "healthy" : "neutral"
+            tone = needsDecision ? "warning" : (hasRunning ? "healthy" : "neutral")
             let lines = snapshot.tasks.prefix(4).map { task -> String in
                 let elapsed = TaskSession.formatElapsed(task.elapsedSeconds)
                 let phase = phaseLabel(task.phase, english: english)
+                let name = task.title ?? task.toolName
                 if let project = menuProject(task.project) {
-                    return "\(task.toolName) · \(elapsed) · \(project) (\(phase))"
+                    return "\(name) · \(elapsed) · \(project) (\(phase))"
                 }
-                return "\(task.toolName) · \(elapsed) (\(phase))"
+                return "\(name) · \(elapsed) (\(phase))"
             }
             tooltip = lines.joined(separator: "\n")
         }
@@ -90,7 +92,7 @@ enum TaskPresenter {
             "detailedText": detailed,
             "tone": tone,
             "tooltip": tooltip,
-            "needsAttention": false,
+            "needsAttention": needsDecision,
         ]
     }
 
@@ -106,11 +108,16 @@ enum TaskPresenter {
         let english = options.english
         let interval = Int(options.refreshSeconds.rounded())
         let runningCount = snapshot.tasks.filter { $0.phase == .running }.count
+        let attentionCount = snapshot.tasks.filter { $0.phase == .attention }.count
         let subtitle: String
         if snapshot.tasks.isEmpty {
             subtitle = english
                 ? "Live local AI agents · Every \(interval)s"
                 : "实时监测本机 AI 代理 · 每 \(interval) 秒"
+        } else if attentionCount > 0 {
+            subtitle = english
+                ? "\(attentionCount) need a decision · Every \(interval)s"
+                : "\(attentionCount) 个待决定 · 每 \(interval) 秒"
         } else if runningCount > 0 {
             subtitle = english
                 ? "\(runningCount) running · Every \(interval)s"
@@ -140,15 +147,22 @@ enum TaskPresenter {
                 "systemImage": "timer",
                 "title": english ? "Standby" : "当前待机",
                 "message": english
-                    ? "Tracks automatically when Codex, Claude Code, or AntiGravity runs."
-                    : "启动 Codex、Claude Code 或 AntiGravity 后自动计时。",
+                    ? "Tracks automatically when an AI agent starts a turn."
+                    : "AI 代理开始一轮后自动计时。",
             ]]
         }
 
         let runningCount = snapshot.tasks.filter { $0.phase == .running }.count
-        let waitingCount = snapshot.tasks.count - runningCount
+        let attentionCount = snapshot.tasks.filter { $0.phase == .attention }.count
+        let waitingCount = snapshot.tasks.count - runningCount - attentionCount
         let countDetail: String
-        if runningCount > 0 && waitingCount > 0 {
+        if attentionCount > 0 && runningCount > 0 {
+            countDetail = english
+                ? "\(attentionCount) to decide · \(runningCount) running"
+                : "\(attentionCount) 待决定 · \(runningCount) 进行中"
+        } else if attentionCount > 0 {
+            countDetail = english ? "\(attentionCount) to decide" : "\(attentionCount) 个待决定"
+        } else if runningCount > 0 && waitingCount > 0 {
             countDetail = english
                 ? "\(runningCount) running · \(waitingCount) waiting"
                 : "\(runningCount) 进行中 · \(waitingCount) 等待中"
@@ -163,7 +177,7 @@ enum TaskPresenter {
             "label": english ? "Tasks" : "任务",
             "value": "\(snapshot.tasks.count)",
             "detail": countDetail,
-            "tone": runningCount > 0 ? "accent" : "neutral",
+            "tone": attentionCount > 0 ? "warning" : (runningCount > 0 ? "accent" : "neutral"),
         ]
         var longestCard: [String: Any] = [
             "id": "task-longest",
@@ -171,21 +185,26 @@ enum TaskPresenter {
             "value": snapshot.tasks.first.map { TaskSession.formatElapsed($0.elapsedSeconds) } ?? "—",
             "tone": "neutral",
         ]
-        if let lead = snapshot.tasks.first {
-            longestCard["detail"] = lead.toolName
+        if let longest = snapshot.tasks.max(by: { $0.elapsedSeconds < $1.elapsedSeconds }) {
+            longestCard["value"] = TaskSession.formatElapsed(longest.elapsedSeconds)
+            longestCard["detail"] = longest.title ?? longest.toolName
         }
 
         let rows: [[String: Any]] = snapshot.tasks.prefix(rowLimit).map { task in
             var row: [String: Any] = [
                 "id": task.id,
-                "title": task.toolName,
+                "title": task.title ?? task.toolName,
                 "symbol": toolSymbol(for: task.toolName),
                 "value": TaskSession.formatElapsed(task.elapsedSeconds),
                 "badge": phaseLabel(task.phase, english: english),
-                "badgeTone": task.phase == .running ? "accent" : "neutral",
+                "badgeTone": task.phase == .attention ? "warning" : (task.phase == .running ? "accent" : "neutral"),
             ]
-            if let project = task.project {
+            if let project = task.project, task.title != nil {
+                row["subtitle"] = "\(task.toolName) · \(project)"
+            } else if let project = task.project {
                 row["subtitle"] = project
+            } else if task.title != nil {
+                row["subtitle"] = task.toolName
             }
             return row
         }
@@ -219,6 +238,7 @@ enum TaskPresenter {
         switch phase {
         case .running: english ? "Running" : "进行中"
         case .waiting: english ? "Waiting" : "等待中"
+        case .attention: english ? "Ask" : "待决定"
         }
     }
 
