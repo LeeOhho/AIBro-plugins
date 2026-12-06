@@ -34,7 +34,7 @@
 ```json
 {
   "protocolVersion": 1,
-  "hostVersion": "1.3.0",
+  "hostVersion": "1.3.1",
   "locale": "zh-Hans",
   "pluginID": "com.aibro.plugin.mac-monitor",
   "dataDirectory": "/Users/.../Application Support/AI Bro/plugins/data/com.aibro.plugin.mac-monitor",
@@ -129,6 +129,12 @@
 - `PluginUIAction.form`：原生弹窗表单（支持 `text` / `secret`（原生 `SecureField`）/ `multiline` / `toggle` / `choice`，最多 12 字段）。
 - `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行（`.lineLimit(1)` + `.fixedSize(horizontal: true, vertical: false)`），适配窄窗口多按钮对齐。
 
+### 3.4 `manifest.optionsSchema` 极简配置与宿主渐进呈现规范
+
+- **零配置优先（建议 0 项，硬上限 ≤ 2 项）**：当 `optionsSchema` 为空时，宿主在插件主页面顶栏与插件中心卡片菜单中**自动隐藏设置入口**；仅当 `optionsSchema` 非空时，宿主在主页面顶栏展示 1 枚直达偏好图标按钮，并在插件卡片 `⋯` 菜单中保留「偏好设置…」。
+- **禁止项**：严禁在 `optionsSchema` 暴露轮询/采样秒数（由插件内部自适应节流）、与页面实时切换重复的默认项（如默认周期/默认排序，应直接通过 `host.storage` 持久化上次选择），或超过 1 个的同类碎片提醒/探测开关（详见 [plugin-visual-spec.md](./plugin-visual-spec.md) 第 4.1 节）。
+- **运维入口由宿主托管**：日志查看、进程重启、权限与 SHA-256 校验、本地目录热重载均由宿主默认收敛至 `⌥ Option` 渐进层或故障横幅就地恢复，插件不得在声明式页面中重复自建。
+
 ---
 
 ## 4. 插件发版自检清单
@@ -136,5 +142,5 @@
 - [ ] 无任何硬编码颜色、自建 WebView 或 Emoji 假图标，全部使用声明式语义字段与 SF Symbols。
 - [ ] 已完整响应 `plugin.handshake.locale` 与 `plugin.localeChanged`，`manifest.json` / `registry.json` 含 `nameEn` / `summaryEn` / `titleEn`。
 - [ ] 文案已精简：无重复选项含义的副标题、无营销长句、无重复信息徽章。
-- [ ] 已逐项核对 [plugin-visual-spec.md](./plugin-visual-spec.md)（Direction A 精密工业仪器视觉规范）：单卡有色语义 ≤ 2 种、每页 `primary` 按钮 ≤ 1 个、纯数值卡自动居中不填伪造进度。
+- [ ] 已逐项核对 [plugin-visual-spec.md](./plugin-visual-spec.md)（Direction A 精密工业仪器视觉规范）：单卡有色语义 ≤ 2 种、每页 `primary` 按钮 ≤ 1 个、纯数值卡自动居中不填伪造进度、`optionsSchema` 遵循零配置优先（≤ 2 项，无刷新秒数或重复默认项）。
 - [ ] 零明文凭据落盘，权限描述精准克制，停用/退出可立即退出整个进程组。

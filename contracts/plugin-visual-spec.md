@@ -73,6 +73,24 @@ AI Bro 基座采用 **Braun / Dieter Rams / Leica / Teenage Engineering Field �
    - 启动时读取 `plugin.handshake` 的 `locale`（`"zh-Hans"` / `"en"`），收到 `plugin.localeChanged` 通知后立即切换内存语言并调用 `host.ui.invalidate` + `host.menubar.push`。
    - `manifest.json` 与 `registry.json` 必须完整提供 `nameEn`、`summaryEn` 与 `slots.sidebarPage.titleEn`。
 
+### 4.1 极简与零配置强制规范（`optionsSchema` 减法红线）
+
+AI Bro 定位为「干净、省心、开箱即用」的桌面辅助仪器。所有官方与第三方插件在声明 `manifest.json` 的 `optionsSchema` 与页面交互时，必须严格遵守以下约束：
+
+1. **零配置优先，硬上限 ≤ 2 项**：
+   - 能用合理默认值解决的绝不暴露设置项；**默认应声明空数组 `"optionsSchema": []`**（此时宿主自动隐藏插件页顶栏与插件卡片的设置入口，实现真正零配置体验）。
+   - 确需用户偏好的插件，**至多声明 2 个高价值展示/行为项**（例如：状态栏挂载指标、或单一提醒/探测总开关）。
+2. **严禁暴露技术与运维参数**：
+   - **禁止**在 `optionsSchema` 中暴露采样/轮询秒数（如 `refreshSeconds`、`refreshIntervalSeconds`）——插件应在内部根据活跃/后台状态自动节流与退避，绝不让用户填写秒数。
+   - **禁止**暴露调试模式、日志级别、缓存目录、进程重启或单插件更新策略等运维选项。
+3. **严禁与页面内交互重复的配置项**：
+   - 凡插件主页面或弹层已提供的切换操作（如统计周期 `24 小时 / 7 天 / 30 天`、列表排序 `按 CPU / 按内存`），插件必须直接通过 `host.storage` **记住用户上次选择**，**严禁**在 `optionsSchema` 中重复设置「默认周期」「默认排序」等选项。
+4. **同类开关必须收敛为单一总开关**：
+   - 同类告警（如高负载 / 低电量 / 低空间）应收敛为**单个**总开关（如「异常提醒」），严禁拆成 3 个以上碎片提醒开关。
+   - 本机工具自动探测默认开启，最多提供 1 个合并开关，严禁按每个工具单独拆开关。
+5. **诊断、日志与热重载统一交由宿主 `⌥ Option` 渐进层**：
+   - 插件**严禁**在 `headerActions` 或页面正文自行放置「查看日志」「重启进程」「权限与校验」「热重载」按钮；宿主默认隐藏所有运维入口，并在用户按住 `⌥ Option` 或发生真实错误时自动就地提供诊断与恢复。
+
 ---
 
 ## 5. 标准布局模板（按插件类型选用）
@@ -104,4 +122,5 @@ AI Bro 基座采用 **Braun / Dieter Rams / Leica / Teenage Engineering Field �
 - [ ] **色阶克制**：单张卡片有色语义 ≤ 2 种，每页 `primary` 信号橙按钮 ≤ 1 个，`neutral` 占主体。
 - [ ] **380pt 弹层与双模式**：在浅色（暖白阳极铝）与深色（暖炭阳极石）模式下，菜单栏 380pt 弹层与主窗口最小宽度（`758pt`）均无截断、无重叠、无重复徽章。
 - [ ] **双语与未知态**：完整响应 `zh-Hans` / `en` 实时切换；无数据或未读取时显式展示 `"—"` 或标准 `empty` 块，绝不伪造零值。
+- [ ] **零配置克制**：`optionsSchema` 为空或 ≤ 2 项高价值偏好；无采样/刷新秒数、无与页面切换重复的默认项、无碎片提醒开关、无自建运维/日志按钮。
 - [ ] **合同校验通过**：已运行 `scripts/workspace.sh contracts check` 与 `scripts/workspace.sh check plugin <slug>` 且 0 报错。
