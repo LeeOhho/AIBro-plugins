@@ -3,22 +3,27 @@
   "id": "com.aibro.plugin.local-usage",
   "name": "AI用量",
   "nameEn": "AI Usage",
-  "version": "1.1.2",
-  "minHostVersion": "1.0.0",
-  "summary": "离线增量统计 30 个本机 AI 开发工具的 Token 用量、缓存命中率、趋势明细与真实调用速度，不读正文、不上传。",
-  "summaryEn": "Offline incremental token usage, cache hit rate, trend breakdown, and real throughput analytics across 30 local AI dev tools — zero prompt reading or uploads.",
+  "version": "1.1.3",
+  "minHostVersion": "1.2.4",
+  "summary": "离线增量统计 30 个本机 AI 开发工具的 24 小时与历史 Token 用量、缓存命中率、工具模型分布与真实生成速度，不读正文、不上传。",
+  "summaryEn": "Offline incremental 24h and historical token usage, cache hit rate, grouped tool-to-model breakdown, and measured decode speed across 30 local AI tools — zero prompt reading or uploads.",
   "icon": "chart.bar",
   "runtime": {
     "kind": "executable",
     "entry": "bin/aibro-plugin-local-usage",
-    "transport": "stdio-jsonrpc"
+    "transport": "stdio-jsonrpc",
+    "lifecycle": "resident"
   },
   "capabilities": [
-    "local.usage"
+    "local.usage",
+    "ui.page",
+    "ui.popover",
+    "host.events"
   ],
   "slots": {
-    "menuBarMetrics": false,
-    "overviewCard": true,
+    "menuBarMetrics": true,
+    "overviewCard": false,
+    "popoverCard": true,
     "sidebarPage": {
       "id": "usage",
       "title": "AI用量",
@@ -31,6 +36,32 @@
     {
       "kind": "filesystem.localUsageLogs",
       "reason": "只读增量采集已支持的 30 个本机 AI 工具用量元数据目录及用户主动添加的目录，不读取对话正文或项目源码"
+    }
+  ],
+  "optionsSchema": [
+    {
+      "key": "defaultWindow",
+      "title": "默认统计周期",
+      "description": "打开页面与弹层时默认展示的时间窗口",
+      "kind": "choice",
+      "defaultValue": "24h",
+      "choices": [
+        { "value": "24h", "label": "近 24 小时（推荐）" },
+        { "value": "7d", "label": "近 7 天" },
+        { "value": "30d", "label": "近 30 天" }
+      ]
+    },
+    {
+      "key": "menuBarMetric",
+      "title": "菜单栏指标",
+      "description": "接管顶部菜单栏时展示的核心指标",
+      "kind": "choice",
+      "defaultValue": "total",
+      "choices": [
+        { "value": "total", "label": "周期总 Token（推荐）" },
+        { "value": "cache_hit", "label": "缓存命中率" },
+        { "value": "top_model", "label": "最高消耗模型" }
+      ]
     }
   ]
 }

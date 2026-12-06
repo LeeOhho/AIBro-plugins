@@ -384,4 +384,123 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
 
         await monitor.stopDiscovery()
     }
+
+    // MARK: - Rolling 24h Window, Magpie Model Breakdown & Grouped Menu Bar Popover (v1.1.3)
+
+    func testRolling24hDashboardAndDeclarativePresenter() async throws {
+        let root = try makeTempRoot("dashboard-24h"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let droidDir = home.appendingPathComponent(".factory/sessions/-Users-dev-work-AIBro", isDirectory: true)
+        let codexDir = home.appendingPathComponent(".codex/sessions/2026/12/06", isDirectory: true)
+        try FileManager.default.createDirectory(at: droidDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+
+        let now = Date.now
+        let iso = ISO8601DateFormatter()
+        let t2hAgo = iso.string(from: now.addingTimeInterval(-2 * 3_600))
+        let t20hAgo = iso.string(from: now.addingTimeInterval(-20 * 3_600))
+        let t27hAgo = iso.string(from: now.addingTimeInterval(-27 * 3_600))
+
+        // Droid session 1 (2h ago -> inside 24h): kimi-k3
+        try Data("""
+            {"type":"session_start","id":"d1","cwd":"/Users/dev/work/AIBro"}
+            {"type":"message","id":"m1","timestamp":"\(t2hAgo)","message":{"role":"assistant","content":"ok"}}
+            """.utf8 + Data([10])).write(to: droidDir.appendingPathComponent("d1.jsonl"))
+        try Data("""
+            {"model":"kimi-k3","tokenUsage":{"inputTokens":10000,"outputTokens":5000,"cacheCreationTokens":40000,"cacheReadTokens":950000,"thinkingTokens":1000}}
+            """.utf8).write(to: droidDir.appendingPathComponent("d1.settings.json"))
+
+        // Droid session 2 (20h ago -> STILL inside rolling 24h even if yesterday!): claude-opus-5-5
+        try Data("""
+            {"type":"session_start","id":"d2","cwd":"/Users/dev/work/AIBro"}
+            {"type":"message","id":"m2","timestamp":"\(t20hAgo)","message":{"role":"assistant","content":"ok"}}
+            """.utf8 + Data([10])).write(to: droidDir.appendingPathComponent("d2.jsonl"))
+        try Data("""
+            {"model":"claude-opus-5-5","tokenUsage":{"inputTokens":2000,"outputTokens":3000,"cacheCreationTokens":8000,"cacheReadTokens":190000,"thinkingTokens":500}}
+            """.utf8).write(to: droidDir.appendingPathComponent("d2.settings.json"))
+
+        // Droid session 3 (27h ago -> EXCLUDED from rolling 24h, INCLUDED in 7d!)
+        try Data("""
+            {"type":"session_start","id":"d3","cwd":"/Users/dev/work/AIBro"}
+            {"type":"message","id":"m3","timestamp":"\(t27hAgo)","message":{"role":"assistant","content":"ok"}}
+            """.utf8 + Data([10])).write(to: droidDir.appendingPathComponent("d3.jsonl"))
+        try Data("""
+            {"model":"old-model","tokenUsage":{"inputTokens":50000,"outputTokens":1000,"cacheCreationTokens":0,"cacheReadTokens":0,"thinkingTokens":0}}
+            """.utf8).write(to: droidDir.appendingPathComponent("d3.settings.json"))
+
+        // Codex session (2h ago -> inside 24h with speed telemetry!)
+        try Data("""
+            {"timestamp":"\(t2hAgo)","type":"session_meta","payload":{"id":"cx1","cwd":"/Users/dev/work/AIBro"}}
+            {"timestamp":"\(t2hAgo)","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}
+            {"timestamp":"\(t2hAgo)","type":"token_usage_record","payload":{"response_id":"r1","turn_id":"t1","usage":{"input_tokens":500000,"cached_input_tokens":450000,"output_tokens":2000,"reasoning_output_tokens":400}}}
+            {"timestamp":"\(t2hAgo)","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","duration_ms":25000,"time_to_first_token_ms":5000}}
+            """.utf8 + Data([10])).write(to: codexDir.appendingPathComponent("rollout-cx1.jsonl"))
+
+        let dbURL = root.appendingPathComponent("usage.sqlite3")
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home)
+        for src in UsageSource.allCases where src != .droid && src != .codex {
+            _ = try await monitor.setEnabled(false, source: src)
+        }
+        _ = try await monitor.collect()
+
+        // 1. Verify rolling 24h includes 2h-ago and 20h-ago, excludes 27h-ago
+        let dash24 = try await monitor.dashboardSummary(window: .hours24, now: now)
+        XCTAssertEqual(dash24.window, .hours24)
+        XCTAssertEqual(dash24.trendBuckets.count, 24)
+        XCTAssertEqual(dash24.models.map(\.model), ["kimi-k3", "gpt-6.2-sol", "claude-opus-5-5"])
+        XCTAssertFalse(dash24.models.contains { $0.model == "old-model" }, "27h-old event must be excluded from rolling 24h")
+        // Verify exact totals: kimi (1_000_000 + 5_000) + codex (500_000 + 2_000) + claude (200_000 + 3_000) = 1_710_000
+        XCTAssertEqual(dash24.totalTokens.total, 1_710_000)
+        XCTAssertEqual(dash24.trendBuckets.reduce(0) { $0 + $1.totalTokens }, dash24.totalTokens.total)
+
+        // 2. Verify 7d includes the 27h-ago session too
+        let dash7 = try await monitor.dashboardSummary(window: .days7, now: now)
+        XCTAssertEqual(dash7.trendBuckets.count, 7)
+        XCTAssertTrue(dash7.models.contains { $0.model == "old-model" })
+        XCTAssertEqual(dash7.totalTokens.total, 1_710_000 + 51_000)
+
+        // 3. Verify Magpie page document (no cost estimation, default 24h primary, model bars + telemetry)
+        let page = UsageDeclarativePresenter.pageDocument(summary: dash24, mode: .overview, locale: "zh-Hans")
+        XCTAssertEqual(page["title"] as? String, "AI用量")
+        let pageBlocks = try XCTUnwrap(page["blocks"] as? [[String: Any]])
+        let actionsBlock = try XCTUnwrap(pageBlocks.first { ($0["id"] as? String) == "usage-window-actions" })
+        let actionItems = try XCTUnwrap(actionsBlock["items"] as? [[String: Any]])
+        XCTAssertEqual(actionItems.first?["id"] as? String, "window.24h")
+        XCTAssertEqual(actionItems.first?["style"] as? String, "primary")
+
+        let modelBlock = try XCTUnwrap(pageBlocks.first { ($0["id"] as? String) == "page-magpie-models" })
+        let modelRows = try XCTUnwrap(modelBlock["rows"] as? [[String: Any]])
+        XCTAssertEqual(modelRows.count, 3)
+        XCTAssertEqual(modelRows[0]["title"] as? String, "kimi-k3")
+        XCTAssertEqual(modelRows[0]["symbol"] as? String, "app.fill")
+        XCTAssertEqual(modelRows[0]["progress"] as? Double, 1.0)
+        // Verify ZERO cost estimation anywhere in serialized JSON
+        let pageData = try JSONSerialization.data(withJSONObject: page)
+        let pageJSON = String(decoding: pageData, as: UTF8.self)
+        XCTAssertFalse(pageJSON.contains("$"), "Must never estimate or display currency costs")
+
+        // 4. Verify Image-3 grouped Tool -> Nested Model popover layout
+        let popover = UsageDeclarativePresenter.popoverDocument(summary: dash24, locale: "zh-Hans")
+        let popBlocks = try XCTUnwrap(popover["blocks"] as? [[String: Any]])
+        let hierarchyBlock = try XCTUnwrap(popBlocks.first { ($0["id"] as? String) == "pop-tool-model-hierarchy" })
+        let popRows = try XCTUnwrap(hierarchyBlock["rows"] as? [[String: Any]])
+        // Expected order: DROID (1.208M) -> kimi-k3, claude-opus-5-5 -> CODEX (502K) -> gpt-6.2-sol
+        let titles = popRows.compactMap { $0["title"] as? String }
+        XCTAssertEqual(titles, [
+            "DROID",
+            "    • kimi-k3",
+            "    • claude-opus-5-5",
+            "CODEX",
+            "    • gpt-6.2-sol",
+        ])
+        XCTAssertEqual(popRows[0]["symbol"] as? String, "gearshape.2")
+        XCTAssertEqual(popRows[3]["symbol"] as? String, "terminal.fill")
+
+        // 5. Verify English locale & menu bar payload
+        let menuBarEn = UsageDeclarativePresenter.menuBarPayload(summary: dash24, options: LocalUsageOptions(), locale: "en")
+        XCTAssertEqual(menuBarEn["pluginName"] as? String, "AI Usage")
+        XCTAssertEqual(menuBarEn["standardText"] as? String, "24h 1.7M")
+
+        await monitor.stopDiscovery()
+    }
 }
