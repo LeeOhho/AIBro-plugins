@@ -87,8 +87,8 @@ func (e *Engine) RenderPage() PageDocument {
 			Type:        "empty",
 			ID:          "api-empty",
 			SystemImage: "key.horizontal",
-			Title:       tr(en, "暂无可用订阅额度", "No Subscriptions Found"),
-			Message:     tr(en, "登录本机 AI 工具后自动监测，或添加自定义 API 服务。", "Sign in to local AI tools for automatic tracking, or add an API service."),
+			Title:       tr(en, "尚未接入额度", "No Quotas Yet"),
+			Message:     tr(en, "本机已登录的 AI 工具将自动识别，也可添加自定义 API。", "Signed-in local AI tools appear automatically, or add a custom API."),
 			Action:      addProviderAction(tr(en, "添加 API 服务", "Add API Service"), "primary", en),
 		})
 	}
@@ -1193,8 +1193,8 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Type:        "empty",
 			ID:          "pop-empty",
 			SystemImage: "key.horizontal",
-			Title:       tr(en, "暂无可用额度", "No Quotas Available"),
-			Message:     tr(en, "登录本机 AI 工具或在主窗口添加 API 服务。", "Sign in to local AI tools or add an API service."),
+			Title:       tr(en, "尚未接入额度", "No Quotas Yet"),
+			Message:     tr(en, "本机已登录的 AI 工具将自动识别，或在主窗口添加 API。", "Signed-in local AI tools appear automatically, or add an API in the main window."),
 		})
 	} else {
 		if supportsRings && len(metricCards) > 1 {

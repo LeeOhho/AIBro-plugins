@@ -29,7 +29,7 @@ public struct LocalUsageOptions: Equatable, Sendable {
 /// - Menu bar popover follows Tool-icon header -> indented nested Models hierarchy for instant 380pt scanability.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.1.5"
+    public static let pluginVersion = "1.1.6"
 
     // MARK: - Formatting
 
@@ -94,13 +94,9 @@ public enum UsageDeclarativePresenter {
         return min(1.0, max(0.02, Double(part) / Double(maxTotal)))
     }
 
-    /// Strict 2-accent semantic role discipline (`accent` + `success`) + structural `neutral` gray.
+    /// Single Signal Orange focal anchor on rank #1; calm monochrome neutral for remaining rows.
     private static func rankTone(_ index: Int) -> String {
-        switch index {
-        case 0: return "accent"
-        case 1: return "success"
-        default: return "neutral"
-        }
+        index == 0 ? "accent" : "neutral"
     }
 
     public static func toolSymbol(for source: UsageSource) -> String {
@@ -436,8 +432,8 @@ public enum UsageDeclarativePresenter {
                 "type": "empty",
                 "id": "pop-empty",
                 "systemImage": "chart.bar",
-                "title": t("\(windowLongLabel(summary.window, locale: locale))暂无记录", "No usage in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
-                "message": t("可切换 7 天 / 30 天或点击刷新扫描日志。", "Switch to 7d / 30d or refresh local logs.", locale: locale),
+                "title": t("\(windowLongLabel(summary.window, locale: locale))无本地记录", "No local logs in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
+                "message": t("可切换 7 天 / 30 天查看历史，或手动重新扫描。", "Switch to 7d / 30d or scan local logs again.", locale: locale),
                 "action": [
                     "id": "refresh",
                     "title": t("刷新", "Refresh", locale: locale),
@@ -446,7 +442,7 @@ public enum UsageDeclarativePresenter {
                 ],
             ])
         } else {
-            // 2. 2-Column Bento Summary Cards (Total + Sparkline | Cache Hit + Active Tools)
+            // 2. 2-Column Hairline Matrix Summary Cards (Total + Sparkline | Cache Hit + Active Tools)
             let winLabel = windowShortLabel(summary.window, locale: locale)
             let reqBadge = t(
                 "\(formatInteger(summary.totalRequests)) 请求",
@@ -455,7 +451,6 @@ public enum UsageDeclarativePresenter {
             )
             var card1: [String: Any] = [
                 "id": "pop-total",
-                "symbol": "chart.bar.fill",
                 "label": winLabel,
                 "value": formatCompactTokens(total, hero: true),
                 "badge": isRefreshing ? t("更新中", "Updating", locale: locale) : reqBadge,
@@ -492,13 +487,12 @@ public enum UsageDeclarativePresenter {
             }
             var card2: [String: Any] = [
                 "id": "pop-cache",
-                "symbol": "bolt.horizontal.circle",
                 "label": t("缓存命中", "Cache Hit", locale: locale),
                 "value": formatPercent(summary.totalTokens.cacheHitRate),
                 "badge": scopeBadge,
                 "badgeTone": "neutral",
                 "detail": cacheDetail,
-                "tone": "success",
+                "tone": "neutral",
             ]
             if let rate = summary.totalTokens.cacheHitRate {
                 card2["progress"] = min(1, max(0, rate))
@@ -615,8 +609,8 @@ public enum UsageDeclarativePresenter {
                 "type": "empty",
                 "id": "page-empty",
                 "systemImage": "chart.bar",
-                "title": t("\(windowLongLabel(summary.window, locale: locale))暂无用量", "No Usage in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
-                "message": t("可切换 7 天 / 30 天，或刷新扫描本机日志。", "Switch to 7d / 30d, or refresh to scan local logs.", locale: locale),
+                "title": t("\(windowLongLabel(summary.window, locale: locale))无本地记录", "No Local Logs in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
+                "message": t("可切换 7 天 / 30 天查看历史，或手动重新扫描。", "Switch to 7d / 30d or scan local logs again.", locale: locale),
                 "action": [
                     "id": "refresh",
                     "title": t("刷新", "Refresh", locale: locale),
@@ -627,11 +621,10 @@ public enum UsageDeclarativePresenter {
             return blocks
         }
 
-        // 2. 3-Column Bento Summary Cards
+        // 2. 3-Column Hairline Matrix Summary Cards
         let winLabel = t("\(windowShortLabel(summary.window, locale: locale))总量", "\(windowShortLabel(summary.window, locale: locale)) Total", locale: locale)
         var totalCard: [String: Any] = [
             "id": "card-total",
-            "symbol": "chart.bar.fill",
             "label": winLabel,
             "value": formatCompactTokens(total, hero: true),
             "badge": t("\(formatInteger(summary.totalRequests)) 请求", pluralInt64(summary.totalRequests, singular: "req", plural: "reqs"), locale: locale),
@@ -649,7 +642,6 @@ public enum UsageDeclarativePresenter {
 
         var cacheCard: [String: Any] = [
             "id": "card-cache",
-            "symbol": "bolt.horizontal.circle",
             "label": t("缓存命中率", "Cache Hit Rate", locale: locale),
             "value": formatPercent(summary.totalTokens.cacheHitRate),
             "badge": t("读 \(formatCompactTokens(summary.totalTokens.cacheRead))", "Read \(formatCompactTokens(summary.totalTokens.cacheRead))", locale: locale),
@@ -659,7 +651,7 @@ public enum UsageDeclarativePresenter {
                 "Write \(formatCompactTokens(summary.totalTokens.cacheWrite)) · Uncached \(formatCompactTokens(summary.totalTokens.uncachedInput))",
                 locale: locale
             ),
-            "tone": "success",
+            "tone": "neutral",
         ]
         if let rate = summary.totalTokens.cacheHitRate {
             cacheCard["progress"] = min(1, max(0, rate))
@@ -690,7 +682,6 @@ public enum UsageDeclarativePresenter {
         }
         let speedCard: [String: Any] = [
             "id": "card-speed",
-            "symbol": "gauge.with.dots.needle.67percent",
             "label": (summary.overallSpeed?.tokensPerSecond != nil)
                 ? t("解码速度", "Decode Speed", locale: locale)
                 : t("推理与速度", "Reasoning", locale: locale),

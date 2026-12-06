@@ -524,7 +524,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.7.0 schema")
+@Test("manifest.json is valid JSON with updated v1.7.1 schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -534,7 +534,7 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.7.0")
+    #expect(obj["version"] as? String == "1.7.1")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")

@@ -31,7 +31,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "本机监控"
-    public static let pluginVersion = "1.7.0"
+    public static let pluginVersion = "1.7.1"
 
     // MARK: Formatting & Localization Helpers
 
@@ -264,13 +264,13 @@ public enum MacMonitorPresenter {
     public static func loadTone(percent: Double) -> String {
         if percent >= 85 { return "critical" }
         if percent >= 65 { return "warning" }
-        return "success"
+        return "neutral"
     }
 
     public static func batteryTone(percent: Int) -> String {
         if percent <= 15 { return "critical" }
         if percent <= 30 { return "warning" }
-        return "success"
+        return "neutral"
     }
 
     public static func diskTone(_ disk: DiskSnapshot) -> String {
@@ -781,7 +781,6 @@ public enum MacMonitorPresenter {
         var popNetCard: [String: Any] = [
             "id": "pm-net",
             "label": locale.text("网络", "Network"),
-            "symbol": "network",
             "badge": portName,
             "badgeTone": "neutral",
             "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
@@ -800,7 +799,6 @@ public enum MacMonitorPresenter {
         var popCPUCard: [String: Any] = [
             "id": "pm-cpu",
             "label": "CPU",
-            "symbol": "cpu",
             "value": "\(cpuInt)%",
             "detail": String(format: "%@ · %@ %.2f", coresStr, loadPrefix, snapshot.cpu.load1),
             "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
@@ -821,7 +819,6 @@ public enum MacMonitorPresenter {
         var popGPUCard: [String: Any] = [
             "id": "pm-gpu",
             "label": "GPU",
-            "symbol": "cpu.fill",
             "value": gpuInt.map { "\($0)%" } ?? locale.text("空闲", "Idle"),
             "detail": gpuVramStr ?? snapshot.gpu.modelName,
             "tone": snapshot.gpu.deviceUtilization.map { loadTone(percent: $0) } ?? "neutral",
@@ -837,7 +834,7 @@ public enum MacMonitorPresenter {
             popGPUCard["sparkline"] = snapshot.history.gpu
         }
 
-        let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "success")
+        let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "neutral")
         let pressureStr = localizedPressure(snapshot.memory.pressureLevel, locale)
         let memDetail = snapshot.memory.swapUsedBytes > 0
             ? "\(formatBytes(snapshot.memory.usedBytes)) · Swap \(formatBytes(snapshot.memory.swapUsedBytes))"
@@ -845,7 +842,6 @@ public enum MacMonitorPresenter {
         var popMemCard: [String: Any] = [
             "id": "pm-mem",
             "label": locale.text("内存", "Memory"),
-            "symbol": "memorychip",
             "value": "\(memInt)%",
             "detail": memDetail,
             "progress": snapshot.memory.usedFraction,
@@ -1055,7 +1051,6 @@ public enum MacMonitorPresenter {
         var netCard: [String: Any] = [
             "id": "m-net",
             "label": locale.text("实时网速", "Network"),
-            "symbol": "network",
             "badge": portName,
             "badgeTone": "neutral",
             "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
@@ -1072,7 +1067,6 @@ public enum MacMonitorPresenter {
         var cpuCard: [String: Any] = [
             "id": "m-cpu",
             "label": locale.text("CPU", "CPU"),
-            "symbol": "cpu",
             "value": "\(cpuInt)%",
             "detail": coreDetail,
             "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
@@ -1093,7 +1087,6 @@ public enum MacMonitorPresenter {
         var gpuCard: [String: Any] = [
             "id": "m-gpu",
             "label": locale.text("GPU", "GPU"),
-            "symbol": "cpu.fill",
             "value": gpuInt.map { "\($0)%" } ?? locale.text("空闲", "Idle"),
             "detail": gpuDetailParts.isEmpty ? snapshot.gpu.modelName : gpuDetailParts.joined(separator: " · "),
             "tone": snapshot.gpu.deviceUtilization.map { loadTone(percent: $0) } ?? "neutral",
@@ -1109,12 +1102,11 @@ public enum MacMonitorPresenter {
             gpuCard["sparkline"] = snapshot.history.gpu
         }
 
-        let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "success")
+        let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "neutral")
         let pressureStr = localizedPressure(snapshot.memory.pressureLevel, locale)
         var memCard: [String: Any] = [
             "id": "m-mem",
             "label": locale.text("内存", "Memory"),
-            "symbol": "memorychip",
             "value": "\(formatBytes(snapshot.memory.usedBytes)) / \(formatBytes(snapshot.memory.totalBytes))",
             "detail": snapshot.memory.swapUsedBytes > 0
                 ? locale.text("已用 \(memInt)% · Swap \(formatBytes(snapshot.memory.swapUsedBytes))", "\(memInt)% used · Swap \(formatBytes(snapshot.memory.swapUsedBytes))")
@@ -1149,7 +1141,6 @@ public enum MacMonitorPresenter {
             primaryCards.append([
                 "id": "m-disk",
                 "label": locale.text("可用空间", "Free Space"),
-                "symbol": "internaldrive",
                 "badge": formatDiskBytes(rootDisk.totalBytes),
                 "badgeTone": "neutral",
                 "value": formatDiskBytes(rootDisk.availableBytes),
@@ -1198,7 +1189,6 @@ public enum MacMonitorPresenter {
         let memAppWiredCard: [String: Any] = [
             "id": "d-mem-app",
             "label": locale.text("应用与联动", "App & Wired"),
-            "symbol": "square.stack.3d.up",
             "value": formatBytes(appWiredBytes),
             "detail": locale.text(
                 "应用 \(formatBytes(snapshot.memory.appBytes)) · 联动 \(formatBytes(snapshot.memory.wiredBytes))",
@@ -1211,7 +1201,6 @@ public enum MacMonitorPresenter {
         let memCompressedCard: [String: Any] = [
             "id": "d-mem-comp",
             "label": locale.text("压缩内存", "Compressed"),
-            "symbol": "archivebox",
             "value": formatBytes(snapshot.memory.compressedBytes),
             "detail": locale.text(
                 "文件缓存 \(formatBytes(snapshot.memory.cachedBytes))",
@@ -1226,7 +1215,6 @@ public enum MacMonitorPresenter {
         var swapCard: [String: Any] = [
             "id": "d-swap",
             "label": "Swap",
-            "symbol": "arrow.left.arrow.right",
             "value": snapshot.memory.swapUsedBytes > 0 ? formatBytes(snapshot.memory.swapUsedBytes) : "0 MB",
             "detail": snapshot.memory.swapTotalBytes > 0
                 ? locale.text("总额 \(formatBytes(snapshot.memory.swapTotalBytes))", "Total \(formatBytes(snapshot.memory.swapTotalBytes))")
@@ -1244,7 +1232,6 @@ public enum MacMonitorPresenter {
         var diskIOCard: [String: Any] = [
             "id": "d-disk-io",
             "label": locale.text("磁盘读写", "Disk I/O"),
-            "symbol": "internaldrive",
             "badge": rootSmartLabel,
             "badgeTone": snapshot.disks.first?.smartStatus == .failing ? "critical" : "neutral",
             "value": locale.text("读 \(formatRate(snapshot.diskIO.readBytesPerSec))", "R \(formatRate(snapshot.diskIO.readBytesPerSec))"),
@@ -1275,7 +1262,6 @@ public enum MacMonitorPresenter {
         var proxyCard: [String: Any] = [
             "id": "d-net-proxy",
             "label": locale.text("网络与代理", "Proxy"),
-            "symbol": "globe",
             "badge": portName,
             "badgeTone": "neutral",
             "value": proxyValue,
@@ -1470,7 +1456,6 @@ public enum MacMonitorPresenter {
             return [
                 "id": "m-fan",
                 "label": locale.text("风扇", "Fan"),
-                "symbol": "fan",
                 "badge": "\(fan.speedPercent)%",
                 "badgeTone": fan.speedPercent >= 75 ? "warning" : "neutral",
                 "value": "\(formatRPM(fan.actualRPM)) RPM",
@@ -1504,7 +1489,6 @@ public enum MacMonitorPresenter {
             var card: [String: Any] = [
                 "id": "d-battery-health",
                 "label": locale.text("电池健康", "Battery Health"),
-                "symbol": "battery.100",
                 "value": p.healthPercent.map { "\($0)%" } ?? (condLabel ?? thermalStr),
                 "detail": details.isEmpty ? locale.text("温控\(thermalStr)", "Thermal \(thermalStr)") : details.joined(separator: " · "),
                 "tone": p.condition == "建议维修" ? "critical" : (snapshot.cpu.thermalState == .nominal ? "neutral" : snapshot.cpu.thermalState.tone),
@@ -1522,7 +1506,6 @@ public enum MacMonitorPresenter {
             var card: [String: Any] = [
                 "id": "d-power-thermal",
                 "label": locale.text("整机功耗", "System Power"),
-                "symbol": "bolt.fill",
                 "value": formatWatts(watts),
                 "detail": String(format: "%@ %.2f / %.2f / %.2f", loadPrefix, snapshot.cpu.load1, snapshot.cpu.load5, snapshot.cpu.load15),
                 "tone": snapshot.cpu.thermalState == .nominal ? "neutral" : snapshot.cpu.thermalState.tone,
@@ -1539,7 +1522,6 @@ public enum MacMonitorPresenter {
         return [
             "id": "d-thermal-load",
             "label": locale.text("温控与负载", "Thermals"),
-            "symbol": "thermometer.medium",
             "value": thermalStr,
             "detail": String(
                 format: "%@ %.2f / %.2f / %.2f",
@@ -1570,7 +1552,6 @@ public enum MacMonitorPresenter {
             var card: [String: Any] = [
                 "id": "m-power",
                 "label": locale.text("电池", "Battery"),
-                "symbol": p.isCharging ? "battery.100percent.bolt" : "battery.100",
                 "badge": batState,
                 "badgeTone": p.isCharging ? "accent" : batteryTone(percent: pct),
                 "value": "\(pct)%",
@@ -1586,7 +1567,6 @@ public enum MacMonitorPresenter {
             var card: [String: Any] = [
                 "id": "m-power",
                 "label": locale.text("整机功耗", "System Power"),
-                "symbol": "bolt.fill",
                 "value": formatWatts(watts),
                 "detail": locale.text("温控\(thermalStr)", "Thermal \(thermalStr)"),
                 "tone": snapshot.cpu.thermalState == .nominal ? "neutral" : snapshot.cpu.thermalState.tone,

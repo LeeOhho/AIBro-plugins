@@ -34,7 +34,7 @@
 ```json
 {
   "protocolVersion": 1,
-  "hostVersion": "1.2.10",
+  "hostVersion": "1.3.0",
   "locale": "zh-Hans",
   "pluginID": "com.aibro.plugin.mac-monitor",
   "dataDirectory": "/Users/.../Application Support/AI Bro/plugins/data/com.aibro.plugin.mac-monitor",

@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.mac-monitor",
   "name": "本机监控",
   "nameEn": "Mac Monitor",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "minHostVersion": "1.1.0",
   "summary": "实时监测网速、CPU/GPU、内存、磁盘、功耗与高占用应用，支持零密码弹窗一键深度缓存清理与动效进度反馈。",
   "summaryEn": "Real-time Mac telemetry for network, CPU/GPU, memory, disk, power, and top apps, with passwordless one-click deep cache cleanup and live progress feedback.",

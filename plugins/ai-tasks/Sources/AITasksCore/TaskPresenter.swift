@@ -24,7 +24,7 @@ struct TaskOptions: Sendable, Equatable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.0.5"
+    static let pluginVersion = "1.0.6"
 
     static func isEnglish(_ locale: String) -> Bool {
         locale.lowercased().hasPrefix("en")
@@ -138,8 +138,10 @@ enum TaskPresenter {
                 "type": "empty",
                 "id": "task-empty",
                 "systemImage": "timer",
-                "title": english ? "No active tasks" : "暂无进行中的任务",
-                "message": english ? "Disappears when agent processes exit." : "代理进程退出后自动移除。",
+                "title": english ? "Standby" : "当前待机",
+                "message": english
+                    ? "Tracks automatically when Codex, Claude Code, or AntiGravity runs."
+                    : "启动 Codex、Claude Code 或 AntiGravity 后自动计时。",
             ]]
         }
 
@@ -159,7 +161,6 @@ enum TaskPresenter {
         let countCard: [String: Any] = [
             "id": "task-count",
             "label": english ? "Tasks" : "任务",
-            "symbol": "timer",
             "value": "\(snapshot.tasks.count)",
             "detail": countDetail,
             "tone": runningCount > 0 ? "accent" : "neutral",
@@ -167,7 +168,6 @@ enum TaskPresenter {
         var longestCard: [String: Any] = [
             "id": "task-longest",
             "label": english ? "Longest" : "最久",
-            "symbol": "clock",
             "value": snapshot.tasks.first.map { TaskSession.formatElapsed($0.elapsedSeconds) } ?? "—",
             "tone": "neutral",
         ]

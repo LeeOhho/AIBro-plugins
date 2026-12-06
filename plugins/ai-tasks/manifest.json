@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-tasks",
   "name": "AI 任务",
   "nameEn": "AI Tasks",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "minHostVersion": "1.2.2",
   "summary": "只读监测正在进行的本机 AI 任务、已运行时长与目录名，不读正文、不保留历史。",
   "summaryEn": "Read-only live monitor for active local AI turns, elapsed time, and folder name — zero prompts or history.",
