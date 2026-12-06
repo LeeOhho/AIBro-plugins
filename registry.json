@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T14:39:33Z",
+  "updatedAt": "2026-12-06T14:39:59Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -152,15 +152,15 @@
       "id": "com.aibro.plugin.ai-tasks",
       "name": "AI 任务",
       "nameEn": "AI Tasks",
-      "version": "1.0.5",
+      "version": "1.0.6",
       "minHostVersion": "1.2.2",
       "summary": "只读监测正在进行的本机 AI 任务、已运行时长与目录名，不读正文、不保留历史。",
       "summaryEn": "Read-only live monitor for active local AI turns, elapsed time, and folder name — zero prompts or history.",
       "icon": "timer",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.0.5/ai-tasks-1.0.5-darwin-arm64.tar.gz",
-      "sha256": "793ac4e127eb169115a25517c60fb5b085c2029780a03103e776ddff2a2f89ca",
-      "sizeBytes": 101498,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.0.6/ai-tasks-1.0.6-darwin-arm64.tar.gz",
+      "sha256": "99e4859596c256e829005bd122569923fa03280219618915f1d88e7760628d6a",
+      "sizeBytes": 101491,
       "capabilities": [
         "companion",
         "ui.page",
