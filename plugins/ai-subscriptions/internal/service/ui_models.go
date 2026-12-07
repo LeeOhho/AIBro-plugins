@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.4.2"
+	PluginVersion = "1.5.0"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -109,14 +109,17 @@ type UIMetricItem struct {
 }
 
 type UIRowItem struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	Subtitle  string    `json:"subtitle,omitempty"`
-	Value     string    `json:"value,omitempty"`
-	Badge     string    `json:"badge,omitempty"`
-	BadgeTone string    `json:"badgeTone"` // neutral | accent | success | warning | critical
-	Progress  *float64  `json:"progress,omitempty"`
-	Action    *UIAction `json:"action,omitempty"`
+	ID             string    `json:"id"`
+	Title          string    `json:"title"`
+	Symbol         string    `json:"symbol,omitempty"`
+	Subtitle       string    `json:"subtitle,omitempty"`
+	SecondaryValue string    `json:"secondaryValue,omitempty"`
+	Value          string    `json:"value,omitempty"`
+	Badge          string    `json:"badge,omitempty"`
+	BadgeTone      string    `json:"badgeTone"` // neutral | accent | success | warning | critical
+	Progress       *float64  `json:"progress,omitempty"`
+	Action         *UIAction `json:"action,omitempty"`
+	IndentLevel    *int      `json:"indentLevel,omitempty"`
 }
 
 type UIBarItem struct {
@@ -131,7 +134,8 @@ type UIBlock struct {
 	Type               string      `json:"type"` // hero | metrics | bars | list | callout | actions | empty
 	ID                 string      `json:"id"`
 	Title              string      `json:"title,omitempty"`
-	Style              string      `json:"style,omitempty"` // metrics: "bento"
+	Style              string      `json:"style,omitempty"`  // metrics: "bento"
+	Layout             string      `json:"layout,omitempty"` // list: "standard" | "compact"
 	Value              string      `json:"value,omitempty"`
 	Subtitle           string      `json:"subtitle,omitempty"`
 	Message            string      `json:"message,omitempty"`

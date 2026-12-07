@@ -536,8 +536,8 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 		if b.Type == "hero" {
 			t.Fatalf("found forbidden hero wide bar block: %s", b.ID)
 		}
-		if b.Type == "list" {
-			t.Fatalf("found forbidden full-width list block in card-only layout: %s", b.ID)
+		if b.Type == "list" && b.ID != "subscriptions-directory" {
+			t.Fatalf("found unexpected list block: %s", b.ID)
 		}
 		if b.Type == "bars" {
 			t.Fatalf("found forbidden vertical bars block (user requested zero bars): %s", b.ID)
@@ -767,10 +767,13 @@ func TestBentoGroupingAndCopyDeduplication(t *testing.T) {
 	}
 	eng.mu.Unlock()
 
-	// Main page splits 2 ring cards ("周期额度") and 2 balance/points cards ("余额与积分") cleanly.
+	// Main page splits 2 ring cards ("周期额度"), 2 balance/points cards ("余额与积分"), and the per-subscription directory.
 	page := eng.RenderPage()
-	if len(page.Blocks) != 2 {
-		t.Fatalf("expected 2 grouped Bento blocks on main page, got %d (%+v)", len(page.Blocks), page.Blocks)
+	if len(page.Blocks) != 3 {
+		t.Fatalf("expected 3 blocks on main page (rings, balance, subscriptions-directory), got %d (%+v)", len(page.Blocks), page.Blocks)
+	}
+	if page.Blocks[2].ID != "subscriptions-directory" || page.Blocks[2].Type != "list" {
+		t.Fatalf("expected third block to be subscriptions-directory list, got id=%q type=%q", page.Blocks[2].ID, page.Blocks[2].Type)
 	}
 	if page.Blocks[0].ID != "sub-cards-rings" || page.Blocks[0].Title != "周期额度" {
 		t.Fatalf("unexpected first block: id=%q title=%q", page.Blocks[0].ID, page.Blocks[0].Title)
@@ -1155,4 +1158,174 @@ func TestBilingualEnglishRenderingAndHeaderActionCap(t *testing.T) {
 	if strings.Contains(mb.Tooltip, "剩余") || strings.Contains(mb.Tooltip, "5小时") {
 		t.Fatalf("English tooltip leaked Chinese strings: %q", mb.Tooltip)
 	}
+}
+
+func TestSubscriptionEditPageFullAPILifecycle(t *testing.T) {
+	ctx := context.Background()
+	host := newFakeHost()
+	eng := NewEngine(host, nil, nil)
+	eng.EnsureLoaded(ctx)
+
+	// 1. Add an initial API provider with 1 key
+	addPayload, _ := json.Marshal(map[string]any{
+		"values": map[string]any{
+			"name":    "MyGateway",
+			"baseURL": "https://api.example.com/v1",
+			"apiKey":  "sk-initial-key-111111",
+		},
+	})
+	mainPage := eng.HandleAction(ctx, "provider.add", addPayload)
+	eng.mu.RLock()
+	if len(eng.state.Providers) != 1 {
+		eng.mu.RUnlock()
+		t.Fatalf("expected 1 provider after add, got %d", len(eng.state.Providers))
+	}
+	pid := eng.state.Providers[0].ID
+	cid1 := eng.state.Providers[0].Credentials[0].ID
+	eng.mu.RUnlock()
+
+	// Verify main page directory has an edit.open action for this provider
+	var foundDirRow bool
+	for _, b := range mainPage.Blocks {
+		if b.ID == "subscriptions-directory" {
+			for _, r := range b.Rows {
+				if r.ID == "dir-provider-"+pid && r.Action != nil && r.Action.ID == "edit.open" {
+					foundDirRow = true
+				}
+			}
+		}
+	}
+	if !foundDirRow {
+		t.Fatalf("expected subscriptions-directory row with edit.open for provider %s", pid)
+	}
+
+	// 2. Click into the dedicated API Edit Page
+	openPayload, _ := json.Marshal(map[string]any{
+		"focusKind":  "provider",
+		"providerId": pid,
+	})
+	editPage := eng.HandleAction(ctx, "edit.open", openPayload)
+	if editPage.Title != "MyGateway" {
+		t.Fatalf("expected edit page title 'MyGateway', got %q", editPage.Title)
+	}
+	if len(editPage.HeaderActions) != 2 || editPage.HeaderActions[0].ID != "edit.close" || editPage.HeaderActions[1].ID != "provider.addKeys" {
+		t.Fatalf("unexpected edit page headerActions: %+v", editPage.HeaderActions)
+	}
+
+	// 3. Edit service name & URL from the Edit Page
+	editInfoPayload, _ := json.Marshal(map[string]any{
+		"providerId": pid,
+		"values": map[string]any{
+			"name":    "RenamedGateway",
+			"baseURL": "https://new.example.com/v1",
+		},
+	})
+	afterInfo := eng.HandleAction(ctx, "provider.edit", editInfoPayload)
+	if afterInfo.Title != "RenamedGateway" {
+		t.Fatalf("expected edit page to stay open with updated name 'RenamedGateway', got %q", afterInfo.Title)
+	}
+	eng.mu.RLock()
+	if eng.state.Providers[0].BaseURL != "https://new.example.com/v1" {
+		eng.mu.RUnlock()
+		t.Fatalf("expected updated BaseURL, got %q", eng.state.Providers[0].BaseURL)
+	}
+	eng.mu.RUnlock()
+
+	// 4. Append a second API key via provider.addKeys
+	addKeyPayload, _ := json.Marshal(map[string]any{
+		"providerId": pid,
+		"values": map[string]any{
+			"apiKey": "sk-second-key-222222",
+		},
+	})
+	afterAppend := eng.HandleAction(ctx, "provider.addKeys", addKeyPayload)
+	if afterAppend.Title != "RenamedGateway" {
+		t.Fatalf("expected to remain on edit page after appending key, got %q", afterAppend.Title)
+	}
+	eng.mu.RLock()
+	if len(eng.state.Providers[0].Credentials) != 2 {
+		eng.mu.RUnlock()
+		t.Fatalf("expected 2 credentials after append, got %d", len(eng.state.Providers[0].Credentials))
+	}
+	cid2 := eng.state.Providers[0].Credentials[1].ID
+	eng.mu.RUnlock()
+
+	// 5. Replace Key 1's encrypted secret + rename label + toggle disabled
+	editCredPayload, _ := json.Marshal(map[string]any{
+		"providerId":   pid,
+		"credentialId": cid1,
+		"values": map[string]any{
+			"label":     "主账号 Key",
+			"newApiKey": "sk-replaced-key-999999",
+			"enabled":   false,
+			"operation": "save",
+		},
+	})
+	eng.HandleAction(ctx, "credential.edit", editCredPayload)
+	secrets, err := store.LoadProviderSecrets(ctx, host, pid)
+	if err != nil {
+		t.Fatalf("LoadProviderSecrets failed: %v", err)
+	}
+	if secrets[cid1] != "sk-replaced-key-999999" {
+		t.Fatalf("expected replaced secret in vault, got %q", secrets[cid1])
+	}
+	eng.mu.RLock()
+	c1 := eng.state.Providers[0].Credentials[0]
+	eng.mu.RUnlock()
+	if c1.Label != "主账号 Key" || c1.Enabled != false || !strings.HasSuffix(c1.MaskedHint, "9999") {
+		t.Fatalf("unexpected updated credential metadata: %+v", c1)
+	}
+
+	// 6. Attempt replacing Key 2 with a duplicate of Key 1 -> must reject without overwriting vault
+	dupPayload, _ := json.Marshal(map[string]any{
+		"providerId":   pid,
+		"credentialId": cid2,
+		"values": map[string]any{
+			"label":     "Key 2",
+			"newApiKey": "sk-replaced-key-999999",
+			"enabled":   true,
+			"operation": "save",
+		},
+	})
+	eng.HandleAction(ctx, "credential.edit", dupPayload)
+	secretsAfterDup, _ := store.LoadProviderSecrets(ctx, host, pid)
+	if secretsAfterDup[cid2] != "sk-second-key-222222" {
+		t.Fatalf("duplicate key replacement must not overwrite vault, got %q", secretsAfterDup[cid2])
+	}
+
+	// 7. Delete Key 2 from credential.edit
+	delKeyPayload, _ := json.Marshal(map[string]any{
+		"providerId":   pid,
+		"credentialId": cid2,
+		"values": map[string]any{
+			"operation": "delete",
+		},
+	})
+	eng.HandleAction(ctx, "credential.edit", delKeyPayload)
+	eng.mu.RLock()
+	if len(eng.state.Providers[0].Credentials) != 1 {
+		eng.mu.RUnlock()
+		t.Fatalf("expected 1 credential after deleting Key 2, got %d", len(eng.state.Providers[0].Credentials))
+	}
+	eng.mu.RUnlock()
+
+	// 8. Delete the entire subscription -> clears vault & returns to main page
+	delProvPayload, _ := json.Marshal(map[string]any{
+		"providerId": pid,
+		"values": map[string]any{
+			"confirm": true,
+		},
+	})
+	afterDelete := eng.HandleAction(ctx, "provider.delete", delProvPayload)
+	if afterDelete.Title != PluginName {
+		t.Fatalf("expected to return to main page '%s' after deleting provider, got %q", PluginName, afterDelete.Title)
+	}
+	eng.mu.RLock()
+	if len(eng.state.Providers) != 0 {
+		eng.mu.RUnlock()
+		t.Fatalf("expected 0 providers after delete, got %d", len(eng.state.Providers))
+	}
+	eng.mu.RUnlock()
+
+	eng.Stop()
 }

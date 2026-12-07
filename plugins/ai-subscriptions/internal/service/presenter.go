@@ -16,7 +16,6 @@ func (e *Engine) RenderPage() PageDocument {
 	st := cloneState(e.state)
 	opts := e.options
 	supportsRings := e.hostCapabilities["ui.rings"]
-	supportsBentoTitles := e.hostCapabilities["ui.bentoMetrics"]
 	en := isEnglishLocale(e.locale)
 	var bannerCopy *statusBanner
 	if e.banner != nil {
@@ -25,7 +24,18 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 	isRefreshing := e.refreshing || e.codexBusy || len(e.busyCredIDs) > 0
 	lastUpdated := e.lastUpdated
+	var editCopy *editTarget
+	if e.editingTarget != nil {
+		et := *e.editingTarget
+		editCopy = &et
+	}
 	e.mu.RUnlock()
+
+	if editCopy != nil {
+		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, supportsRings, bannerCopy, lastUpdated, en); ok {
+			return editDoc
+		}
+	}
 
 	blocks := make([]UIBlock, 0, 10)
 
@@ -54,30 +64,15 @@ func (e *Engine) RenderPage() PageDocument {
 	// 2. Multi-Period Small-Card Grids (when host does not support ui.rings)
 	blocks = append(blocks, periodGroups...)
 
-	// 3. Optional Per-Key Breakdown Grids (default COLLAPSED so 1 URL = 1 merged card!)
-	breakdownCount := 0
-	for _, p := range st.Providers {
-		if len(p.Credentials) < 2 || !p.ShowKeyBreakdown {
-			continue
-		}
-		if breakdownCount >= 4 {
-			break
-		}
-		keyCards := make([]UIMetricItem, 0, min(len(p.Credentials), 8))
-		for i, c := range p.Credentials {
-			if i >= 8 {
-				break
-			}
-			keyCards = append(keyCards, buildCredentialSmallCard(p, c, st.Focus, supportsRings, !supportsBentoTitles, en))
-		}
+	// 3. Per-Subscription Directory (click "编辑" on any subscription to open its dedicated Edit Page)
+	if dirRows := buildSubscriptionDirectoryRows(st, opts, en); len(dirRows) > 0 {
 		blocks = append(blocks, UIBlock{
-			Type:  "metrics",
-			ID:    "provider-key-cards-" + p.ID,
-			Title: tr(en, fmt.Sprintf("%s · %d 把 Key", p.Name, len(p.Credentials)), fmt.Sprintf("%s · %d keys", p.Name, len(p.Credentials))),
-			Style: "bento",
-			Items: keyCards,
+			Type:   "list",
+			ID:     "subscriptions-directory",
+			Title:  tr(en, "订阅列表", "Subscriptions"),
+			Layout: "compact",
+			Rows:   dirRows,
 		})
-		breakdownCount++
 	}
 
 	// 4. Empty onboarding card when user has neither detected local subscriptions nor custom API services
@@ -93,13 +88,10 @@ func (e *Engine) RenderPage() PageDocument {
 		})
 	}
 
-	// Header Actions (strictly <= 2: primary Add + secondary Manage; host's [↻] triggers forceRefresh!)
+	// Header Actions (strictly <= 1 primary Add button; each subscription row opens its own Edit Page)
 	var headerActions []UIAction
 	if !isEmpty {
 		headerActions = append(headerActions, *addProviderAction(tr(en, "添加服务", "Add"), "primary", en))
-	}
-	if len(st.Providers) > 0 || countSwitchableFocusTargets(st, opts) >= 2 {
-		headerActions = append(headerActions, *headerManageSubscriptionAction(st, opts, en))
 	}
 
 	refreshedISO := ""
@@ -1058,6 +1050,577 @@ func addProviderAction(title, style string, en bool) *UIAction {
 					Placeholder: tr(en, "留空自动选取", "Auto-selected if empty"),
 					Required:    false,
 				},
+			},
+		},
+	}
+}
+
+func buildSubscriptionDirectoryRows(st store.State, opts Options, en bool) []UIRowItem {
+	rows := make([]UIRowItem, 0, len(st.Providers)+len(st.LocalSubs)+1)
+
+	if opts.EnableCodex && isCodexVisible(st.Codex) {
+		isFocused := st.Focus.Kind == "codex"
+		val := "—"
+		if st.Codex.SevenDayPercent != nil {
+			val = formatPercent(*st.Codex.SevenDayPercent)
+		} else if st.Codex.FiveHourPercent != nil {
+			val = formatPercent(*st.Codex.FiveHourPercent)
+		}
+		sub := tr(en, "本机只读", "Local read-only")
+		if st.Codex.MaskedEmail != "" {
+			sub = st.Codex.MaskedEmail + " · " + sub
+		}
+		rows = append(rows, UIRowItem{
+			ID:        "dir-codex",
+			Symbol:    "chevron.left.forwardslash.chevron.right",
+			Title:     "Codex",
+			Subtitle:  sub,
+			Value:     val,
+			Badge:     codexFocusBadge(isFocused, en),
+			BadgeTone: rowBadgeTone(isFocused, false),
+			Action: &UIAction{
+				ID:          "edit.open",
+				Title:       tr(en, "编辑", "Edit"),
+				SystemImage: "chevron.right",
+				Style:       "quiet",
+				Payload:     map[string]any{"focusKind": "codex"},
+			},
+		})
+	}
+
+	if opts.EnableLocalAutoDetect {
+		for _, ls := range st.LocalSubs {
+			if !isLocalSubVisible(ls) {
+				continue
+			}
+			isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
+			sym := ls.Symbol
+			if sym == "" {
+				sym = "sparkles"
+			}
+			sub := tr(en, "本机只读", "Local read-only")
+			if ls.Plan != "" {
+				sub = ls.Plan + " · " + sub
+			}
+			rows = append(rows, UIRowItem{
+				ID:        "dir-local-" + ls.ID,
+				Symbol:    sym,
+				Title:     ls.Name,
+				Subtitle:  sub,
+				Value:     emptyFallback(formatQuotaListLocalized(ls.Quotas, en), "—"),
+				Badge:     codexFocusBadge(isFocused, en),
+				BadgeTone: rowBadgeTone(isFocused, false),
+				Action: &UIAction{
+					ID:          "edit.open",
+					Title:       tr(en, "编辑", "Edit"),
+					SystemImage: "chevron.right",
+					Style:       "quiet",
+					Payload:     map[string]any{"focusKind": "local", "localId": ls.ID},
+				},
+			})
+		}
+	}
+
+	for _, p := range st.Providers {
+		agg := AggregateProviderLocalized(p, en)
+		isFocused := isProviderFocused(st.Focus, p.ID)
+		sub := tr(en, fmt.Sprintf("API · %d 把 Key", len(p.Credentials)), fmt.Sprintf("API · %d keys", len(p.Credentials)))
+		if len(p.Credentials) == 0 {
+			sub = tr(en, "API · 未添加 Key", "API · No keys")
+		}
+		rows = append(rows, UIRowItem{
+			ID:        "dir-provider-" + p.ID,
+			Symbol:    "key.horizontal",
+			Title:     p.Name,
+			Subtitle:  sub,
+			Value:     emptyFallback(agg.Summary, "—"),
+			Badge:     codexFocusBadge(isFocused, en),
+			BadgeTone: rowBadgeTone(isFocused, agg.HasAttention),
+			Action: &UIAction{
+				ID:          "edit.open",
+				Title:       tr(en, "编辑", "Edit"),
+				SystemImage: "chevron.right",
+				Style:       "quiet",
+				Payload:     map[string]any{"focusKind": "provider", "providerId": p.ID},
+			},
+		})
+	}
+
+	return rows
+}
+
+func rowBadgeTone(isFocused bool, hasAttention bool) string {
+	if isFocused {
+		return "accent"
+	}
+	if hasAttention {
+		return "warning"
+	}
+	return "neutral"
+}
+
+func renderSubscriptionEditPage(
+	st store.State,
+	opts Options,
+	target editTarget,
+	supportsRings bool,
+	bannerCopy *statusBanner,
+	lastUpdated time.Time,
+	en bool,
+) (PageDocument, bool) {
+	refreshedISO := ""
+	if !lastUpdated.IsZero() {
+		refreshedISO = lastUpdated.UTC().Format(time.RFC3339)
+	}
+
+	backAction := UIAction{
+		ID:          "edit.close",
+		Title:       tr(en, "返回", "Back"),
+		SystemImage: "chevron.left",
+		Style:       "secondary",
+	}
+
+	var blocks []UIBlock
+	if bannerCopy != nil {
+		blocks = append(blocks, UIBlock{
+			Type:    "callout",
+			ID:      "status-banner",
+			Title:   bannerCopy.Title,
+			Message: bannerCopy.Message,
+			Tone:    bannerCopy.Tone,
+			Action: &UIAction{
+				ID:    "banner.dismiss",
+				Title: tr(en, "知道了", "Dismiss"),
+				Style: "quiet",
+			},
+		})
+	}
+
+	switch target.Kind {
+	case "provider":
+		idx := st.FindProviderByID(target.ProviderID)
+		if idx < 0 {
+			return PageDocument{}, false
+		}
+		p := st.Providers[idx]
+		isFocused := isProviderFocused(st.Focus, p.ID)
+
+		addKeysAction := UIAction{
+			ID:          "provider.addKeys",
+			Title:       tr(en, "追加 Key", "Add Key"),
+			SystemImage: "plus",
+			Style:       "primary",
+			Payload:     map[string]any{"providerId": p.ID},
+			Form:        addKeysFormSpec(p, en),
+		}
+
+		editInfoAction := &UIAction{
+			ID:          "provider.edit",
+			Title:       tr(en, "修改", "Edit"),
+			SystemImage: "pencil",
+			Style:       "quiet",
+			Payload:     map[string]any{"providerId": p.ID},
+			Form:        editProviderFormSpec(p, en),
+		}
+
+		focusRow := UIRowItem{
+			ID:        "edit-provider-focus",
+			Symbol:    "menubar.rectangle",
+			Title:     tr(en, "菜单栏盯盘", "Menu Bar Pin"),
+			Value:     tr(en, "未盯盘", "Not pinned"),
+			BadgeTone: "neutral",
+		}
+		if isFocused {
+			focusRow.Value = tr(en, "已盯盘", "Pinned")
+			focusRow.BadgeTone = "accent"
+		} else if providerHasEnabledCredential(p) {
+			focusRow.Action = &UIAction{
+				ID:      "focus.set",
+				Title:   tr(en, "设为盯盘", "Pin"),
+				Style:   "quiet",
+				Payload: map[string]any{"focusKind": "provider", "providerId": p.ID},
+			}
+		}
+
+		blocks = append(blocks, UIBlock{
+			Type:   "list",
+			ID:     "edit-provider-info",
+			Title:  tr(en, "基本信息", "Service Info"),
+			Layout: "compact",
+			Rows: []UIRowItem{
+				{
+					ID:        "edit-provider-name",
+					Symbol:    "tag",
+					Title:     tr(en, "服务名称", "Name"),
+					Value:     p.Name,
+					BadgeTone: "neutral",
+					Action:    editInfoAction,
+				},
+				{
+					ID:        "edit-provider-url",
+					Symbol:    "link",
+					Title:     tr(en, "API 地址", "API URL"),
+					Subtitle:  p.BaseURL,
+					BadgeTone: "neutral",
+					Action:    editInfoAction,
+				},
+				focusRow,
+			},
+		})
+
+		if len(p.Credentials) == 0 {
+			blocks = append(blocks, UIBlock{
+				Type:        "empty",
+				ID:          "edit-provider-keys-empty",
+				SystemImage: "key.horizontal",
+				Title:       tr(en, "暂无 API Key", "No API Keys"),
+				Message:     tr(en, "点击追加 Key 录入一把或多把加密密钥。", "Add one or more encrypted API keys for this service."),
+				Action:      &addKeysAction,
+			})
+		} else {
+			keyRows := make([]UIRowItem, 0, len(p.Credentials))
+			for _, c := range p.Credentials {
+				subParts := []string{emptyFallback(c.MaskedHint, "•••")}
+				hasErr := false
+				if !c.Enabled {
+					subParts = append(subParts, tr(en, "已停用", "Disabled"))
+				} else if c.ConnectionError != "" {
+					subParts = append(subParts, c.ConnectionError)
+					hasErr = true
+				} else if c.QuotaError != "" {
+					subParts = append(subParts, c.QuotaError)
+					hasErr = true
+				}
+				val := formatQuotaListLocalized(c.Quotas, en)
+				if val == "" {
+					val = "—"
+				}
+				tone := "neutral"
+				if hasErr {
+					tone = "warning"
+				}
+				keyRows = append(keyRows, UIRowItem{
+					ID:        "edit-cred-" + c.ID,
+					Symbol:    "key.fill",
+					Title:     c.Label,
+					Subtitle:  strings.Join(subParts, " · "),
+					Value:     val,
+					BadgeTone: tone,
+					Action: &UIAction{
+						ID:          "credential.edit",
+						Title:       tr(en, "编辑", "Edit"),
+						SystemImage: "pencil",
+						Style:       "secondary",
+						Payload:     map[string]any{"providerId": p.ID, "credentialId": c.ID},
+						Form:        editCredentialFormSpec(p, c, en),
+					},
+				})
+			}
+			blocks = append(blocks, UIBlock{
+				Type:   "list",
+				ID:     "edit-provider-keys",
+				Title:  tr(en, fmt.Sprintf("API Key（%d 把）", len(p.Credentials)), fmt.Sprintf("API Keys (%d)", len(p.Credentials))),
+				Layout: "compact",
+				Rows:   keyRows,
+			})
+		}
+
+		blocks = append(blocks, UIBlock{
+			Type: "actions",
+			ID:   "edit-provider-actions",
+			Items: []UIAction{
+				{
+					ID:          "provider.refresh",
+					Title:       tr(en, "刷新额度", "Refresh Quota"),
+					SystemImage: "arrow.clockwise",
+					Style:       "secondary",
+					Payload:     map[string]any{"providerId": p.ID},
+				},
+				{
+					ID:          "provider.delete",
+					Title:       tr(en, "删除订阅", "Delete Service"),
+					SystemImage: "trash",
+					Style:       "destructive",
+					Payload:     map[string]any{"providerId": p.ID},
+					Form:        deleteProviderFormSpec(p, en),
+				},
+			},
+		})
+
+		return PageDocument{
+			Title:         p.Name,
+			Subtitle:      tr(en, fmt.Sprintf("API 订阅编辑 · %d 把 Key", len(p.Credentials)), fmt.Sprintf("API Subscription · %d keys", len(p.Credentials))),
+			HeaderActions: []UIAction{backAction, addKeysAction},
+			Blocks:        blocks,
+			RefreshedAt:   refreshedISO,
+		}, true
+
+	case "codex":
+		if !opts.EnableCodex || !isCodexVisible(st.Codex) {
+			return PageDocument{}, false
+		}
+		isFocused := st.Focus.Kind == "codex"
+		if cards := buildCodexSmallCards(st, supportsRings, false, en); len(cards) > 0 {
+			blocks = append(blocks, UIBlock{
+				Type:  "metrics",
+				ID:    "edit-codex-card",
+				Style: "bento",
+				Items: cards,
+			})
+		}
+		infoRows := []UIRowItem{
+			{
+				ID:        "edit-codex-source",
+				Symbol:    "lock.shield",
+				Title:     tr(en, "来源", "Source"),
+				Value:     tr(en, "本机只读探测", "Local read-only"),
+				BadgeTone: "neutral",
+			},
+		}
+		if st.Codex.MaskedEmail != "" {
+			infoRows = append(infoRows, UIRowItem{
+				ID:        "edit-codex-account",
+				Symbol:    "person.crop.circle",
+				Title:     tr(en, "账号", "Account"),
+				Value:     st.Codex.MaskedEmail,
+				BadgeTone: "neutral",
+			})
+		}
+		focusRow := UIRowItem{
+			ID:        "edit-codex-focus",
+			Symbol:    "menubar.rectangle",
+			Title:     tr(en, "菜单栏盯盘", "Menu Bar Pin"),
+			Value:     tr(en, "未盯盘", "Not pinned"),
+			BadgeTone: "neutral",
+		}
+		if isFocused {
+			focusRow.Value = tr(en, "已盯盘", "Pinned")
+			focusRow.BadgeTone = "accent"
+		} else {
+			focusRow.Action = &UIAction{
+				ID:      "focus.set",
+				Title:   tr(en, "设为盯盘", "Pin"),
+				Style:   "quiet",
+				Payload: map[string]any{"focusKind": "codex"},
+			}
+		}
+		infoRows = append(infoRows, focusRow)
+		blocks = append(blocks, UIBlock{
+			Type:   "list",
+			ID:     "edit-codex-info",
+			Title:  tr(en, "订阅信息", "Subscription Info"),
+			Layout: "compact",
+			Rows:   infoRows,
+		})
+		return PageDocument{
+			Title:    "Codex",
+			Subtitle: tr(en, "本机只读订阅 · 无需手动录入 Key", "Read-only local subscription"),
+			HeaderActions: []UIAction{
+				backAction,
+				{
+					ID:          "codex.refresh",
+					Title:       tr(en, "刷新额度", "Refresh"),
+					SystemImage: "arrow.clockwise",
+					Style:       "primary",
+				},
+			},
+			Blocks:      blocks,
+			RefreshedAt: refreshedISO,
+		}, true
+
+	case "local":
+		if !opts.EnableLocalAutoDetect {
+			return PageDocument{}, false
+		}
+		var matched *store.LocalSubSnapshot
+		for i := range st.LocalSubs {
+			if st.LocalSubs[i].ID == target.LocalID && isLocalSubVisible(st.LocalSubs[i]) {
+				cp := st.LocalSubs[i]
+				matched = &cp
+				break
+			}
+		}
+		if matched == nil {
+			return PageDocument{}, false
+		}
+		isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == matched.ID
+		cards, barBlock := buildLocalSubCardRepresentation(*matched, st.Focus, supportsRings, false, en)
+		if len(cards) > 0 {
+			blocks = append(blocks, UIBlock{
+				Type:  "metrics",
+				ID:    "edit-local-card",
+				Style: "bento",
+				Items: cards,
+			})
+		}
+		if barBlock != nil {
+			blocks = append(blocks, *barBlock)
+		}
+		infoRows := []UIRowItem{
+			{
+				ID:        "edit-local-source",
+				Symbol:    "lock.shield",
+				Title:     tr(en, "来源", "Source"),
+				Value:     tr(en, "本机只读探测", "Local read-only"),
+				BadgeTone: "neutral",
+			},
+		}
+		if matched.Plan != "" {
+			infoRows = append(infoRows, UIRowItem{
+				ID:        "edit-local-plan",
+				Symbol:    "sparkles",
+				Title:     tr(en, "套餐", "Plan"),
+				Value:     matched.Plan,
+				BadgeTone: "neutral",
+			})
+		}
+		focusRow := UIRowItem{
+			ID:        "edit-local-focus",
+			Symbol:    "menubar.rectangle",
+			Title:     tr(en, "菜单栏盯盘", "Menu Bar Pin"),
+			Value:     tr(en, "未盯盘", "Not pinned"),
+			BadgeTone: "neutral",
+		}
+		if isFocused {
+			focusRow.Value = tr(en, "已盯盘", "Pinned")
+			focusRow.BadgeTone = "accent"
+		} else {
+			focusRow.Action = &UIAction{
+				ID:      "focus.set",
+				Title:   tr(en, "设为盯盘", "Pin"),
+				Style:   "quiet",
+				Payload: map[string]any{"focusKind": "local", "localId": matched.ID},
+			}
+		}
+		infoRows = append(infoRows, focusRow)
+		blocks = append(blocks, UIBlock{
+			Type:   "list",
+			ID:     "edit-local-info",
+			Title:  tr(en, "订阅信息", "Subscription Info"),
+			Layout: "compact",
+			Rows:   infoRows,
+		})
+		return PageDocument{
+			Title:    matched.Name,
+			Subtitle: tr(en, "本机只读订阅 · 无需手动录入 Key", "Read-only local subscription"),
+			HeaderActions: []UIAction{
+				backAction,
+				{
+					ID:          "local.refresh",
+					Title:       tr(en, "刷新额度", "Refresh"),
+					SystemImage: "arrow.clockwise",
+					Style:       "primary",
+					Payload:     map[string]any{"localId": matched.ID},
+				},
+			},
+			Blocks:      blocks,
+			RefreshedAt: refreshedISO,
+		}, true
+	}
+
+	return PageDocument{}, false
+}
+
+func editProviderFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
+	return &UIFormSpec{
+		Title:       tr(en, "修改服务信息", "Edit Service"),
+		SubmitTitle: tr(en, "保存", "Save"),
+		Fields: []UIFormField{
+			{
+				Key:          "name",
+				Label:        tr(en, "服务名称", "Name"),
+				Kind:         "text",
+				DefaultValue: p.Name,
+				Required:     true,
+			},
+			{
+				Key:          "baseURL",
+				Label:        tr(en, "API 地址", "API URL"),
+				Kind:         "text",
+				DefaultValue: p.BaseURL,
+				Placeholder:  "https://api.example.com/v1",
+				Required:     true,
+			},
+		},
+	}
+}
+
+func addKeysFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
+	return &UIFormSpec{
+		Title:       tr(en, fmt.Sprintf("为「%s」追加 Key", p.Name), fmt.Sprintf("Add Keys to %s", p.Name)),
+		Subtitle:    tr(en, "新 Key 将加密存入本地凭据仓并自动去重。", "New keys are encrypted in the local vault and deduplicated."),
+		SubmitTitle: tr(en, "追加", "Add"),
+		Fields: []UIFormField{
+			{
+				Key:         "apiKey",
+				Label:       tr(en, "API Key", "API Key"),
+				Kind:        "secret",
+				Placeholder: "sk-...",
+				Required:    true,
+			},
+			{
+				Key:      "extraKeys",
+				Label:    tr(en, "批量追加（可选，每行一把）", "More Keys (optional, one per line)"),
+				Kind:     "multiline",
+				Required: false,
+			},
+		},
+	}
+}
+
+func editCredentialFormSpec(p store.ProviderRecord, c store.CredentialRecord, en bool) *UIFormSpec {
+	return &UIFormSpec{
+		Title:       tr(en, fmt.Sprintf("编辑 %s · %s", p.Name, c.Label), fmt.Sprintf("Edit %s · %s", p.Name, c.Label)),
+		Subtitle:    tr(en, fmt.Sprintf("当前脱敏尾号：%s", emptyFallback(c.MaskedHint, "•••")), fmt.Sprintf("Current key: %s", emptyFallback(c.MaskedHint, "•••"))),
+		SubmitTitle: tr(en, "执行", "Apply"),
+		Fields: []UIFormField{
+			{
+				Key:          "label",
+				Label:        tr(en, "Key 名称", "Key Label"),
+				Kind:         "text",
+				DefaultValue: c.Label,
+				Required:     true,
+			},
+			{
+				Key:         "newApiKey",
+				Label:       tr(en, "修改 Key（留空不变）", "Replace Key (leave blank to keep)"),
+				Kind:        "secret",
+				Placeholder: "sk-...",
+				Required:    false,
+			},
+			{
+				Key:          "enabled",
+				Label:        tr(en, "启用此 Key", "Enable Key"),
+				Kind:         "toggle",
+				DefaultValue: c.Enabled,
+			},
+			{
+				Key:          "operation",
+				Label:        tr(en, "操作", "Action"),
+				Kind:         "choice",
+				DefaultValue: "save",
+				Required:     true,
+				Choices: []OptionChoice{
+					{Value: "save", Label: tr(en, "保存修改", "Save Changes")},
+					{Value: "verify", Label: tr(en, "保存并验证调用", "Save & Verify Call")},
+					{Value: "delete", Label: tr(en, "删除此 Key", "Delete Key")},
+				},
+			},
+		},
+	}
+}
+
+func deleteProviderFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
+	return &UIFormSpec{
+		Title:       tr(en, fmt.Sprintf("删除「%s」", p.Name), fmt.Sprintf("Delete %s", p.Name)),
+		Subtitle:    tr(en, fmt.Sprintf("将永久移除该订阅及其下 %d 把加密 Key。", len(p.Credentials)), fmt.Sprintf("Permanently removes this subscription and its %d encrypted keys.", len(p.Credentials))),
+		SubmitTitle: tr(en, "确认删除", "Delete"),
+		Fields: []UIFormField{
+			{
+				Key:          "confirm",
+				Label:        tr(en, "确认删除此订阅", "Confirm deletion"),
+				Kind:         "toggle",
+				DefaultValue: true,
 			},
 		},
 	}

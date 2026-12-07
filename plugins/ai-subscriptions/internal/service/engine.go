@@ -56,6 +56,12 @@ type statusBanner struct {
 	Tone    string // accent | success | warning | critical
 }
 
+type editTarget struct {
+	Kind       string // provider | codex | local
+	ProviderID string
+	LocalID    string
+}
+
 // Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
 type Engine struct {
 	host         hostrpc.HostClient
@@ -70,6 +76,7 @@ type Engine struct {
 	locale           string
 	hostCapabilities map[string]bool
 	banner           *statusBanner
+	editingTarget    *editTarget
 	loadOnce         sync.Once
 	loadedCh         chan struct{}
 	refreshing       bool
@@ -1021,6 +1028,23 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 			e.RefreshCodex(bgCtx)
 		})
 
+	case "local.refresh":
+		lid := p.LocalID
+		if lid != "" {
+			e.launchBackground(func(bgCtx context.Context) {
+				e.RefreshSingleLocalSub(bgCtx, lid)
+			})
+		}
+
+	case "edit.open":
+		e.handleOpenEdit(p)
+
+	case "edit.close":
+		e.mu.Lock()
+		e.editingTarget = nil
+		e.banner = nil
+		e.mu.Unlock()
+
 	case "focus.set":
 		e.handleFocusSet(ctx, p)
 
@@ -1057,6 +1081,9 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 
 	case "credential.manage":
 		e.handleManageCredential(ctx, p.ProviderID, p.CredentialID, p.Values)
+
+	case "credential.edit":
+		e.handleEditCredential(ctx, p.ProviderID, p.CredentialID, p.Values)
 	}
 
 	return e.RenderPage()
@@ -1762,6 +1789,9 @@ func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, va
 	if isProviderFocused(e.state.Focus, providerID) {
 		e.state.Focus = store.FocusTarget{Kind: "codex"}
 	}
+	if e.editingTarget != nil && e.editingTarget.Kind == "provider" && e.editingTarget.ProviderID == providerID {
+		e.editingTarget = nil
+	}
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
@@ -1906,6 +1936,194 @@ func (e *Engine) deleteSingleCredential(ctx context.Context, providerID, credID 
 	_ = removedLabel
 	e.setBanner(nil)
 	e.pushLiveUpdates()
+}
+
+func (e *Engine) handleOpenEdit(p actionPayload) {
+	kind := strings.TrimSpace(p.FocusKind)
+	var next *editTarget
+	switch kind {
+	case "codex":
+		next = &editTarget{Kind: "codex"}
+	case "local":
+		if strings.TrimSpace(p.LocalID) != "" {
+			next = &editTarget{Kind: "local", LocalID: strings.TrimSpace(p.LocalID)}
+		}
+	case "provider":
+		if strings.TrimSpace(p.ProviderID) != "" {
+			next = &editTarget{Kind: "provider", ProviderID: strings.TrimSpace(p.ProviderID)}
+		}
+	}
+	e.mu.Lock()
+	e.editingTarget = next
+	e.banner = nil
+	e.mu.Unlock()
+}
+
+// handleEditCredential updates a single API key's label, encrypted secret value, enabled toggle,
+// or performs verification / deletion from the dedicated subscription edit page.
+func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID string, values map[string]any) {
+	en := e.isEnglish()
+	op := strings.TrimSpace(stringField(values, "operation"))
+	if op == "" {
+		op = "save"
+	}
+	if op == "delete" {
+		e.deleteSingleCredential(ctx, providerID, credID)
+		return
+	}
+
+	newLabelRaw := strings.TrimSpace(stringField(values, "label"))
+	if newLabelRaw != "" && len(newLabelRaw) > store.MaxNameBytes {
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "名称过长", "Name Too Long"),
+			Message: tr(en, "Key 名称长度超出限制。", "Key label exceeds maximum length."),
+			Tone:    "warning",
+		})
+		return
+	}
+
+	newKeyRaw := strings.TrimSpace(stringField(values, "newApiKey"))
+	var replacementKey string
+	if newKeyRaw != "" {
+		parsed, _, err := store.ParseAPIKeys(newKeyRaw, "")
+		if err != nil || len(parsed) == 0 {
+			msg := tr(en, "请输入有效的 API Key。", "Please enter a valid API Key.")
+			if err != nil {
+				msg = err.Error()
+			}
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "API Key 无效", "Invalid API Key"),
+				Message: msg,
+				Tone:    "warning",
+			})
+			return
+		}
+		replacementKey = parsed[0]
+	}
+
+	enabledProvided := false
+	enabledVal := true
+	if v, ok := values["enabled"].(bool); ok {
+		enabledProvided = true
+		enabledVal = v
+	}
+
+	var prevSecrets map[string]string
+	keyReplaced := false
+	if replacementKey != "" {
+		existingSecrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
+		if err != nil {
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "读取凭据失败", "Failed to Load Credentials"),
+				Message: err.Error(),
+				Tone:    "critical",
+			})
+			return
+		}
+		for existingCID, existingVal := range existingSecrets {
+			if existingCID != credID && existingVal == replacementKey {
+				e.setBanner(&statusBanner{
+					Title:   tr(en, "Key 重复", "Duplicate Key"),
+					Message: tr(en, "该服务下已存在相同的 API Key。", "This API key already exists under this service."),
+					Tone:    "warning",
+				})
+				return
+			}
+		}
+		prevSecrets = make(map[string]string, len(existingSecrets))
+		updatedSecrets := make(map[string]string, len(existingSecrets)+1)
+		for k, v := range existingSecrets {
+			prevSecrets[k] = v
+			updatedSecrets[k] = v
+		}
+		updatedSecrets[credID] = replacementKey
+		if err := store.SaveProviderSecrets(ctx, e.host, providerID, updatedSecrets); err != nil {
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "保存凭据失败", "Failed to Save Credentials"),
+				Message: err.Error(),
+				Tone:    "critical",
+			})
+			return
+		}
+		keyReplaced = true
+	}
+
+	e.mu.Lock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	cIdx := findCredIndex(e.state.Providers[pIdx].Credentials, credID)
+	if cIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	target := &e.state.Providers[pIdx].Credentials[cIdx]
+	if newLabelRaw != "" {
+		target.Label = newLabelRaw
+	}
+	if enabledProvided {
+		target.Enabled = enabledVal
+	}
+	if keyReplaced {
+		target.MaskedHint = store.MaskAPIKey(replacementKey)
+		target.ConnectionState = "untested"
+		target.ConnectionError = ""
+		target.Quotas = nil
+		target.QuotaError = ""
+		target.QuotaUnsupported = false
+		target.QuotaNotEntitled = false
+		target.InvocationState = ""
+		target.InvocationDetail = ""
+		target.InvocationCheckedAt = ""
+		target.History = nil
+	}
+	credLabel := target.Label
+	providerName := e.state.Providers[pIdx].Name
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
+		if keyReplaced {
+			_ = store.SaveProviderSecrets(ctx, e.host, providerID, prevSecrets)
+		}
+		e.setBanner(&statusBanner{
+			Title:   tr(en, "保存配置失败", "Failed to Save"),
+			Message: err.Error(),
+			Tone:    "critical",
+		})
+		return
+	}
+
+	if op == "verify" {
+		detail, ok := e.VerifyCredential(ctx, providerID, credID)
+		if ok {
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "验证通过", "Verified"),
+				Message: fmt.Sprintf("%s · %s: %s", providerName, credLabel, detail),
+				Tone:    "success",
+			})
+		} else {
+			e.setBanner(&statusBanner{
+				Title:   tr(en, "验证失败", "Verification Failed"),
+				Message: fmt.Sprintf("%s · %s: %s", providerName, credLabel, detail),
+				Tone:    "warning",
+			})
+		}
+		e.pushLiveUpdates()
+		return
+	}
+
+	e.setBanner(nil)
+	e.pushLiveUpdates()
+	if keyReplaced {
+		newKeyCopy := replacementKey
+		e.launchBackground(func(bgCtx context.Context) {
+			e.probeSingleCredential(bgCtx, providerID, credID, newKeyCopy)
+			e.pushLiveUpdates()
+		})
+	}
 }
 
 // MARK: - Helpers
