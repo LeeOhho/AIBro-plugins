@@ -891,6 +891,133 @@ func oneClickAddCurrentWifiAndHostRpc() throws {
     #expect(reloadedAfterForm.config.allowedSSIDs == ["Office-5G", "NJDPD"])
 }
 
+@Test("380pt popover layout discipline: omits empty KPIs, keeps <=3 override buttons, surfaces SSID & scope row, and refines top status bar")
+func popoverAndMenuBarLayoutDiscipline() throws {
+    let cal = makeUTC8Calendar()
+    let now = makeDate(2026, 12, 7, 15, 0, calendar: cal)
+
+    // 1. Empty state with connected Wi-Fi: Hero shows SSID directly, Scope row hosts 1-click "仅限此网",
+    //    and dead "—" Bento KPI cards are omitted per plugin-visual-spec.md §4.2.
+    let connectedHw = WifiHardwareStatus(
+        interfaceName: "en1",
+        isPowerOn: true,
+        currentSSID: "Company-Office-5G",
+        savedSSIDs: ["Company-Office-5G"],
+        locationAuthStatus: .authorized
+    )
+    let emptyConfig = WifiScheduleConfig(workdays: [1, 2, 3, 4, 5], rules: [])
+    let emptySnap = WifiScheduleEngine.buildSnapshot(config: emptyConfig, hardware: connectedHw, now: now, calendar: cal)
+    let emptyPopover = WifiSchedulePresenter.popoverDocument(
+        config: emptyConfig,
+        hardware: connectedHw,
+        snapshot: emptySnap,
+        locale: .zhHans,
+        now: now,
+        calendar: cal
+    )
+    let emptyBlocks = try #require(emptyPopover["blocks"] as? [[String: Any]])
+    #expect(emptyBlocks.contains { ($0["id"] as? String) == "wifi-schedule-popover-kpis" } == false)
+    #expect(emptyBlocks.contains { ($0["id"] as? String) == "wifi-schedule-popover-controls" } == false)
+    #expect(emptyBlocks.contains { ($0["id"] as? String) == "wifi-schedule-popover-empty" } == true)
+
+    let hero = try #require(emptyBlocks.first { ($0["id"] as? String) == "wifi-schedule-popover-hero" })
+    #expect((hero["title"] as? String) == "本机 Wi-Fi · 已开启")
+    #expect((hero["value"] as? String) == "Company-Office-5G")
+
+    let scopeBlock = try #require(emptyBlocks.first { ($0["id"] as? String) == "wifi-schedule-popover-wifi-scope" })
+    let scopeRows = try #require(scopeBlock["rows"] as? [[String: Any]])
+    #expect(scopeRows.count == 1)
+    #expect(((scopeRows[0]["action"] as? [String: Any])?["id"] as? String) == "add-current-wifi")
+    #expect(((scopeRows[0]["action"] as? [String: Any])?["title"] as? String) == "仅限此网")
+
+    // 2. Populated state with 4 rules & allowlist:
+    //    - KPIs appear
+    //    - Action bar strictly <= 3 short items (never mixes Wi-Fi enrollment into the action bar)
+    //    - Rule list header shows 3/4 count and uses compact "22:30–08:30" range
+    //    - Scope row shows matched badge + 1-click "remove-current-wifi"
+    let rules = (1...4).map { idx in
+        WifiScheduleRule(
+            id: "r\(idx)",
+            name: "规则\(idx)",
+            offTimeMinutes: (20 + idx % 3) * 60 + 30,
+            onTimeMinutes: 8 * 60 + 30,
+            dayScope: .workdays,
+            createdAt: now,
+            updatedAt: now
+        )
+    }
+    let activeConfig = WifiScheduleConfig(
+        workdays: [1, 2, 3, 4, 5],
+        rules: rules,
+        allowedSSIDs: ["Company-Office-5G"]
+    )
+    let activeSnap = WifiScheduleEngine.buildSnapshot(config: activeConfig, hardware: connectedHw, now: now, calendar: cal)
+    let activePopover = WifiSchedulePresenter.popoverDocument(
+        config: activeConfig,
+        hardware: connectedHw,
+        snapshot: activeSnap,
+        locale: .zhHans,
+        now: now,
+        calendar: cal
+    )
+    let activeBlocks = try #require(activePopover["blocks"] as? [[String: Any]])
+    #expect(activeBlocks.contains { ($0["id"] as? String) == "wifi-schedule-popover-kpis" } == true)
+    let controls = try #require(activeBlocks.first { ($0["id"] as? String) == "wifi-schedule-popover-controls" })
+    let controlItems = try #require(controls["items"] as? [[String: Any]])
+    #expect(controlItems.count <= 3)
+    #expect(controlItems.contains { ($0["id"] as? String) == "add-current-wifi" } == false)
+
+    let activeScope = try #require(activeBlocks.first { ($0["id"] as? String) == "wifi-schedule-popover-wifi-scope" })
+    let activeScopeRows = try #require(activeScope["rows"] as? [[String: Any]])
+    #expect((activeScopeRows[0]["badge"] as? String) == "已命中")
+    #expect(((activeScopeRows[0]["action"] as? [String: Any])?["id"] as? String) == "remove-current-wifi")
+
+    let rulesBlock = try #require(activeBlocks.first { ($0["id"] as? String) == "wifi-schedule-popover-rules" })
+    #expect((rulesBlock["title"] as? String) == "定时规则（前 3/4）")
+    let ruleRows = try #require(rulesBlock["rows"] as? [[String: Any]])
+    #expect(ruleRows.count == 3)
+    #expect((ruleRows[0]["value"] as? String)?.contains("–") == true)
+
+    // 3. Top menu bar payload: concise standardText without redundant "Wi-Fi " prefix + manual override support
+    let barNormal = WifiSchedulePresenter.menuBarPayload(
+        config: activeConfig,
+        hardware: connectedHw,
+        snapshot: activeSnap,
+        locale: .zhHans,
+        now: now,
+        calendar: cal
+    )
+    #expect((barNormal["standardText"] as? String)?.hasSuffix("断网") == true)
+    #expect((barNormal["standardText"] as? String)?.contains("Wi-Fi") == false)
+
+    // Manual override during active offline interval surfaces "手动接管" in menu bar
+    let nightTime = makeDate(2026, 12, 7, 22, 45, calendar: cal)
+    let nightRule = WifiScheduleRule(
+        id: "night",
+        name: "下班断网",
+        offTimeMinutes: 22 * 60 + 30,
+        onTimeMinutes: 8 * 60 + 30,
+        dayScope: .workdays,
+        createdAt: now,
+        updatedAt: now
+    )
+    var nightConfig = WifiScheduleConfig(workdays: [1, 2, 3, 4, 5], rules: [nightRule])
+    let offKey = WifiScheduleEngine.eventKey(ruleID: "night", action: .turnOff, dateKey: "2026-12-07", minuteOfDay: 22 * 60 + 30)
+    nightConfig.firedEventKeys[offKey] = makeDate(2026, 12, 7, 22, 30, calendar: cal)
+    let nightSnap = WifiScheduleEngine.buildSnapshot(config: nightConfig, hardware: connectedHw, now: nightTime, calendar: cal)
+    #expect(nightSnap.isManualOverride == true)
+    let barOverride = WifiSchedulePresenter.menuBarPayload(
+        config: nightConfig,
+        hardware: connectedHw,
+        snapshot: nightSnap,
+        locale: .zhHans,
+        now: nightTime,
+        calendar: cal
+    )
+    #expect((barOverride["standardText"] as? String) == "手动接管")
+    #expect((barOverride["compactText"] as? String) == "接管")
+}
+
 // MARK: - Visual Invariant Helpers
 
 private func countPrimaryActions(inPageDocument doc: [String: Any]) -> Int {

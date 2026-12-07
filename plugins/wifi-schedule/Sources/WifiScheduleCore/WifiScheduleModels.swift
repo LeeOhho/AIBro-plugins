@@ -445,6 +445,19 @@ public enum RuleDayScope: String, Codable, Equatable, Hashable, Sendable, CaseIt
             return ScheduleWeekdays.summary(customWeekdays, locale: locale)
         }
     }
+
+    public func compactPopoverLabel(workdays: [Int], customWeekdays: [Int], locale: ScheduleLocale) -> String {
+        switch self {
+        case .workdays:
+            return locale.t("工作日", "Workdays")
+        case .nonWorkdays:
+            return locale.t("非工作日", "Off-days")
+        case .everyDay:
+            return locale.t("每天", "Daily")
+        case .custom:
+            return ScheduleWeekdays.summary(customWeekdays, locale: locale)
+        }
+    }
 }
 
 public struct WifiScheduleRule: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -521,6 +534,19 @@ public struct WifiScheduleRule: Codable, Equatable, Hashable, Sendable, Identifi
         switch (offTimeMinutes, onTimeMinutes) {
         case let (off?, on?):
             return "\(ScheduleTime.formatClockMinutes(off)) → \(ScheduleTime.formatClockMinutes(on))"
+        case let (off?, nil):
+            return locale.t("\(ScheduleTime.formatClockMinutes(off)) 关", "Off \(ScheduleTime.formatClockMinutes(off))")
+        case let (nil, on?):
+            return locale.t("\(ScheduleTime.formatClockMinutes(on)) 开", "On \(ScheduleTime.formatClockMinutes(on))")
+        case (nil, nil):
+            return "—"
+        }
+    }
+
+    public func popoverTimeRangeText(locale: ScheduleLocale) -> String {
+        switch (offTimeMinutes, onTimeMinutes) {
+        case let (off?, on?):
+            return "\(ScheduleTime.formatClockMinutes(off))–\(ScheduleTime.formatClockMinutes(on))"
         case let (off?, nil):
             return locale.t("\(ScheduleTime.formatClockMinutes(off)) 关", "Off \(ScheduleTime.formatClockMinutes(off))")
         case let (nil, on?):
