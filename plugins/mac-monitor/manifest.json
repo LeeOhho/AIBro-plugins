@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "id": "com.aibro.plugin.mac-monitor",
-  "name": "本机监控",
-  "nameEn": "Mac Monitor",
-  "version": "1.7.1",
+  "name": "AI 环境",
+  "nameEn": "AI Environment",
+  "version": "2.0.0",
   "minHostVersion": "1.1.0",
-  "summary": "实时监测网速、CPU/GPU、内存、磁盘、功耗与高占用应用，支持零密码弹窗一键深度缓存清理与动效进度反馈。",
-  "summaryEn": "Real-time Mac telemetry for network, CPU/GPU, memory, disk, power, and top apps, with passwordless one-click deep cache cleanup and live progress feedback.",
+  "summary": "Mac 硬件遥测、AI 软件（ChatGPT、ZCode 等）与全量 CLI 一键/静默更新、屏幕常亮、关闭外接显示器及免密深度清理。",
+  "summaryEn": "Real-time Mac telemetry with one-click & silent updates for AI desktop apps and all CLIs, Keep Awake, external display off, and passwordless deep cleanup.",
   "icon": "cpu",
   "runtime": {
     "kind": "executable",
@@ -26,8 +26,8 @@
     "popoverCard": true,
     "sidebarPage": {
       "id": "mac-monitor",
-      "title": "本机监控",
-      "titleEn": "Mac Monitor",
+      "title": "AI 环境",
+      "titleEn": "AI Env",
       "systemImage": "cpu",
       "order": 15
     }
@@ -38,15 +38,26 @@
       "reason": "只读读取本机 CPU、GPU、内存、网络、磁盘、功耗、蓝牙电量与进程占用。"
     },
     {
+      "kind": "network.aiSoftwareUpdates",
+      "reason": "访问官方发布接口检查并下载已安装 AI 软件与本机 CLI 的更新包，经校验签名与哈希后原子替换。"
+    },
+    {
       "kind": "system.maintenance",
-      "reason": "仅在手动点击「一键优化」时免密清理可重建渲染/开发缓存与过期日志，并刷新 DNS、QuickLook 与关联库，不弹密码框、不触碰登录态或个人文件。"
+      "reason": "提供屏幕常亮防休眠、外接显示器电源控制及免密一键缓存清理与索引刷新，不弹密码框、不触碰个人文件。"
     },
     {
       "kind": "host.notifications",
-      "reason": "在磁盘异常、空间不足、持续高负载或蓝牙低电量时推送低频提醒。"
+      "reason": "在磁盘异常、空间不足、持续高负载、蓝牙低电量或后台静默更新完成时推送低频提醒。"
     }
   ],
   "optionsSchema": [
+    {
+      "key": "silentAutoUpdate",
+      "title": "静默自动更新",
+      "description": "后台自动更新待升级的 CLI 与未运行中的 AI 软件，不强行退出正在使用的应用",
+      "kind": "toggle",
+      "defaultValue": true
+    },
     {
       "key": "menuBarMetric",
       "title": "菜单栏指标",
@@ -60,49 +71,6 @@
         { "value": "power", "label": "电源与功耗" },
         { "value": "bluetooth", "label": "蓝牙最低电量" }
       ]
-    },
-    {
-      "key": "refreshSeconds",
-      "title": "采样间隔",
-      "kind": "choice",
-      "defaultValue": "3",
-      "choices": [
-        { "value": "2", "label": "2 秒" },
-        { "value": "3", "label": "3 秒（推荐）" },
-        { "value": "5", "label": "5 秒（省电）" },
-        { "value": "10", "label": "10 秒" }
-      ]
-    },
-    {
-      "key": "processSort",
-      "title": "应用排序",
-      "kind": "choice",
-      "defaultValue": "cpu",
-      "choices": [
-        { "value": "cpu", "label": "按 CPU 占用" },
-        { "value": "memory", "label": "按内存占用" }
-      ]
-    },
-    {
-      "key": "runawayProcessAlert",
-      "title": "失控进程提醒",
-      "description": "单进程持续 ≥ 100% CPU 超过 30 秒时提醒",
-      "kind": "toggle",
-      "defaultValue": true
-    },
-    {
-      "key": "lowBatteryAlert",
-      "title": "蓝牙低电提醒",
-      "description": "蓝牙外设电量低于 20% 时提醒",
-      "kind": "toggle",
-      "defaultValue": true
-    },
-    {
-      "key": "lowDiskAlert",
-      "title": "存储不足提醒",
-      "description": "系统盘已用 ≥ 90% 且余量不足 30 GB，或 SMART 异常时提醒",
-      "kind": "toggle",
-      "defaultValue": true
     }
   ]
 }

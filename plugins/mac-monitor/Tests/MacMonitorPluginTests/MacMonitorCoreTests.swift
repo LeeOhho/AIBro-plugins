@@ -446,7 +446,7 @@ func serverAvoidsDoubleCollectionAndConformsToHostSchema() throws {
 
     // Verify popover document structure
     let popReply = try #require(allMessages.first { ($0["id"] as? String) == "2b" }?["result"] as? [String: Any])
-    #expect(popReply["title"] as? String == "本机监控")
+    #expect(popReply["title"] as? String == "AI 环境")
     let popBlocks = try #require(popReply["blocks"] as? [[String: Any]])
     #expect(!popBlocks.isEmpty)
     for block in popBlocks {
@@ -524,7 +524,7 @@ func idleBackgroundTickSkipsProcessesWhenAlertDisabled() {
     #expect(mock.processCount == 0)
 }
 
-@Test("manifest.json is valid JSON with updated v1.7.1 schema")
+@Test("manifest.json is valid JSON with updated v2.0.0 AI Environment schema")
 func manifestJSONValid() throws {
     let manifestURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -534,23 +534,29 @@ func manifestJSONValid() throws {
     let data = try Data(contentsOf: manifestURL)
     let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
-    #expect(obj["version"] as? String == "1.7.1")
+    #expect(obj["name"] as? String == "AI 环境")
+    #expect(obj["nameEn"] as? String == "AI Environment")
+    #expect(obj["version"] as? String == "2.0.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
-    #expect(obj["nameEn"] as? String == "Mac Monitor")
     #expect((obj["summaryEn"] as? String)?.isEmpty == false)
+    let slots = try #require(obj["slots"] as? [String: Any])
+    let sidebar = try #require(slots["sidebarPage"] as? [String: Any])
+    #expect(sidebar["title"] as? String == "AI 环境")
+    #expect(sidebar["titleEn"] as? String == "AI Env")
     let perms = try #require(obj["permissions"] as? [[String: Any]])
     let permKinds = Set(perms.compactMap { $0["kind"] as? String })
     #expect(permKinds.contains("system.telemetry"))
+    #expect(permKinds.contains("network.aiSoftwareUpdates"))
     #expect(permKinds.contains("system.maintenance"))
     #expect(permKinds.contains("host.notifications"))
     let options = try #require(obj["optionsSchema"] as? [[String: Any]])
+    // Strict visual-spec zero-config discipline: <= 2 high-value options
+    #expect(options.count <= 2)
     let keys = Set(options.compactMap { $0["key"] as? String })
+    #expect(keys.contains("silentAutoUpdate"))
     #expect(keys.contains("menuBarMetric"))
-    #expect(keys.contains("runawayProcessAlert"))
-    #expect(keys.contains("lowBatteryAlert"))
-    #expect(keys.contains("lowDiskAlert"))
 }
 
 // MARK: - Ring Buffer, Sparkline Normalization & v1.2.2 Bars Gating Tests
@@ -1192,8 +1198,9 @@ func serverOneClickOptimizeAndBilingual() throws {
     ], now: .now)
     server.handleMessageSync(["id": "p_en", "method": "page.render", "params": [:]], now: .now)
     let pageEN = try #require(captured.all().first { ($0["id"] as? String) == "p_en" }?["result"] as? [String: Any])
-    #expect(pageEN["title"] as? String == "Mac Monitor")
+    #expect(pageEN["title"] as? String == "AI Environment")
     let enActions = try #require(pageEN["headerActions"] as? [[String: Any]])
+    #expect(enActions.count <= 2)
     #expect(enActions.first { ($0["id"] as? String) == "optimize-now" }?["title"] as? String == "Optimize")
     let enBlocks = try #require(pageEN["blocks"] as? [[String: Any]])
     let enHero = try #require(enBlocks.first { ($0["id"] as? String) == "opt-status" })
@@ -1208,4 +1215,550 @@ func serverOneClickOptimizeAndBilingual() throws {
     let dismissedDoc = try #require(captured.all().first { ($0["id"] as? String) == "a2" }?["result"] as? [String: Any])
     let dismissedBlocks = try #require(dismissedDoc["blocks"] as? [[String: Any]])
     #expect(dismissedBlocks.contains { ($0["id"] as? String) == "opt-status" } == false)
+}
+
+// MARK: - AI Software & CLI Update Parser, Crypto Installer & Coordinator Tests
+
+@Test("EnvironmentUpdateAlgorithms compares SemVer/CalVer, protects stable channel from betas, and sorts Mole-style")
+func environmentUpdateVersionAndSortingAlgorithms() {
+    // SemVer & CalVer comparison
+    #expect(EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: "26.1123.101703", candidate: "26.1201.41126") == true)
+    #expect(EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: "26.1201.41126", candidate: "26.1123.101703") == false)
+    #expect(EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: "v2.3.2", candidate: "2.4.5") == true)
+    #expect(EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: "4.1.2,102", candidate: "4.1.2") == false)
+    #expect(EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: "2.0.0-beta.1", candidate: "2.0.0") == true)
+
+    // Mole stable-channel protection: stable installs never get nagged by prerelease/beta/rc/nightly
+    #expect(EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: "2.4.5", candidate: "2.5.0-beta.1") == false)
+    #expect(EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: "2.4.5", candidate: "2.5.0-rc.2") == false)
+    #expect(EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: "2.4.5", candidate: "2.5.0-nightly.3") == false)
+
+    // Mole sorting: updating -> updateAvailable (AI Apps before CLIs) -> deferredRunning -> failed -> updated -> upToDate
+    let items = [
+        EnvironmentSoftwareItem(id: "cli-latest", name: "gh", kind: .cli, sourceLabel: "Homebrew", installedVersion: "2.89.0", status: .upToDate),
+        EnvironmentSoftwareItem(id: "cli-done", name: "uv", kind: .cli, sourceLabel: "CLI", installedVersion: "0.13.13", status: .updated),
+        EnvironmentSoftwareItem(id: "cli-upd", name: "opencode", kind: .cli, sourceLabel: "CLI", installedVersion: "2.4.3", latestVersion: "2.4.5", status: .updateAvailable),
+        EnvironmentSoftwareItem(id: "app-upd", name: "ChatGPT", kind: .aiApp, sourceLabel: "AI 应用", installedVersion: "26.1123", latestVersion: "26.1201", status: .updateAvailable),
+        EnvironmentSoftwareItem(id: "app-def", name: "OpenCode", kind: .aiApp, sourceLabel: "AI 应用", installedVersion: "2.3.2", latestVersion: "2.4.5", status: .deferredRunning),
+        EnvironmentSoftwareItem(id: "cli-fail", name: "bad-cli", kind: .cli, sourceLabel: "npm", installedVersion: "1.0.0", latestVersion: "1.1.0", status: .failed("timeout")),
+        EnvironmentSoftwareItem(id: "app-now", name: "ZCode", kind: .aiApp, sourceLabel: "AI 应用", installedVersion: "4.1.2", latestVersion: "4.2.0", status: .updating),
+    ]
+    let sorted = EnvironmentUpdateAlgorithms.sortItems(items)
+    #expect(sorted.map(\.id) == ["app-now", "app-upd", "cli-upd", "app-def", "cli-fail", "cli-done", "cli-latest"])
+}
+
+@Test("AIDesktopAppCatalog strictly matches AI desktop apps and excludes non-AI apps")
+func aiDesktopAppCatalogStrictFiltering() {
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.openai.codex", appFileName: "ChatGPT.app")?.displayName == "ChatGPT")
+    #expect(AIDesktopAppCatalog.match(bundleID: "dev.zcode.app", appFileName: "ZCode.app")?.displayName == "ZCode")
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.google.antigravity", appFileName: "Antigravity.app")?.displayName == "Antigravity")
+    #expect(AIDesktopAppCatalog.match(bundleID: "ai.opencode.desktop", appFileName: "OpenCode.app")?.displayName == "OpenCode")
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.minimax.agent.cn.inside", appFileName: "MiniMax Inside Code.app")?.displayName == "MiniMax Inside Code")
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.anthropic.claudefordesktop", appFileName: "Claude.app")?.displayName == "Claude")
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.todesktop.230313mzl4w4u92", appFileName: "Cursor.app")?.displayName == "Cursor")
+
+    // Strictly excludes non-AI desktop software
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.google.Chrome", appFileName: "Google Chrome.app") == nil)
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.tencent.qq", appFileName: "QQ.app") == nil)
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.tencent.xinWeChat", appFileName: "WeChat.app") == nil)
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.apple.Safari", appFileName: "Safari.app") == nil)
+}
+
+@Test("Official feed parsers handle Cask arm64, Electron app-update/latest-mac, Sparkle XML, Homebrew, npm, bun, uv, pipx, PyPI, and GitHub")
+func officialFeedAndCLIParsers() throws {
+    // 1. Homebrew Cask JSON with arm64 variation
+    let caskJSON = """
+    {
+      "version": "26.1201.41126,170000",
+      "url": "https://cdn.example.com/app-x64.zip",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "variations": {
+        "arm64_sequoia": {
+          "version": "26.1201.41126",
+          "url": "https://cdn.example.com/app-arm64.zip",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      }
+    }
+    """.data(using: .utf8)!
+    let caskRel = try #require(EnvironmentUpdateAlgorithms.parseHomebrewCaskJSON(caskJSON, preferArm64: true))
+    #expect(caskRel.version == "26.1201.41126")
+    #expect(caskRel.downloadURL == "https://cdn.example.com/app-arm64.zip")
+    #expect(caskRel.sha256 == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+    // 2. Electron app-update.yml rejects dev localhost, accepts HTTPS generic & GitHub
+    let devLocalhostYML = "provider: generic\nurl: http://localhost:8081\n"
+    #expect(EnvironmentUpdateAlgorithms.parseElectronAppUpdateConfig(devLocalhostYML) == nil)
+    let prodElectronYML = "provider: generic\nurl: https://releases.example.com/desktop\nchannel: inside\n"
+    #expect(EnvironmentUpdateAlgorithms.parseElectronAppUpdateConfig(prodElectronYML) == "https://releases.example.com/desktop/inside-mac.yml")
+    let ghElectronYML = "provider: github\nowner: anomalyco\nrepo: opencode\n"
+    #expect(EnvironmentUpdateAlgorithms.parseElectronAppUpdateConfig(ghElectronYML) == "https://github.com/anomalyco/opencode/releases/latest/download/latest-mac.yml")
+
+    // 3. Electron latest-mac.yml prefers arm64 .zip and parses Base64 SHA-512
+    let latestMacYML = """
+    version: 2.4.5
+    files:
+      - url: OpenCode-2.4.5-x64.zip
+        sha512: X64HASH==
+      - url: OpenCode-2.4.5-arm64.zip
+        sha512: ARM64HASH==
+    """
+    let electronRel = try #require(EnvironmentUpdateAlgorithms.parseElectronMacYML(latestMacYML, baseURL: "https://cdn.example.com/releases/latest-mac.yml"))
+    #expect(electronRel.version == "2.4.5")
+    #expect(electronRel.downloadURL == "https://cdn.example.com/releases/OpenCode-2.4.5-arm64.zip")
+    #expect(electronRel.sha512Base64 == "ARM64HASH==")
+
+    // 4. Sparkle XML appcast
+    let sparkleXML = """
+    <rss><channel>
+      <item><enclosure url="https://cdn.example.com/App-1.0.zip" sparkle:shortVersionString="1.0.0"/></item>
+      <item><enclosure url="https://cdn.example.com/App-1.2.zip" sparkle:shortVersionString="1.2.0"/></item>
+    </channel></rss>
+    """
+    let sparkleRel = try #require(EnvironmentUpdateAlgorithms.parseSparkleAppcastXML(sparkleXML))
+    #expect(sparkleRel.version == "1.2.0")
+    #expect(sparkleRel.downloadURL == "https://cdn.example.com/App-1.2.zip")
+
+    // 5. Homebrew outdated JSON resilient against leading API download banner & pinned formulae
+    let brewOutdated = """
+    ==> Downloading Homebrew API data
+    {"formulae": [
+      {"name": "gh", "installed_versions": ["2.88.0"], "current_version": "2.89.0", "pinned": false},
+      {"name": "pinned-cli", "installed_versions": ["1.0.0"], "current_version": "2.0.0", "pinned": true}
+    ]}
+    """.data(using: .utf8)!
+    let brewParsed = EnvironmentUpdateAlgorithms.parseHomebrewOutdatedFormulaeJSON(brewOutdated)
+    #expect(brewParsed.count == 1)
+    #expect(brewParsed[0].name == "gh" && brewParsed[0].latest == "2.89.0")
+
+    // 6. npm global list skips core npm & corepack
+    let npmList = """
+    {"dependencies": {
+      "npm": {"version": "11.0.0"},
+      "corepack": {"version": "0.31.0"},
+      "@larksuite/cli": {"version": "1.0.99"},
+      "@anthropic-ai/claude-code": {"version": "2.1.337"}
+    }}
+    """.data(using: .utf8)!
+    let npmPkgs = EnvironmentUpdateAlgorithms.parseNpmGlobalListJSON(npmList)
+    #expect(npmPkgs.map(\.package) == ["@anthropic-ai/claude-code", "@larksuite/cli"])
+
+    let npmOutdated = """
+    {"@larksuite/cli": {"current": "1.0.99", "latest": "1.0.100"}}
+    """.data(using: .utf8)!
+    let npmOutMap = EnvironmentUpdateAlgorithms.parseNpmOutdatedJSON(npmOutdated)
+    #expect(npmOutMap["@larksuite/cli"]?.latest == "1.0.100")
+
+    // 7. bun global package.json, uv tool list, pipx list, PyPI, GitHub, CLI --version
+    let bunPkg = #"{"dependencies": {"@openai/codex": "^0.10.2", "opencode-ai": "~2.4.0"}}"#.data(using: .utf8)!
+    let bunPkgs = EnvironmentUpdateAlgorithms.parseBunGlobalPackageJSON(bunPkg)
+    #expect(bunPkgs.count == 2)
+    #expect(bunPkgs[0].package == "@openai/codex" && bunPkgs[0].version == "0.10.2")
+
+    let uvList = "google-colab-cli v0.8.0\n- colab\n"
+    let uvTools = EnvironmentUpdateAlgorithms.parseUvToolList(uvList)
+    #expect(uvTools.count == 1 && uvTools[0].package == "google-colab-cli" && uvTools[0].version == "0.8.0")
+
+    let pipxJSON = #"{"venvs": {"aider-chat": {"metadata": {"main_package": {"package_version": "0.85.0"}}}}}"#.data(using: .utf8)!
+    let pipxTools = EnvironmentUpdateAlgorithms.parsePipxListJSON(pipxJSON)
+    #expect(pipxTools.count == 1 && pipxTools[0].package == "aider-chat" && pipxTools[0].version == "0.85.0")
+
+    #expect(EnvironmentUpdateAlgorithms.parsePyPILatestVersion(#"{"info": {"version": "0.8.1"}}"#.data(using: .utf8)!) == "0.8.1")
+    #expect(EnvironmentUpdateAlgorithms.parseGitHubReleaseTag(#"{"tag_name": "v0.13.13"}"#.data(using: .utf8)!) == "0.13.13")
+    #expect(EnvironmentUpdateAlgorithms.extractVersionToken(from: "uv 0.13.10 (abc123 2026-11-01)") == "0.13.10")
+}
+
+@Test("AtomicAppBundleInstaller verifies SHA-256/SHA-512, rejects bundle ID mismatch, and swaps atomically")
+func atomicAppBundleInstallerCryptoAndSwap() throws {
+    let root = try makeIsolatedTempDir("installer")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let fm = FileManager.default
+
+    // Hash checks (SHA-256 of "hello" = 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824)
+    let sampleFile = root.appendingPathComponent("payload.bin")
+    try Data("hello".utf8).write(to: sampleFile)
+    #expect(AtomicAppBundleInstaller.verifySHA256(fileURL: sampleFile, expectedHex: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824") == true)
+    #expect(AtomicAppBundleInstaller.verifySHA256(fileURL: sampleFile, expectedHex: "0000000000000000000000000000000000000000000000000000000000000000") == false)
+    // Base64 SHA-512 of "hello"
+    #expect(AtomicAppBundleInstaller.verifySHA512Base64(fileURL: sampleFile, expectedBase64: "m3HSJL1i83hdltRq0+o9czGb+8KJDKra4t/3JRlnPKcjI8PZm6XBHXx6zG4UuMXaDEZjR1wuXDre9G9zvN7AQw==") == true)
+    #expect(AtomicAppBundleInstaller.verifySHA512Base64(fileURL: sampleFile, expectedBase64: "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000==") == false)
+
+    func createDummyApp(at dir: URL, name: String, bundleID: String, version: String) throws -> URL {
+        let appURL = dir.appendingPathComponent("\(name).app", isDirectory: true)
+        let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+        try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+        let plist: [String: Any] = ["CFBundleIdentifier": bundleID, "CFBundleShortVersionString": version]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contents.appendingPathComponent("Info.plist"))
+        return appURL
+    }
+
+    let appsDir = root.appendingPathComponent("Apps", isDirectory: true)
+    let stageDir = root.appendingPathComponent("Stage", isDirectory: true)
+    try fm.createDirectory(at: appsDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+
+    let targetApp = try createDummyApp(at: appsDir, name: "ChatGPT", bundleID: "com.openai.codex", version: "1.0.0")
+    let wrongBundleApp = try createDummyApp(at: stageDir, name: "Wrong", bundleID: "com.evil.spoof", version: "2.0.0")
+    let validStagedApp = try createDummyApp(at: stageDir, name: "ChatGPT", bundleID: "com.openai.codex", version: "2.0.0")
+
+    // Rejects mismatched Bundle ID
+    let mismatchRes = AtomicAppBundleInstaller.atomicReplaceApp(
+        stagedAppURL: wrongBundleApp,
+        targetAppURL: targetApp,
+        expectedBundleID: "com.openai.codex",
+        verifyCodesign: false
+    )
+    if case .failed = mismatchRes {
+        #expect(true)
+    } else {
+        Issue.record("Expected bundle ID mismatch failure, got \(mismatchRes)")
+    }
+
+    // Atomic replacement succeeds and updates Info.plist cleanly
+    let okRes = AtomicAppBundleInstaller.atomicReplaceApp(
+        stagedAppURL: validStagedApp,
+        targetAppURL: targetApp,
+        expectedBundleID: "com.openai.codex",
+        verifyCodesign: false
+    )
+    #expect(okRes == .installed)
+    let updatedData = try Data(contentsOf: targetApp.appendingPathComponent("Contents/Info.plist"))
+    let updatedPlist = try #require(PropertyListSerialization.propertyList(from: updatedData, options: [], format: nil) as? [String: Any])
+    #expect(updatedPlist["CFBundleShortVersionString"] as? String == "2.0.0")
+}
+
+private struct MockEnvScanner: EnvironmentScanning {
+    let items: [EnvironmentSoftwareItem]
+    func scanEnvironment(onProgress: @escaping @Sendable (Double, String) -> Void) -> [EnvironmentSoftwareItem] {
+        onProgress(0.5, "mock scanning")
+        return items
+    }
+}
+
+private final class MockEnvItemUpdater: EnvironmentItemUpdating, @unchecked Sendable {
+    private let lock = NSLock()
+    var behavior: @Sendable (EnvironmentSoftwareItem, Bool) -> AtomicAppBundleInstaller.InstallResult
+    var calls: [(id: String, silent: Bool)] = []
+
+    init(behavior: @escaping @Sendable (EnvironmentSoftwareItem, Bool) -> AtomicAppBundleInstaller.InstallResult) {
+        self.behavior = behavior
+    }
+
+    func update(item: EnvironmentSoftwareItem, silent: Bool) -> AtomicAppBundleInstaller.InstallResult {
+        lock.withLock { calls.append((item.id, silent)) }
+        return behavior(item, silent)
+    }
+
+    func recordedCalls() -> [(id: String, silent: Bool)] {
+        lock.withLock { calls }
+    }
+}
+
+@Test("EnvironmentUpdateCoordinator runs silent auto-update deferring running AI apps, supports one-click update & failed retry")
+func environmentUpdateCoordinatorSilentAndManualFlows() throws {
+    let root = try makeIsolatedTempDir("env-coord")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let items = [
+        EnvironmentSoftwareItem(
+            id: "app-chatgpt",
+            name: "ChatGPT",
+            kind: .aiApp,
+            sourceLabel: "AI 应用",
+            installedVersion: "26.1123",
+            latestVersion: "26.1201",
+            bundleIdentifier: "com.openai.codex",
+            installPath: "/Applications/ChatGPT.app",
+            updateSource: .directArchive(url: "https://example.com/chatgpt.zip", sha256: nil, sha512Base64: nil),
+            status: .updateAvailable,
+            isRunning: true
+        ),
+        EnvironmentSoftwareItem(
+            id: "cli-opencode",
+            name: "opencode",
+            kind: .cli,
+            sourceLabel: "CLI",
+            installedVersion: "2.4.3",
+            latestVersion: "2.4.5",
+            updateSource: .standaloneCLI(executablePath: "/usr/local/bin/opencode", upgradeArgs: ["upgrade"], extraPathDir: nil),
+            status: .updateAvailable
+        ),
+        EnvironmentSoftwareItem(
+            id: "cli-flaky",
+            name: "flaky-cli",
+            kind: .cli,
+            sourceLabel: "npm",
+            installedVersion: "1.0.0",
+            latestVersion: "1.1.0",
+            updateSource: .npmGlobal(package: "flaky-cli", npmExecutable: "/usr/local/bin/npm", binDir: "/usr/local/bin"),
+            status: .updateAvailable
+        ),
+    ]
+
+    let attemptLock = NSLock()
+    final class FlakyCounter: @unchecked Sendable { var flakyAttempts = 0 }
+    let counter = FlakyCounter()
+
+    let itemUpdater = MockEnvItemUpdater { item, silent in
+        if item.id == "app-chatgpt" {
+            return silent ? .deferredRunning : .installed
+        }
+        if item.id == "cli-flaky" {
+            let n = attemptLock.withLock { () -> Int in
+                counter.flakyAttempts += 1
+                return counter.flakyAttempts
+            }
+            return n == 1 ? .failed("network blip") : .installed
+        }
+        return .installed
+    }
+
+    let coordinator = EnvironmentUpdateCoordinator(
+        scanner: MockEnvScanner(items: items),
+        itemUpdater: itemUpdater,
+        minStepDurationSeconds: 0
+    )
+    coordinator.configureDataDirectory(root.path)
+
+    // 1. Scheduled check + silent auto-update -> updates opencode, defers running ChatGPT, fails flaky-cli once
+    let silentDone = DispatchSemaphore(value: 0)
+    final class SummaryBox: @unchecked Sendable { var summary: EnvironmentUpdateSummary? }
+    let silentBox = SummaryBox()
+
+    let started = coordinator.triggerCheck(
+        now: .now,
+        silentAutoUpdateAfterCheck: true,
+        onStateChange: { _ in },
+        onSilentCompleted: { summary in
+            silentBox.summary = summary
+            silentDone.signal()
+        }
+    )
+    #expect(started == true)
+    #expect(silentDone.wait(timeout: .now() + 5.0) == .success)
+
+    let silentSummary = try #require(silentBox.summary)
+    #expect(silentSummary.wasSilent == true)
+    #expect(silentSummary.updatedCount == 1)
+    #expect(silentSummary.deferredCount == 1)
+    #expect(silentSummary.failedCount == 1)
+    #expect(silentSummary.updatedNames == ["opencode"])
+
+    let stateAfterSilent = coordinator.currentState(now: .now)
+    #expect(stateAfterSilent.items.first { $0.id == "app-chatgpt" }?.status == .deferredRunning)
+    #expect(stateAfterSilent.items.first { $0.id == "cli-opencode" }?.status == .updated)
+    // Mole-style ordering: deferred/failed stay above completed items
+    let idxDeferred = try #require(stateAfterSilent.items.firstIndex { $0.id == "app-chatgpt" })
+    let idxCompleted = try #require(stateAfterSilent.items.firstIndex { $0.id == "cli-opencode" })
+    #expect(idxDeferred < idxCompleted)
+
+    // 2. Single-item retry on `.failed` item MUST succeed!
+    let retryDone = DispatchSemaphore(value: 0)
+    let retryBox = SummaryBox()
+    let retried = coordinator.triggerUpdateItem(
+        itemID: "cli-flaky",
+        now: .now,
+        onStateChange: { _ in },
+        onCompleted: { summary in
+            retryBox.summary = summary
+            retryDone.signal()
+        }
+    )
+    #expect(retried == true)
+    #expect(retryDone.wait(timeout: .now() + 5.0) == .success)
+    #expect(retryBox.summary?.updatedCount == 1)
+    #expect(coordinator.currentState(now: .now).items.first { $0.id == "cli-flaky" }?.status == .updated)
+
+    // 3. Manual one-click update-all updates the remaining deferred ChatGPT app
+    let manualDone = DispatchSemaphore(value: 0)
+    let manualBox = SummaryBox()
+    let manualStarted = coordinator.triggerUpdateAll(
+        now: .now,
+        silent: false,
+        onStateChange: { _ in },
+        onCompleted: { summary in
+            manualBox.summary = summary
+            manualDone.signal()
+        }
+    )
+    #expect(manualStarted == true)
+    #expect(manualDone.wait(timeout: .now() + 5.0) == .success)
+    #expect(manualBox.summary?.updatedCount == 1)
+    #expect(coordinator.currentState(now: .now).pendingUpdateCount == 0)
+}
+
+// MARK: - Keep Screen Awake & External Display Off Tests
+
+private final class MockDisplayPowerController: DisplayPowerControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    var state: DisplayPowerState
+    var shutdownCalled = false
+    var externalActionCalls = 0
+
+    init(state: DisplayPowerState) {
+        self.state = state
+    }
+
+    func currentState(now: Date) -> DisplayPowerState {
+        lock.withLock { state }
+    }
+
+    func toggleKeepAwake(now: Date) -> DisplayPowerActionResult {
+        lock.withLock {
+            if state.keepAwakeEnabled {
+                state.keepAwakeEnabled = false
+                state.keepAwakeAssertionActive = false
+                state.keepAwakeStartedAt = nil
+                state.keepAwakePauseReason = nil
+                return DisplayPowerActionResult(success: true, mode: "keep_awake_off", messageZh: "已关闭屏幕常亮", messageEn: "Keep Awake disabled")
+            } else {
+                state.keepAwakeEnabled = true
+                state.keepAwakeAssertionActive = true
+                state.keepAwakeStartedAt = now
+                state.keepAwakePauseReason = nil
+                return DisplayPowerActionResult(success: true, mode: "keep_awake_on", messageZh: "已开启屏幕常亮", messageEn: "Keep Awake enabled")
+            }
+        }
+    }
+
+    func evaluateSafetyGuards(power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date) {
+        lock.withLock {
+            guard state.keepAwakeEnabled else { return }
+            let lowBattery = power.hasBattery && !power.isPluggedIn && (power.batteryPercent ?? 100) <= 20
+            if lowBattery {
+                state.keepAwakeAssertionActive = false
+                state.keepAwakePauseReason = .lowBattery
+            } else if thermal == .critical {
+                state.keepAwakeAssertionActive = false
+                state.keepAwakePauseReason = .criticalThermal
+            } else if state.keepAwakePauseReason != nil {
+                state.keepAwakeAssertionActive = true
+                state.keepAwakePauseReason = nil
+            }
+        }
+    }
+
+    func toggleOrSleepExternalDisplay(now: Date) -> DisplayPowerActionResult {
+        lock.withLock {
+            externalActionCalls += 1
+            if state.supportsSessionExternalToggle {
+                if state.externalDisplaySessionDisabled {
+                    state.activeExternalDisplayCount = 1
+                    state.disabledExternalDisplayCount = 0
+                    return DisplayPowerActionResult(success: true, mode: "external_enabled", messageZh: "已开启外接显示器", messageEn: "External display enabled")
+                } else {
+                    state.activeExternalDisplayCount = 0
+                    state.disabledExternalDisplayCount = 1
+                    return DisplayPowerActionResult(success: true, mode: "external_disabled", messageZh: "已关闭外接显示器", messageEn: "External display disabled")
+                }
+            } else if state.hasAnyExternalDisplay {
+                return DisplayPowerActionResult(success: true, mode: "display_sleep", messageZh: "已熄灭外接显示器", messageEn: "External display slept")
+            }
+            return DisplayPowerActionResult(success: false, mode: "no_external", messageZh: "未检测到外接显示器", messageEn: "No external display")
+        }
+    }
+
+    func shutdown() {
+        lock.withLock {
+            shutdownCalled = true
+            state.keepAwakeEnabled = false
+            state.keepAwakeAssertionActive = false
+        }
+    }
+}
+
+@Test("Server toggles Keep Screen Awake, External Display Off, respects Mole safety guards, and releases assertion on shutdown")
+func serverKeepAwakeAndExternalDisplayFlows() throws {
+    let t0 = Date(timeIntervalSince1970: 5_000_000)
+    let mockCollector = MockCollector(snapshot: makeFixtureSnapshot(now: t0))
+    let mockDisplay = MockDisplayPowerController(
+        state: DisplayPowerState(
+            hasBuiltinDisplay: true,
+            activeExternalDisplayCount: 1,
+            disabledExternalDisplayCount: 0
+        )
+    )
+    let captured = CapturedMessages()
+    let server = MacMonitorServer(
+        collector: mockCollector,
+        displayPower: mockDisplay,
+        writer: { captured.append($0) },
+        enableTimer: false
+    )
+
+    server.handleMessageSync(["id": "h1", "method": "plugin.handshake", "params": ["hostVersion": "1.3.7", "locale": "zh-Hans"]], now: t0)
+
+    // 1. Toggle Keep Awake ON -> page subtitle + quick controls + popover Signal Orange keycap + menu bar tooltip update
+    server.handleMessageSync(["id": "ka1", "method": "page.action", "params": ["actionId": "toggle-keep-awake"]], now: t0)
+    let pageAwake = try #require(captured.all().first { ($0["id"] as? String) == "ka1" }?["result"] as? [String: Any])
+    #expect((pageAwake["subtitle"] as? String)?.contains("屏幕常亮中") == true)
+    let blocksAwake = try #require(pageAwake["blocks"] as? [[String: Any]])
+    let quickBar = try #require(blocksAwake.first { ($0["id"] as? String) == "page-quick-controls" })
+    let quickItems = try #require(quickBar["items"] as? [[String: Any]])
+    let kaBtn = try #require(quickItems.first { ($0["id"] as? String) == "toggle-keep-awake" })
+    #expect(kaBtn["systemImage"] as? String == "cup.and.saucer.fill")
+    #expect((kaBtn["title"] as? String)?.contains("常亮中") == true)
+
+    // Visual spec check: at most 1 primary button on entire main page
+    let headerActions = try #require(pageAwake["headerActions"] as? [[String: Any]])
+    #expect(headerActions.count <= 2)
+    let allPagePrimaryCount = headerActions.filter { ($0["style"] as? String) == "primary" }.count
+        + quickItems.filter { ($0["style"] as? String) == "primary" }.count
+    #expect(allPagePrimaryCount <= 1)
+
+    // Popover shows lit Signal Orange primary Keep Awake keycap + external display off keycap
+    server.handleMessageSync(["id": "pop1", "method": "popover.render", "params": [:]], now: t0.addingTimeInterval(0.05))
+    let pop1 = try #require(captured.all().first { ($0["id"] as? String) == "pop1" }?["result"] as? [String: Any])
+    let popBlocks = try #require(pop1["blocks"] as? [[String: Any]])
+    let popActionBar = try #require(popBlocks.first { ($0["id"] as? String) == "pop-actions" })
+    let popButtons = try #require(popActionBar["items"] as? [[String: Any]])
+    let popAwake = try #require(popButtons.first { ($0["id"] as? String) == "toggle-keep-awake" })
+    #expect(popAwake["style"] as? String == "primary")
+    #expect(popAwake["title"] as? String == "常亮中")
+    let popExtOff = try #require(popButtons.first { ($0["id"] as? String) == "toggle-external-display" })
+    #expect(popExtOff["title"] as? String == "关外接屏")
+
+    // Menu bar tooltip reflects active Keep Awake
+    server.handleMessageSync(["id": "mb1", "method": "menubar.render", "params": [:]], now: t0.addingTimeInterval(600))
+    let mb1 = try #require(captured.all().first { ($0["id"] as? String) == "mb1" }?["result"] as? [String: Any])
+    #expect((mb1["tooltip"] as? String)?.contains("屏幕常亮：已开启（持续 10m）") == true)
+
+    // 2. Toggle External Display OFF -> shows restore callout & flips button to "开启外接显示器"
+    server.handleMessageSync(["id": "ext1", "method": "page.action", "params": ["actionId": "toggle-external-display"]], now: t0.addingTimeInterval(1))
+    let pageExtOff = try #require(captured.all().first { ($0["id"] as? String) == "ext1" }?["result"] as? [String: Any])
+    let extOffBlocks = try #require(pageExtOff["blocks"] as? [[String: Any]])
+    #expect(extOffBlocks.contains { ($0["id"] as? String) == "page-ext-display-off" } == true)
+    let extOffQuick = try #require(extOffBlocks.first { ($0["id"] as? String) == "page-quick-controls" }?["items"] as? [[String: Any]])
+    #expect(extOffQuick.first { ($0["id"] as? String) == "toggle-external-display" }?["title"] as? String == "开启外接显示器")
+
+    // 3. Toggle External Display back ON -> clears restore callout
+    server.handleMessageSync(["id": "ext2", "method": "page.action", "params": ["actionId": "toggle-external-display"]], now: t0.addingTimeInterval(2))
+    let pageExtOn = try #require(captured.all().first { ($0["id"] as? String) == "ext2" }?["result"] as? [String: Any])
+    let extOnBlocks = try #require(pageExtOn["blocks"] as? [[String: Any]])
+    #expect(extOnBlocks.contains { ($0["id"] as? String) == "page-ext-display-off" } == false)
+
+    // 4. Mole battery safety guard pauses Keep Awake on <=20% unplugged battery
+    let lowBatteryPower = PowerSnapshot(
+        hasBattery: true,
+        batteryPercent: 18,
+        isCharging: false,
+        isPluggedIn: false,
+        timeRemainingMinutes: 30,
+        cycleCount: 100,
+        healthPercent: 90,
+        condition: "正常",
+        batteryTempCelsius: 30,
+        adapterWatts: nil,
+        systemPowerWatts: 12,
+        batteryPowerWatts: 12
+    )
+    mockDisplay.evaluateSafetyGuards(power: lowBatteryPower, thermal: .nominal, now: t0.addingTimeInterval(3))
+    #expect(mockDisplay.currentState(now: t0).keepAwakePauseReason == .lowBattery)
+    #expect(mockDisplay.currentState(now: t0).keepAwakeAssertionActive == false)
+
+    // 5. Plugin shutdown cleanly releases Keep Awake assertion
+    server.handleMessageSync(["method": "plugin.shutdown", "params": [:]], now: t0.addingTimeInterval(4))
+    #expect(mockDisplay.shutdownCalled == true)
+    #expect(mockDisplay.currentState(now: t0).keepAwakeEnabled == false)
 }

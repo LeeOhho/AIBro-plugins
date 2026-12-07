@@ -9,6 +9,8 @@ public struct MonitorOptions: Sendable, Equatable {
     public var runawayProcessAlert: Bool = true
     public var lowBatteryAlert: Bool = true
     public var lowDiskAlert: Bool = true
+    public var silentAutoUpdate: Bool = true
+    public var updateCheckHours: Double = 6.0
 
     public init() {}
 
@@ -25,18 +27,24 @@ public struct MonitorOptions: Sendable, Equatable {
         if let v = raw["runawayProcessAlert"] as? Bool { runawayProcessAlert = v }
         if let v = raw["lowBatteryAlert"] as? Bool { lowBatteryAlert = v }
         if let v = raw["lowDiskAlert"] as? Bool { lowDiskAlert = v }
+        if let v = raw["silentAutoUpdate"] as? Bool { silentAutoUpdate = v }
+        if let v = raw["updateCheckHours"] as? String, let hrs = Double(v) {
+            updateCheckHours = min(72, max(1, hrs))
+        } else if let v = raw["updateCheckHours"] as? NSNumber {
+            updateCheckHours = min(72, max(1, v.doubleValue))
+        }
     }
 }
 
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
-    public static let pluginName = "本机监控"
-    public static let pluginVersion = "1.7.1"
+    public static let pluginName = "AI 环境"
+    public static let pluginVersion = "2.0.0"
 
     // MARK: Formatting & Localization Helpers
 
     public static func localizedPluginName(_ locale: MonitorLocale) -> String {
-        locale.text("本机监控", "Mac Monitor")
+        locale.text("AI 环境", "AI Environment")
     }
 
     public static func formatRate(_ bytesPerSec: Double, compact: Bool = false) -> String {
@@ -377,6 +385,229 @@ public enum MacMonitorPresenter {
         }
     }
 
+    // MARK: AI Software & CLI Update Live Progress Hero & Mole-Style List Blocks
+
+    public static func updateBannerBlock(
+        state: EnvironmentUpdateUIState,
+        now: Date,
+        compact: Bool,
+        locale: MonitorLocale
+    ) -> [String: Any]? {
+        guard state.shouldShowBanner(now: now, compact: compact) else { return nil }
+        let blockID = compact ? "pop-update-status" : "update-status"
+
+        switch state.phase {
+        case .idle:
+            return nil
+
+        case let .checking(progressFraction, detail):
+            let pct = Int((min(0.95, max(0.08, progressFraction)) * 100).rounded())
+            return [
+                "type": "hero",
+                "id": blockID,
+                "title": locale.text("检查 AI 环境更新", "Checking AI Environment"),
+                "value": "\(pct)%",
+                "subtitle": locale.isEnglish ? "Scanning installed AI apps & local CLIs…" : detail,
+                "progress": min(0.95, max(0.08, progressFraction)),
+                "tone": "accent",
+            ]
+
+        case let .updating(stepIndex, totalSteps, currentName, progressFraction, updatedSoFar, _):
+            let pct = Int((min(0.99, max(0.06, progressFraction)) * 100).rounded())
+            let title = locale.text(
+                "正在更新 · \(stepIndex)/\(totalSteps)（\(pct)%）",
+                "Updating · \(stepIndex)/\(totalSteps) (\(pct)%)"
+            )
+            let value = updatedSoFar > 0
+                ? locale.text("已更新 \(updatedSoFar)/\(totalSteps)", "Updated \(updatedSoFar)/\(totalSteps)")
+                : "\(pct)%"
+            return [
+                "type": "hero",
+                "id": blockID,
+                "title": title,
+                "value": value,
+                "subtitle": locale.text("正在更新 \(currentName)…", "Updating \(currentName)…"),
+                "progress": min(0.96, max(0.06, progressFraction)),
+                "tone": "accent",
+            ]
+
+        case let .finished(summary, dismissed):
+            guard !dismissed else { return nil }
+            let allOK = summary.failedCount == 0 && summary.deferredCount == 0
+            let title = allOK
+                ? locale.text("更新完成 · \(summary.updatedCount)/\(summary.totalAttempted)", "Updated · \(summary.updatedCount)/\(summary.totalAttempted)")
+                : locale.text("更新完成 · 部分待处理", "Update Finished · Partial")
+            let value: String = if summary.updatedCount > 0 {
+                locale.text("已更新 \(summary.updatedCount) 项", "Updated \(summary.updatedCount)")
+            } else if summary.deferredCount > 0 {
+                locale.text("\(summary.deferredCount) 项待退出应用", "\(summary.deferredCount) Awaiting Quit")
+            } else {
+                locale.text("未完成更新", "Update Failed")
+            }
+            var subParts: [String] = []
+            if !summary.updatedNames.isEmpty {
+                let preview = summary.updatedNames.prefix(3).joined(separator: "、")
+                let suffix = summary.updatedNames.count > 3 ? locale.text(" 等", "…") : ""
+                subParts.append("\(preview)\(suffix)")
+            }
+            if summary.deferredCount > 0 {
+                subParts.append(locale.text("\(summary.deferredCount) 个运行中应用已跳过", "\(summary.deferredCount) running app skipped"))
+            }
+            if summary.failedCount > 0 {
+                subParts.append(locale.text("\(summary.failedCount) 项失败", "\(summary.failedCount) failed"))
+            }
+            subParts.append(String(format: "%.1fs", summary.durationSeconds))
+            var block: [String: Any] = [
+                "type": "hero",
+                "id": blockID,
+                "title": title,
+                "value": value,
+                "subtitle": subParts.joined(separator: " · "),
+                "progress": 1.0,
+                "tone": allOK ? "success" : (summary.updatedCount > 0 ? "warning" : "critical"),
+            ]
+            if !compact {
+                block["actions"] = [
+                    [
+                        "id": "update-dismiss",
+                        "title": locale.text("完成", "Done"),
+                        "style": "quiet",
+                    ],
+                ]
+            }
+            return block
+        }
+    }
+
+    public static func environmentUpdatesListBlock(
+        state: EnvironmentUpdateUIState,
+        options: MonitorOptions,
+        locale: MonitorLocale
+    ) -> [String: Any]? {
+        guard !state.items.isEmpty else { return nil }
+        let sorted = EnvironmentUpdateAlgorithms.sortItems(state.items)
+        var visible: [EnvironmentSoftwareItem] = []
+        var upToDateCLICount = 0
+        for item in sorted {
+            if item.status != .upToDate || item.kind == .aiApp {
+                visible.append(item)
+            } else if upToDateCLICount < 8 {
+                visible.append(item)
+                upToDateCLICount += 1
+            }
+            if visible.count >= 20 { break }
+        }
+
+        let rows: [[String: Any]] = visible.map { item in
+            let symbol: String = switch item.status {
+            case .updated: "checkmark.circle"
+            case .updating: "arrow.triangle.2.circlepath"
+            case .failed: "exclamationmark.triangle"
+            default: item.kind == .aiApp ? "app.badge" : "terminal"
+            }
+
+            let sourceText = item.kind == .aiApp ? locale.text("AI 应用", "AI App") : item.sourceLabel
+            var subtitleParts = [sourceText]
+            if item.isRunning && item.status.isPendingUpdate {
+                subtitleParts.append(locale.text("运行中", "Running"))
+            }
+
+            var row: [String: Any] = [
+                "id": "env-\(item.id)",
+                "symbol": symbol,
+                "title": item.name,
+                "subtitle": subtitleParts.joined(separator: " · "),
+            ]
+
+            switch item.status {
+            case .updating:
+                row["secondaryValue"] = item.installedVersion
+                row["value"] = item.latestVersion.map { "→ \($0)" } ?? locale.text("更新中…", "Updating…")
+                row["badge"] = locale.text("更新中", "Updating")
+                row["badgeTone"] = "accent"
+
+            case .updateAvailable:
+                row["secondaryValue"] = item.installedVersion
+                row["value"] = item.latestVersion.map { "→ \($0)" } ?? item.installedVersion
+                row["badge"] = locale.text("可更新", "Update")
+                row["badgeTone"] = "accent"
+                if item.canOneClickUpdate && !state.isBusy {
+                    row["action"] = [
+                        "id": "update-item",
+                        "title": locale.text("更新", "Update"),
+                        "style": "quiet",
+                        "payload": item.id,
+                    ]
+                }
+
+            case .deferredRunning:
+                row["secondaryValue"] = item.installedVersion
+                row["value"] = item.latestVersion.map { "→ \($0)" } ?? item.installedVersion
+                row["badge"] = locale.text("待退出", "In Use")
+                row["badgeTone"] = "warning"
+                if item.canOneClickUpdate && !state.isBusy {
+                    row["action"] = [
+                        "id": "update-item",
+                        "title": locale.text("更新", "Update"),
+                        "style": "quiet",
+                        "payload": item.id,
+                    ]
+                }
+
+            case let .failed(reason):
+                row["subtitle"] = "\(sourceText) · \(reason)"
+                row["secondaryValue"] = item.installedVersion
+                row["value"] = item.latestVersion.map { "→ \($0)" } ?? item.installedVersion
+                row["badge"] = locale.text("失败", "Failed")
+                row["badgeTone"] = "critical"
+                if !state.isBusy {
+                    row["action"] = [
+                        "id": "update-item",
+                        "title": locale.text("重试", "Retry"),
+                        "style": "quiet",
+                        "payload": item.id,
+                    ]
+                }
+
+            case .updated:
+                row["value"] = item.installedVersion
+                row["badge"] = locale.text("已更新", "Updated")
+                row["badgeTone"] = "success"
+
+            case .upToDate:
+                row["value"] = item.installedVersion
+                row["badge"] = locale.text("最新", "Latest")
+                row["badgeTone"] = "neutral"
+            }
+
+            return row
+        }
+
+        let pending = state.pendingUpdateCount
+        let autoTag = options.silentAutoUpdate
+            ? locale.text("静默更新开", "Auto On")
+            : locale.text("手动更新", "Manual")
+        let title: String = if pending > 0 {
+            locale.text(
+                "AI 软件与 CLI 更新 · \(pending) 项可更新 · \(autoTag)",
+                "AI Apps & CLIs · \(pending) available · \(autoTag)"
+            )
+        } else {
+            locale.text(
+                "AI 软件与 CLI · 全部最新（\(state.aiAppCount) 应用 / \(state.cliCount) CLI · \(autoTag)）",
+                "AI Apps & CLIs · Up to date (\(state.aiAppCount) apps / \(state.cliCount) CLIs · \(autoTag))"
+            )
+        }
+
+        return [
+            "type": "list",
+            "id": "page-updates",
+            "title": title,
+            "layout": "compact",
+            "rows": rows,
+        ]
+    }
+
     // MARK: Objective Highest-Priority Alert (No Subjective Health Score)
 
     public struct ActiveAlert: Sendable, Equatable {
@@ -483,8 +714,45 @@ public enum MacMonitorPresenter {
         options: MonitorOptions,
         locale: MonitorLocale = .zhHans,
         optimization: OptimizationUIState = .idle,
+        updates: EnvironmentUpdateUIState = .empty,
+        displayPower: DisplayPowerState = .initial,
         now: Date = .now
     ) -> [String: Any] {
+        // Live update sweep & 3-second green aha-moment pulse in the macOS menu bar
+        if updates.shouldShowMenuBarPulse(now: now) {
+            switch updates.phase {
+            case let .updating(stepIndex, totalSteps, currentName, progressFraction, _, _):
+                let pct = Int((min(0.99, max(0.06, progressFraction)) * 100).rounded())
+                return [
+                    "pluginID": pluginID,
+                    "pluginName": localizedPluginName(locale),
+                    "symbol": "arrow.down.circle",
+                    "compactText": "\(pct)%",
+                    "standardText": locale.text("更新 \(stepIndex)/\(totalSteps)", "Upd \(stepIndex)/\(totalSteps)"),
+                    "detailedText": locale.text("正在更新 \(currentName)", "Updating \(currentName)"),
+                    "gaugeFraction": min(0.96, max(0.06, progressFraction)),
+                    "tone": "accent",
+                    "tooltip": "\(localizedPluginName(locale))\n\(locale.text("正在更新", "Updating")) \(currentName) (\(stepIndex)/\(totalSteps))",
+                    "needsAttention": false,
+                ]
+            case let .finished(summary, dismissed) where !dismissed && summary.updatedCount > 0:
+                return [
+                    "pluginID": pluginID,
+                    "pluginName": localizedPluginName(locale),
+                    "symbol": "checkmark.circle",
+                    "compactText": "+\(summary.updatedCount)",
+                    "standardText": locale.text("已更新 \(summary.updatedCount) 项", "Updated \(summary.updatedCount)"),
+                    "detailedText": locale.text("AI 环境已更新 \(summary.updatedCount) 项", "AI Env updated \(summary.updatedCount) items"),
+                    "gaugeFraction": 1.0,
+                    "tone": summary.failedCount == 0 ? "healthy" : "warning",
+                    "tooltip": locale.text("已完成 \(summary.updatedCount) 项软件/CLI 更新", "Updated \(summary.updatedCount) AI apps/CLIs"),
+                    "needsAttention": false,
+                ]
+            default:
+                break
+            }
+        }
+
         // Live cleanup sweep & 3-second green aha-moment pulse in the macOS menu bar
         if optimization.shouldShowMenuBarPulse(now: now) {
             switch optimization.phase {
@@ -727,6 +995,24 @@ public enum MacMonitorPresenter {
         if let bt = lowestBT, let pct = bt.batteryPercent {
             tooltipLines.append(locale.text("蓝牙：\(bt.name) \(pct)%", "Bluetooth: \(bt.name) \(pct)%"))
         }
+        if displayPower.keepAwakeEnabled {
+            if let pauseReason = displayPower.keepAwakePauseReason {
+                tooltipLines.append(locale.text(
+                    "屏幕常亮：\(pauseReason.localizedLabel(locale))",
+                    "Keep Awake: \(pauseReason.localizedLabel(locale))"
+                ))
+            } else if let dur = displayPower.formattedAwakeDuration(now: now, locale: locale) {
+                tooltipLines.append(locale.text(
+                    "屏幕常亮：已开启（持续 \(dur)）",
+                    "Keep Awake: Active (\(dur))"
+                ))
+            } else {
+                tooltipLines.append(locale.text("屏幕常亮：已开启", "Keep Awake: Active"))
+            }
+        }
+        if displayPower.externalDisplaySessionDisabled {
+            tooltipLines.append(locale.text("外接显示器：已关闭视频输出", "External Display: Video Off"))
+        }
 
         var result: [String: Any] = [
             "pluginID": pluginID,
@@ -751,6 +1037,8 @@ public enum MacMonitorPresenter {
         options: MonitorOptions,
         locale: MonitorLocale = .zhHans,
         optimization: OptimizationUIState = .idle,
+        updates: EnvironmentUpdateUIState = .empty,
+        displayPower: DisplayPowerState = .initial,
         now: Date = .now
     ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
@@ -760,8 +1048,10 @@ public enum MacMonitorPresenter {
 
         var blocks: [[String: Any]] = []
 
-        // Optimization live progress / transient result banner (auto-hides after 8s)
-        if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: true, locale: locale) {
+        // Active update or optimization animated hero banner (highest priority while active/recent)
+        if let updBanner = updateBannerBlock(state: updates, now: now, compact: true, locale: locale) {
+            blocks.append(updBanner)
+        } else if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: true, locale: locale) {
             blocks.append(optBanner)
         } else if let alert = evaluatePrimaryAlert(snapshot: snapshot, options: options, locale: locale) {
             blocks.append([
@@ -770,6 +1060,34 @@ public enum MacMonitorPresenter {
                 "title": alert.title,
                 "message": alert.message,
                 "tone": alert.tone,
+            ])
+        } else if displayPower.externalDisplaySessionDisabled {
+            blocks.append([
+                "type": "callout",
+                "id": "pop-ext-display-off",
+                "title": locale.text("外接显示器已关闭", "External Display Off"),
+                "message": locale.text("供电与扩展坞保持连接", "USB-C power & dock stay connected"),
+                "tone": "accent",
+                "action": [
+                    "id": "toggle-external-display",
+                    "title": locale.text("开启外接屏", "Enable"),
+                    "style": "secondary",
+                ],
+            ])
+        } else if updates.pendingUpdateCount > 0 {
+            let names = updates.pendingItems.prefix(3).map(\.name).joined(separator: "、")
+            let more = updates.pendingUpdateCount > 3 ? locale.text(" 等", "…") : ""
+            blocks.append([
+                "type": "callout",
+                "id": "pop-updates-hint",
+                "title": locale.text("发现 \(updates.pendingUpdateCount) 项更新", "\(updates.pendingUpdateCount) Updates Available"),
+                "message": "\(names)\(more)",
+                "tone": "accent",
+                "action": [
+                    "id": "update-all",
+                    "title": locale.text("一键更新", "Update All"),
+                    "style": "secondary",
+                ],
             ])
         }
 
@@ -917,27 +1235,68 @@ public enum MacMonitorPresenter {
             "rows": procRows,
         ])
 
+        // Block 4: Compact Hardware Control Bar (Keep Awake + External Display Off + Optimize + Sort)
+        var popActions: [[String: Any]] = []
+
+        let awakeTitle: String
+        let awakeSymbol: String
+        let awakeStyle: String
+        if displayPower.keepAwakeEnabled {
+            if displayPower.keepAwakePauseReason != nil {
+                awakeTitle = locale.text("常亮暂停", "Paused")
+                awakeSymbol = "cup.and.saucer"
+                awakeStyle = "quiet"
+            } else {
+                awakeTitle = locale.text("常亮中", "Awake")
+                awakeSymbol = "cup.and.saucer.fill"
+                awakeStyle = "primary"
+            }
+        } else {
+            awakeTitle = locale.text("屏幕常亮", "Awake")
+            awakeSymbol = "cup.and.saucer"
+            awakeStyle = "secondary"
+        }
+        popActions.append([
+            "id": "toggle-keep-awake",
+            "title": awakeTitle,
+            "systemImage": awakeSymbol,
+            "style": awakeStyle,
+        ])
+
+        if displayPower.hasAnyExternalDisplay {
+            let extDisabled = displayPower.externalDisplaySessionDisabled
+            popActions.append([
+                "id": "toggle-external-display",
+                "title": extDisabled
+                    ? locale.text("开外接屏", "Display On")
+                    : locale.text("关外接屏", "Display Off"),
+                "systemImage": extDisabled ? "display" : "moon.zzz",
+                "style": "secondary",
+            ])
+        }
+
+        popActions.append([
+            "id": "optimize-now",
+            "title": optimization.isRunning
+                ? locale.text("优化中…", "Optimizing…")
+                : locale.text("一键优化", "Optimize"),
+            "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
+            "style": displayPower.keepAwakeEnabled ? "quiet" : "secondary",
+        ])
+
+        popActions.append([
+            "id": "toggle-sort",
+            "title": options.processSort == "memory"
+                ? locale.text("按 CPU", "CPU")
+                : locale.text("按内存", "Mem"),
+            "systemImage": "arrow.up.arrow.down",
+            "style": "quiet",
+        ])
+
         blocks.append([
             "type": "actions",
             "id": "pop-actions",
-            "items": [
-                [
-                    "id": "optimize-now",
-                    "title": optimization.isRunning
-                        ? locale.text("优化中…", "Optimizing…")
-                        : locale.text("一键优化", "Optimize"),
-                    "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
-                    "style": "secondary",
-                ],
-                [
-                    "id": "toggle-sort",
-                    "title": options.processSort == "memory"
-                        ? locale.text("按 CPU", "By CPU")
-                        : locale.text("按内存", "By Memory"),
-                    "systemImage": "arrow.up.arrow.down",
-                    "style": "quiet",
-                ],
-            ],
+            "items": popActions,
         ])
 
         return [
@@ -954,6 +1313,8 @@ public enum MacMonitorPresenter {
         supportsBarsBlock: Bool = false,
         locale: MonitorLocale = .zhHans,
         optimization: OptimizationUIState = .idle,
+        updates: EnvironmentUpdateUIState = .empty,
+        displayPower: DisplayPowerState = .initial,
         now: Date = .now
     ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
@@ -974,10 +1335,102 @@ public enum MacMonitorPresenter {
 
         var blocks: [[String: Any]] = []
 
-        // One-Click Optimization progress / concise completion callout (only when active/recent)
+        // Live Update & Optimization LED progress / completion hero panels
+        if let updBanner = updateBannerBlock(state: updates, now: now, compact: false, locale: locale) {
+            blocks.append(updBanner)
+        }
         if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: false, locale: locale) {
             blocks.append(optBanner)
         }
+        if displayPower.externalDisplaySessionDisabled {
+            blocks.append([
+                "type": "callout",
+                "id": "page-ext-display-off",
+                "title": locale.text("外接显示器已关闭", "External Display Disabled"),
+                "message": locale.text(
+                    "已关闭外接屏视频输出，USB-C 供电与扩展坞保持连接；随时可点击恢复，重新拔插或重启也会自动恢复。",
+                    "External video is disabled while USB-C power & dock remain connected. Click to restore anytime."
+                ),
+                "tone": "accent",
+                "action": [
+                    "id": "toggle-external-display",
+                    "title": locale.text("开启外接显示器", "Enable External Display"),
+                    "style": "secondary",
+                ],
+            ])
+        }
+
+        // Hardware Quick Controls (Keep Screen Awake + External Display Off + Process Sort)
+        var quickControls: [[String: Any]] = []
+        let pageAwakeTitle: String
+        let pageAwakeSymbol: String
+        let pageAwakeStyle: String
+        if displayPower.keepAwakeEnabled {
+            if let pauseReason = displayPower.keepAwakePauseReason {
+                pageAwakeTitle = locale.text(
+                    "常亮 · \(pauseReason.localizedLabel(locale))",
+                    "Awake · \(pauseReason.localizedLabel(locale))"
+                )
+                pageAwakeSymbol = "cup.and.saucer"
+                pageAwakeStyle = "quiet"
+            } else if let dur = displayPower.formattedAwakeDuration(now: now, locale: locale) {
+                pageAwakeTitle = locale.text("常亮中 · \(dur)", "Awake · \(dur)")
+                pageAwakeSymbol = "cup.and.saucer.fill"
+                pageAwakeStyle = "secondary"
+            } else {
+                pageAwakeTitle = locale.text("常亮中", "Awake Active")
+                pageAwakeSymbol = "cup.and.saucer.fill"
+                pageAwakeStyle = "secondary"
+            }
+        } else {
+            pageAwakeTitle = locale.text("屏幕常亮", "Keep Awake")
+            pageAwakeSymbol = "cup.and.saucer"
+            pageAwakeStyle = "secondary"
+        }
+        quickControls.append([
+            "id": "toggle-keep-awake",
+            "title": pageAwakeTitle,
+            "systemImage": pageAwakeSymbol,
+            "style": pageAwakeStyle,
+        ])
+
+        if displayPower.hasAnyExternalDisplay {
+            let extDisabled = displayPower.externalDisplaySessionDisabled
+            quickControls.append([
+                "id": "toggle-external-display",
+                "title": extDisabled
+                    ? locale.text("开启外接显示器", "Enable External Display")
+                    : locale.text("关闭外接显示器", "Turn Off External Display"),
+                "systemImage": extDisabled ? "display" : (displayPower.supportsSessionExternalToggle ? "display" : "moon.zzz"),
+                "style": "secondary",
+            ])
+        }
+
+        quickControls.append([
+            "id": "toggle-sort",
+            "title": options.processSort == "memory"
+                ? locale.text("按 CPU 排序", "Sort by CPU")
+                : locale.text("按内存排序", "Sort by Memory"),
+            "systemImage": "arrow.up.arrow.down",
+            "style": "quiet",
+        ])
+
+        if updates.pendingUpdateCount > 0 || updates.isUpdating {
+            quickControls.append([
+                "id": "check-updates",
+                "title": updates.isBusy
+                    ? locale.text("检查中…", "Checking…")
+                    : locale.text("检查更新", "Check Updates"),
+                "systemImage": "arrow.clockwise",
+                "style": "quiet",
+            ])
+        }
+
+        blocks.append([
+            "type": "actions",
+            "id": "page-quick-controls",
+            "items": quickControls,
+        ])
 
         // Objective Alert Callouts (only when real warning/critical thresholds are breached)
         for failing in snapshot.disks where failing.smartStatus == .failing {
@@ -1152,12 +1605,19 @@ public enum MacMonitorPresenter {
 
         primaryCards.append(primarySixthCard(snapshot: snapshot, locale: locale))
 
+        let updatesListBlock = environmentUpdatesListBlock(state: updates, options: options, locale: locale)
+        let prioritizeUpdatesAboveFold = updates.pendingUpdateCount > 0 || updates.isBusy || updates.items.contains { $0.status == .updated }
+
         blocks.append([
             "type": "metrics",
             "id": "page-metrics",
             "style": "bento",
             "items": primaryCards,
         ])
+
+        if prioritizeUpdatesAboveFold, let updatesListBlock {
+            blocks.append(updatesListBlock)
+        }
 
         // Block 2: Per-Core CPU Utilization Matrix (AI Bro v1.2.2+ `type: "bars"`)
         if supportsBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
@@ -1408,41 +1868,72 @@ public enum MacMonitorPresenter {
             "rows": procRows,
         ])
 
-        // Concise Hardware Subtitle (max 4 scannable facts)
+        if !prioritizeUpdatesAboveFold, let updatesListBlock {
+            blocks.append(updatesListBlock)
+        }
+
+        // Concise Hardware Subtitle (max 4 scannable facts + live keep-awake indicator)
         var subtitleParts = [
             snapshot.hardware.chipName,
             formatBytes(snapshot.memory.totalBytes),
             snapshot.hardware.osVersion,
         ]
-        if snapshot.hardware.uptimeSeconds > 0 {
+        if displayPower.keepAwakeEnabled {
+            if let pauseReason = displayPower.keepAwakePauseReason {
+                subtitleParts.append(pauseReason.localizedLabel(locale))
+            } else {
+                subtitleParts.append(locale.text("屏幕常亮中", "Keep Awake On"))
+            }
+        } else if snapshot.hardware.uptimeSeconds > 0 {
             subtitleParts.append(locale.text(
                 "已运行 \(localizedUptime(snapshot.hardware.uptimeSeconds, locale))",
                 "Up \(localizedUptime(snapshot.hardware.uptimeSeconds, locale))"
             ))
         }
 
+        // Strictly <= 2 headerActions & max 1 `primary` per page (per Contracts/plugin-visual-spec.md)
+        var headerActions: [[String: Any]] = []
+        if updates.pendingUpdateCount > 0 || updates.isUpdating {
+            headerActions.append([
+                "id": "update-all",
+                "title": updates.isUpdating
+                    ? locale.text("更新中…", "Updating…")
+                    : locale.text("一键更新 (\(updates.pendingUpdateCount))", "Update All (\(updates.pendingUpdateCount))"),
+                "systemImage": updates.isUpdating ? "arrow.triangle.2.circlepath" : "arrow.down.circle",
+                "style": updates.isUpdating ? "secondary" : "primary",
+            ])
+            headerActions.append([
+                "id": "optimize-now",
+                "title": optimization.isRunning
+                    ? locale.text("优化中…", "Optimizing…")
+                    : locale.text("一键优化", "Optimize"),
+                "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
+                "style": "secondary",
+            ])
+        } else {
+            headerActions.append([
+                "id": "optimize-now",
+                "title": optimization.isRunning
+                    ? locale.text("优化中…", "Optimizing…")
+                    : locale.text("一键优化", "Optimize"),
+                "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
+                "style": optimization.isRunning ? "secondary" : "primary",
+            ])
+            headerActions.append([
+                "id": "check-updates",
+                "title": updates.isBusy
+                    ? locale.text("检查中…", "Checking…")
+                    : locale.text("检查更新", "Check Updates"),
+                "systemImage": "arrow.clockwise",
+                "style": "secondary",
+            ])
+        }
+
         let iso = ISO8601DateFormatter()
         return [
-            "title": locale.text("本机监控", "Mac Monitor"),
+            "title": localizedPluginName(locale),
             "subtitle": subtitleParts.joined(separator: " · "),
-            "headerActions": [
-                [
-                    "id": "optimize-now",
-                    "title": optimization.isRunning
-                        ? locale.text("优化中…", "Optimizing…")
-                        : locale.text("一键优化", "Optimize"),
-                    "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
-                    "style": optimization.isRunning ? "secondary" : "primary",
-                ],
-                [
-                    "id": "toggle-sort",
-                    "title": options.processSort == "memory"
-                        ? locale.text("按 CPU", "By CPU")
-                        : locale.text("按内存", "By Memory"),
-                    "systemImage": "arrow.up.arrow.down",
-                    "style": "secondary",
-                ],
-            ],
+            "headerActions": headerActions,
             "blocks": blocks,
             "refreshedAt": iso.string(from: snapshot.timestamp),
         ]

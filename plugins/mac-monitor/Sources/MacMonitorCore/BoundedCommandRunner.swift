@@ -8,18 +8,34 @@ import Foundation
 public enum BoundedCommandRunner {
     private static let maxOutputBytes = 2 * 1_024 * 1_024
 
-    public static func run(
+    public struct CommandResult: Sendable {
+        public let exitCode: Int32
+        public let stdout: Data
+        public let timedOut: Bool
+
+        public var stdoutText: String {
+            String(decoding: stdout, as: UTF8.self)
+        }
+    }
+
+    public static func runWithResult(
         executable: String,
         arguments: [String],
-        timeoutSeconds: Double = 2.0
-    ) -> Data? {
+        timeoutSeconds: Double = 2.0,
+        extraEnvironment: [String: String] = [:]
+    ) -> CommandResult? {
         let proc = Process()
         let pipe = Pipe()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
-        proc.environment = cLocaleEnvironment()
+        var env = cLocaleEnvironment()
+        for (k, v) in extraEnvironment {
+            env[k] = v
+        }
+        proc.environment = env
 
         do {
             try proc.run()
@@ -59,10 +75,24 @@ public enum BoundedCommandRunner {
         timer.cancel()
 
         let didTimeout = lock.withLock { timedOut }
-        guard !didTimeout, proc.terminationStatus == 0 else {
+        return CommandResult(exitCode: proc.terminationStatus, stdout: buffer, timedOut: didTimeout)
+    }
+
+    public static func run(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: Double = 2.0,
+        extraEnvironment: [String: String] = [:]
+    ) -> Data? {
+        guard let result = runWithResult(
+            executable: executable,
+            arguments: arguments,
+            timeoutSeconds: timeoutSeconds,
+            extraEnvironment: extraEnvironment
+        ), !result.timedOut, result.exitCode == 0 else {
             return nil
         }
-        return buffer
+        return result.stdout
     }
 
     public static func runText(

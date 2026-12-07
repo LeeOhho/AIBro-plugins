@@ -10,16 +10,15 @@ public protocol TelemetryCollecting: AnyObject, Sendable {
 
 extension MacTelemetryCollector: TelemetryCollecting {}
 
-/// Resident JSON-RPC 2.0 stdio server for `com.aibro.plugin.mac-monitor`.
+/// Resident JSON-RPC 2.0 stdio server for `com.aibro.plugin.mac-monitor` (AI 环境 / AI Environment).
 ///
 /// Key concurrency & efficiency guarantees:
 /// - Stdin reader stays non-blocking so `plugin.shutdown` exits promptly without waiting on slow probes.
-/// - Background timer uses tiered collection: zero-subprocess fast path on idle ticks, gentle 10s
-///   process checks when runaway alerts are enabled, and full refresh only when UI is actively viewed.
+/// - Background timer uses tiered collection + scheduled background AI-app & CLI update checks (with silent auto-update).
 /// - `page.render` and `popover.render` reuse a freshly pushed snapshot instead of double-collecting
 ///   right after `host.ui.invalidate`.
-/// - One-click optimization executes asynchronously on its own serial coordinator queue so `page.action`
-///   always responds in <50ms (well within the 15s host RPC timeout).
+/// - Both one-click optimization and software/CLI updates execute asynchronously on isolated serial queues
+///   so `page.action` always responds in <50ms (well within the 15s host RPC timeout).
 public final class MacMonitorServer: @unchecked Sendable {
     public typealias LineWriter = @Sendable ([String: Any]) -> Void
 
@@ -29,6 +28,8 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     private let collector: any TelemetryCollecting
     private let optimizer: any SystemOptimizing
+    private let updater: any EnvironmentUpdating
+    private let displayPower: any DisplayPowerControlling
     private let customWriter: LineWriter?
     private let enableTimer: Bool
 
@@ -44,12 +45,16 @@ public final class MacMonitorServer: @unchecked Sendable {
     public init(
         collector: (any TelemetryCollecting)? = nil,
         optimizer: (any SystemOptimizing)? = nil,
+        updater: (any EnvironmentUpdating)? = nil,
+        displayPower: (any DisplayPowerControlling)? = nil,
         writer: LineWriter? = nil,
         enableTimer: Bool = true
     ) {
         let resolvedCollector = collector ?? MacTelemetryCollector()
         self.collector = resolvedCollector
         self.optimizer = optimizer ?? SystemOptimizationCoordinator()
+        self.updater = updater ?? EnvironmentUpdateCoordinator()
+        self.displayPower = displayPower ?? LiveDisplayPowerController()
         self.customWriter = writer
         self.enableTimer = enableTimer
         self.latestSnapshot = resolvedCollector.collect(mode: .fast, processSort: "cpu")
@@ -87,6 +92,8 @@ public final class MacMonitorServer: @unchecked Sendable {
     private func beginShutdown() {
         stateLock.withLock { isShuttingDown = true }
         optimizer.cancel()
+        updater.cancel()
+        displayPower.shutdown()
         stopTimer()
     }
 
@@ -102,6 +109,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             let incomingLocale = MonitorLocale(raw: params["locale"] as? String)
             let incomingDataDir = params["dataDirectory"] as? String
             optimizer.configureDataDirectory(incomingDataDir)
+            updater.configureDataDirectory(incomingDataDir)
 
             stateLock.withLock {
                 hostVersion = incomingHostVersion
@@ -118,21 +126,26 @@ public final class MacMonitorServer: @unchecked Sendable {
             ]
             sendResponse(id: reqID, result: result)
             let loc = currentLocale()
-            let barsNote = currentSupportsBarsBlock()
-                ? loc.text("，已启用核心柱阵与实时曲线", ", per-core bars & sparklines active")
+            let opts = currentOptions()
+            let autoNote = opts.silentAutoUpdate
+                ? loc.text("，静默更新已启用", ", silent updates on")
                 : ""
             sendLog(
                 level: "info",
                 message: loc.text(
-                    "本机监控 v\(MacMonitorPresenter.pluginVersion) 已就绪（采样间隔 \(Int(currentOptions().refreshSeconds))s\(barsNote)）",
-                    "Mac Monitor v\(MacMonitorPresenter.pluginVersion) ready (interval \(Int(currentOptions().refreshSeconds))s\(barsNote))"
+                    "AI 环境 v\(MacMonitorPresenter.pluginVersion) 已就绪（采样 \(Int(opts.refreshSeconds))s\(autoNote)）",
+                    "AI Environment v\(MacMonitorPresenter.pluginVersion) ready (interval \(Int(opts.refreshSeconds))s\(autoNote))"
                 )
             )
             refreshAndPush(now: now, forceProcesses: false)
             if enableTimer {
-                // Warm-up push ~0.85s after startup so live CPU/network/disk I/O deltas & async metadata land quickly.
+                // Warm-up push ~0.85s after startup for live CPU/network/disk deltas
                 workQueue.asyncAfter(deadline: .now() + 0.85) { [weak self] in
                     self?.refreshAndPush(now: .now, forceProcesses: false)
+                }
+                // Deferred background AI-app & CLI update check 8s after startup so cold start stays zero-network & instant
+                workQueue.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                    self?.runScheduledUpdateCheckIfDue(now: .now, forceInitialCheck: true)
                 }
                 startTimer()
             }
@@ -144,7 +157,15 @@ public final class MacMonitorServer: @unchecked Sendable {
             let opts = currentOptions()
             sendNotification(
                 method: "host.menubar.push",
-                params: MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts, locale: incomingLocale)
+                params: MacMonitorPresenter.menuBarPayload(
+                    snapshot: snap,
+                    options: opts,
+                    locale: incomingLocale,
+                    optimization: optimizer.currentState(now: now),
+                    updates: updater.currentState(now: now),
+                    displayPower: displayPower.currentState(now: now),
+                    now: now
+                )
             )
             sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
 
@@ -155,8 +176,8 @@ public final class MacMonitorServer: @unchecked Sendable {
             sendLog(
                 level: "info",
                 message: loc.text(
-                    "配置已更新：菜单栏=\(opts.menuBarMetric)，采样=\(Int(opts.refreshSeconds))s，排序=\(opts.processSort)",
-                    "Options updated: menuBar=\(opts.menuBarMetric), interval=\(Int(opts.refreshSeconds))s, sort=\(opts.processSort)"
+                    "配置已更新：静默更新=\(opts.silentAutoUpdate ? "开" : "关")，菜单栏=\(opts.menuBarMetric)，采样=\(Int(opts.refreshSeconds))s",
+                    "Options updated: autoUpdate=\(opts.silentAutoUpdate), menuBar=\(opts.menuBarMetric), interval=\(Int(opts.refreshSeconds))s"
                 )
             )
             if enableTimer {
@@ -168,14 +189,15 @@ public final class MacMonitorServer: @unchecked Sendable {
             let snap = currentSnapshot()
             let opts = currentOptions()
             let loc = currentLocale()
-            let optState = optimizer.currentState(now: now)
             sendResponse(
                 id: reqID,
                 result: MacMonitorPresenter.menuBarPayload(
                     snapshot: snap,
                     options: opts,
                     locale: loc,
-                    optimization: optState,
+                    optimization: optimizer.currentState(now: now),
+                    updates: updater.currentState(now: now),
+                    displayPower: displayPower.currentState(now: now),
                     now: now
                 )
             )
@@ -184,14 +206,15 @@ public final class MacMonitorServer: @unchecked Sendable {
             let opts = currentOptions()
             let loc = currentLocale()
             let snap = snapshotForUIRequest(now: now, options: opts)
-            let optState = optimizer.currentState(now: now)
             sendResponse(
                 id: reqID,
                 result: MacMonitorPresenter.popoverDocument(
                     snapshot: snap,
                     options: opts,
                     locale: loc,
-                    optimization: optState,
+                    optimization: optimizer.currentState(now: now),
+                    updates: updater.currentState(now: now),
+                    displayPower: displayPower.currentState(now: now),
                     now: now
                 )
             )
@@ -201,7 +224,6 @@ public final class MacMonitorServer: @unchecked Sendable {
             let loc = currentLocale()
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
             let snap = snapshotForUIRequest(now: now, options: opts, forceRefresh: forceRefresh)
-            let optState = optimizer.currentState(now: now)
             sendResponse(
                 id: reqID,
                 result: MacMonitorPresenter.pageDocument(
@@ -209,7 +231,9 @@ public final class MacMonitorServer: @unchecked Sendable {
                     options: opts,
                     supportsBarsBlock: currentSupportsBarsBlock(),
                     locale: loc,
-                    optimization: optState,
+                    optimization: optimizer.currentState(now: now),
+                    updates: updater.currentState(now: now),
+                    displayPower: displayPower.currentState(now: now),
                     now: now
                 )
             )
@@ -233,6 +257,80 @@ public final class MacMonitorServer: @unchecked Sendable {
         stateLock.withLock { lastUIRequestAt = now }
 
         switch actionID {
+        case "toggle-keep-awake":
+            let result = displayPower.toggleKeepAwake(now: now)
+            let snap = currentSnapshot()
+            displayPower.evaluateSafetyGuards(power: snap.power, thermal: snap.cpu.thermalState, now: now)
+            sendLog(level: result.success ? "info" : "warning", message: result.localizedMessage(loc))
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "toggle-external-display":
+            let result = displayPower.toggleOrSleepExternalDisplay(now: now)
+            sendLog(level: result.success ? "info" : "warning", message: result.localizedMessage(loc))
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "check-updates":
+            let started = updater.triggerCheck(
+                now: now,
+                silentAutoUpdateAfterCheck: false,
+                onStateChange: { [weak self] _ in
+                    self?.pushUpdateUIState(now: .now)
+                },
+                onSilentCompleted: { _ in }
+            )
+            if started {
+                sendLog(
+                    level: "info",
+                    message: loc.text("开始检查已安装 AI 软件与本机 CLI 更新", "Checking installed AI apps & local CLI updates")
+                )
+            }
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "update-all":
+            let started = updater.triggerUpdateAll(
+                now: now,
+                silent: false,
+                onStateChange: { [weak self] _ in
+                    self?.pushUpdateUIState(now: .now)
+                },
+                onCompleted: { [weak self] summary in
+                    self?.handleUpdateCompleted(summary: summary)
+                }
+            )
+            if started {
+                sendLog(
+                    level: "info",
+                    message: loc.text("开始一键更新待升级的 AI 软件与 CLI", "Started one-click update for AI apps & CLIs")
+                )
+            }
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "update-item":
+            let itemID = (params["payload"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !itemID.isEmpty {
+                let started = updater.triggerUpdateItem(
+                    itemID: itemID,
+                    now: now,
+                    onStateChange: { [weak self] _ in
+                        self?.pushUpdateUIState(now: .now)
+                    },
+                    onCompleted: { [weak self] summary in
+                        self?.handleUpdateCompleted(summary: summary)
+                    }
+                )
+                if started {
+                    sendLog(
+                        level: "info",
+                        message: loc.text("开始更新单项：\(itemID)", "Started single-item update: \(itemID)")
+                    )
+                }
+            }
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "update-dismiss":
+            updater.dismissBanner()
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
         case "optimize-now":
             let outcome = optimizer.startIfEligible(
                 now: now,
@@ -249,6 +347,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                             options: opts,
                             locale: currentLoc,
                             optimization: optState,
+                            updates: self.updater.currentState(now: .now),
+                            displayPower: self.displayPower.currentState(now: .now),
                             now: .now
                         )
                     )
@@ -270,17 +370,14 @@ public final class MacMonitorServer: @unchecked Sendable {
                             String(format: "One-click optimization done: %d/%d tasks%@ (%.1fs, %d runs)", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns)
                         )
                     )
-                    // Immediately sample fresh disk & system counters so dashboard cards reflect freed space live.
                     self.workQueue.async { [weak self] in
                         self?.refreshAndPush(now: .now, forceProcesses: false)
                     }
                     if self.enableTimer {
-                        // Smoothly restore normal menu bar metric after the 3s green aha-moment pulse.
                         self.workQueue.asyncAfter(deadline: .now() + 3.2) { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.refreshAndPush(now: .now, forceProcesses: false)
                         }
-                        // Auto-hide the completed hero panel cleanly after popover (10s) and page (25s) TTLs.
                         self.workQueue.asyncAfter(deadline: .now() + 10.3) { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
@@ -297,7 +394,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             case .started:
                 sendLog(
                     level: "info",
-                    message: loc.text("已启动免密一键优化（深度缓存瘦身 + 系统维护）", "Started passwordless one-click optimization (deep cache sweep + maintenance)")
+                    message: loc.text("已启动免密一键优化（深度缓存瘦身 + 系统维护）", "Started passwordless one-click optimization")
                 )
             case .alreadyRunning:
                 break
@@ -307,60 +404,11 @@ public final class MacMonitorServer: @unchecked Sendable {
                     message: loc.text("刚刚已完成优化（\(remaining)s 冷却中）", "Optimization recently finished (\(remaining)s cooldown)")
                 )
             }
-
-            let opts = currentOptions()
-            let snap = currentSnapshot()
-            let optState = optimizer.currentState(now: now)
-            sendResponse(
-                id: reqID,
-                result: MacMonitorPresenter.pageDocument(
-                    snapshot: snap,
-                    options: opts,
-                    supportsBarsBlock: currentSupportsBarsBlock(),
-                    locale: loc,
-                    optimization: optState,
-                    now: now
-                )
-            )
-            sendNotification(
-                method: "host.menubar.push",
-                params: MacMonitorPresenter.menuBarPayload(
-                    snapshot: snap,
-                    options: opts,
-                    locale: loc,
-                    optimization: optState,
-                    now: now
-                )
-            )
-            sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "optimize-dismiss":
             optimizer.dismissBanner()
-            let opts = currentOptions()
-            let snap = currentSnapshot()
-            let optState = optimizer.currentState(now: now)
-            sendResponse(
-                id: reqID,
-                result: MacMonitorPresenter.pageDocument(
-                    snapshot: snap,
-                    options: opts,
-                    supportsBarsBlock: currentSupportsBarsBlock(),
-                    locale: loc,
-                    optimization: optState,
-                    now: now
-                )
-            )
-            sendNotification(
-                method: "host.menubar.push",
-                params: MacMonitorPresenter.menuBarPayload(
-                    snapshot: snap,
-                    options: opts,
-                    locale: loc,
-                    optimization: optState,
-                    now: now
-                )
-            )
-            sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         default:
             if actionID == "toggle-sort" {
@@ -371,7 +419,6 @@ public final class MacMonitorServer: @unchecked Sendable {
             let opts = currentOptions()
             let snap: MacSystemSnapshot
             if collector.processSnapshotAge(now: now) < 5.0 {
-                // Re-sort cached processes instantly with zero extra `ps` spawn
                 let existing = currentSnapshot()
                 let resorted = collector.sortCachedProcesses(sortBy: opts.processSort, limit: 8)
                 snap = MacSystemSnapshot(
@@ -404,30 +451,127 @@ public final class MacMonitorServer: @unchecked Sendable {
                     latestSnapshotAt = now
                 }
             }
-            let optState = optimizer.currentState(now: now)
-            sendResponse(
-                id: reqID,
-                result: MacMonitorPresenter.pageDocument(
-                    snapshot: snap,
-                    options: opts,
-                    supportsBarsBlock: currentSupportsBarsBlock(),
-                    locale: loc,
-                    optimization: optState,
-                    now: now
-                )
-            )
-            sendNotification(
-                method: "host.menubar.push",
-                params: MacMonitorPresenter.menuBarPayload(
-                    snapshot: snap,
-                    options: opts,
-                    locale: loc,
-                    optimization: optState,
-                    now: now
-                )
-            )
-            sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
         }
+    }
+
+    private func replyCurrentPageAndInvalidatePopover(reqID: Any?, now: Date) {
+        let opts = currentOptions()
+        let snap = currentSnapshot()
+        let loc = currentLocale()
+        let optState = optimizer.currentState(now: now)
+        let updState = updater.currentState(now: now)
+        let dispState = displayPower.currentState(now: now)
+        sendResponse(
+            id: reqID,
+            result: MacMonitorPresenter.pageDocument(
+                snapshot: snap,
+                options: opts,
+                supportsBarsBlock: currentSupportsBarsBlock(),
+                locale: loc,
+                optimization: optState,
+                updates: updState,
+                displayPower: dispState,
+                now: now
+            )
+        )
+        sendNotification(
+            method: "host.menubar.push",
+            params: MacMonitorPresenter.menuBarPayload(
+                snapshot: snap,
+                options: opts,
+                locale: loc,
+                optimization: optState,
+                updates: updState,
+                displayPower: dispState,
+                now: now
+            )
+        )
+        sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+    }
+
+    private func pushUpdateUIState(now: Date) {
+        guard !stateLock.withLock({ isShuttingDown }) else { return }
+        let snap = currentSnapshot()
+        let opts = currentOptions()
+        let loc = currentLocale()
+        let optState = optimizer.currentState(now: now)
+        let updState = updater.currentState(now: now)
+        let dispState = displayPower.currentState(now: now)
+        sendNotification(
+            method: "host.menubar.push",
+            params: MacMonitorPresenter.menuBarPayload(
+                snapshot: snap,
+                options: opts,
+                locale: loc,
+                optimization: optState,
+                updates: updState,
+                displayPower: dispState,
+                now: now
+            )
+        )
+        sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+        pushBadgeIfNeeded(snapshot: snap, options: opts, locale: loc, updates: updState)
+    }
+
+    private func handleUpdateCompleted(summary: EnvironmentUpdateSummary) {
+        guard !stateLock.withLock({ isShuttingDown }) else { return }
+        let loc = currentLocale()
+        let names = summary.updatedNames.prefix(4).joined(separator: ", ")
+        let modeText = summary.wasSilent ? loc.text("静默更新", "Silent update") : loc.text("一键更新", "One-click update")
+        sendLog(
+            level: "info",
+            message: loc.text(
+                "\(modeText)完成：成功 \(summary.updatedCount) 项，跳过 \(summary.deferredCount) 项，失败 \(summary.failedCount) 项\(names.isEmpty ? "" : "（\(names)）")",
+                "\(modeText) done: \(summary.updatedCount) updated, \(summary.deferredCount) deferred, \(summary.failedCount) failed\(names.isEmpty ? "" : " (\(names))")"
+            )
+        )
+
+        if summary.wasSilent && summary.updatedCount > 0 {
+            let preview = summary.updatedNames.prefix(3).joined(separator: "、")
+            sendNotification(method: "host.notify", params: [
+                "title": loc.text("AI 环境已静默更新 \(summary.updatedCount) 项", "AI Environment Updated \(summary.updatedCount) Items"),
+                "body": loc.text("已完成更新：\(preview)", "Updated: \(preview)"),
+                "tone": "success",
+                "dedupeKey": "ai-env-silent-update-\(summary.updatedNames.sorted().joined(separator: ","))",
+                "cooldownSeconds": 1800,
+            ])
+        }
+
+        pushUpdateUIState(now: .now)
+
+        if enableTimer && !summary.wasSilent {
+            workQueue.asyncAfter(deadline: .now() + 3.2) { [weak self] in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.refreshAndPush(now: .now, forceProcesses: false)
+            }
+            workQueue.asyncAfter(deadline: .now() + 10.3) { [weak self] in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+            }
+            workQueue.asyncAfter(deadline: .now() + 25.3) { [weak self] in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+            }
+        }
+    }
+
+    private func runScheduledUpdateCheckIfDue(now: Date, forceInitialCheck: Bool = false) {
+        guard !stateLock.withLock({ isShuttingDown }) else { return }
+        let opts = currentOptions()
+        let isDue = forceInitialCheck || updater.shouldRunScheduledCheck(now: now, intervalHours: opts.updateCheckHours)
+        guard isDue else { return }
+
+        _ = updater.triggerCheck(
+            now: now,
+            silentAutoUpdateAfterCheck: opts.silentAutoUpdate,
+            onStateChange: { [weak self] _ in
+                self?.pushUpdateUIState(now: .now)
+            },
+            onSilentCompleted: { [weak self] summary in
+                self?.handleUpdateCompleted(summary: summary)
+            }
+        )
     }
 
     /// Serves a fresh cached snapshot to `page.render` / `popover.render` without duplicating collection
@@ -466,7 +610,9 @@ public final class MacMonitorServer: @unchecked Sendable {
         let source = DispatchSource.makeTimerSource(queue: workQueue)
         source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(250))
         source.setEventHandler { [weak self] in
-            self?.refreshAndPush(now: .now, forceProcesses: false)
+            let now = Date.now
+            self?.refreshAndPush(now: now, forceProcesses: false)
+            self?.runScheduledUpdateCheckIfDue(now: now)
         }
         stateLock.withLock { timer = source }
         source.resume()
@@ -494,7 +640,6 @@ public final class MacMonitorServer: @unchecked Sendable {
         } else if uiActive {
             mode = procAge >= max(3.0, opts.refreshSeconds * 0.9) ? .withProcesses : .fast
         } else if opts.runawayProcessAlert {
-            // Gentle 10-second background cadence for sustained runaway process detection
             mode = procAge >= 10.0 ? .withProcesses : .fast
         } else {
             mode = .fast
@@ -506,8 +651,11 @@ public final class MacMonitorServer: @unchecked Sendable {
             latestSnapshotAt = now
         }
 
-        // Push live menu bar payload + trigger reactive UI updates.
+        displayPower.evaluateSafetyGuards(power: snap.power, thermal: snap.cpu.thermalState, now: now)
+
         let optState = optimizer.currentState(now: now)
+        let updState = updater.currentState(now: now)
+        let dispState = displayPower.currentState(now: now)
         sendNotification(
             method: "host.menubar.push",
             params: MacMonitorPresenter.menuBarPayload(
@@ -515,12 +663,13 @@ public final class MacMonitorServer: @unchecked Sendable {
                 options: opts,
                 locale: loc,
                 optimization: optState,
+                updates: updState,
+                displayPower: dispState,
                 now: now
             )
         )
         sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
 
-        // Evaluate objective quiet health alerts & sidebar badge.
         if let alert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts, locale: loc) {
             sendNotification(method: "host.notify", params: [
                 "title": alert.title,
@@ -529,10 +678,27 @@ public final class MacMonitorServer: @unchecked Sendable {
                 "dedupeKey": alert.dedupeKey,
                 "cooldownSeconds": alert.cooldownSeconds,
             ])
+        }
+        pushBadgeIfNeeded(snapshot: snap, options: opts, locale: loc, updates: updState)
+    }
+
+    private func pushBadgeIfNeeded(
+        snapshot: MacSystemSnapshot,
+        options: MonitorOptions,
+        locale: MonitorLocale,
+        updates: EnvironmentUpdateUIState
+    ) {
+        if let alert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snapshot, options: options, locale: locale) {
             sendNotification(method: "host.badge", params: [
                 "text": alert.badgeText,
                 "tone": alert.tone,
                 "ttlSeconds": 300,
+            ])
+        } else if updates.pendingUpdateCount > 0 {
+            sendNotification(method: "host.badge", params: [
+                "count": updates.pendingUpdateCount,
+                "tone": "accent",
+                "ttlSeconds": 3600,
             ])
         } else {
             sendNotification(method: "host.badge", params: [:])

@@ -1,0 +1,1729 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+// MARK: - Enriched PATH Resolver (Handles LaunchServices + nvm/volta/fnm/Homebrew/uv/opencode)
+
+public enum CLIPathResolver {
+    public static func enrichedSearchDirectories(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
+        var dirs: [String] = []
+        let home = homeDirectory.path
+        let fm = FileManager.default
+
+        func appendIfDir(_ path: String) {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue, !dirs.contains(path) {
+                dirs.append(path)
+            }
+        }
+
+        appendIfDir("/opt/homebrew/bin")
+        appendIfDir("/opt/homebrew/sbin")
+        appendIfDir("/usr/local/bin")
+        appendIfDir("\(home)/.local/bin")
+        appendIfDir("\(home)/.opencode/bin")
+        appendIfDir("\(home)/.bun/bin")
+        appendIfDir("\(home)/.volta/bin")
+        appendIfDir("\(home)/.fnm/aliases/default/bin")
+        appendIfDir("\(home)/.mise/shims")
+        appendIfDir("\(home)/.asdf/shims")
+        appendIfDir("\(home)/.cargo/bin")
+
+        // Discover highest installed nvm Node version bin directory
+        let nvmRoot = URL(fileURLWithPath: "\(home)/.nvm/versions/node", isDirectory: true)
+        if let versions = try? fm.contentsOfDirectory(at: nvmRoot, includingPropertiesForKeys: [.isDirectoryKey]) {
+            let sorted = versions.sorted { lhs, rhs in
+                EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: lhs.lastPathComponent, candidate: rhs.lastPathComponent)
+            }
+            for verDir in sorted.reversed() {
+                appendIfDir(verDir.appendingPathComponent("bin").path)
+            }
+        }
+
+        if let inherited = ProcessInfo.processInfo.environment["PATH"] {
+            for seg in inherited.split(separator: ":") {
+                let s = String(seg)
+                if !s.isEmpty, !dirs.contains(s) {
+                    dirs.append(s)
+                }
+            }
+        }
+        return dirs
+    }
+
+    public static func enrichedPathString(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
+        enrichedSearchDirectories(homeDirectory: homeDirectory).joined(separator: ":")
+    }
+
+    public static func findExecutable(_ name: String, in directories: [String]) -> String? {
+        let fm = FileManager.default
+        for dir in directories {
+            let candidate = (dir as NSString).appendingPathComponent(name)
+            if fm.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Curated AI Desktop App Catalog (Strictly AI Apps Only — Never Non-AI macOS Apps)
+
+public struct AIDesktopAppDescriptor: Sendable {
+    public let displayName: String
+    public let bundleIDs: Set<String>
+    public let appNames: Set<String>
+    public let homebrewCaskToken: String?
+    public let preferAppUpdateYMLFirst: Bool
+    public let fallbackSparkleURL: String?
+
+    public init(
+        displayName: String,
+        bundleIDs: Set<String>,
+        appNames: Set<String>,
+        homebrewCaskToken: String? = nil,
+        preferAppUpdateYMLFirst: Bool = false,
+        fallbackSparkleURL: String? = nil
+    ) {
+        self.displayName = displayName
+        self.bundleIDs = Set(bundleIDs.map { $0.lowercased() })
+        self.appNames = Set(appNames.map { $0.lowercased() })
+        self.homebrewCaskToken = homebrewCaskToken
+        self.preferAppUpdateYMLFirst = preferAppUpdateYMLFirst
+        self.fallbackSparkleURL = fallbackSparkleURL
+    }
+}
+
+public enum AIDesktopAppCatalog {
+    public static let descriptors: [AIDesktopAppDescriptor] = [
+        AIDesktopAppDescriptor(
+            displayName: "ChatGPT",
+            bundleIDs: ["com.openai.codex", "com.openai.chat"],
+            appNames: ["chatgpt"],
+            homebrewCaskToken: "chatgpt",
+            fallbackSparkleURL: "https://persistent.oaistatic.com/codex-app-prod/appcast.xml"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Codex",
+            bundleIDs: ["com.openai.codex.desktop"],
+            appNames: ["codex"],
+            homebrewCaskToken: "codex-app"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "ZCode",
+            bundleIDs: ["dev.zcode.app"],
+            appNames: ["zcode"],
+            homebrewCaskToken: "zcode"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Antigravity",
+            bundleIDs: ["com.google.antigravity"],
+            appNames: ["antigravity"],
+            homebrewCaskToken: "antigravity"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "OpenCode",
+            bundleIDs: ["ai.opencode.desktop"],
+            appNames: ["opencode"],
+            homebrewCaskToken: "opencode-desktop",
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "MiniMax Inside Code",
+            bundleIDs: ["com.minimax.agent.cn.inside", "com.minimax.agent"],
+            appNames: ["minimax inside code", "minimax agent"],
+            homebrewCaskToken: nil,
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Claude",
+            bundleIDs: ["com.anthropic.claudefordesktop"],
+            appNames: ["claude"],
+            homebrewCaskToken: "claude"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Cursor",
+            bundleIDs: ["com.todesktop.230313mzl4w4u92"],
+            appNames: ["cursor"],
+            homebrewCaskToken: "cursor",
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Windsurf",
+            bundleIDs: ["com.exafunction.windsurf"],
+            appNames: ["windsurf"],
+            homebrewCaskToken: "windsurf",
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Trae",
+            bundleIDs: ["com.trae.app", "cn.trae.app"],
+            appNames: ["trae", "trae cn"],
+            homebrewCaskToken: "trae"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Cherry Studio",
+            bundleIDs: ["com.kangfenmao.cherrystudio"],
+            appNames: ["cherry studio"],
+            homebrewCaskToken: "cherry-studio"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Ollama",
+            bundleIDs: ["com.electron.ollama"],
+            appNames: ["ollama"],
+            homebrewCaskToken: "ollama-app"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "LM Studio",
+            bundleIDs: ["ai.elementlabs.lmstudio"],
+            appNames: ["lm studio"],
+            homebrewCaskToken: "lm-studio"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Kiro",
+            bundleIDs: ["dev.kiro.desktop", "com.aws.kiro"],
+            appNames: ["kiro"],
+            homebrewCaskToken: "kiro"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Jan",
+            bundleIDs: ["jan.ai.app"],
+            appNames: ["jan"],
+            homebrewCaskToken: "jan"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "ChatWise",
+            bundleIDs: ["app.chatwise"],
+            appNames: ["chatwise"],
+            homebrewCaskToken: "chatwise",
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Qoder",
+            bundleIDs: ["com.qoder.ide", "com.alibaba.qoder"],
+            appNames: ["qoder"],
+            homebrewCaskToken: "qoder",
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "CodeBuddy",
+            bundleIDs: ["com.tencent.codebuddy"],
+            appNames: ["codebuddy", "codebuddy ide"],
+            homebrewCaskToken: nil,
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Doubao",
+            bundleIDs: ["com.bytedance.doubao", "com.volcengine.doubao"],
+            appNames: ["doubao", "豆包"],
+            homebrewCaskToken: "doubao"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Perplexity",
+            bundleIDs: ["ai.perplexity.mac"],
+            appNames: ["perplexity"],
+            homebrewCaskToken: "perplexity"
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "Msty",
+            bundleIDs: ["app.msty.app"],
+            appNames: ["msty"],
+            homebrewCaskToken: "msty",
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "AnythingLLM",
+            bundleIDs: ["com.anythingllm"],
+            appNames: ["anythingllm"],
+            homebrewCaskToken: "anythingllm",
+            preferAppUpdateYMLFirst: true
+        ),
+        AIDesktopAppDescriptor(
+            displayName: "ego lite",
+            bundleIDs: ["com.citrolabs.ego.lite"],
+            appNames: ["ego lite"],
+            homebrewCaskToken: nil,
+            preferAppUpdateYMLFirst: true
+        ),
+    ]
+
+    public static func match(bundleID: String?, appFileName: String) -> AIDesktopAppDescriptor? {
+        let bid = (bundleID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let strippedName = appFileName
+            .replacingOccurrences(of: ".app", with: "", options: [.caseInsensitive, .anchored, .backwards])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if !bid.isEmpty, let byID = descriptors.first(where: { $0.bundleIDs.contains(bid) }) {
+            return byID
+        }
+        return descriptors.first(where: { $0.appNames.contains(strippedName) })
+    }
+}
+
+// MARK: - Synchronous Bounded HTTPS Fetcher (For Official Feeds & Archives)
+
+public enum BoundedHTTPSClient {
+    private static let maxFeedBytes = 4 * 1_024 * 1_024
+    public static let maxArchiveBytes: Int64 = 2 * 1_073_741_824 // 2 GiB safety cap
+
+    public static func fetchData(urlString: String, timeoutSeconds: TimeInterval = 8.0) -> Data? {
+        guard let url = URL(string: urlString),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty,
+              host != "localhost",
+              host != "127.0.0.1" else {
+            return nil
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeoutSeconds
+        config.timeoutIntervalForResource = timeoutSeconds + 2.0
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url)
+        request.setValue("AIBro-AIEnv/2.0 (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+
+        let sem = DispatchSemaphore(value: 0)
+        final class ResultBox: @unchecked Sendable {
+            var data: Data?
+        }
+        let box = ResultBox()
+
+        let task = session.dataTask(with: request) { data, response, error in
+            defer { sem.signal() }
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let data,
+                  data.count <= maxFeedBytes else {
+                return
+            }
+            box.data = data
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + timeoutSeconds + 3.0)
+        return box.data
+    }
+
+    public static func downloadFile(
+        urlString: String,
+        to destinationURL: URL,
+        timeoutSeconds: TimeInterval = 180.0
+    ) -> Bool {
+        guard let url = URL(string: urlString),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty,
+              host != "localhost",
+              host != "127.0.0.1" else {
+            return false
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20.0
+        config.timeoutIntervalForResource = timeoutSeconds
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url)
+        request.setValue("AIBro-AIEnv/2.0 (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var ok = false }
+        let box = Box()
+
+        let task = session.downloadTask(with: request) { tempURL, response, error in
+            defer { sem.signal() }
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let tempURL else {
+                return
+            }
+            let size = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            guard size > 0, size <= maxArchiveBytes else { return }
+            do {
+                try? FileManager.default.removeItem(at: destinationURL)
+                try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+                box.ok = true
+            } catch {
+                box.ok = false
+            }
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + timeoutSeconds + 5.0)
+        return box.ok
+    }
+}
+
+// MARK: - Cryptographic & Atomic In-Place App Bundle Updater
+
+public enum AtomicAppBundleInstaller {
+    public enum InstallResult: Sendable, Equatable {
+        case installed
+        case deferredRunning
+        case failed(String)
+    }
+
+    /// Streams file through `CryptoKit.SHA256` and verifies exact hex digest match.
+    public static func verifySHA256(fileURL: URL, expectedHex: String) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return false }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let chunk = (try? handle.read(upToCount: 1_048_576)) ?? Data()
+            if chunk.isEmpty { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+        let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return actual.lowercased() == expectedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Streams file through `CryptoKit.SHA512` and verifies exact Base64 digest match (Electron `latest-mac.yml`).
+    public static func verifySHA512Base64(fileURL: URL, expectedBase64: String) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return false }
+        defer { try? handle.close() }
+        var hasher = SHA512()
+        while autoreleasepool(invoking: {
+            let chunk = (try? handle.read(upToCount: 1_048_576)) ?? Data()
+            if chunk.isEmpty { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+        let actual = Data(hasher.finalize()).base64EncodedString()
+        return actual == expectedBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Atomically swaps `stagedAppURL` into `targetAppURL` with automatic rollback on failure,
+    /// enforcing bundle-ID match, optional codesign verification, and user-writability (zero root prompts).
+    public static func atomicReplaceApp(
+        stagedAppURL: URL,
+        targetAppURL: URL,
+        expectedBundleID: String,
+        verifyCodesign: Bool = true
+    ) -> InstallResult {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: stagedAppURL.path),
+              fm.fileExists(atPath: targetAppURL.path) else {
+            return .failed("目标应用路径不存在")
+        }
+        guard fm.isWritableFile(atPath: targetAppURL.path),
+              fm.isWritableFile(atPath: targetAppURL.deletingLastPathComponent().path) else {
+            return .failed("应用目录无写入权限")
+        }
+
+        // Verify CFBundleIdentifier matches exactly so a mismatched package can never overwrite the wrong app
+        let infoPlistURL = stagedAppURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
+        guard let plistData = try? Data(contentsOf: infoPlistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+              let stagedID = (plist["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              stagedID.lowercased() == expectedBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return .failed("安装包 Bundle ID 不匹配，已中止替换")
+        }
+
+        if verifyCodesign {
+            guard BoundedCommandRunner.run(
+                executable: "/usr/bin/codesign",
+                arguments: ["--verify", "--deep", "--strict", stagedAppURL.path],
+                timeoutSeconds: 20.0
+            ) != nil else {
+                return .failed("代码签名校验失败，已中止替换")
+            }
+        }
+
+        let parentDir = targetAppURL.deletingLastPathComponent()
+        let backupURL = parentDir.appendingPathComponent(".\(targetAppURL.lastPathComponent).aibro-backup-\(UUID().uuidString)")
+
+        do {
+            try fm.moveItem(at: targetAppURL, to: backupURL)
+        } catch {
+            return .failed("无法备份现有应用，已取消替换")
+        }
+
+        do {
+            try fm.copyItem(at: stagedAppURL, to: targetAppURL)
+        } catch {
+            // Instant rollback on copy/move failure
+            try? fm.removeItem(at: targetAppURL)
+            try? fm.moveItem(at: backupURL, to: targetAppURL)
+            return .failed("写入新版本失败，已自动回滚")
+        }
+
+        // Clear quarantine flag ONLY after codesign + checksum already passed
+        _ = BoundedCommandRunner.run(
+            executable: "/usr/bin/xattr",
+            arguments: ["-dr", "com.apple.quarantine", targetAppURL.path],
+            timeoutSeconds: 5.0
+        )
+        try? fm.removeItem(at: backupURL)
+        return .installed
+    }
+
+    /// Downloads, verifies SHA-256 / SHA-512, extracts `.zip` or mounts `.dmg`, checks running state,
+    /// and atomically replaces the installed AI `.app` bundle.
+    public static func downloadAndInstall(
+        downloadURL: String,
+        sha256: String?,
+        sha512Base64: String?,
+        targetAppURL: URL,
+        expectedBundleID: String,
+        appName: String,
+        silent: Bool,
+        runningBundleIDsProvider: any RunningAppBundleProviding
+    ) -> InstallResult {
+        let lowerBundleID = expectedBundleID.lowercased()
+        let isRunning = (runningBundleIDsProvider.activeBundleIdentifiers() ?? []).contains(lowerBundleID)
+        if isRunning {
+            if silent {
+                // Silent auto-update NEVER interrupts a running AI app.
+                return .deferredRunning
+            }
+            // Manual 1-click update: politely ask running app processes to exit; NEVER SIGKILL unsaved work.
+            if !politelyTerminateApp(atPath: targetAppURL.path, waitSeconds: 3.5) {
+                return .failed("请先退出 \(appName) 后重试")
+            }
+        }
+
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("aibro-app-update-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        } catch {
+            return .failed("无法创建临时更新目录")
+        }
+        defer { try? fm.removeItem(at: stagingDir) }
+
+        let lowerURL = downloadURL.lowercased()
+        if lowerURL.contains(".pkg") {
+            return .failed("该安装包为 .pkg，请在应用内更新")
+        }
+        let isDMG = lowerURL.contains(".dmg")
+        let archiveFile = stagingDir.appendingPathComponent(isDMG ? "update.dmg" : "update.zip")
+
+        guard BoundedHTTPSClient.downloadFile(urlString: downloadURL, to: archiveFile, timeoutSeconds: 180.0) else {
+            return .failed("下载安装包失败")
+        }
+
+        if let expected256 = sha256, !expected256.isEmpty {
+            guard verifySHA256(fileURL: archiveFile, expectedHex: expected256) else {
+                return .failed("SHA-256 校验失败，已中止安装")
+            }
+        } else if let expected512 = sha512Base64, !expected512.isEmpty {
+            guard verifySHA512Base64(fileURL: archiveFile, expectedBase64: expected512) else {
+                return .failed("SHA-512 校验失败，已中止安装")
+            }
+        }
+
+        if isDMG {
+            let mountDir = stagingDir.appendingPathComponent("mount", isDirectory: true)
+            try? fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+            guard BoundedCommandRunner.run(
+                executable: "/usr/bin/hdiutil",
+                arguments: ["attach", "-nobrowse", "-readonly", "-noverify", "-mountpoint", mountDir.path, archiveFile.path],
+                timeoutSeconds: 30.0
+            ) != nil else {
+                return .failed("挂载 DMG 映像失败")
+            }
+            defer {
+                _ = BoundedCommandRunner.run(
+                    executable: "/usr/bin/hdiutil",
+                    arguments: ["detach", "-force", mountDir.path],
+                    timeoutSeconds: 10.0
+                )
+            }
+            guard let stagedApp = findAppBundle(in: mountDir, preferredName: targetAppURL.lastPathComponent) else {
+                return .failed("DMG 内未找到有效应用包")
+            }
+            return atomicReplaceApp(
+                stagedAppURL: stagedApp,
+                targetAppURL: targetAppURL,
+                expectedBundleID: expectedBundleID,
+                verifyCodesign: true
+            )
+        } else {
+            let extractDir = stagingDir.appendingPathComponent("extract", isDirectory: true)
+            try? fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            guard BoundedCommandRunner.run(
+                executable: "/usr/bin/ditto",
+                arguments: ["-xk", archiveFile.path, extractDir.path],
+                timeoutSeconds: 45.0
+            ) != nil else {
+                return .failed("解压 ZIP 更新包失败")
+            }
+            guard let stagedApp = findAppBundle(in: extractDir, preferredName: targetAppURL.lastPathComponent) else {
+                return .failed("更新包内未找到有效应用包")
+            }
+            return atomicReplaceApp(
+                stagedAppURL: stagedApp,
+                targetAppURL: targetAppURL,
+                expectedBundleID: expectedBundleID,
+                verifyCodesign: true
+            )
+        }
+    }
+
+    private static func findAppBundle(in directory: URL, preferredName: String) -> URL? {
+        let fm = FileManager.default
+        let direct = directory.appendingPathComponent(preferredName)
+        if fm.fileExists(atPath: direct.path) { return direct }
+        guard let children = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            return nil
+        }
+        if let app = children.first(where: { $0.pathExtension.lowercased() == "app" }) {
+            return app
+        }
+        // Handle single nested wrapper directory
+        for child in children {
+            if let nested = try? fm.contentsOfDirectory(at: child, includingPropertiesForKeys: nil),
+               let app = nested.first(where: { $0.pathExtension.lowercased() == "app" }) {
+                return app
+            }
+        }
+        return nil
+    }
+
+    /// Sends polite `SIGTERM` ONLY to processes whose executable path resides inside `appPath + "/"`.
+    /// Never uses `SIGKILL` so unsaved work is never lost.
+    public static func politelyTerminateApp(atPath appPath: String, waitSeconds: TimeInterval) -> Bool {
+        let prefix = appPath.hasSuffix("/") ? appPath : appPath + "/"
+        func matchingPIDs() -> [pid_t] {
+            guard let output = BoundedCommandRunner.runText(
+                executable: "/bin/ps",
+                arguments: ["-Aeo", "pid=,comm="],
+                timeoutSeconds: 2.0
+            ) else {
+                return []
+            }
+            var pids: [pid_t] = []
+            for raw in output.split(whereSeparator: \.isNewline) {
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                guard parts.count == 2,
+                      let pid = Int32(parts[0]),
+                      pid > 0 else { continue }
+                let comm = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if comm.hasPrefix(prefix) {
+                    pids.append(pid)
+                }
+            }
+            return pids
+        }
+
+        let initial = matchingPIDs()
+        if initial.isEmpty { return true }
+        for pid in initial {
+            _ = Darwin.kill(pid, SIGTERM)
+        }
+        let deadline = Date.now.addingTimeInterval(waitSeconds)
+        while Date.now < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+            if matchingPIDs().isEmpty { return true }
+        }
+        return matchingPIDs().isEmpty
+    }
+}
+
+// MARK: - Live Scanner & Executor Protocols (Cleanly Mockable for Unit Tests)
+
+public protocol EnvironmentScanning: Sendable {
+    func scanEnvironment(onProgress: @escaping @Sendable (_ fraction: Double, _ detail: String) -> Void) -> [EnvironmentSoftwareItem]
+}
+
+public protocol EnvironmentItemUpdating: Sendable {
+    func update(item: EnvironmentSoftwareItem, silent: Bool) -> AtomicAppBundleInstaller.InstallResult
+}
+
+public struct LiveEnvironmentScanner: EnvironmentScanning {
+    private let homeDirectory: URL
+    private let runningAppsProvider: any RunningAppBundleProviding
+
+    public init(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        runningAppsProvider: any RunningAppBundleProviding = ProcessBundleIdentifierProvider()
+    ) {
+        self.homeDirectory = homeDirectory
+        self.runningAppsProvider = runningAppsProvider
+    }
+
+    public func scanEnvironment(onProgress: @escaping @Sendable (_ fraction: Double, _ detail: String) -> Void) -> [EnvironmentSoftwareItem] {
+        let searchDirs = CLIPathResolver.enrichedSearchDirectories(homeDirectory: homeDirectory)
+        let pathEnv = searchDirs.joined(separator: ":")
+        let brewPath = CLIPathResolver.findExecutable("brew", in: searchDirs)
+        let runningBundleIDs = runningAppsProvider.activeBundleIdentifiers() ?? []
+
+        onProgress(0.15, "扫描已安装 AI 应用…")
+        let installedBrewCasks = fetchInstalledBrewCasks(brewPath: brewPath, pathEnv: pathEnv)
+        var items: [EnvironmentSoftwareItem] = scanInstalledAIApps(
+            installedBrewCasks: installedBrewCasks,
+            runningBundleIDs: runningBundleIDs
+        )
+
+        onProgress(0.45, "扫描 Homebrew 与 npm CLI…")
+        var discoveredCLINames: Set<String> = []
+        if let brewPath {
+            let brewItems = scanHomebrewFormulae(brewPath: brewPath, pathEnv: pathEnv)
+            for item in brewItems {
+                discoveredCLINames.insert(item.name.lowercased())
+                items.append(item)
+            }
+        }
+
+        if let npmPath = CLIPathResolver.findExecutable("npm", in: searchDirs) {
+            let npmBinDir = (npmPath as NSString).deletingLastPathComponent
+            let npmItems = scanNpmGlobalCLIs(npmPath: npmPath, binDir: npmBinDir, pathEnv: pathEnv)
+            for item in npmItems {
+                discoveredCLINames.insert(item.name.lowercased())
+                items.append(item)
+            }
+        }
+
+        if let pnpmPath = CLIPathResolver.findExecutable("pnpm", in: searchDirs) {
+            let pnpmBinDir = (pnpmPath as NSString).deletingLastPathComponent
+            items.append(contentsOf: scanPnpmGlobalCLIs(pnpmPath: pnpmPath, binDir: pnpmBinDir, pathEnv: pathEnv))
+        }
+
+        if let bunPath = CLIPathResolver.findExecutable("bun", in: searchDirs) {
+            let bunBinDir = (bunPath as NSString).deletingLastPathComponent
+            items.append(contentsOf: scanBunGlobalCLIs(bunPath: bunPath, binDir: bunBinDir))
+        }
+
+        onProgress(0.75, "扫描 uv / pipx 与独立 CLI…")
+        if let uvPath = CLIPathResolver.findExecutable("uv", in: searchDirs) {
+            items.append(contentsOf: scanUvToolCLIs(uvPath: uvPath, pathEnv: pathEnv))
+        }
+        if let pipxPath = CLIPathResolver.findExecutable("pipx", in: searchDirs) {
+            items.append(contentsOf: scanPipxCLIs(pipxPath: pipxPath, pathEnv: pathEnv))
+        }
+
+        items.append(contentsOf: scanStandaloneSelfUpdatingCLIs(
+            searchDirs: searchDirs,
+            pathEnv: pathEnv,
+            alreadyManagedByBrew: discoveredCLINames
+        ))
+
+        onProgress(0.95, "整理版本状态…")
+        return EnvironmentUpdateAlgorithms.sortItems(items)
+    }
+
+    // MARK: AI Desktop Apps Discovery & Feed Check
+
+    private func fetchInstalledBrewCasks(brewPath: String?, pathEnv: String) -> Set<String> {
+        guard let brewPath,
+              let text = BoundedCommandRunner.run(
+                  executable: brewPath,
+                  arguments: ["list", "--cask"],
+                  timeoutSeconds: 6.0,
+                  extraEnvironment: ["PATH": pathEnv, "HOMEBREW_NO_AUTO_UPDATE": "1"]
+              ).map({ String(decoding: $0, as: UTF8.self) }) else {
+            return []
+        }
+        return Set(text.split(whereSeparator: \.isNewline).map { String($0).trimmingCharacters(in: .whitespaces).lowercased() })
+    }
+
+    private func scanInstalledAIApps(
+        installedBrewCasks: Set<String>,
+        runningBundleIDs: Set<String>
+    ) -> [EnvironmentSoftwareItem] {
+        let appDirs = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            homeDirectory.appendingPathComponent("Applications", isDirectory: true),
+        ]
+        var seenBundleIDs: Set<String> = []
+
+        struct DiscoveredApp: Sendable {
+            let appURL: URL
+            let descriptor: AIDesktopAppDescriptor
+            let bundleID: String?
+            let dedupeKey: String
+            let installedVer: String
+            let isRunning: Bool
+            let sparkleFeedURL: String?
+        }
+
+        var discovered: [DiscoveredApp] = []
+        for dir in appDirs {
+            guard let bundles = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            for appURL in bundles where appURL.pathExtension.lowercased() == "app" {
+                let infoURL = appURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
+                guard let plistData = try? Data(contentsOf: infoURL),
+                      let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else {
+                    continue
+                }
+                let bid = (plist["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let descriptor = AIDesktopAppCatalog.match(bundleID: bid, appFileName: appURL.lastPathComponent) else {
+                    continue
+                }
+                let dedupeKey = (bid ?? appURL.lastPathComponent).lowercased()
+                guard seenBundleIDs.insert(dedupeKey).inserted else { continue }
+
+                let rawVer = (plist["CFBundleShortVersionString"] as? String)
+                    ?? (plist["CFBundleVersion"] as? String)
+                    ?? "0.0.0"
+                let installedVer = EnvironmentUpdateAlgorithms.normalizeVersion(rawVer)
+                let isRunning = bid.map { runningBundleIDs.contains($0.lowercased()) } ?? false
+                let sparkleFeed = plist["SUFeedURL"] as? String
+
+                discovered.append(DiscoveredApp(
+                    appURL: appURL,
+                    descriptor: descriptor,
+                    bundleID: bid,
+                    dedupeKey: dedupeKey,
+                    installedVer: installedVer,
+                    isRunning: isRunning,
+                    sparkleFeedURL: sparkleFeed
+                ))
+            }
+        }
+
+        guard !discovered.isEmpty else { return [] }
+        let collector = LockedItemsBox()
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 6
+
+        for entry in discovered {
+            opQueue.addOperation {
+                let resolved = self.resolveAIAppUpdate(
+                    appURL: entry.appURL,
+                    sparkleFeedURL: entry.sparkleFeedURL,
+                    descriptor: entry.descriptor,
+                    installedVersion: entry.installedVer,
+                    installedBrewCasks: installedBrewCasks
+                )
+                let hasUpdate = resolved.latestVersion.map {
+                    EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: entry.installedVer, candidate: $0)
+                } ?? false
+
+                let built = EnvironmentSoftwareItem(
+                    id: "app-\(entry.dedupeKey)",
+                    name: entry.descriptor.displayName,
+                    kind: .aiApp,
+                    sourceLabel: "AI 应用",
+                    installedVersion: entry.installedVer,
+                    latestVersion: resolved.latestVersion,
+                    bundleIdentifier: entry.bundleID,
+                    installPath: entry.appURL.path,
+                    updateSource: resolved.source,
+                    status: hasUpdate ? .updateAvailable : .upToDate,
+                    isRunning: entry.isRunning
+                )
+                collector.append(built)
+            }
+        }
+        opQueue.waitUntilAllOperationsAreFinished()
+        return collector.snapshot()
+    }
+
+    private func resolveAIAppUpdate(
+        appURL: URL,
+        sparkleFeedURL: String?,
+        descriptor: AIDesktopAppDescriptor,
+        installedVersion: String,
+        installedBrewCasks: Set<String>
+    ) -> (latestVersion: String?, source: EnvironmentUpdateSource) {
+        // Helper: try Electron app-update.yml
+        func tryElectronYML() -> (String, EnvironmentUpdateSource)? {
+            let ymlURL = appURL.appendingPathComponent("Contents/Resources/app-update.yml", isDirectory: false)
+            guard let cfg = try? String(contentsOf: ymlURL, encoding: .utf8),
+                  let feedURL = EnvironmentUpdateAlgorithms.parseElectronAppUpdateConfig(cfg),
+                  let data = BoundedHTTPSClient.fetchData(urlString: feedURL, timeoutSeconds: 6.0),
+                  let feedText = String(data: data, encoding: .utf8),
+                  let rel = EnvironmentUpdateAlgorithms.parseElectronMacYML(feedText, baseURL: feedURL) else {
+                return nil
+            }
+            return (rel.version, .directArchive(url: rel.downloadURL, sha256: nil, sha512Base64: rel.sha512Base64))
+        }
+
+        // Helper: try Homebrew Cask JSON API
+        func tryHomebrewCaskAPI() -> (String, EnvironmentUpdateSource)? {
+            guard let token = descriptor.homebrewCaskToken else { return nil }
+            let apiURL = "https://formulae.brew.sh/api/cask/\(token).json"
+            guard let data = BoundedHTTPSClient.fetchData(urlString: apiURL, timeoutSeconds: 6.0),
+                  let rel = EnvironmentUpdateAlgorithms.parseHomebrewCaskJSON(data, preferArm64: true) else {
+                return nil
+            }
+            if installedBrewCasks.contains(token.lowercased()) {
+                return (rel.version, .homebrewCask(token: token))
+            }
+            return (rel.version, .directArchive(url: rel.downloadURL, sha256: rel.sha256, sha512Base64: nil))
+        }
+
+        // Helper: try Sparkle SUFeedURL or fallback Sparkle feed
+        func trySparkle() -> (String, EnvironmentUpdateSource)? {
+            let feedURL = sparkleFeedURL ?? descriptor.fallbackSparkleURL
+            guard let feedURL,
+                  feedURL.lowercased().hasPrefix("https://"),
+                  let data = BoundedHTTPSClient.fetchData(urlString: feedURL, timeoutSeconds: 6.0),
+                  let xml = String(data: data, encoding: .utf8),
+                  let rel = EnvironmentUpdateAlgorithms.parseSparkleAppcastXML(xml) else {
+                return nil
+            }
+            return (rel.version, .directArchive(url: rel.downloadURL, sha256: nil, sha512Base64: nil))
+        }
+
+        if descriptor.preferAppUpdateYMLFirst {
+            if let r = tryElectronYML() { return r }
+            if let r = tryHomebrewCaskAPI() { return r }
+            if let r = trySparkle() { return r }
+        } else {
+            if let r = tryHomebrewCaskAPI() { return r }
+            if let r = tryElectronYML() { return r }
+            if let r = trySparkle() { return r }
+        }
+        return (nil, .checkOnly)
+    }
+
+    // MARK: All Local CLIs Discovery & Outdated Checks
+
+    private func scanHomebrewFormulae(brewPath: String, pathEnv: String) -> [EnvironmentSoftwareItem] {
+        let listEnv = ["PATH": pathEnv, "HOMEBREW_NO_AUTO_UPDATE": "1"]
+        guard let listData = BoundedCommandRunner.run(
+            executable: brewPath,
+            arguments: ["list", "--formula", "--installed-on-request", "--versions"],
+            timeoutSeconds: 8.0,
+            extraEnvironment: listEnv
+        ) else {
+            return []
+        }
+        let installed = EnvironmentUpdateAlgorithms.parseHomebrewFormulaVersions(String(decoding: listData, as: UTF8.self))
+        guard !installed.isEmpty else { return [] }
+
+        var outdatedByName: [String: String] = [:]
+        // Refresh Homebrew JSON API index at most once per hour so formula updates stay fresh without slowing every scan.
+        let outdatedEnv = ["PATH": pathEnv, "HOMEBREW_AUTO_UPDATE_SECS": "3600"]
+        if let outRes = BoundedCommandRunner.runWithResult(
+            executable: brewPath,
+            arguments: ["outdated", "--formula", "--json=v2"],
+            timeoutSeconds: 20.0,
+            extraEnvironment: outdatedEnv
+        ), !outRes.timedOut {
+            for entry in EnvironmentUpdateAlgorithms.parseHomebrewOutdatedFormulaeJSON(outRes.stdout) {
+                outdatedByName[entry.name] = entry.latest
+            }
+        }
+
+        return installed.map { name, ver in
+            let latest = outdatedByName[name]
+            let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+            return EnvironmentSoftwareItem(
+                id: "brew-\(name)",
+                name: name,
+                kind: .cli,
+                sourceLabel: "Homebrew",
+                installedVersion: ver,
+                latestVersion: latest ?? ver,
+                updateSource: .homebrewFormula(name: name),
+                status: hasUpdate ? .updateAvailable : .upToDate
+            )
+        }
+    }
+
+    private func scanNpmGlobalCLIs(npmPath: String, binDir: String, pathEnv: String) -> [EnvironmentSoftwareItem] {
+        let env = ["PATH": "\(binDir):\(pathEnv)"]
+        guard let lsRes = BoundedCommandRunner.runWithResult(
+            executable: npmPath,
+            arguments: ["ls", "-g", "--depth=0", "--json"],
+            timeoutSeconds: 10.0,
+            extraEnvironment: env
+        ), !lsRes.timedOut else {
+            return []
+        }
+        let packages = EnvironmentUpdateAlgorithms.parseNpmGlobalListJSON(lsRes.stdout)
+        guard !packages.isEmpty else { return [] }
+
+        var outdatedMap: [String: (current: String, latest: String)] = [:]
+        // Note: `npm outdated -g --json` intentionally exits with status 1 when outdated packages exist!
+        if let outRes = BoundedCommandRunner.runWithResult(
+            executable: npmPath,
+            arguments: ["outdated", "-g", "--json"],
+            timeoutSeconds: 18.0,
+            extraEnvironment: env
+        ), !outRes.timedOut {
+            outdatedMap = EnvironmentUpdateAlgorithms.parseNpmOutdatedJSON(outRes.stdout)
+        }
+
+        return packages.map { pkg, ver in
+            let candidate = outdatedMap[pkg]?.latest
+            let hasUpdate = candidate.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+            return EnvironmentSoftwareItem(
+                id: "npm-\(pkg)",
+                name: pkg,
+                kind: .cli,
+                sourceLabel: "npm",
+                installedVersion: ver,
+                latestVersion: candidate ?? ver,
+                updateSource: .npmGlobal(package: pkg, npmExecutable: npmPath, binDir: binDir),
+                status: hasUpdate ? .updateAvailable : .upToDate
+            )
+        }
+    }
+
+    private func scanPnpmGlobalCLIs(pnpmPath: String, binDir: String, pathEnv: String) -> [EnvironmentSoftwareItem] {
+        let env = ["PATH": "\(binDir):\(pathEnv)"]
+        guard let lsRes = BoundedCommandRunner.runWithResult(
+            executable: pnpmPath,
+            arguments: ["ls", "-g", "--depth=0", "--json"],
+            timeoutSeconds: 8.0,
+            extraEnvironment: env
+        ), !lsRes.timedOut,
+              let arr = try? JSONSerialization.jsonObject(with: lsRes.stdout) as? [[String: Any]],
+              let first = arr.first,
+              let deps = first["dependencies"] as? [String: Any] else {
+            return []
+        }
+
+        var items: [EnvironmentSoftwareItem] = []
+        for (pkg, rawVal) in deps {
+            guard let meta = rawVal as? [String: Any],
+                  let verRaw = meta["version"] as? String else { continue }
+            let ver = EnvironmentUpdateAlgorithms.normalizeVersion(verRaw)
+            let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
+            var latest: String?
+            if let data = BoundedHTTPSClient.fetchData(urlString: "https://registry.npmjs.org/\(encoded)/latest", timeoutSeconds: 5.0),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let l = obj["version"] as? String {
+                latest = EnvironmentUpdateAlgorithms.normalizeVersion(l)
+            }
+            let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+            items.append(EnvironmentSoftwareItem(
+                id: "pnpm-\(pkg)",
+                name: pkg,
+                kind: .cli,
+                sourceLabel: "pnpm",
+                installedVersion: ver,
+                latestVersion: latest ?? ver,
+                updateSource: .pnpmGlobal(package: pkg, pnpmExecutable: pnpmPath, binDir: binDir),
+                status: hasUpdate ? .updateAvailable : .upToDate
+            ))
+        }
+        return items
+    }
+
+    private func scanBunGlobalCLIs(bunPath: String, binDir: String) -> [EnvironmentSoftwareItem] {
+        let pkgURL = homeDirectory
+            .appendingPathComponent(".bun/install/global/package.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: pkgURL) else { return [] }
+        let packages = EnvironmentUpdateAlgorithms.parseBunGlobalPackageJSON(data)
+        guard !packages.isEmpty else { return [] }
+
+        let collector = LockedItemsBox()
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 6
+
+        for (pkg, ver) in packages {
+            opQueue.addOperation {
+                let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
+                var latest: String?
+                if let regData = BoundedHTTPSClient.fetchData(urlString: "https://registry.npmjs.org/\(encoded)/latest", timeoutSeconds: 5.0),
+                   let obj = try? JSONSerialization.jsonObject(with: regData) as? [String: Any],
+                   let l = obj["version"] as? String {
+                    latest = EnvironmentUpdateAlgorithms.normalizeVersion(l)
+                }
+                let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+                let built = EnvironmentSoftwareItem(
+                    id: "bun-\(pkg)",
+                    name: pkg,
+                    kind: .cli,
+                    sourceLabel: "bun",
+                    installedVersion: ver,
+                    latestVersion: latest ?? ver,
+                    updateSource: .bunGlobal(package: pkg, bunExecutable: bunPath, binDir: binDir),
+                    status: hasUpdate ? .updateAvailable : .upToDate
+                )
+                collector.append(built)
+            }
+        }
+        opQueue.waitUntilAllOperationsAreFinished()
+        return collector.snapshot()
+    }
+
+    private func scanUvToolCLIs(uvPath: String, pathEnv: String) -> [EnvironmentSoftwareItem] {
+        guard let data = BoundedCommandRunner.run(
+            executable: uvPath,
+            arguments: ["tool", "list"],
+            timeoutSeconds: 6.0,
+            extraEnvironment: ["PATH": pathEnv]
+        ) else {
+            return []
+        }
+        let tools = EnvironmentUpdateAlgorithms.parseUvToolList(String(decoding: data, as: UTF8.self))
+        return tools.map { pkg, ver in
+            let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
+            let latest = BoundedHTTPSClient.fetchData(urlString: "https://pypi.org/pypi/\(encoded)/json", timeoutSeconds: 5.0)
+                .flatMap(EnvironmentUpdateAlgorithms.parsePyPILatestVersion)
+            let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+            return EnvironmentSoftwareItem(
+                id: "uvtool-\(pkg)",
+                name: pkg,
+                kind: .cli,
+                sourceLabel: "uv",
+                installedVersion: ver,
+                latestVersion: latest ?? ver,
+                updateSource: .uvTool(package: pkg, uvExecutable: uvPath),
+                status: hasUpdate ? .updateAvailable : .upToDate
+            )
+        }
+    }
+
+    private func scanPipxCLIs(pipxPath: String, pathEnv: String) -> [EnvironmentSoftwareItem] {
+        guard let data = BoundedCommandRunner.run(
+            executable: pipxPath,
+            arguments: ["list", "--json"],
+            timeoutSeconds: 6.0,
+            extraEnvironment: ["PATH": pathEnv]
+        ) else {
+            return []
+        }
+        let tools = EnvironmentUpdateAlgorithms.parsePipxListJSON(data)
+        return tools.map { pkg, ver in
+            let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
+            let latest = BoundedHTTPSClient.fetchData(urlString: "https://pypi.org/pypi/\(encoded)/json", timeoutSeconds: 5.0)
+                .flatMap(EnvironmentUpdateAlgorithms.parsePyPILatestVersion)
+            let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+            return EnvironmentSoftwareItem(
+                id: "pipx-\(pkg)",
+                name: pkg,
+                kind: .cli,
+                sourceLabel: "pipx",
+                installedVersion: ver,
+                latestVersion: latest ?? ver,
+                updateSource: .pipxTool(package: pkg, pipxExecutable: pipxPath),
+                status: hasUpdate ? .updateAvailable : .upToDate
+            )
+        }
+    }
+
+    private func scanStandaloneSelfUpdatingCLIs(
+        searchDirs: [String],
+        pathEnv: String,
+        alreadyManagedByBrew: Set<String>
+    ) -> [EnvironmentSoftwareItem] {
+        struct StandaloneSpec {
+            let name: String
+            let binary: String
+            let versionArgs: [String]
+            let upgradeArgs: [String]
+            let githubRepo: String?
+            let npmPackage: String?
+        }
+
+        let specs: [StandaloneSpec] = [
+            StandaloneSpec(name: "opencode", binary: "opencode", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "anomalyco/opencode", npmPackage: nil),
+            StandaloneSpec(name: "uv", binary: "uv", versionArgs: ["--version"], upgradeArgs: ["self", "update"], githubRepo: "astral-sh/uv", npmPackage: nil),
+            StandaloneSpec(name: "claude", binary: "claude", versionArgs: ["--version"], upgradeArgs: ["update"], githubRepo: nil, npmPackage: "@anthropic-ai/claude-code"),
+            StandaloneSpec(name: "mole", binary: "mo", versionArgs: ["--version"], upgradeArgs: ["update"], githubRepo: "tw93/Mole", npmPackage: nil),
+            StandaloneSpec(name: "bun", binary: "bun", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "oven-sh/bun", npmPackage: nil),
+            StandaloneSpec(name: "deno", binary: "deno", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "denoland/deno", npmPackage: nil),
+        ]
+
+        let collector = LockedItemsBox()
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 6
+
+        for spec in specs {
+            if alreadyManagedByBrew.contains(spec.name) { continue }
+            guard let binPath = CLIPathResolver.findExecutable(spec.binary, in: searchDirs) else { continue }
+            // Skip Homebrew-symlinked or npm-linked binaries (already covered by Homebrew/npm)
+            let resolvedPath = URL(fileURLWithPath: binPath).resolvingSymlinksInPath().path
+            if resolvedPath.contains("/Cellar/") || resolvedPath.contains("/node_modules/") { continue }
+
+            opQueue.addOperation {
+                guard let verRes = BoundedCommandRunner.runWithResult(
+                    executable: binPath,
+                    arguments: spec.versionArgs,
+                    timeoutSeconds: 4.0,
+                    extraEnvironment: ["PATH": pathEnv]
+                ), !verRes.timedOut,
+                      let installedVer = EnvironmentUpdateAlgorithms.extractVersionToken(from: verRes.stdoutText) else {
+                    return
+                }
+
+                var latest: String?
+                if let repo = spec.githubRepo {
+                    latest = BoundedHTTPSClient.fetchData(urlString: "https://api.github.com/repos/\(repo)/releases/latest", timeoutSeconds: 6.0)
+                        .flatMap(EnvironmentUpdateAlgorithms.parseGitHubReleaseTag)
+                } else if let npmPkg = spec.npmPackage {
+                    let enc = npmPkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? npmPkg
+                    if let data = BoundedHTTPSClient.fetchData(urlString: "https://registry.npmjs.org/\(enc)/latest", timeoutSeconds: 5.0),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let l = obj["version"] as? String {
+                        latest = EnvironmentUpdateAlgorithms.normalizeVersion(l)
+                    }
+                }
+
+                let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: installedVer, candidate: $0) } ?? false
+                let built = EnvironmentSoftwareItem(
+                    id: "cli-\(spec.name)",
+                    name: spec.name,
+                    kind: .cli,
+                    sourceLabel: "CLI",
+                    installedVersion: installedVer,
+                    latestVersion: latest ?? installedVer,
+                    installPath: binPath,
+                    updateSource: .standaloneCLI(
+                        executablePath: binPath,
+                        upgradeArgs: spec.upgradeArgs,
+                        extraPathDir: (binPath as NSString).deletingLastPathComponent
+                    ),
+                    status: hasUpdate ? .updateAvailable : .upToDate
+                )
+                collector.append(built)
+            }
+        }
+        opQueue.waitUntilAllOperationsAreFinished()
+        return collector.snapshot()
+    }
+}
+
+private final class LockedItemsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [EnvironmentSoftwareItem] = []
+
+    func append(_ item: EnvironmentSoftwareItem) {
+        lock.withLock { storage.append(item) }
+    }
+
+    func snapshot() -> [EnvironmentSoftwareItem] {
+        lock.withLock { storage }
+    }
+}
+
+public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
+    private let homeDirectory: URL
+    private let runningAppsProvider: any RunningAppBundleProviding
+
+    public init(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        runningAppsProvider: any RunningAppBundleProviding = ProcessBundleIdentifierProvider()
+    ) {
+        self.homeDirectory = homeDirectory
+        self.runningAppsProvider = runningAppsProvider
+    }
+
+    public func update(item: EnvironmentSoftwareItem, silent: Bool) -> AtomicAppBundleInstaller.InstallResult {
+        let searchDirs = CLIPathResolver.enrichedSearchDirectories(homeDirectory: homeDirectory)
+        let pathEnv = searchDirs.joined(separator: ":")
+
+        switch item.updateSource {
+        case let .directArchive(url, sha256, sha512Base64):
+            guard let installPath = item.installPath,
+                  let bundleID = item.bundleIdentifier else {
+                return .failed("缺少应用路径或 Bundle ID")
+            }
+            return AtomicAppBundleInstaller.downloadAndInstall(
+                downloadURL: url,
+                sha256: sha256,
+                sha512Base64: sha512Base64,
+                targetAppURL: URL(fileURLWithPath: installPath),
+                expectedBundleID: bundleID,
+                appName: item.name,
+                silent: silent,
+                runningBundleIDsProvider: runningAppsProvider
+            )
+
+        case let .homebrewCask(token):
+            let isRunning = item.bundleIdentifier.map {
+                (runningAppsProvider.activeBundleIdentifiers() ?? []).contains($0.lowercased())
+            } ?? false
+            if isRunning {
+                if silent {
+                    return .deferredRunning
+                }
+                if let installPath = item.installPath,
+                   !AtomicAppBundleInstaller.politelyTerminateApp(atPath: installPath, waitSeconds: 3.5) {
+                    return .failed("请先退出 \(item.name) 后重试")
+                }
+            }
+            guard let brewPath = CLIPathResolver.findExecutable("brew", in: searchDirs) else {
+                return .failed("未找到 Homebrew")
+            }
+            let ok = BoundedCommandRunner.run(
+                executable: brewPath,
+                arguments: ["upgrade", "--cask", token],
+                timeoutSeconds: 180.0,
+                extraEnvironment: ["PATH": pathEnv, "HOMEBREW_AUTO_UPDATE_SECS": "300"]
+            ) != nil
+            return ok ? .installed : .failed("brew upgrade --cask 失败")
+
+        case let .homebrewFormula(name):
+            guard let brewPath = CLIPathResolver.findExecutable("brew", in: searchDirs) else {
+                return .failed("未找到 Homebrew")
+            }
+            let ok = BoundedCommandRunner.run(
+                executable: brewPath,
+                arguments: ["upgrade", name],
+                timeoutSeconds: 180.0,
+                extraEnvironment: ["PATH": pathEnv, "HOMEBREW_AUTO_UPDATE_SECS": "300"]
+            ) != nil
+            return ok ? .installed : .failed("brew upgrade 失败")
+
+        case let .npmGlobal(package, npmExecutable, binDir):
+            let targetSpec = item.latestVersion.map { "\(package)@\($0)" } ?? "\(package)@latest"
+            let ok = BoundedCommandRunner.run(
+                executable: npmExecutable,
+                arguments: ["install", "-g", targetSpec],
+                timeoutSeconds: 120.0,
+                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"]
+            ) != nil
+            return ok ? .installed : .failed("npm 更新失败")
+
+        case let .pnpmGlobal(package, pnpmExecutable, binDir):
+            let targetSpec = item.latestVersion.map { "\(package)@\($0)" } ?? "\(package)@latest"
+            let ok = BoundedCommandRunner.run(
+                executable: pnpmExecutable,
+                arguments: ["add", "-g", targetSpec],
+                timeoutSeconds: 120.0,
+                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"]
+            ) != nil
+            return ok ? .installed : .failed("pnpm 更新失败")
+
+        case let .bunGlobal(package, bunExecutable, binDir):
+            let targetSpec = item.latestVersion.map { "\(package)@\($0)" } ?? "\(package)@latest"
+            let ok = BoundedCommandRunner.run(
+                executable: bunExecutable,
+                arguments: ["add", "-g", targetSpec],
+                timeoutSeconds: 120.0,
+                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"]
+            ) != nil
+            return ok ? .installed : .failed("bun 更新失败")
+
+        case let .uvTool(package, uvExecutable):
+            let ok = BoundedCommandRunner.run(
+                executable: uvExecutable,
+                arguments: ["tool", "upgrade", package],
+                timeoutSeconds: 120.0,
+                extraEnvironment: ["PATH": pathEnv]
+            ) != nil
+            return ok ? .installed : .failed("uv tool upgrade 失败")
+
+        case let .pipxTool(package, pipxExecutable):
+            let ok = BoundedCommandRunner.run(
+                executable: pipxExecutable,
+                arguments: ["upgrade", package],
+                timeoutSeconds: 120.0,
+                extraEnvironment: ["PATH": pathEnv]
+            ) != nil
+            return ok ? .installed : .failed("pipx upgrade 失败")
+
+        case let .standaloneCLI(executablePath, upgradeArgs, extraPathDir):
+            let combinedPath = extraPathDir.map { "\($0):\(pathEnv)" } ?? pathEnv
+            let ok = BoundedCommandRunner.run(
+                executable: executablePath,
+                arguments: upgradeArgs,
+                timeoutSeconds: 120.0,
+                extraEnvironment: ["PATH": combinedPath]
+            ) != nil
+            return ok ? .installed : .failed("\(item.name) 自更新失败")
+
+        case .checkOnly:
+            return .failed("暂不支持自动覆盖，请在应用内更新")
+        }
+    }
+}
+
+// MARK: - Persistent Update History & Coordinator
+
+public struct EnvironmentUpdateHistoryRecord: Codable, Sendable, Equatable {
+    public var lastCheckedAt: Date?
+    public var totalSilentUpdates: Int
+    public var lastSilentSummary: EnvironmentUpdateSummary?
+
+    public init(
+        lastCheckedAt: Date? = nil,
+        totalSilentUpdates: Int = 0,
+        lastSilentSummary: EnvironmentUpdateSummary? = nil
+    ) {
+        self.lastCheckedAt = lastCheckedAt
+        self.totalSilentUpdates = totalSilentUpdates
+        self.lastSilentSummary = lastSilentSummary
+    }
+}
+
+public protocol EnvironmentUpdating: AnyObject, Sendable {
+    func configureDataDirectory(_ path: String?)
+    func currentState(now: Date) -> EnvironmentUpdateUIState
+    func triggerCheck(
+        now: Date,
+        silentAutoUpdateAfterCheck: Bool,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onSilentCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool
+    func triggerUpdateAll(
+        now: Date,
+        silent: Bool,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool
+    func triggerUpdateItem(
+        itemID: String,
+        now: Date,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool
+    func shouldRunScheduledCheck(now: Date, intervalHours: Double) -> Bool
+    func dismissBanner()
+    func cancel()
+}
+
+public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.aibro.plugin.ai-env.updates", qos: .utility)
+
+    private let scanner: any EnvironmentScanning
+    private let itemUpdater: any EnvironmentItemUpdating
+    private let minStepDurationSeconds: TimeInterval
+
+    private var phase: EnvironmentUpdatePhase = .idle
+    private var items: [EnvironmentSoftwareItem] = []
+    private var history = EnvironmentUpdateHistoryRecord()
+    private var historyFileURL: URL?
+    private var isCancelled = false
+
+    public init(
+        scanner: any EnvironmentScanning = LiveEnvironmentScanner(),
+        itemUpdater: any EnvironmentItemUpdating = LiveEnvironmentItemUpdater(),
+        minStepDurationSeconds: TimeInterval = 0.16
+    ) {
+        self.scanner = scanner
+        self.itemUpdater = itemUpdater
+        self.minStepDurationSeconds = max(0, minStepDurationSeconds)
+    }
+
+    public func configureDataDirectory(_ path: String?) {
+        guard let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return
+        }
+        let target = URL(fileURLWithPath: trimmed, isDirectory: true)
+            .appendingPathComponent("env-updates.json", isDirectory: false)
+        lock.withLock {
+            historyFileURL = target
+            if let data = try? Data(contentsOf: target) {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                if let loaded = try? decoder.decode(EnvironmentUpdateHistoryRecord.self, from: data) {
+                    history = loaded
+                }
+            }
+        }
+    }
+
+    public func currentState(now: Date = .now) -> EnvironmentUpdateUIState {
+        lock.withLock {
+            EnvironmentUpdateUIState(
+                phase: phase,
+                items: items,
+                lastCheckedAt: history.lastCheckedAt,
+                lastSilentSummary: history.lastSilentSummary,
+                totalSilentUpdates: history.totalSilentUpdates
+            )
+        }
+    }
+
+    public func shouldRunScheduledCheck(now: Date, intervalHours: Double) -> Bool {
+        lock.withLock {
+            switch phase {
+            case .checking, .updating: return false
+            default: break
+            }
+            guard let last = history.lastCheckedAt else { return true }
+            return now.timeIntervalSince(last) >= max(1.0, intervalHours) * 3_600.0
+        }
+    }
+
+    public func dismissBanner() {
+        lock.withLock {
+            if case let .finished(summary, _) = phase {
+                phase = .finished(summary: summary, dismissed: true)
+            }
+        }
+    }
+
+    public func cancel() {
+        lock.withLock { isCancelled = true }
+    }
+
+    @discardableResult
+    public func triggerCheck(
+        now: Date = .now,
+        silentAutoUpdateAfterCheck: Bool,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onSilentCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool {
+        let accepted: Bool = lock.withLock {
+            switch phase {
+            case .checking, .updating: return false
+            default:
+                isCancelled = false
+                phase = .checking(progressFraction: 0.12, detail: "正在检查 AI 软件与 CLI 版本…")
+                return true
+            }
+        }
+        guard accepted else { return false }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let scanned = self.scanner.scanEnvironment { [weak self] frac, detail in
+                guard let self, !self.lock.withLock({ self.isCancelled }) else { return }
+                self.lock.withLock {
+                    self.phase = .checking(progressFraction: min(0.95, max(0.1, frac)), detail: detail)
+                }
+                onStateChange(self.currentState(now: .now))
+            }
+            guard !self.lock.withLock({ self.isCancelled }) else {
+                self.lock.withLock { self.phase = .idle }
+                return
+            }
+
+            let checkedAt = Date.now
+            self.lock.withLock {
+                // Preserve `.updated` badge for items that already match latest version from earlier in the session
+                let recentlyUpdatedIDs = Set(self.items.filter { $0.status == .updated }.map(\.id))
+                self.items = EnvironmentUpdateAlgorithms.sortItems(scanned.map { item in
+                    var copy = item
+                    if copy.status == .upToDate && recentlyUpdatedIDs.contains(copy.id) {
+                        copy.status = .updated
+                    }
+                    return copy
+                })
+                self.history.lastCheckedAt = checkedAt
+                self.phase = .idle
+            }
+            self.persistHistory()
+            onStateChange(self.currentState(now: checkedAt))
+
+            if silentAutoUpdateAfterCheck {
+                let silentTargets = self.lock.withLock {
+                    self.items.filter { $0.canOneClickUpdate }
+                }
+                if !silentTargets.isEmpty {
+                    self.runUpdateBatch(
+                        targetIDs: silentTargets.map(\.id),
+                        silent: true,
+                        onStateChange: onStateChange,
+                        onCompleted: onSilentCompleted
+                    )
+                }
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    public func triggerUpdateAll(
+        now: Date = .now,
+        silent: Bool,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool {
+        let targets: [EnvironmentSoftwareItem] = lock.withLock {
+            switch phase {
+            case .checking, .updating: return []
+            default:
+                let list = items.filter { $0.canOneClickUpdate }
+                guard !list.isEmpty else { return [] }
+                isCancelled = false
+                phase = .updating(
+                    stepIndex: 1,
+                    totalSteps: list.count,
+                    currentName: list[0].name,
+                    progressFraction: 0.08,
+                    updatedSoFar: 0,
+                    wasSilent: silent
+                )
+                return list
+            }
+        }
+        guard !targets.isEmpty else { return false }
+
+        queue.async { [weak self] in
+            self?.runUpdateBatch(
+                targetIDs: targets.map(\.id),
+                silent: silent,
+                onStateChange: onStateChange,
+                onCompleted: onCompleted
+            )
+        }
+        return true
+    }
+
+    @discardableResult
+    public func triggerUpdateItem(
+        itemID: String,
+        now: Date = .now,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool {
+        let accepted: Bool = lock.withLock {
+            switch phase {
+            case .checking, .updating: return false
+            default:
+                guard let target = items.first(where: { $0.id == itemID && $0.canRetryOrUpdate }) else {
+                    return false
+                }
+                isCancelled = false
+                phase = .updating(
+                    stepIndex: 1,
+                    totalSteps: 1,
+                    currentName: target.name,
+                    progressFraction: 0.12,
+                    updatedSoFar: 0,
+                    wasSilent: false
+                )
+                return true
+            }
+        }
+        guard accepted else { return false }
+
+        queue.async { [weak self] in
+            self?.runUpdateBatch(
+                targetIDs: [itemID],
+                silent: false,
+                onStateChange: onStateChange,
+                onCompleted: onCompleted
+            )
+        }
+        return true
+    }
+
+    private func runUpdateBatch(
+        targetIDs: [String],
+        silent: Bool,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) {
+        let wallStart = Date.now
+        var updatedCount = 0
+        var deferredCount = 0
+        var failedCount = 0
+        var updatedNames: [String] = []
+        let total = targetIDs.count
+
+        for (index, itemID) in targetIDs.enumerated() {
+            if lock.withLock({ isCancelled }) {
+                lock.withLock { phase = .idle }
+                return
+            }
+
+            let stepStart = Date.now
+            let itemOpt: EnvironmentSoftwareItem? = lock.withLock {
+                guard let idx = items.firstIndex(where: { $0.id == itemID }) else { return nil }
+                items[idx].status = .updating
+                let frac = max(0.08, Double(index) / Double(max(1, total)))
+                phase = .updating(
+                    stepIndex: index + 1,
+                    totalSteps: total,
+                    currentName: items[idx].name,
+                    progressFraction: frac,
+                    updatedSoFar: updatedCount,
+                    wasSilent: silent
+                )
+                return items[idx]
+            }
+            guard let item = itemOpt else { continue }
+            onStateChange(currentState(now: .now))
+
+            let result = itemUpdater.update(item: item, silent: silent)
+
+            lock.withLock {
+                if let idx = items.firstIndex(where: { $0.id == itemID }) {
+                    switch result {
+                    case .installed:
+                        if let latest = items[idx].latestVersion, !latest.isEmpty {
+                            items[idx].installedVersion = latest
+                        }
+                        items[idx].status = .updated
+                        items[idx].updatedAt = Date.now
+                        updatedCount += 1
+                        updatedNames.append(items[idx].name)
+                    case .deferredRunning:
+                        items[idx].status = .deferredRunning
+                        items[idx].isRunning = true
+                        deferredCount += 1
+                    case let .failed(reason):
+                        items[idx].status = .failed(reason)
+                        failedCount += 1
+                    }
+                    // Mole-style ordering: immediately move completed items below remaining pending items!
+                    items = EnvironmentUpdateAlgorithms.sortItems(items)
+                }
+            }
+
+            if minStepDurationSeconds > 0 && !silent {
+                let remaining = minStepDurationSeconds - Date.now.timeIntervalSince(stepStart)
+                if remaining > 0.01 && !lock.withLock({ isCancelled }) {
+                    let endFrac = min(0.95, Double(index + 1) / Double(max(1, total)))
+                    lock.withLock {
+                        phase = .updating(
+                            stepIndex: index + 1,
+                            totalSteps: total,
+                            currentName: item.name,
+                            progressFraction: endFrac,
+                            updatedSoFar: updatedCount,
+                            wasSilent: silent
+                        )
+                    }
+                    onStateChange(currentState(now: .now))
+                    Thread.sleep(forTimeInterval: remaining)
+                }
+            }
+        }
+
+        if lock.withLock({ isCancelled }) {
+            lock.withLock { phase = .idle }
+            return
+        }
+
+        let finishedAt = Date.now
+        let summary = EnvironmentUpdateSummary(
+            completedAt: finishedAt,
+            updatedCount: updatedCount,
+            deferredCount: deferredCount,
+            failedCount: failedCount,
+            totalAttempted: total,
+            durationSeconds: max(0.1, finishedAt.timeIntervalSince(wallStart)),
+            wasSilent: silent,
+            updatedNames: updatedNames
+        )
+
+        lock.withLock {
+            if silent {
+                if updatedCount > 0 {
+                    history.totalSilentUpdates += updatedCount
+                    history.lastSilentSummary = summary
+                }
+                phase = .idle
+            } else {
+                phase = .finished(summary: summary, dismissed: false)
+            }
+        }
+        if silent && updatedCount > 0 {
+            persistHistory()
+        }
+
+        onStateChange(currentState(now: finishedAt))
+        onCompleted(summary)
+    }
+
+    private func persistHistory() {
+        let (record, url) = lock.withLock { (history, historyFileURL) }
+        guard let url else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(record) {
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}
