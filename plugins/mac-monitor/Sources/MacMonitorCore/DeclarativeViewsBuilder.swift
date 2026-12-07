@@ -39,7 +39,32 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.0.0"
+    public static let pluginVersion = "2.0.1"
+
+    /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
+    /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
+    /// and 758pt min-width main windows (514pt safe).
+    public static func estimatedActionBarWidth(items: [[String: Any]], compact: Bool) -> Double {
+        guard !items.isEmpty else { return 0 }
+        let hasSlidingPrimary = items.filter { ($0["style"] as? String) == "primary" }.count == 1 && items.count >= 2
+        let charWidthCJK: Double = (compact && hasSlidingPrimary) ? 12.0 : 13.0
+        let charWidthASCII: Double = (compact && hasSlidingPrimary) ? 7.0 : 7.5
+        let horizPad: Double = compact ? 16.0 : 20.0
+        let iconAllowance: Double = (compact && hasSlidingPrimary) ? 19.0 : 20.0
+        let interItemGap: Double = 6.0
+
+        var total: Double = 0
+        for (idx, item) in items.enumerated() {
+            let title = item["title"] as? String ?? ""
+            let hasIcon = !((item["systemImage"] as? String) ?? "").isEmpty
+            let textW = title.unicodeScalars.reduce(0.0) { acc, scalar in
+                acc + (scalar.isASCII ? charWidthASCII : charWidthCJK)
+            }
+            total += horizPad + (hasIcon ? iconAllowance : 0) + textW
+            if idx > 0 { total += interItemGap }
+        }
+        return total
+    }
 
     // MARK: Formatting & Localization Helpers
 
@@ -479,25 +504,81 @@ public enum MacMonitorPresenter {
         }
     }
 
-    public static func environmentUpdatesListBlock(
+    /// Builds compact Main Page AI Software & CLI update blocks without burying hardware telemetry:
+    /// - Collapsed + actionable updates exist: renders ONLY a single compact 1-row callout (~52pt) listing
+    ///   pending item names with a "查看明细 / Details" button — NEVER dumps a 15-row list above telemetry!
+    /// - Collapsed + all up to date: renders a single quiet 1-row summary card at the very bottom of the page.
+    /// - Expanded (user clicked "查看明细 / 展开"): renders the full Mole-sorted list with per-item Update/Retry
+    ///   buttons and a clean 2-button "收起列表 / 重新检查" control bar.
+    public static func environmentUpdatesBlocks(
         state: EnvironmentUpdateUIState,
         options: MonitorOptions,
+        expanded: Bool,
         locale: MonitorLocale
-    ) -> [String: Any]? {
-        guard !state.items.isEmpty else { return nil }
+    ) -> (aboveFold: Bool, blocks: [[String: Any]]) {
+        guard !state.items.isEmpty else { return (false, []) }
         let sorted = EnvironmentUpdateAlgorithms.sortItems(state.items)
-        var visible: [EnvironmentSoftwareItem] = []
-        var upToDateCLICount = 0
-        for item in sorted {
-            if item.status != .upToDate || item.kind == .aiApp {
-                visible.append(item)
-            } else if upToDateCLICount < 8 {
-                visible.append(item)
-                upToDateCLICount += 1
+        let actionable = sorted.filter { item in
+            switch item.status {
+            case .updating, .updateAvailable, .deferredRunning, .failed:
+                return true
+            case .updated, .upToDate:
+                return false
             }
-            if visible.count >= 20 { break }
+        }
+        let hasActionable = !actionable.isEmpty
+        let autoTag = options.silentAutoUpdate
+            ? locale.text("静默更新开", "Auto On")
+            : locale.text("手动更新", "Manual")
+
+        // Case 1: Collapsed + actionable updates -> single compact callout (~52pt tall) so ALL telemetry stays visible!
+        if hasActionable && !expanded {
+            let previewNames = actionable.prefix(4).map(\.name).joined(separator: "、")
+            let more = actionable.count > 4 ? locale.text(" 等", "…") : ""
+            let callout: [String: Any] = [
+                "type": "callout",
+                "id": "page-updates-summary",
+                "title": locale.text(
+                    "\(actionable.count) 项 AI 软件与 CLI 可更新（\(autoTag)）",
+                    "\(actionable.count) AI App & CLI Updates (\(autoTag))"
+                ),
+                "message": "\(previewNames)\(more)",
+                "tone": "accent",
+                "action": [
+                    "id": "toggle-updates-expand",
+                    "title": locale.text("查看明细", "Details"),
+                    "style": "quiet",
+                ],
+            ]
+            return (true, [callout])
         }
 
+        // Case 2: Collapsed + all up to date -> ultra-compact 1-row footer card at bottom (~48pt tall)
+        if !hasActionable && !expanded {
+            let summaryRow: [String: Any] = [
+                "id": "env-summary-all-latest",
+                "symbol": "checkmark.circle",
+                "title": locale.text("AI 软件与 CLI · 全部最新", "AI Apps & CLIs · All Up to Date"),
+                "subtitle": locale.text(
+                    "\(state.aiAppCount) 个 AI 应用 · \(state.cliCount) 个 CLI · \(autoTag)",
+                    "\(state.aiAppCount) AI apps · \(state.cliCount) CLIs · \(autoTag)"
+                ),
+                "action": [
+                    "id": "toggle-updates-expand",
+                    "title": locale.text("展开", "Details"),
+                    "style": "quiet",
+                ],
+            ]
+            return (false, [[
+                "type": "list",
+                "id": "page-updates",
+                "layout": "compact",
+                "rows": [summaryRow],
+            ]])
+        }
+
+        // Case 3: Expanded by explicit user click -> full Mole-sorted list + Collapse / Re-check strip
+        let visible = Array(sorted.prefix(24))
         let rows: [[String: Any]] = visible.map { item in
             let symbol: String = switch item.status {
             case .updated: "checkmark.circle"
@@ -529,8 +610,6 @@ public enum MacMonitorPresenter {
             case .updateAvailable:
                 row["secondaryValue"] = item.installedVersion
                 row["value"] = item.latestVersion.map { "→ \($0)" } ?? item.installedVersion
-                row["badge"] = locale.text("可更新", "Update")
-                row["badgeTone"] = "accent"
                 if item.canOneClickUpdate && !state.isBusy {
                     row["action"] = [
                         "id": "update-item",
@@ -560,7 +639,7 @@ public enum MacMonitorPresenter {
                 row["value"] = item.latestVersion.map { "→ \($0)" } ?? item.installedVersion
                 row["badge"] = locale.text("失败", "Failed")
                 row["badgeTone"] = "critical"
-                if !state.isBusy {
+                if item.canRetryOrUpdate && !state.isBusy {
                     row["action"] = [
                         "id": "update-item",
                         "title": locale.text("重试", "Retry"),
@@ -576,36 +655,56 @@ public enum MacMonitorPresenter {
 
             case .upToDate:
                 row["value"] = item.installedVersion
-                row["badge"] = locale.text("最新", "Latest")
-                row["badgeTone"] = "neutral"
             }
 
             return row
         }
 
         let pending = state.pendingUpdateCount
-        let autoTag = options.silentAutoUpdate
-            ? locale.text("静默更新开", "Auto On")
-            : locale.text("手动更新", "Manual")
         let title: String = if pending > 0 {
             locale.text(
-                "AI 软件与 CLI 更新 · \(pending) 项可更新 · \(autoTag)",
-                "AI Apps & CLIs · \(pending) available · \(autoTag)"
+                "AI 软件与 CLI 更新 · \(pending) 项可更新（\(autoTag)）",
+                "AI Apps & CLIs · \(pending) available (\(autoTag))"
             )
         } else {
             locale.text(
-                "AI 软件与 CLI · 全部最新（\(state.aiAppCount) 应用 / \(state.cliCount) CLI · \(autoTag)）",
-                "AI Apps & CLIs · Up to date (\(state.aiAppCount) apps / \(state.cliCount) CLIs · \(autoTag))"
+                "AI 软件与 CLI · \(state.aiAppCount) 应用 / \(state.cliCount) CLI（\(autoTag)）",
+                "AI Apps & CLIs · \(state.aiAppCount) apps / \(state.cliCount) CLIs (\(autoTag))"
             )
         }
 
-        return [
-            "type": "list",
-            "id": "page-updates",
-            "title": title,
-            "layout": "compact",
-            "rows": rows,
+        var controlButtons: [[String: Any]] = [[
+            "id": "toggle-updates-expand",
+            "title": locale.text("收起列表", "Collapse"),
+            "systemImage": "chevron.up",
+            "style": "quiet",
+        ]]
+        controlButtons.append([
+            "id": "check-updates",
+            "title": state.isBusy
+                ? locale.text("检查中…", "Checking…")
+                : locale.text("重新检查", "Re-check"),
+            "systemImage": "arrow.clockwise",
+            "style": "quiet",
+        ])
+
+        let resultBlocks: [[String: Any]] = [
+            [
+                "type": "list",
+                "id": "page-updates",
+                "title": title,
+                "layout": "compact",
+                "rows": rows,
+            ],
+            [
+                "type": "actions",
+                "id": "page-updates-controls",
+                "items": controlButtons,
+            ],
         ]
+
+        // Even when expanded, place below core telemetry when no pending items, or right below metrics when inspecting pending updates.
+        return (hasActionable, resultBlocks)
     }
 
     // MARK: Objective Highest-Priority Alert (No Subjective Health Score)
@@ -1065,12 +1164,12 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "callout",
                 "id": "pop-ext-display-off",
-                "title": locale.text("外接显示器已关闭", "External Display Off"),
-                "message": locale.text("供电与扩展坞保持连接", "USB-C power & dock stay connected"),
+                "title": locale.text("外接屏已关闭", "External Display Off"),
+                "message": locale.text("供电与扩展坞保持连接", "Power & dock connected"),
                 "tone": "accent",
                 "action": [
                     "id": "toggle-external-display",
-                    "title": locale.text("开启外接屏", "Enable"),
+                    "title": locale.text("开启", "Enable"),
                     "style": "secondary",
                 ],
             ])
@@ -1080,12 +1179,12 @@ public enum MacMonitorPresenter {
             blocks.append([
                 "type": "callout",
                 "id": "pop-updates-hint",
-                "title": locale.text("发现 \(updates.pendingUpdateCount) 项更新", "\(updates.pendingUpdateCount) Updates Available"),
+                "title": locale.text("\(updates.pendingUpdateCount) 项 AI 更新", "\(updates.pendingUpdateCount) AI Updates"),
                 "message": "\(names)\(more)",
                 "tone": "accent",
                 "action": [
                     "id": "update-all",
-                    "title": locale.text("一键更新", "Update All"),
+                    "title": locale.text("更新", "Update"),
                     "style": "secondary",
                 ],
             ])
@@ -1235,8 +1334,9 @@ public enum MacMonitorPresenter {
             "rows": procRows,
         ])
 
-        // Block 4: Compact Hardware Control Bar (Keep Awake + External Display Off + Optimize + Sort)
+        // Block 4: Compact Single-Line Hardware Control Bar (strictly <= 3 buttons, <= 295pt inside 336pt safe budget!)
         var popActions: [[String: Any]] = []
+        let hasRealExternal = displayPower.hasAnyExternalDisplay
 
         let awakeTitle: String
         let awakeSymbol: String
@@ -1247,12 +1347,14 @@ public enum MacMonitorPresenter {
                 awakeSymbol = "cup.and.saucer"
                 awakeStyle = "quiet"
             } else {
-                awakeTitle = locale.text("常亮中", "Awake")
+                awakeTitle = locale.text("常亮中", "Awake On")
                 awakeSymbol = "cup.and.saucer.fill"
                 awakeStyle = "primary"
             }
         } else {
-            awakeTitle = locale.text("屏幕常亮", "Awake")
+            awakeTitle = hasRealExternal
+                ? locale.text("屏幕常亮", "Awake")
+                : locale.text("屏幕常亮", "Keep Awake")
             awakeSymbol = "cup.and.saucer"
             awakeStyle = "secondary"
         }
@@ -1263,14 +1365,14 @@ public enum MacMonitorPresenter {
             "style": awakeStyle,
         ])
 
-        if displayPower.hasAnyExternalDisplay {
+        if hasRealExternal {
             let extDisabled = displayPower.externalDisplaySessionDisabled
             popActions.append([
                 "id": "toggle-external-display",
                 "title": extDisabled
-                    ? locale.text("开外接屏", "Display On")
-                    : locale.text("关外接屏", "Display Off"),
-                "systemImage": extDisabled ? "display" : "moon.zzz",
+                    ? locale.text("开外屏", "Display On")
+                    : locale.text("关外屏", "Display Off"),
+                "systemImage": extDisabled ? "display" : (displayPower.supportsSessionExternalToggle ? "display" : "moon.zzz"),
                 "style": "secondary",
             ])
         }
@@ -1278,19 +1380,10 @@ public enum MacMonitorPresenter {
         popActions.append([
             "id": "optimize-now",
             "title": optimization.isRunning
-                ? locale.text("优化中…", "Optimizing…")
+                ? locale.text("优化中…", "Working…")
                 : locale.text("一键优化", "Optimize"),
             "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
             "style": displayPower.keepAwakeEnabled ? "quiet" : "secondary",
-        ])
-
-        popActions.append([
-            "id": "toggle-sort",
-            "title": options.processSort == "memory"
-                ? locale.text("按 CPU", "CPU")
-                : locale.text("按内存", "Mem"),
-            "systemImage": "arrow.up.arrow.down",
-            "style": "quiet",
         ])
 
         blocks.append([
@@ -1315,6 +1408,7 @@ public enum MacMonitorPresenter {
         optimization: OptimizationUIState = .idle,
         updates: EnvironmentUpdateUIState = .empty,
         displayPower: DisplayPowerState = .initial,
+        updatesExpanded: Bool = false,
         now: Date = .now
     ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
@@ -1354,13 +1448,13 @@ public enum MacMonitorPresenter {
                 "tone": "accent",
                 "action": [
                     "id": "toggle-external-display",
-                    "title": locale.text("开启外接显示器", "Enable External Display"),
+                    "title": locale.text("开启外接屏", "Enable"),
                     "style": "secondary",
                 ],
             ])
         }
 
-        // Hardware Quick Controls (Keep Screen Awake + External Display Off + Process Sort)
+        // Compact Single-Line Hardware Quick Controls (strictly <= 3 concise buttons, <= 340pt inside 514pt min-width!)
         var quickControls: [[String: Any]] = []
         let pageAwakeTitle: String
         let pageAwakeSymbol: String
@@ -1378,7 +1472,7 @@ public enum MacMonitorPresenter {
                 pageAwakeSymbol = "cup.and.saucer.fill"
                 pageAwakeStyle = "secondary"
             } else {
-                pageAwakeTitle = locale.text("常亮中", "Awake Active")
+                pageAwakeTitle = locale.text("常亮中", "Awake On")
                 pageAwakeSymbol = "cup.and.saucer.fill"
                 pageAwakeStyle = "secondary"
             }
@@ -1399,8 +1493,8 @@ public enum MacMonitorPresenter {
             quickControls.append([
                 "id": "toggle-external-display",
                 "title": extDisabled
-                    ? locale.text("开启外接显示器", "Enable External Display")
-                    : locale.text("关闭外接显示器", "Turn Off External Display"),
+                    ? locale.text("开启外接屏", "Display On")
+                    : locale.text("关闭外接屏", "Display Off"),
                 "systemImage": extDisabled ? "display" : (displayPower.supportsSessionExternalToggle ? "display" : "moon.zzz"),
                 "style": "secondary",
             ])
@@ -1409,22 +1503,11 @@ public enum MacMonitorPresenter {
         quickControls.append([
             "id": "toggle-sort",
             "title": options.processSort == "memory"
-                ? locale.text("按 CPU 排序", "Sort by CPU")
-                : locale.text("按内存排序", "Sort by Memory"),
+                ? locale.text("按 CPU", "By CPU")
+                : locale.text("按内存", "By Memory"),
             "systemImage": "arrow.up.arrow.down",
             "style": "quiet",
         ])
-
-        if updates.pendingUpdateCount > 0 || updates.isUpdating {
-            quickControls.append([
-                "id": "check-updates",
-                "title": updates.isBusy
-                    ? locale.text("检查中…", "Checking…")
-                    : locale.text("检查更新", "Check Updates"),
-                "systemImage": "arrow.clockwise",
-                "style": "quiet",
-            ])
-        }
 
         blocks.append([
             "type": "actions",
@@ -1605,8 +1688,12 @@ public enum MacMonitorPresenter {
 
         primaryCards.append(primarySixthCard(snapshot: snapshot, locale: locale))
 
-        let updatesListBlock = environmentUpdatesListBlock(state: updates, options: options, locale: locale)
-        let prioritizeUpdatesAboveFold = updates.pendingUpdateCount > 0 || updates.isBusy || updates.items.contains { $0.status == .updated }
+        let updatesSection = environmentUpdatesBlocks(
+            state: updates,
+            options: options,
+            expanded: updatesExpanded,
+            locale: locale
+        )
 
         blocks.append([
             "type": "metrics",
@@ -1615,8 +1702,9 @@ public enum MacMonitorPresenter {
             "items": primaryCards,
         ])
 
-        if prioritizeUpdatesAboveFold, let updatesListBlock {
-            blocks.append(updatesListBlock)
+        // Compact actionable-only updates card (<= 4 rows by default, zero "up-to-date" noise) so core telemetry stays above the fold.
+        if updatesSection.aboveFold && !updatesSection.blocks.isEmpty {
+            blocks.append(contentsOf: updatesSection.blocks)
         }
 
         // Block 2: Per-Core CPU Utilization Matrix (AI Bro v1.2.2+ `type: "bars"`)
@@ -1868,8 +1956,8 @@ public enum MacMonitorPresenter {
             "rows": procRows,
         ])
 
-        if !prioritizeUpdatesAboveFold, let updatesListBlock {
-            blocks.append(updatesListBlock)
+        if !updatesSection.aboveFold && !updatesSection.blocks.isEmpty {
+            blocks.append(contentsOf: updatesSection.blocks)
         }
 
         // Concise Hardware Subtitle (max 4 scannable facts + live keep-awake indicator)
@@ -1891,14 +1979,14 @@ public enum MacMonitorPresenter {
             ))
         }
 
-        // Strictly <= 2 headerActions & max 1 `primary` per page (per Contracts/plugin-visual-spec.md)
+        // Strictly <= 2 concise headerActions & max 1 `primary` per page (per Contracts/plugin-visual-spec.md)
         var headerActions: [[String: Any]] = []
         if updates.pendingUpdateCount > 0 || updates.isUpdating {
             headerActions.append([
                 "id": "update-all",
                 "title": updates.isUpdating
                     ? locale.text("更新中…", "Updating…")
-                    : locale.text("一键更新 (\(updates.pendingUpdateCount))", "Update All (\(updates.pendingUpdateCount))"),
+                    : locale.text("一键更新 (\(updates.pendingUpdateCount))", "Update (\(updates.pendingUpdateCount))"),
                 "systemImage": updates.isUpdating ? "arrow.triangle.2.circlepath" : "arrow.down.circle",
                 "style": updates.isUpdating ? "secondary" : "primary",
             ])

@@ -536,7 +536,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.0.0")
+    #expect(obj["version"] as? String == "2.0.1")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -1717,20 +1717,20 @@ func serverKeepAwakeAndExternalDisplayFlows() throws {
     #expect(popAwake["style"] as? String == "primary")
     #expect(popAwake["title"] as? String == "常亮中")
     let popExtOff = try #require(popButtons.first { ($0["id"] as? String) == "toggle-external-display" })
-    #expect(popExtOff["title"] as? String == "关外接屏")
+    #expect(popExtOff["title"] as? String == "关外屏")
 
     // Menu bar tooltip reflects active Keep Awake
     server.handleMessageSync(["id": "mb1", "method": "menubar.render", "params": [:]], now: t0.addingTimeInterval(600))
     let mb1 = try #require(captured.all().first { ($0["id"] as? String) == "mb1" }?["result"] as? [String: Any])
     #expect((mb1["tooltip"] as? String)?.contains("屏幕常亮：已开启（持续 10m）") == true)
 
-    // 2. Toggle External Display OFF -> shows restore callout & flips button to "开启外接显示器"
+    // 2. Toggle External Display OFF -> shows restore callout & flips button to "开启外接屏"
     server.handleMessageSync(["id": "ext1", "method": "page.action", "params": ["actionId": "toggle-external-display"]], now: t0.addingTimeInterval(1))
     let pageExtOff = try #require(captured.all().first { ($0["id"] as? String) == "ext1" }?["result"] as? [String: Any])
     let extOffBlocks = try #require(pageExtOff["blocks"] as? [[String: Any]])
     #expect(extOffBlocks.contains { ($0["id"] as? String) == "page-ext-display-off" } == true)
     let extOffQuick = try #require(extOffBlocks.first { ($0["id"] as? String) == "page-quick-controls" }?["items"] as? [[String: Any]])
-    #expect(extOffQuick.first { ($0["id"] as? String) == "toggle-external-display" }?["title"] as? String == "开启外接显示器")
+    #expect(extOffQuick.first { ($0["id"] as? String) == "toggle-external-display" }?["title"] as? String == "开启外接屏")
 
     // 3. Toggle External Display back ON -> clears restore callout
     server.handleMessageSync(["id": "ext2", "method": "page.action", "params": ["actionId": "toggle-external-display"]], now: t0.addingTimeInterval(2))
@@ -1761,4 +1761,243 @@ func serverKeepAwakeAndExternalDisplayFlows() throws {
     server.handleMessageSync(["method": "plugin.shutdown", "params": [:]], now: t0.addingTimeInterval(4))
     #expect(mockDisplay.shutdownCalled == true)
     #expect(mockDisplay.currentState(now: t0).keepAwakeEnabled == false)
+}
+
+@Test("Physical external display filter strictly rejects built-in, mirror, virtual dummy, AirPlay, and Sidecar displays")
+func physicalExternalDisplayStrictFilter() {
+    let realMiMonitor = PhysicalExternalDisplaySignature(
+        vendorID: 25_001,
+        productID: 12_300,
+        productName: "Mi Monitor",
+        transport: "DP"
+    )
+
+    // Real physical DP external monitor -> accepted
+    #expect(DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
+        isBuiltin: false,
+        isMirrorSlave: false,
+        vendorID: 25_001,
+        modelID: 12_300,
+        physicalWidthMM: 598,
+        physicalHeightMM: 340,
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: [realMiMonitor]
+    ) == true)
+
+    // Built-in MacBook display -> rejected
+    #expect(DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
+        isBuiltin: true,
+        isMirrorSlave: false,
+        vendorID: 1552,
+        modelID: 41_000,
+        physicalWidthMM: 302,
+        physicalHeightMM: 196,
+        hardwareSignaturesAvailable: false,
+        hardwareSignatures: []
+    ) == false)
+
+    // Virtual / headless dummy vendor ('unkn' = 0x756e6b6e) -> rejected
+    #expect(DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
+        isBuiltin: false,
+        isMirrorSlave: false,
+        vendorID: DisplayPowerControllerLogic.virtualUnknownVendorID,
+        modelID: 1,
+        physicalWidthMM: 500,
+        physicalHeightMM: 300,
+        hardwareSignaturesAvailable: false,
+        hardwareSignatures: []
+    ) == false)
+
+    // Zero physical panel size (virtual framebuffer) -> rejected
+    #expect(DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
+        isBuiltin: false,
+        isMirrorSlave: false,
+        vendorID: 25_001,
+        modelID: 12_300,
+        physicalWidthMM: 0,
+        physicalHeightMM: 0,
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: [realMiMonitor]
+    ) == false)
+
+    // Sidecar / AirPlay display absent from physical DP/HDMI IOMobileFramebuffer table -> rejected
+    #expect(DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
+        isBuiltin: false,
+        isMirrorSlave: false,
+        vendorID: 1552,
+        modelID: 99_999,
+        physicalWidthMM: 250,
+        physicalHeightMM: 180,
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: []
+    ) == false)
+
+    // Transport classifier accepts physical external wire transports and rejects virtual/embedded transports
+    #expect(DisplayPowerControllerLogic.isPhysicalExternalTransport(upstream: "DP", downstream: "DP") == true)
+    #expect(DisplayPowerControllerLogic.isPhysicalExternalTransport(upstream: "DP", downstream: "HDMI") == true)
+    #expect(DisplayPowerControllerLogic.isPhysicalExternalTransport(upstream: "eDP", downstream: "eDP") == false)
+    #expect(DisplayPowerControllerLogic.isPhysicalExternalTransport(upstream: "Virtual", downstream: "AirPlay") == false)
+}
+
+@Test("All popover and main-page states fit strictly single-line with zero button wrapping across zh-Hans and en, hide external display when absent, and keep telemetry above updates")
+func exhaustiveLayoutMatrixAndAntiBloat() throws {
+    let t0 = Date(timeIntervalSince1970: 6_000_000)
+    let snap = makeFixtureSnapshot(now: t0)
+    let opts = MonitorOptions()
+
+    // Build a realistic 15-item environment (7 pending updates + 8 up-to-date)
+    let manyItems: [EnvironmentSoftwareItem] = (1...7).map { idx in
+        EnvironmentSoftwareItem(
+            id: "pending-\(idx)",
+            name: idx == 1 ? "ChatGPT" : "cli-tool-\(idx)",
+            kind: idx <= 2 ? .aiApp : .cli,
+            sourceLabel: idx <= 2 ? "AI 应用" : "npm",
+            installedVersion: "1.0.\(idx)",
+            latestVersion: "1.1.\(idx)",
+            updateSource: .homebrewFormula(name: "tool-\(idx)"),
+            status: .updateAvailable
+        )
+    } + (1...8).map { idx in
+        EnvironmentSoftwareItem(
+            id: "latest-\(idx)",
+            name: "up-to-date-\(idx)",
+            kind: idx <= 4 ? .aiApp : .cli,
+            sourceLabel: idx <= 4 ? "AI 应用" : "npm",
+            installedVersion: "2.0.\(idx)",
+            latestVersion: "2.0.\(idx)",
+            status: .upToDate
+        )
+    }
+    let allUpToDateItems = manyItems.map { item -> EnvironmentSoftwareItem in
+        var copy = item
+        copy.status = .upToDate
+        return copy
+    }
+
+    let displayCases: [DisplayPowerState] = [
+        // MacBook without any external monitor
+        DisplayPowerState(keepAwakeEnabled: false, hasBuiltinDisplay: true, activeExternalDisplayCount: 0),
+        DisplayPowerState(keepAwakeEnabled: true, keepAwakeAssertionActive: true, keepAwakeStartedAt: t0.addingTimeInterval(-720), hasBuiltinDisplay: true, activeExternalDisplayCount: 0),
+        // Mac mini with real physical external monitor
+        DisplayPowerState(keepAwakeEnabled: false, hasBuiltinDisplay: false, activeExternalDisplayCount: 1, externalDisplayNames: ["Mi Monitor"]),
+        DisplayPowerState(keepAwakeEnabled: true, keepAwakeAssertionActive: true, keepAwakeStartedAt: t0.addingTimeInterval(-720), hasBuiltinDisplay: false, activeExternalDisplayCount: 1, externalDisplayNames: ["Mi Monitor"]),
+        DisplayPowerState(keepAwakeEnabled: true, keepAwakeAssertionActive: false, keepAwakePauseReason: .lowBattery, hasBuiltinDisplay: true, activeExternalDisplayCount: 1),
+        // MacBook with session-disabled external monitor
+        DisplayPowerState(keepAwakeEnabled: false, hasBuiltinDisplay: true, activeExternalDisplayCount: 0, disabledExternalDisplayCount: 1),
+    ]
+    let optCases: [OptimizationUIState] = [
+        .idle,
+        OptimizationUIState(phase: .running(stepIndex: 3, totalSteps: 6, currentStep: .browserAndElectronCaches, progressFraction: 0.5, reclaimedBytesSoFar: 5_000_000, removedItemsSoFar: 12, startedAt: t0), totalRuns: 1, lifetimeReclaimedBytes: 5_000_000),
+    ]
+    let updateCases: [EnvironmentUpdateUIState] = [
+        .empty,
+        EnvironmentUpdateUIState(phase: .idle, items: manyItems, lastCheckedAt: t0),
+        EnvironmentUpdateUIState(phase: .idle, items: allUpToDateItems, lastCheckedAt: t0),
+    ]
+
+    for locale in [MonitorLocale.zhHans, MonitorLocale.en] {
+        for disp in displayCases {
+            for opt in optCases {
+                for upd in updateCases {
+                    // 1. Verify 380pt Popover (336pt safe inner width with scrollbar)
+                    let pop = MacMonitorPresenter.popoverDocument(
+                        snapshot: snap,
+                        options: opts,
+                        locale: locale,
+                        optimization: opt,
+                        updates: upd,
+                        displayPower: disp,
+                        now: t0
+                    )
+                    let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
+                    for block in popBlocks where (block["type"] as? String) == "actions" {
+                        let items = try #require(block["items"] as? [[String: Any]])
+                        #expect(items.count <= 3)
+                        let estWidth = MacMonitorPresenter.estimatedActionBarWidth(items: items, compact: true)
+                        #expect(estWidth <= 315.0, "Popover action bar overflowed (\(estWidth)pt) for locale=\(locale) items=\(items.map { $0["title"] ?? "" })")
+                        let hasExtBtn = items.contains { ($0["id"] as? String) == "toggle-external-display" }
+                        #expect(hasExtBtn == disp.hasAnyExternalDisplay)
+                    }
+
+                    // 2. Verify Main Page at min width 758pt (514pt safe inner width)
+                    for expanded in [false, true] {
+                        let page = MacMonitorPresenter.pageDocument(
+                            snapshot: snap,
+                            options: opts,
+                            supportsBarsBlock: true,
+                            locale: locale,
+                            optimization: opt,
+                            updates: upd,
+                            displayPower: disp,
+                            updatesExpanded: expanded,
+                            now: t0
+                        )
+                        let headerActions = try #require(page["headerActions"] as? [[String: Any]])
+                        #expect(headerActions.count <= 2)
+                        let headerW = MacMonitorPresenter.estimatedActionBarWidth(items: headerActions, compact: false)
+                        #expect(headerW <= 275.0, "Header actions too wide (\(headerW)pt) for locale=\(locale)")
+
+                        let pageBlocks = try #require(page["blocks"] as? [[String: Any]])
+                        var primaryCount = headerActions.filter { ($0["style"] as? String) == "primary" }.count
+                        for block in pageBlocks where (block["type"] as? String) == "actions" {
+                            let items = try #require(block["items"] as? [[String: Any]])
+                            #expect(items.count <= 3)
+                            let estWidth = MacMonitorPresenter.estimatedActionBarWidth(items: items, compact: false)
+                            #expect(estWidth <= 460.0, "Page action bar too wide (\(estWidth)pt) for locale=\(locale)")
+                            primaryCount += items.filter { ($0["style"] as? String) == "primary" }.count
+                            if (block["id"] as? String) == "page-quick-controls" {
+                                let hasExtBtn = items.contains { ($0["id"] as? String) == "toggle-external-display" }
+                                #expect(hasExtBtn == disp.hasAnyExternalDisplay)
+                            }
+                        }
+                        #expect(primaryCount <= 1)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Anti-bloat verification: collapsed page NEVER dumps 15-row update list above telemetry!
+    let collapsedWithPending = MacMonitorPresenter.pageDocument(
+        snapshot: snap,
+        options: opts,
+        supportsBarsBlock: true,
+        locale: .zhHans,
+        updates: EnvironmentUpdateUIState(phase: .idle, items: manyItems, lastCheckedAt: t0),
+        updatesExpanded: false,
+        now: t0
+    )
+    let blocksPendingCollapsed = try #require(collapsedWithPending["blocks"] as? [[String: Any]])
+    #expect(blocksPendingCollapsed.contains { ($0["id"] as? String) == "page-updates-summary" } == true)
+    #expect(blocksPendingCollapsed.contains { ($0["id"] as? String) == "page-updates" } == false)
+
+    // Expanded shows full list + collapse/re-check bar
+    let expandedWithPending = MacMonitorPresenter.pageDocument(
+        snapshot: snap,
+        options: opts,
+        supportsBarsBlock: true,
+        locale: .zhHans,
+        updates: EnvironmentUpdateUIState(phase: .idle, items: manyItems, lastCheckedAt: t0),
+        updatesExpanded: true,
+        now: t0
+    )
+    let blocksPendingExpanded = try #require(expandedWithPending["blocks"] as? [[String: Any]])
+    let expandedList = try #require(blocksPendingExpanded.first { ($0["id"] as? String) == "page-updates" })
+    #expect((expandedList["rows"] as? [[String: Any]])?.count == 15)
+
+    // All up-to-date collapsed renders ONE quiet summary row at the very bottom (after page-processes)
+    let collapsedAllLatest = MacMonitorPresenter.pageDocument(
+        snapshot: snap,
+        options: opts,
+        supportsBarsBlock: true,
+        locale: .zhHans,
+        updates: EnvironmentUpdateUIState(phase: .idle, items: allUpToDateItems, lastCheckedAt: t0),
+        updatesExpanded: false,
+        now: t0
+    )
+    let blocksAllLatest = try #require(collapsedAllLatest["blocks"] as? [[String: Any]])
+    let procIdx = try #require(blocksAllLatest.firstIndex { ($0["id"] as? String) == "page-processes" })
+    let updIdx = try #require(blocksAllLatest.firstIndex { ($0["id"] as? String) == "page-updates" })
+    #expect(updIdx > procIdx)
+    #expect((blocksAllLatest[updIdx]["rows"] as? [[String: Any]])?.count == 1)
 }

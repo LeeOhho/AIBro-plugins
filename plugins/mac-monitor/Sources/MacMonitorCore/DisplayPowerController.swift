@@ -1,6 +1,7 @@
 import CoreGraphics
 import Darwin
 import Foundation
+import IOKit
 import IOKit.pwr_mgt
 
 // MARK: - Keep Screen Awake & External Display Power Control Models
@@ -12,9 +13,9 @@ public enum KeepAwakePauseReason: String, Sendable, Equatable {
     public func localizedLabel(_ locale: MonitorLocale) -> String {
         switch self {
         case .lowBattery:
-            return locale.text("低电量暂停", "Paused (Low Battery)")
+            return locale.text("低电量暂停", "Low Battery")
         case .criticalThermal:
-            return locale.text("过热暂停", "Paused (Thermal)")
+            return locale.text("过热暂停", "Thermal")
         }
     }
 }
@@ -27,6 +28,7 @@ public struct DisplayPowerState: Sendable, Equatable {
     public var hasBuiltinDisplay: Bool
     public var activeExternalDisplayCount: Int
     public var disabledExternalDisplayCount: Int
+    public var externalDisplayNames: [String]
 
     public static let initial = DisplayPowerState(
         keepAwakeEnabled: false,
@@ -35,7 +37,8 @@ public struct DisplayPowerState: Sendable, Equatable {
         keepAwakePauseReason: nil,
         hasBuiltinDisplay: false,
         activeExternalDisplayCount: 0,
-        disabledExternalDisplayCount: 0
+        disabledExternalDisplayCount: 0,
+        externalDisplayNames: []
     )
 
     public init(
@@ -45,7 +48,8 @@ public struct DisplayPowerState: Sendable, Equatable {
         keepAwakePauseReason: KeepAwakePauseReason? = nil,
         hasBuiltinDisplay: Bool = false,
         activeExternalDisplayCount: Int = 0,
-        disabledExternalDisplayCount: Int = 0
+        disabledExternalDisplayCount: Int = 0,
+        externalDisplayNames: [String] = []
     ) {
         self.keepAwakeEnabled = keepAwakeEnabled
         self.keepAwakeAssertionActive = keepAwakeAssertionActive
@@ -54,20 +58,23 @@ public struct DisplayPowerState: Sendable, Equatable {
         self.hasBuiltinDisplay = hasBuiltinDisplay
         self.activeExternalDisplayCount = activeExternalDisplayCount
         self.disabledExternalDisplayCount = disabledExternalDisplayCount
+        self.externalDisplayNames = externalDisplayNames
     }
 
     public var hasAnyExternalDisplay: Bool {
         activeExternalDisplayCount > 0 || disabledExternalDisplayCount > 0
     }
 
-    /// True on multi-display Macs (e.g. MacBook + external monitor) where external display video can be
-    /// toggled off/on for the current login session while keeping USB-C charging & dock peripherals alive.
+    /// True when at least one other active display remains (MacBook built-in + external, or desktop Mac with 2+ monitors)
+    /// so external video can be toggled off/on for the current session without stranding the user.
     public var supportsSessionExternalToggle: Bool {
-        hasBuiltinDisplay && hasAnyExternalDisplay
+        if hasBuiltinDisplay && hasAnyExternalDisplay { return true }
+        if !hasBuiltinDisplay && (activeExternalDisplayCount + disabledExternalDisplayCount) >= 2 { return true }
+        return false
     }
 
     public var externalDisplaySessionDisabled: Bool {
-        disabledExternalDisplayCount > 0 && activeExternalDisplayCount == 0
+        disabledExternalDisplayCount > 0 && (hasBuiltinDisplay ? activeExternalDisplayCount == 0 : true)
     }
 
     public func formattedAwakeDuration(now: Date, locale: MonitorLocale) -> String? {
@@ -82,9 +89,9 @@ public struct DisplayPowerState: Sendable, Equatable {
         let hours = totalMinutes / 60
         let mins = totalMinutes % 60
         if hours > 0 {
-            return locale.isEnglish ? "\(hours)h \(mins)m" : "\(hours)小时\(mins)分"
+            return locale.isEnglish ? "\(hours)h \(mins)m" : "\(hours)h\(mins)m"
         }
-        return locale.isEnglish ? "\(mins)m" : "\(mins)m"
+        return "\(mins)m"
     }
 }
 
@@ -103,6 +110,72 @@ public struct DisplayPowerActionResult: Sendable, Equatable {
 
     public func localizedMessage(_ locale: MonitorLocale) -> String {
         locale.text(messageZh, messageEn)
+    }
+}
+
+// MARK: - Pure Physical External Display Classification (Unit-Testable, Rejects Virtual/Dummy/AirPlay/Sidecar)
+
+public struct PhysicalExternalDisplaySignature: Sendable, Equatable {
+    public let vendorID: UInt32
+    public let productID: UInt32
+    public let productName: String
+    public let transport: String
+
+    public init(vendorID: UInt32, productID: UInt32, productName: String, transport: String) {
+        self.vendorID = vendorID
+        self.productID = productID
+        self.productName = productName
+        self.transport = transport
+    }
+}
+
+public enum DisplayPowerControllerLogic {
+    /// Apple's virtual/headless/unknown vendor sentinel (`'unkn'` = `0x756e6b6e`).
+    public static let virtualUnknownVendorID: UInt32 = 0x756E_6B6E
+    private static let physicalExternalTransports = ["DP", "HDMI", "DVI", "VGA", "TB", "THUNDERBOLT"]
+    private static let virtualOrInternalTransports = ["VIRTUAL", "AIRPLAY", "SIDECAR", "EMBEDDED", "EDP", "MIPI", "DSI"]
+
+    public static func isPhysicalExternalTransport(upstream: String, downstream: String) -> Bool {
+        let combined = "\(upstream) \(downstream)".uppercased()
+        if combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        for bad in virtualOrInternalTransports where combined.contains(bad) {
+            return false
+        }
+        return physicalExternalTransports.contains { combined.contains($0) }
+    }
+
+    /// Determines whether a CoreGraphics display ID represents a REAL physical external monitor,
+    /// strictly filtering out built-in panels, mirror copies, BetterDisplay/headless virtual dummies,
+    /// AirPlay targets, and Sidecar iPads.
+    public static func isRealPhysicalExternalDisplay(
+        isBuiltin: Bool,
+        isMirrorSlave: Bool,
+        vendorID: UInt32,
+        modelID: UInt32,
+        physicalWidthMM: Double,
+        physicalHeightMM: Double,
+        hardwareSignaturesAvailable: Bool,
+        hardwareSignatures: [PhysicalExternalDisplaySignature]
+    ) -> Bool {
+        guard !isBuiltin, !isMirrorSlave else { return false }
+        guard vendorID != 0,
+              vendorID != virtualUnknownVendorID,
+              vendorID != 0xFFFF_FFFF,
+              modelID != 0xFFFF_FFFF else {
+            return false
+        }
+        // Reject zero-sized / virtual dummy framebuffers without real EDID panel dimensions (< 50mm)
+        guard physicalWidthMM >= 50.0, physicalHeightMM >= 50.0 else {
+            return false
+        }
+        // On Apple Silicon where IOMobileFramebuffer exposes real wire transport (DP/HDMI/Thunderbolt),
+        // require an explicit physical transport match so AirPlay/Sidecar/virtual screens never masquerade as external monitors.
+        if hardwareSignaturesAvailable {
+            return hardwareSignatures.contains { $0.vendorID == vendorID && $0.productID == modelID }
+        }
+        return true
     }
 }
 
@@ -128,6 +201,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     private var startedAt: Date?
     private var pauseReason: KeepAwakePauseReason?
     private var sessionDisabledExternalIDs: [CGDirectDisplayID] = []
+    private var sessionDisabledNames: [String] = []
 
     public init() {}
 
@@ -138,12 +212,15 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     public func currentState(now: Date = .now) -> DisplayPowerState {
         let topology = inspectDisplayTopology()
         return lock.withLock {
-            // Reconcile tracked session-disabled IDs against currently online displays
             let onlineSet = Set(topology.allOnlineIDs)
             sessionDisabledExternalIDs.removeAll { id in
                 !onlineSet.contains(id) || topology.activeExternalIDs.contains(id)
             }
+            if sessionDisabledExternalIDs.isEmpty {
+                sessionDisabledNames.removeAll()
+            }
             let disabledCount = max(sessionDisabledExternalIDs.count, topology.inactiveExternalIDs.count)
+            let names = topology.externalNames.isEmpty ? sessionDisabledNames : topology.externalNames
             return DisplayPowerState(
                 keepAwakeEnabled: keepAwakeEnabled,
                 keepAwakeAssertionActive: hasAssertion,
@@ -151,7 +228,8 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 keepAwakePauseReason: pauseReason,
                 hasBuiltinDisplay: topology.hasBuiltinActive,
                 activeExternalDisplayCount: topology.activeExternalIDs.count,
-                disabledExternalDisplayCount: disabledCount
+                disabledExternalDisplayCount: disabledCount,
+                externalDisplayNames: names
             )
         }
     }
@@ -203,22 +281,17 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             let criticalThermal = thermal == .critical
 
             if lowBattery {
-                if hasAssertion {
-                    releaseAssertionLocked()
-                }
+                if hasAssertion { releaseAssertionLocked() }
                 pauseReason = .lowBattery
                 return
             }
 
             if criticalThermal {
-                if hasAssertion {
-                    releaseAssertionLocked()
-                }
+                if hasAssertion { releaseAssertionLocked() }
                 pauseReason = .criticalThermal
                 return
             }
 
-            // Resume automatically once safe
             if let existingReason = pauseReason {
                 let canResume: Bool = switch existingReason {
                 case .lowBattery:
@@ -226,11 +299,9 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 case .criticalThermal:
                     thermal == .nominal || thermal == .fair
                 }
-                if canResume {
-                    if acquireAssertionLocked() {
-                        pauseReason = nil
-                        if startedAt == nil { startedAt = now }
-                    }
+                if canResume, acquireAssertionLocked() {
+                    pauseReason = nil
+                    if startedAt == nil { startedAt = now }
                 }
             }
         }
@@ -239,15 +310,19 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     public func toggleOrSleepExternalDisplay(now: Date = .now) -> DisplayPowerActionResult {
         let topology = inspectDisplayTopology()
 
-        // Step 1: If external display(s) were disabled for this session on a multi-display Mac, restore them!
+        // Step 1: Restore any session-disabled physical external display(s) first
         let toRestore: [CGDirectDisplayID] = lock.withLock {
             let tracked = sessionDisabledExternalIDs.filter { topology.allOnlineIDs.contains($0) }
             if !tracked.isEmpty { return tracked }
             return topology.inactiveExternalIDs
         }
-        if topology.hasBuiltinActive && !toRestore.isEmpty && topology.activeExternalIDs.isEmpty {
+        let hasAnotherActiveScreen = topology.hasBuiltinActive || !topology.activeExternalIDs.isEmpty
+        if hasAnotherActiveScreen && !toRestore.isEmpty {
             if configureDisplaysEnabled(displayIDs: toRestore, enabled: true) {
-                lock.withLock { sessionDisabledExternalIDs.removeAll() }
+                lock.withLock {
+                    sessionDisabledExternalIDs.removeAll()
+                    sessionDisabledNames.removeAll()
+                }
                 return DisplayPowerActionResult(
                     success: true,
                     mode: "external_enabled",
@@ -257,22 +332,34 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             }
         }
 
-        // Step 2: No external display attached
+        // Step 2: Require a real physical external display
         if topology.activeExternalIDs.isEmpty && topology.inactiveExternalIDs.isEmpty {
             return DisplayPowerActionResult(
                 success: false,
                 mode: "no_external",
-                messageZh: "未检测到已连接的外接显示器",
-                messageEn: "No external display detected"
+                messageZh: "未检测到真实的物理外接显示器",
+                messageEn: "No physical external display detected"
             )
         }
 
-        // Step 3: MacBook with active built-in display + external display(s)
-        // Session-level disconnect turns off external video while preserving USB-C PD charging & dock peripherals.
-        if topology.hasBuiltinActive && !topology.activeExternalIDs.isEmpty {
-            if configureDisplaysEnabled(displayIDs: topology.activeExternalIDs, enabled: false) {
+        // Step 3: Multi-display session disconnect (MacBook built-in + external, or desktop Mac with 2+ external monitors)
+        let sessionDisableTargets: [CGDirectDisplayID] = {
+            if topology.hasBuiltinActive {
+                return topology.activeExternalIDs
+            }
+            if topology.activeExternalIDs.count >= 2 {
+                // Keep main display active; disable only secondary external display(s)
+                let nonMain = topology.activeExternalIDs.filter { CGDisplayIsMain($0) == 0 }
+                return nonMain.isEmpty ? Array(topology.activeExternalIDs.dropFirst()) : nonMain
+            }
+            return []
+        }()
+
+        if !sessionDisableTargets.isEmpty {
+            if configureDisplaysEnabled(displayIDs: sessionDisableTargets, enabled: false) {
                 lock.withLock {
-                    sessionDisabledExternalIDs = topology.activeExternalIDs
+                    sessionDisabledExternalIDs = sessionDisableTargets
+                    sessionDisabledNames = topology.externalNames
                 }
                 return DisplayPowerActionResult(
                     success: true,
@@ -281,22 +368,24 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                     messageEn: "External display disabled (USB-C charging & dock stay connected)"
                 )
             }
-            // Fall through safely to `pmset displaysleepnow` if session-level API declines on this hardware
         }
 
-        // Step 4: Desktop Mac with external display(s) only (e.g. Mac mini / Mac Studio) — or fallback.
-        // Never disable the sole display permanently; immediately sleep the display cleanly (wakes on mouse/key).
+        // Step 4: Desktop Mac with a single physical external display (e.g. Mac mini + Mi Monitor) — or fallback.
+        // Immediately sleep the display cleanly without disabling the sole display permanently (wakes on mouse/key).
         let slept = BoundedCommandRunner.run(
             executable: "/usr/bin/pmset",
             arguments: ["displaysleepnow"],
             timeoutSeconds: 4.0
         ) != nil
         if slept {
+            let targetName = topology.externalNames.first
             return DisplayPowerActionResult(
                 success: true,
                 mode: "display_sleep",
-                messageZh: "已关闭外接显示器，移动鼠标或按任意键即可唤醒",
-                messageEn: "External display turned off; move mouse or press any key to wake"
+                messageZh: targetName.map { "已熄灭外接显示器（\($0)），移动鼠标或按键即可唤醒" }
+                    ?? "已熄灭外接显示器，移动鼠标或按任意键即可唤醒",
+                messageEn: targetName.map { "External display (\($0)) put to sleep; move mouse or press a key to wake" }
+                    ?? "External display put to sleep; move mouse or press any key to wake"
             )
         }
 
@@ -347,37 +436,111 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         let hasBuiltinActive: Bool
         let activeExternalIDs: [CGDirectDisplayID]
         let inactiveExternalIDs: [CGDirectDisplayID]
+        let externalNames: [String]
+    }
+
+    private func queryAppleSiliconPhysicalExternalDisplays() -> (available: Bool, signatures: [PhysicalExternalDisplaySignature]) {
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebuffer"), &iter) == KERN_SUCCESS else {
+            return (false, [])
+        }
+        defer { IOObjectRelease(iter) }
+
+        var sawAnyFramebuffer = false
+        var signatures: [PhysicalExternalDisplaySignature] = []
+        while true {
+            let svc = IOIteratorNext(iter)
+            if svc == 0 { break }
+            defer { IOObjectRelease(svc) }
+            sawAnyFramebuffer = true
+
+            var propsRef: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(svc, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let props = propsRef?.takeRetainedValue() as? [String: Any] else {
+                continue
+            }
+            guard let transport = props["Transport"] as? [String: Any] else { continue }
+            let upstream = transport["Upstream"] as? String ?? ""
+            let downstream = transport["Downstream"] as? String ?? ""
+            guard DisplayPowerControllerLogic.isPhysicalExternalTransport(upstream: upstream, downstream: downstream) else {
+                continue
+            }
+            guard let attrs = props["DisplayAttributes"] as? [String: Any],
+                  let prod = attrs["ProductAttributes"] as? [String: Any],
+                  let vendor = (prod["LegacyManufacturerID"] as? NSNumber)?.uint32Value,
+                  let product = (prod["ProductID"] as? NSNumber)?.uint32Value else {
+                continue
+            }
+            let name = (prod["ProductName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            signatures.append(PhysicalExternalDisplaySignature(
+                vendorID: vendor,
+                productID: product,
+                productName: name,
+                transport: downstream.isEmpty ? upstream : downstream
+            ))
+        }
+        return (sawAnyFramebuffer, signatures)
     }
 
     private func inspectDisplayTopology() -> DisplayTopology {
         var online: [CGDirectDisplayID] = Array(repeating: 0, count: 16)
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(UInt32(online.count), &online, &count) == .success, count > 0 else {
-            return DisplayTopology(allOnlineIDs: [], hasBuiltinActive: false, activeExternalIDs: [], inactiveExternalIDs: [])
+            return DisplayTopology(allOnlineIDs: [], hasBuiltinActive: false, activeExternalIDs: [], inactiveExternalIDs: [], externalNames: [])
         }
         let ids = Array(online.prefix(Int(count)))
+        let hwQuery = queryAppleSiliconPhysicalExternalDisplays()
+        let trackedDisabled = lock.withLock { Set(sessionDisabledExternalIDs) }
+
         var hasBuiltinActive = false
         var activeExternal: [CGDirectDisplayID] = []
         var inactiveExternal: [CGDirectDisplayID] = []
+        var names: [String] = []
 
         for id in ids {
             let isBuiltin = CGDisplayIsBuiltin(id) != 0
             let isActive = CGDisplayIsActive(id) != 0
             if isBuiltin {
                 if isActive { hasBuiltinActive = true }
+                continue
+            }
+
+            let isTrackedDisabled = trackedDisabled.contains(id)
+            let vendor = CGDisplayVendorNumber(id)
+            let model = CGDisplayModelNumber(id)
+            let physicalSize = CGDisplayScreenSize(id)
+            let isMirrorSlave = CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay
+
+            let isPhysical = isTrackedDisabled || DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
+                isBuiltin: false,
+                isMirrorSlave: isMirrorSlave,
+                vendorID: vendor,
+                modelID: model,
+                physicalWidthMM: Double(physicalSize.width),
+                physicalHeightMM: Double(physicalSize.height),
+                hardwareSignaturesAvailable: hwQuery.available,
+                hardwareSignatures: hwQuery.signatures
+            )
+            guard isPhysical else { continue }
+
+            if let match = hwQuery.signatures.first(where: { $0.vendorID == vendor && $0.productID == model }),
+               !match.productName.isEmpty,
+               !names.contains(match.productName) {
+                names.append(match.productName)
+            }
+
+            if isActive {
+                activeExternal.append(id)
             } else {
-                if isActive {
-                    activeExternal.append(id)
-                } else {
-                    inactiveExternal.append(id)
-                }
+                inactiveExternal.append(id)
             }
         }
         return DisplayTopology(
             allOnlineIDs: ids,
             hasBuiltinActive: hasBuiltinActive,
             activeExternalIDs: activeExternal,
-            inactiveExternalIDs: inactiveExternal
+            inactiveExternalIDs: inactiveExternal,
+            externalNames: names
         )
     }
 

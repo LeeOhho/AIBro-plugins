@@ -36,6 +36,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var options = MonitorOptions()
     private var locale: MonitorLocale = .zhHans
     private var hostVersion: String?
+    private var updatesExpanded = false
     private var latestSnapshot: MacSystemSnapshot
     private var latestSnapshotAt: Date = .distantPast
     private var lastUIRequestAt: Date = .distantPast
@@ -234,6 +235,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                     optimization: optimizer.currentState(now: now),
                     updates: updater.currentState(now: now),
                     displayPower: displayPower.currentState(now: now),
+                    updatesExpanded: currentUpdatesExpanded(),
                     now: now
                 )
             )
@@ -267,6 +269,10 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "toggle-external-display":
             let result = displayPower.toggleOrSleepExternalDisplay(now: now)
             sendLog(level: result.success ? "info" : "warning", message: result.localizedMessage(loc))
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "toggle-updates-expand":
+            stateLock.withLock { updatesExpanded.toggle() }
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "check-updates":
@@ -472,6 +478,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 optimization: optState,
                 updates: updState,
                 displayPower: dispState,
+                updatesExpanded: currentUpdatesExpanded(),
                 now: now
             )
         )
@@ -538,6 +545,9 @@ public final class MacMonitorServer: @unchecked Sendable {
             ])
         }
 
+        if updater.currentState(now: .now).pendingUpdateCount == 0 {
+            stateLock.withLock { updatesExpanded = false }
+        }
         pushUpdateUIState(now: .now)
 
         if enableTimer && !summary.wasSilent {
@@ -711,6 +721,10 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     private func currentLocale() -> MonitorLocale {
         stateLock.withLock { locale }
+    }
+
+    private func currentUpdatesExpanded() -> Bool {
+        stateLock.withLock { updatesExpanded }
     }
 
     private func currentSupportsBarsBlock() -> Bool {
