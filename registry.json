@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-07T09:05:45Z",
+  "updatedAt": "2026-12-07T09:20:53Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -278,15 +278,15 @@
       "id": "com.aibro.plugin.market-trends",
       "name": "投资趋势",
       "nameEn": "Market Trends",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "minHostVersion": "1.2.4",
       "summary": "实时查看纳指 100、标普 500、国际与国内金价、上证指数、恒生指数与自选股走势。",
       "summaryEn": "Track NASDAQ 100, S&P 500, spot & SGE gold, SSE, Hang Seng, and custom watchlist trends.",
       "icon": "chart.line.uptrend.xyaxis",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/market-trends-v1.0.1/market-trends-1.0.1-darwin-arm64.tar.gz",
-      "sha256": "85722f60fc34517bd5f54717ca004ebb307b790830477d102bbddbee4a238e0f",
-      "sizeBytes": 209389,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/market-trends-v1.0.2/market-trends-1.0.2-darwin-arm64.tar.gz",
+      "sha256": "57402f6508725dd59fd669f9ac31d0b3a6a9133a36e2684fafd5f9f0da2e3098",
+      "sizeBytes": 215840,
       "capabilities": [
         "companion",
         "ui.page",
