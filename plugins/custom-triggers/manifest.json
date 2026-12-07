@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.custom-triggers",
   "name": "自定义触发",
   "nameEn": "Custom Triggers",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minHostVersion": "1.2.4",
   "summary": "收录散落在文稿、桌面等位置的本地脚本，支持菜单栏一键触发、停止与定时自动执行。",
   "summaryEn": "Organize scattered local scripts from Documents, Desktop, or anywhere—trigger in one click from the menu bar or run on custom schedules.",

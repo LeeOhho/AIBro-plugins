@@ -158,7 +158,7 @@ public final class ProcessGroupScriptRunner: ScriptRunning, @unchecked Sendable 
         }()
 
         let isExecutable = Darwin.access(path, X_OK) == 0
-        let firstLine = readFirstLine(atPath: path)
+        let inspection = inspectFileHeader(atPath: path)
 
         return Self.buildCommand(
             scriptPath: path,
@@ -166,7 +166,8 @@ public final class ProcessGroupScriptRunner: ScriptRunning, @unchecked Sendable 
             userArguments: parsedArgs,
             workingDirectory: cwd,
             isExecutable: isExecutable,
-            firstLine: firstLine,
+            isBinary: inspection.isBinary,
+            firstLine: inspection.firstLine,
             executableFinder: { [self] name in self.findExecutable(named: name) },
             locale: locale
         )
@@ -178,6 +179,7 @@ public final class ProcessGroupScriptRunner: ScriptRunning, @unchecked Sendable 
         userArguments: [String],
         workingDirectory: String,
         isExecutable: Bool,
+        isBinary: Bool = false,
         firstLine: String?,
         executableFinder: (String) -> String?,
         locale: TriggerLocale
@@ -396,7 +398,15 @@ public final class ProcessGroupScriptRunner: ScriptRunning, @unchecked Sendable 
                 ))
             }
 
-            // 4. Fallback to zsh for plain extensionless shell script files.
+            // 4. Reject non-executable binary files (e.g. PNG/PDF/ZIP) instead of feeding garbage into zsh.
+            if isBinary {
+                return .failure(.init(
+                    outcome: .launchError,
+                    message: locale.t("该文件不是可执行的脚本文件，请选择 .sh / .py / .command 等脚本", "File is a non-executable binary; choose a script such as .sh, .py, or .command")
+                ))
+            }
+
+            // 5. Fallback to zsh for plain extensionless shell script files.
             return .success(ResolvedScriptCommand(
                 executablePath: "/bin/zsh",
                 arguments: [scriptPath] + userArguments,
@@ -421,18 +431,18 @@ public final class ProcessGroupScriptRunner: ScriptRunning, @unchecked Sendable 
         return ParsedShebang(interpreter: interpreter, arguments: Array(parts.dropFirst()))
     }
 
-    private func readFirstLine(atPath path: String) -> String? {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+    private func inspectFileHeader(atPath path: String) -> (isBinary: Bool, firstLine: String?) {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return (false, nil) }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 256), !data.isEmpty else { return nil }
+        guard let data = try? handle.read(upToCount: 512), !data.isEmpty else { return (false, nil) }
         if data.contains(0) {
-            return nil // Binary file
+            return (true, nil)
         }
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        guard let text = String(data: data, encoding: .utf8) else { return (true, nil) }
         if let newlineIdx = text.firstIndex(where: { $0 == "\n" || $0 == "\r" }) {
-            return String(text[..<newlineIdx])
+            return (false, String(text[..<newlineIdx]))
         }
-        return text
+        return (false, text)
     }
 
     private func findExecutable(named name: String) -> String? {

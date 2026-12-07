@@ -2,7 +2,7 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.0.0"
+    public static let pluginVersion = "1.0.1"
 
     // MARK: - Menu Bar Payload
 
@@ -165,8 +165,8 @@ public enum TriggerPresenter {
                 "systemImage": "bolt",
                 "title": locale.t("尚未收录脚本", "No Scripts Yet"),
                 "message": locale.t(
-                    "打开文件选择文稿、桌面或任意目录的脚本，即可在菜单栏一键触发或定时执行。",
-                    "Open Finder to add scripts from Documents, Desktop, or anywhere for 1-click or scheduled runs."
+                    "打开访达直接选中脚本并点「打开」，即可在菜单栏一键触发或定时执行。",
+                    "Open Finder, pick a script, and click Open to trigger it in 1 click or on a schedule."
                 ),
             ]
             if hostSupportsFilePicker {
@@ -307,13 +307,9 @@ public enum TriggerPresenter {
         if hasScripts {
             if hostSupportsFilePicker {
                 headerActions.append(importFilesAction(locale: locale, style: "primary"))
-                headerActions.append(manualAddScriptAction(hostSupportsFilePicker: true, locale: locale, style: "secondary"))
             } else {
                 headerActions.append(manualAddScriptAction(hostSupportsFilePicker: false, locale: locale, style: "primary"))
             }
-        } else if hostSupportsFilePicker {
-            // In empty state, avoid duplicate primary button next to the empty-state CTA.
-            headerActions.append(manualAddScriptAction(hostSupportsFilePicker: true, locale: locale, style: "secondary"))
         }
 
         var blocks: [[String: Any]] = []
@@ -344,8 +340,8 @@ public enum TriggerPresenter {
                 "systemImage": "bolt",
                 "title": locale.t("尚未收录任何脚本", "No Custom Scripts Enrolled"),
                 "message": locale.t(
-                    "点击「打开文件收录」从文稿、桌面或任意目录选取脚本文件（.sh / .zsh / .py / .command / .js 等），收录后即可在菜单栏一键触发或设置定时自动执行。",
-                    "Choose scripts scattered across Documents, Desktop, or any folder (.sh, .zsh, .py, .command, .js, etc.) to trigger in 1 click from the menu bar or on custom schedules."
+                    "点击下方按钮打开访达，直接选中散落在文稿、桌面或任意目录的脚本文件并点「打开」，即可收录并在菜单栏一键触发或定时执行。",
+                    "Click below to open Finder, select scripts in Documents, Desktop, or any folder, and click Open to trigger them in 1 click or on custom schedules."
                 ),
                 "action": emptyAction,
             ])
@@ -598,7 +594,11 @@ public enum TriggerPresenter {
             if script.schedule.isArmed {
                 parts.append(globalPaused ? locale.t("定时暂停", "Paused") : script.schedule.summary(locale: locale))
             } else {
-                parts.append(TriggerPathHelper.abbreviateHome(script.scriptPath, homeDirectory: homeDirectory))
+                parts.append(TriggerPathHelper.parentFolderLabel(
+                    for: script.scriptPath,
+                    homeDirectory: homeDirectory,
+                    locale: locale
+                ))
             }
             if let lastAt = script.lastRunAt, let outcome = script.lastOutcome {
                 let clock = TriggerTimeHelper.formatClockDate(lastAt, calendar: calendar)
@@ -675,13 +675,17 @@ public enum TriggerPresenter {
                 parentRow["badgeTone"] = "neutral"
             }
 
-            parentRow["action"] = [
-                "id": "run-\(script.id)",
-                "title": locale.t("触发", "Run"),
-                "systemImage": "play.fill",
-                "style": "secondary",
-                "payload": ["scriptId": script.id],
-            ]
+            if hostSupportsFilePicker && script.lastOutcome == .missingFile {
+                parentRow["action"] = relinkFileAction(script, locale: locale)
+            } else {
+                parentRow["action"] = [
+                    "id": "run-\(script.id)",
+                    "title": locale.t("触发", "Run"),
+                    "systemImage": "play.fill",
+                    "style": "secondary",
+                    "payload": ["scriptId": script.id],
+                ]
+            }
         }
 
         // Child row 1 (indentLevel: 1): Schedule configuration + next execution time
@@ -787,14 +791,33 @@ public enum TriggerPresenter {
         [
             "id": "import-files",
             "title": shortTitle
-                ? locale.t("收录脚本", "Add")
-                : locale.t("打开文件收录", "Add Script…"),
+                ? locale.t("添加脚本", "Add")
+                : locale.t("打开访达选择脚本", "Choose in Finder…"),
             "systemImage": "folder.badge.plus",
             "style": style,
             "filePicker": [
-                "title": locale.t("选择要收录的脚本文件（支持多选）", "Choose Script Files to Enroll"),
-                "prompt": locale.t("收录", "Enroll"),
+                "title": locale.t("选择脚本文件（可多选）", "Choose Script Files"),
+                "prompt": locale.t("打开", "Open"),
                 "allowsMultipleSelection": true,
+                "canChooseDirectories": false,
+            ],
+        ]
+    }
+
+    private static func relinkFileAction(
+        _ script: CustomScriptTrigger,
+        locale: TriggerLocale
+    ) -> [String: Any] {
+        [
+            "id": "relink-\(script.id)",
+            "title": locale.t("重新选择", "Relink…"),
+            "systemImage": "folder",
+            "style": "secondary",
+            "payload": ["scriptId": script.id],
+            "filePicker": [
+                "title": locale.t("重新定位脚本文件 · \(script.displayName)", "Relink Script · \(script.displayName)"),
+                "prompt": locale.t("打开", "Open"),
+                "allowsMultipleSelection": false,
                 "canChooseDirectories": false,
             ],
         ]
@@ -918,9 +941,13 @@ public enum TriggerPresenter {
         var fields: [[String: Any]] = [
             [
                 "key": "scriptPath",
-                "label": locale.t("脚本文件", "Script File"),
+                "label": hostSupportsFilePicker
+                    ? locale.t("脚本文件", "Script File")
+                    : locale.t("脚本文件路径", "Script File Path"),
                 "kind": hostSupportsFilePicker ? "file" : "text",
-                "placeholder": locale.t("~/Documents/backup.sh 或 ~/Desktop/sync.py", "~/Documents/backup.sh or ~/Desktop/sync.py"),
+                "placeholder": hostSupportsFilePicker
+                    ? locale.t("点击在访达中挑选脚本文件", "Choose a script file in Finder")
+                    : locale.t("~/Documents/backup.sh 或 ~/Desktop/sync.py", "~/Documents/backup.sh or ~/Desktop/sync.py"),
                 "defaultValue": existing?.scriptPath ?? "",
                 "required": true,
             ],

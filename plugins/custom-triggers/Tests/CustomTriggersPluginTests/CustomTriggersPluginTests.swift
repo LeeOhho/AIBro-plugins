@@ -55,6 +55,17 @@ final class CustomTriggersPluginTests: XCTestCase {
         } else {
             XCTFail("Expected emptyPath failure")
         }
+
+        XCTAssertEqual(
+            TriggerPathHelper.parentFolderLabel(for: "/Users/tester/Desktop/foo.sh", homeDirectory: home, locale: .zhHans),
+            "桌面"
+        )
+        XCTAssertEqual(
+            TriggerPathHelper.parentFolderLabel(for: "/Users/tester/Documents/bar.py", homeDirectory: home, locale: .en),
+            "Documents"
+        )
+        XCTAssertEqual(TriggerPathHelper.nonScriptExtensionIfDisallowed(for: "/Users/tester/Desktop/shot.PNG"), "png")
+        XCTAssertNil(TriggerPathHelper.nonScriptExtensionIfDisallowed(for: "/Users/tester/Desktop/deploy.sh"))
     }
 
     func testArgumentTokenizerAndOutputSanitizer() {
@@ -150,6 +161,23 @@ final class CustomTriggersPluginTests: XCTestCase {
             XCTAssertEqual(err.outcome, .launchError)
         } else {
             XCTFail("Direct mode must fail clearly when executable bit is missing")
+        }
+
+        let binaryFail = ProcessGroupScriptRunner.buildCommand(
+            scriptPath: "/Users/demo/Desktop/rawfile",
+            runMode: .auto,
+            userArguments: [],
+            workingDirectory: "/Users/demo/Desktop",
+            isExecutable: false,
+            isBinary: true,
+            firstLine: nil,
+            executableFinder: finder,
+            locale: .zhHans
+        )
+        if case .failure(let err) = binaryFail {
+            XCTAssertEqual(err.outcome, .launchError)
+        } else {
+            XCTFail("Non-executable binary file must not be handed to zsh")
         }
     }
 
@@ -386,14 +414,18 @@ final class CustomTriggersPluginTests: XCTestCase {
         XCTAssertEqual(handshakeResult?["protocolVersion"] as? Int, 1)
         XCTAssertEqual(handshakeResult?["pluginID"] as? String, TriggerPresenter.pluginID)
 
-        // 2. Empty state page uses filePicker primary action and omits dead KPI cards
+        // 2. Empty state page uses filePicker primary action, has zero manual-entry header action, and omits dead KPI cards
         server.handleMessageSync(["jsonrpc": "2.0", "id": "p0", "method": "page.render", "params": [:]], now: t0)
         let page0 = recorder.first(id: "p0")?["result"] as? [String: Any]
+        let headers0 = page0?["headerActions"] as? [[String: Any]] ?? []
+        XCTAssertTrue(headers0.isEmpty, "Empty state with ui.filePicker must not show a manual-entry header button")
         let blocks0 = page0?["blocks"] as? [[String: Any]] ?? []
         XCTAssertEqual(blocks0.count, 1)
         XCTAssertEqual(blocks0.first?["type"] as? String, "empty")
         let emptyAction = blocks0.first?["action"] as? [String: Any]
-        XCTAssertNotNil(emptyAction?["filePicker"])
+        let emptyPicker = emptyAction?["filePicker"] as? [String: Any]
+        XCTAssertNotNil(emptyPicker)
+        XCTAssertEqual(emptyPicker?["prompt"] as? String, "打开")
 
         // 3. Batch enroll via import-files (with a duplicate to test dedupe)
         server.handleMessageSync([
@@ -411,6 +443,13 @@ final class CustomTriggersPluginTests: XCTestCase {
         let cfgAfterEnroll = server.currentConfigSnapshot()
         XCTAssertEqual(cfgAfterEnroll.scripts.count, 2)
         let firstID = cfgAfterEnroll.scripts[0].id
+
+        // Active page has only the single Finder filePicker header action (no manual path entry button)
+        let page1 = recorder.first(id: "a1")?["result"] as? [String: Any]
+        let headers1 = page1?["headerActions"] as? [[String: Any]] ?? []
+        XCTAssertEqual(headers1.count, 1)
+        XCTAssertEqual(headers1.first?["id"] as? String, "import-files")
+        XCTAssertNotNil(headers1.first?["filePicker"])
 
         // Verify persisted triggers.json exists
         XCTAssertTrue(FileManager.default.fileExists(atPath: dataDir.appendingPathComponent("triggers.json").path))
@@ -474,7 +513,24 @@ final class CustomTriggersPluginTests: XCTestCase {
         let pageEn = recorder.first(id: "pEn")?["result"] as? [String: Any]
         XCTAssertEqual(pageEn?["title"] as? String, "Custom Triggers")
 
-        // 7. Remove from list NEVER deletes the original file on disk
+        // 7. Relink a moved/missing script via Finder filePicker
+        let movedScript = dir.appendingPathComponent("backup-moved.sh")
+        try Data("echo 'moved'\n".utf8).write(to: movedScript)
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "id": "rl1",
+            "method": "page.action",
+            "params": [
+                "actionId": "relink-\(firstID)",
+                "payload": [
+                    "scriptId": firstID,
+                    "paths": [movedScript.path],
+                ],
+            ],
+        ], now: t0)
+        XCTAssertEqual(server.currentConfigSnapshot().scripts[0].scriptPath, movedScript.path)
+
+        // 8. Remove from list NEVER deletes the original file on disk
         server.handleMessageSync([
             "jsonrpc": "2.0",
             "id": "rm1",
@@ -484,14 +540,14 @@ final class CustomTriggersPluginTests: XCTestCase {
                 "payload": [
                     "scriptId": firstID,
                     "values": [
-                        "scriptPath": docScript.path,
+                        "scriptPath": movedScript.path,
                         "removeScript": true,
                     ],
                 ],
             ],
         ], now: t0)
         XCTAssertEqual(server.currentConfigSnapshot().scripts.count, 1)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: docScript.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movedScript.path))
     }
 
     func testOlderHostWithoutFilePickerCapabilityFallsBackToTextForm() {

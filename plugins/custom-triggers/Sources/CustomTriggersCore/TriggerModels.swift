@@ -404,6 +404,7 @@ public enum TriggerValidationError: Error, Equatable, Sendable {
     case emptyPath
     case invalidPath(String)
     case directoryNotSupported(String)
+    case unsupportedNonScriptFile(String)
     case duplicatePath(String)
     case scriptNotFound
     case maxScriptsReached(Int)
@@ -420,6 +421,8 @@ public enum TriggerValidationError: Error, Equatable, Sendable {
             return locale.t("脚本路径格式不合法：\(detail)", "Invalid script path: \(detail)")
         case let .directoryNotSupported(path):
             return locale.t("「\(path)」是文件夹，请选择具体的脚本文件。", "\"\(path)\" is a folder; select an executable or script file.")
+        case let .unsupportedNonScriptFile(ext):
+            return locale.t("「.\(ext)」不是可执行脚本文件，请选择 .sh / .zsh / .py / .command / .js 等脚本。", "\".\(ext)\" is not an executable script; choose a script such as .sh, .zsh, .py, .command, or .js.")
         case let .duplicatePath(name):
             return locale.t("该脚本已收录为「\(name)」，无需重复添加。", "This script is already enrolled as \"\(name)\".")
         case .scriptNotFound:
@@ -441,6 +444,45 @@ public enum TriggerValidationError: Error, Equatable, Sendable {
 // MARK: - Path, Argument, Output & Time Helpers
 
 public enum TriggerPathHelper {
+    /// Extensions that are unambiguously non-script media, document, or archive files.
+    public static let nonScriptExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif", "svg", "ico", "icns",
+        "mp4", "mov", "mkv", "avi", "webm", "mp3", "wav", "m4a", "flac", "aac",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key",
+        "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg", "iso", "pkg",
+    ]
+
+    public static func nonScriptExtensionIfDisallowed(for path: String) -> String? {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        guard !ext.isEmpty, nonScriptExtensions.contains(ext) else { return nil }
+        return ext
+    }
+
+    public static func parentFolderLabel(
+        for path: String,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        locale: TriggerLocale
+    ) -> String {
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        let base = homeDirectory.hasSuffix("/") ? String(homeDirectory.dropLast()) : homeDirectory
+        if parent == "\(base)/Desktop" {
+            return locale.t("桌面", "Desktop")
+        }
+        if parent == "\(base)/Documents" {
+            return locale.t("文稿", "Documents")
+        }
+        if parent == "\(base)/Downloads" {
+            return locale.t("下载", "Downloads")
+        }
+        if parent == base {
+            return "~"
+        }
+        let abbrev = abbreviateHome(parent, homeDirectory: base)
+        if abbrev.count <= 22 {
+            return abbrev
+        }
+        return URL(fileURLWithPath: parent).lastPathComponent
+    }
     public static func normalizePath(
         _ raw: String,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path

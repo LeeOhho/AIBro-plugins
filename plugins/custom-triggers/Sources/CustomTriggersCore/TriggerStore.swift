@@ -144,6 +144,10 @@ public final class TriggerStore: @unchecked Sendable {
             }
         }
 
+        if let disallowedExt = TriggerPathHelper.nonScriptExtensionIfDisallowed(for: normalizedPath) {
+            return .failure(.unsupportedNonScriptFile(disallowedExt))
+        }
+
         if let existing = config.scripts.first(where: { $0.scriptPath == normalizedPath }) {
             return .failure(.duplicatePath(existing.displayName))
         }
@@ -211,6 +215,10 @@ public final class TriggerStore: @unchecked Sendable {
             }
         }
 
+        if let disallowedExt = TriggerPathHelper.nonScriptExtensionIfDisallowed(for: normalizedPath) {
+            return .failure(.unsupportedNonScriptFile(disallowedExt))
+        }
+
         if let duplicate = config.scripts.first(where: { $0.id != id && $0.scriptPath == normalizedPath }) {
             return .failure(.duplicatePath(duplicate.displayName))
         }
@@ -229,6 +237,46 @@ public final class TriggerStore: @unchecked Sendable {
         updated.showInMenuBar = showInMenuBar
         updated.updatedAt = now
 
+        config.scripts[idx] = updated
+        dirty = true
+        flushIfDirty()
+        return .success(updated)
+    }
+
+    public func relinkScriptPath(
+        id: String,
+        pathRaw: String,
+        now: Date = .now,
+        verifyNotDirectory: Bool = true
+    ) -> Result<CustomScriptTrigger, TriggerValidationError> {
+        guard let idx = config.scripts.firstIndex(where: { $0.id == id }) else {
+            return .failure(.scriptNotFound)
+        }
+        let normalizedPath: String
+        switch TriggerPathHelper.normalizePath(pathRaw, homeDirectory: homeDirectory) {
+        case let .success(p): normalizedPath = p
+        case let .failure(err): return .failure(err)
+        }
+        if verifyNotDirectory {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: normalizedPath, isDirectory: &isDir), isDir.boolValue {
+                return .failure(.directoryNotSupported(TriggerPathHelper.abbreviateHome(normalizedPath, homeDirectory: homeDirectory)))
+            }
+        }
+        if let disallowedExt = TriggerPathHelper.nonScriptExtensionIfDisallowed(for: normalizedPath) {
+            return .failure(.unsupportedNonScriptFile(disallowedExt))
+        }
+
+        if let duplicate = config.scripts.first(where: { $0.id != id && $0.scriptPath == normalizedPath }) {
+            return .failure(.duplicatePath(duplicate.displayName))
+        }
+        var updated = config.scripts[idx]
+        updated.scriptPath = normalizedPath
+        updated.updatedAt = now
+        if updated.lastOutcome == .missingFile {
+            updated.lastOutcome = nil
+            updated.lastOutputSummary = nil
+        }
         config.scripts[idx] = updated
         dirty = true
         flushIfDirty()

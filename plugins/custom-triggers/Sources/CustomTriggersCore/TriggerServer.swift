@@ -241,6 +241,9 @@ public final class TriggerServer: @unchecked Sendable {
             } else if actionID.hasPrefix("edit-schedule-") {
                 let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("edit-schedule-".count))
                 handleEditSchedule(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
+            } else if actionID.hasPrefix("relink-") {
+                let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("relink-".count))
+                handleRelinkScript(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
             } else {
                 sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
             }
@@ -389,6 +392,41 @@ public final class TriggerServer: @unchecked Sendable {
             } else {
                 sendLog(level: "info", message: loc.t("已移出脚本：\(scriptID)", "Removed script: \(scriptID)"))
             }
+        }
+        rearmAndRespond(now: now, requestID: requestID)
+    }
+
+    private func handleRelinkScript(scriptID: String, payload: [String: Any], requestID: Any?, now: Date) {
+        let paths = (payload["paths"] as? [String]) ?? []
+        guard let pickedPath = paths.first else {
+            rearmAndRespond(now: now, requestID: requestID)
+            return
+        }
+
+        let (result, loc) = stateLock.withLock { () -> (Result<CustomScriptTrigger, TriggerValidationError>, TriggerLocale) in
+            let res = store.relinkScriptPath(id: scriptID, pathRaw: pickedPath, now: now)
+            switch res {
+            case let .success(updated):
+                banner = TriggerStatusBanner(
+                    title: locale.t("已更新脚本文件位置", "Script File Relinked"),
+                    message: locale.t(
+                        "「\(updated.displayName)」已重新关联至 \(TriggerPathHelper.abbreviateHome(updated.scriptPath, homeDirectory: store.homeDirectory))。",
+                        "\"\(updated.displayName)\" now points to \(TriggerPathHelper.abbreviateHome(updated.scriptPath, homeDirectory: store.homeDirectory))."
+                    ),
+                    tone: "success"
+                )
+            case let .failure(err):
+                banner = TriggerStatusBanner(
+                    title: locale.t("无法重新关联脚本", "Could Not Relink Script"),
+                    message: err.localizedMessage(locale: locale),
+                    tone: "warning"
+                )
+            }
+            return (res, locale)
+        }
+
+        if case let .success(updated) = result {
+            sendLog(level: "info", message: loc.t("已重新定位脚本文件：\(updated.displayName)", "Relinked script file: \(updated.displayName)"))
         }
         rearmAndRespond(now: now, requestID: requestID)
     }
