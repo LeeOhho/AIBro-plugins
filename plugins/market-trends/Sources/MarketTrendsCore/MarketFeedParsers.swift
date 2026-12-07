@@ -128,11 +128,17 @@ public enum MarketFeedParsers {
         now: Date
     ) -> MarketQuote? {
         if code.hasPrefix("hf_") || code.hasPrefix("gds_") {
-            // hf_XAU / gds_AU9999: [0]=price, [4]=high, [5]=low, [6]=time, [7]=prevClose
+            // hf_XAU / gds_AU9999: [0]=price, [4]=high, [5]=low, [6]=time, [7]=prevClose, [12]=date
             guard fields.count >= 8, let price = positiveDouble(fields[0]) else { return nil }
             let high = positiveDouble(fields[4])
             let low = positiveDouble(fields[5])
-            let timeText = fields[6].isEmpty ? nil : fields[6]
+            let timePart = fields[6].trimmingCharacters(in: .whitespacesAndNewlines)
+            let datePart = fields.count > 12 ? fields[12].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let timeText: String? = {
+                if !datePart.isEmpty && !timePart.isEmpty { return "\(datePart) \(timePart)" }
+                if !timePart.isEmpty { return timePart }
+                return nil
+            }()
             let prev = positiveDouble(fields[7])
             return MarketQuote(
                 instrumentID: instrument.id,
@@ -188,13 +194,19 @@ public enum MarketFeedParsers {
         }
 
         if code.hasPrefix("sh") || code.hasPrefix("sz") {
-            // sh600519: [1]=open, [2]=prevClose, [3]=price, [4]=high, [5]=low, [31]=time
+            // sh600519: [1]=open, [2]=prevClose, [3]=price, [4]=high, [5]=low, [30]=date, [31]=time
             guard fields.count >= 6 else { return nil }
             let prev = positiveDouble(fields[2])
             guard let price = positiveDouble(fields[3]) ?? prev else { return nil }
             let high = positiveDouble(fields[4])
             let low = positiveDouble(fields[5])
-            let timeText = fields.count > 31 && !fields[31].isEmpty ? fields[31] : nil
+            let datePart = fields.count > 30 ? fields[30].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let timePart = fields.count > 31 ? fields[31].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let timeText: String? = {
+                if !datePart.isEmpty && !timePart.isEmpty { return "\(datePart) \(timePart)" }
+                if !timePart.isEmpty { return timePart }
+                return nil
+            }()
             return MarketQuote(
                 instrumentID: instrument.id,
                 price: price,
@@ -208,14 +220,20 @@ public enum MarketFeedParsers {
         }
 
         if code.hasPrefix("hk") {
-            // hkHSI / hk00700: [3]=prevClose, [4]=high, [5]=low, [6]=price, [7]=chg, [8]=chg%, [18]=time
+            // hkHSI / hk00700: [3]=prevClose, [4]=high, [5]=low, [6]=price, [7]=chg, [8]=chg%, [17]=date, [18]=time
             guard fields.count >= 9, let price = positiveDouble(fields[6]) else { return nil }
             let prev = positiveDouble(fields[3])
             let high = positiveDouble(fields[4])
             let low = positiveDouble(fields[5])
             let chg = finiteDouble(fields[7])
             let chgPct = finiteDouble(fields[8])
-            let timeText = fields.count > 18 && !fields[18].isEmpty ? fields[18] : nil
+            let datePart = fields.count > 17 ? fields[17].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let timePart = fields.count > 18 ? fields[18].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let timeText: String? = {
+                if !datePart.isEmpty && !timePart.isEmpty { return "\(datePart) \(timePart)" }
+                if !timePart.isEmpty { return timePart }
+                return nil
+            }()
             return MarketQuote(
                 instrumentID: instrument.id,
                 price: price,

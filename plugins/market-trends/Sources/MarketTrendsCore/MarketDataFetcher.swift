@@ -155,8 +155,13 @@ public final class MarketDataFetcher: @unchecked Sendable {
                             usedSources.append("tencent")
                             for (id, qqQuote) in parsed {
                                 if let existing = merged[id] {
-                                    // Prefer Tencent when Sina concise format lacks day high/low (e.g., s_sh000001).
-                                    if existing.dayHigh == nil && qqQuote.dayHigh != nil {
+                                    // Prefer Tencent when Sina concise format lacks high/low (s_sh000001), or for US quotes
+                                    // where Tencent carries the true exchange close timestamp instead of next-day CST sync time.
+                                    let isUS = tencentInstruments.first(where: { $0.id == id }).map {
+                                        $0.market == .usIndex || $0.market == .usStock
+                                    } ?? false
+                                    if (existing.dayHigh == nil && qqQuote.dayHigh != nil)
+                                        || (isUS && qqQuote.quoteTimeText != nil) {
                                         merged[id] = qqQuote
                                     }
                                 } else {

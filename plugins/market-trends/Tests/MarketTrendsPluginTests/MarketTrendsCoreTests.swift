@@ -122,7 +122,7 @@ final class MarketTrendsCoreTests: XCTestCase {
                 let body = """
                 v_usNDX="200~纳斯达克100~.NDX~26895.39~27610.99~27119.58~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~2026-12-04~-715.60~-2.59~27274.09~26791.54~USD";
                 v_usINX="200~标普500~.INX~7297.07~7405.98~7351.69~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~2026-12-04~-108.91~-1.47~7372.14~7269.20~USD";
-                v_sh000001="1~上证指数~000001~3600.62~3618.69~3606.14~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~20261207~-18.07~-0.50~3622.40~3578.00~3600.62";
+                v_sh000001="1~上证指数~000001~3600.62~3618.69~3606.14~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~20261207150500~-18.07~-0.50~3622.40~3578.00~3600.62";
                 v_hkHSI="100~恒生指数~HSI~22388.90~22272.52~22337.25~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~2026/12/07~116.38~0.52~22544.39~22206.53~HKD";
                 """
                 return HTTPResponseData(statusCode: 200, data: Data(body.utf8))
@@ -169,7 +169,7 @@ final class MarketTrendsCoreTests: XCTestCase {
             }
             if s.contains("qt.gtimg.cn") {
                 let body = """
-                v_sh000001="1~上证指数~000001~3600.62~3618.69~3606.14~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~20261207~-18.07~-0.50~3622.40~3578.00~3600.62";
+                v_sh000001="1~上证指数~000001~3600.62~3618.69~3606.14~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~20261207150500~-18.07~-0.50~3622.40~3578.00~3600.62";
                 v_usAAPL="200~苹果~AAPL.OQ~345.87~346.85~349.76~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~2026-12-04~-0.98~-0.28~350.92~344.27~USD";
                 """
                 return HTTPResponseData(statusCode: 200, data: Data(body.utf8))
@@ -237,7 +237,13 @@ final class MarketTrendsCoreTests: XCTestCase {
         XCTAssertEqual(usItems.count, 2)
         // During US cash closure, NQ/ES live futures appear in card detail
         XCTAssertTrue((usItems[0]["detail"] as? String ?? "").contains("期指 26,816.08"))
-        XCTAssertEqual((blocks[3]["items"] as? [[String: Any]])?.count, 2)
+        let apacItems = try XCTUnwrap(blocks[3]["items"] as? [[String: Any]])
+        XCTAssertEqual(apacItems.count, 2)
+        // Closed SSE & HSI show explicit close date/time instead of misleading "昨收"
+        XCTAssertTrue((apacItems[0]["detail"] as? String ?? "").contains("已收 12-07 15:00"))
+        XCTAssertFalse((apacItems[0]["detail"] as? String ?? "").contains("昨收"))
+        XCTAssertTrue((apacItems[1]["detail"] as? String ?? "").contains("已收 12-07 14:50"))
+        XCTAssertFalse((apacItems[1]["detail"] as? String ?? "").contains("昨收"))
         XCTAssertEqual(blocks[4]["type"] as? String, "empty")
 
         // 3. Switch gold to Spot XAU
@@ -341,6 +347,13 @@ final class MarketTrendsCoreTests: XCTestCase {
             ],
         ])
 
+        // Check popover closed timestamp formatting too
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 12, "method": "popover.render", "params": [:]], now: monAfternoon)
+        let popClosed = try XCTUnwrap(collector.response(id: 12)?["result"] as? [String: Any])
+        let popClosedIndices = try XCTUnwrap((popClosed["blocks"] as? [[String: Any]])?[2]["items"] as? [[String: Any]])
+        XCTAssertEqual(popClosedIndices[2]["detail"] as? String, "Closed 12-07 15:00")
+        XCTAssertEqual(popClosedIndices[3]["detail"] as? String, "Closed 12-07 14:50")
+
         // 8. Verify persisted state reloads cleanly in a new MarketStore instance
         let reloaded = MarketStore()
         XCTAssertNil(reloaded.configure(dataDirectory: tmpDir.path))
@@ -348,6 +361,15 @@ final class MarketTrendsCoreTests: XCTestCase {
         XCTAssertEqual(reloaded.state.watchlist.count, 1)
         XCTAssertEqual(reloaded.state.watchlist.first?.symbol, "AAPL")
         XCTAssertEqual(reloaded.state.pinnedSymbolOverride, "us_aapl")
+    }
+
+    func testQuoteTimestampFormatting() {
+        XCTAssertEqual(MarketPresenter.formatQuoteMonthDayTime("20261207150500"), "12-07 15:05")
+        XCTAssertEqual(MarketPresenter.formatQuoteMonthDayTime("20261207161411", clampedCloseFor: .cnIndex), "12-07 15:00")
+        XCTAssertEqual(MarketPresenter.formatQuoteMonthDayTime("2026/12/07 16:08:27", clampedCloseFor: .hkIndex), "12-07 16:08")
+        XCTAssertEqual(MarketPresenter.formatQuoteMonthDayTime("2026-12-04 17:15:59", clampedCloseFor: .usIndex), "12-04 16:00")
+        XCTAssertEqual(MarketPresenter.formatQuoteMonthDayTime("15:29:56"), "15:29")
+        XCTAssertNil(MarketPresenter.formatQuoteMonthDayTime(""))
     }
 
     func testScheduleAdaptiveIntervals() {

@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.0.1"
+    public static let pluginVersion = "1.0.2"
 
     // MARK: - Menu Bar Payload
 
@@ -359,7 +359,13 @@ public enum MarketPresenter {
         }
 
         let tone = semanticTone(changePercent: effectiveChange, convention: options.colorConvention)
-        let session = MarketSchedule.sessionState(for: active.market, at: now).label(for: active.market, locale: locale)
+        let sessionState = MarketSchedule.sessionState(for: active.market, at: now)
+        let sessionLabel = statusLabel(
+            for: active.market,
+            sessionState: sessionState,
+            quote: quote,
+            locale: locale
+        )
 
         var subtitleParts: [String] = []
         if let otherQuote {
@@ -381,7 +387,7 @@ public enum MarketPresenter {
                 subtitleParts.append(locale.t("高 \(hStr) · 低 \(lStr)", "H \(hStr) · L \(lStr)"))
             }
         }
-        subtitleParts.append(session)
+        subtitleParts.append(sessionLabel)
 
         let toggleActions: [[String: Any]] = [
             [
@@ -437,7 +443,12 @@ public enum MarketPresenter {
         let badge = effectiveChange.map { formatPercent($0, compact: false) }
         let tone = semanticTone(changePercent: effectiveChange, convention: options.colorConvention)
         let sessionState = MarketSchedule.sessionState(for: instrument.market, at: now)
-        let session = sessionState.label(for: instrument.market, locale: locale)
+        let sessionLabel = statusLabel(
+            for: instrument.market,
+            sessionState: sessionState,
+            quote: quote,
+            locale: locale
+        )
         let auxFutureQuote: MarketQuote? = {
             guard state.selectedRange == .intraday, sessionState == .closed else { return nil }
             if instrument.id == "ndx" { return state.cachedQuotes[CoreInstruments.nqFuture.id] }
@@ -453,13 +464,20 @@ public enum MarketPresenter {
                 if compact {
                     detail = locale.t("期指 \(futPrice)\(futPct)", "Fut \(futPrice)\(futPct)")
                 } else {
-                    detail = locale.t("期指 \(futPrice)\(futPct) · 现货休市", "Futures \(futPrice)\(futPct) · Cash closed")
+                    detail = locale.t("期指 \(futPrice)\(futPct) · \(sessionLabel)", "Futures \(futPrice)\(futPct) · \(sessionLabel)")
                 }
             } else if compact {
-                if let prev = quote?.previousClose {
-                    detail = locale.t("昨收 \(formatPlainNumber(prev)) · \(session)", "Prev \(formatPlainNumber(prev)) · \(session)")
+                if sessionState == .closed {
+                    detail = sessionLabel
+                } else if let high = quote?.dayHigh ?? trend?.periodHigh,
+                          let low = quote?.dayLow ?? trend?.periodLow {
+                    let h = formatPlainNumber(high, compact: true)
+                    let l = formatPlainNumber(low, compact: true)
+                    detail = instrument.market.isDelayedByFreeFeed
+                        ? "\(sessionLabel) · \(l)–\(h)"
+                        : locale.t("高 \(h) · 低 \(l)", "H \(h) · L \(l)")
                 } else {
-                    detail = session
+                    detail = sessionLabel
                 }
             } else {
                 let high = quote?.dayHigh ?? trend?.periodHigh
@@ -467,13 +485,13 @@ public enum MarketPresenter {
                 if let high, let low {
                     let h = formatPlainNumber(high)
                     let l = formatPlainNumber(low)
-                    if instrument.market.isDelayedByFreeFeed {
-                        detail = locale.t("\(session) · 高 \(h) · 低 \(l)", "\(session) · H \(h) · L \(l)")
+                    if sessionState == .closed || instrument.market.isDelayedByFreeFeed {
+                        detail = locale.t("\(sessionLabel) · 高 \(h) · 低 \(l)", "\(sessionLabel) · H \(h) · L \(l)")
                     } else {
-                        detail = locale.t("高 \(h) · 低 \(l) · \(session)", "H \(h) · L \(l) · \(session)")
+                        detail = locale.t("高 \(h) · 低 \(l) · \(sessionLabel)", "H \(h) · L \(l) · \(sessionLabel)")
                     }
                 } else {
-                    detail = session
+                    detail = sessionLabel
                 }
             }
         } else {
@@ -481,7 +499,7 @@ public enum MarketPresenter {
             if let high = trend?.periodHigh, let low = trend?.periodLow {
                 detail = "\(prefix) \(formatPlainNumber(low)) – \(formatPlainNumber(high))"
             } else {
-                detail = session
+                detail = sessionLabel
             }
         }
 
@@ -520,7 +538,13 @@ public enum MarketPresenter {
     ) -> [String: Any] {
         let quote = state.cachedQuotes[instrument.id]
         let isPinned = resolvePinnedInstrument(state: state, options: options).id == instrument.id
-        let session = MarketSchedule.sessionState(for: instrument.market, at: now).label(for: instrument.market, locale: locale)
+        let sessionState = MarketSchedule.sessionState(for: instrument.market, at: now)
+        let session = statusLabel(
+            for: instrument.market,
+            sessionState: sessionState,
+            quote: quote,
+            locale: locale
+        )
 
         let priceText = quote.map { formatPrice($0.price, market: instrument.market, compact: false) } ?? "—"
         let pctText = quote?.changePercent.map { formatPercent($0, compact: false) } ?? "—"
@@ -753,5 +777,92 @@ public enum MarketPresenter {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "HH:mm:ss"
         return formatter.string(from: date)
+    }
+
+    /// Formats a closed market label with its real close date & time (e.g. `已收 12-07 15:05`),
+    /// avoiding confusing "Prev close" wording when the main readout is already today's close.
+    public static func statusLabel(
+        for market: MarketKind,
+        sessionState: MarketSessionState,
+        quote: MarketQuote?,
+        locale: MarketLocale
+    ) -> String {
+        if sessionState == .closed,
+           let stamp = formatQuoteMonthDayTime(quote?.quoteTimeText, clampedCloseFor: market) {
+            return locale.t("已收 \(stamp)", "Closed \(stamp)")
+        }
+        return sessionState.label(for: market, locale: locale)
+    }
+
+    /// Normalizes common exchange timestamps (`20261207150500`, `2026/12/07 16:08:27`, `2026-12-04 17:15:59`, `15:29:56`)
+    /// into a compact `MM-dd HH:mm` (or `HH:mm`) readout. When `clampedCloseFor` is provided for closed A-share/US
+    /// sessions, post-close settlement ticks (e.g., 16:14 CST for SSE or 17:15 EST for NDX) normalize to official close.
+    public static func formatQuoteMonthDayTime(
+        _ raw: String?,
+        clampedCloseFor market: MarketKind? = nil
+    ) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        func normalizeCloseHHMM(monthDay: String?, hh: String, mi: String) -> String {
+            var outHH = hh
+            var outMI = mi
+            if let market, let h = Int(hh), let m = Int(mi) {
+                let mins = h * 60 + m
+                switch market {
+                case .cnIndex, .cnStock:
+                    if mins > 15 * 60 && mins <= 18 * 60 {
+                        outHH = "15"
+                        outMI = "00"
+                    }
+                case .usIndex, .usStock:
+                    if mins > 16 * 60 && mins <= 18 * 60 {
+                        outHH = "16"
+                        outMI = "00"
+                    }
+                default:
+                    break
+                }
+            }
+            if let monthDay {
+                return "\(monthDay) \(outHH):\(outMI)"
+            }
+            return "\(outHH):\(outMI)"
+        }
+
+        // 14-digit compact format: YYYYMMDDHHmmss (Tencent A-share)
+        if trimmed.count >= 12, trimmed.prefix(12).allSatisfy(\.isNumber) {
+            let chars = Array(trimmed)
+            let month = String(chars[4...5])
+            let day = String(chars[6...7])
+            let hour = String(chars[8...9])
+            let minute = String(chars[10...11])
+            return normalizeCloseHHMM(monthDay: "\(month)-\(day)", hh: hour, mi: minute)
+        }
+
+        // Separated date & time: YYYY-MM-DD HH:mm[:ss] or YYYY/MM/DD HH:mm[:ss]
+        let normalized = trimmed.replacingOccurrences(of: "/", with: "-")
+        let parts = normalized.split(whereSeparator: { $0 == " " || $0 == "T" }).map(String.init)
+        if parts.count >= 2 {
+            let datePieces = parts[0].split(separator: "-").map(String.init)
+            let timePieces = parts[1].split(separator: ":").map(String.init)
+            if datePieces.count == 3, timePieces.count >= 2 {
+                let mm = datePieces[1].count == 1 ? "0\(datePieces[1])" : datePieces[1]
+                let dd = datePieces[2].count == 1 ? "0\(datePieces[2])" : datePieces[2]
+                let hh = timePieces[0].count == 1 ? "0\(timePieces[0])" : timePieces[0]
+                let mi = timePieces[1].count == 1 ? "0\(timePieces[1])" : timePieces[1]
+                return normalizeCloseHHMM(monthDay: "\(mm)-\(dd)", hh: hh, mi: mi)
+            }
+        }
+
+        // Time-only fallback: HH:mm[:ss]
+        let timeOnly = trimmed.split(separator: ":").map(String.init)
+        if timeOnly.count >= 2, timeOnly[0].count <= 2, timeOnly[1].count == 2 {
+            let hh = timeOnly[0].count == 1 ? "0\(timeOnly[0])" : timeOnly[0]
+            return normalizeCloseHHMM(monthDay: nil, hh: hh, mi: timeOnly[1])
+        }
+
+        return nil
     }
 }
