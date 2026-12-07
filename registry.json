@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T16:23:25Z",
+  "updatedAt": "2026-12-07T03:53:47Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -183,6 +183,48 @@
         {
           "kind": "process.aiSessions",
           "reason": "只读识别正在运行的 AI 代理进程、会话短标题、回合状态与工作目录名，不读取对话正文或项目文件。"
+        }
+      ]
+    },
+    {
+      "id": "com.aibro.plugin.attendance",
+      "name": "考勤助手",
+      "nameEn": "Attendance",
+      "version": "1.0.0",
+      "minHostVersion": "1.2.4",
+      "summary": "一键打卡记录上下班时间，支持手动修改、每日工时与月均工时统计，并结合亮屏时长与首末亮屏时间辅助核对。",
+      "summaryEn": "One-click clock in/out with manual edits, daily and monthly average work hours, plus daily screen-on duration and first/last wake times.",
+      "icon": "clock.badge.checkmark",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v1.0.0/attendance-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "26fe5a5d4238c5e0df5473417abc08d924150ea472df6f2b5eef6fbb5b13ce17",
+      "sizeBytes": 154627,
+      "capabilities": [
+        "companion",
+        "ui.page",
+        "ui.popover",
+        "host.events"
+      ],
+      "slots": {
+        "menuBarMetrics": true,
+        "overviewCard": false,
+        "popoverCard": true,
+        "sidebarPage": {
+          "id": "attendance",
+          "title": "考勤助手",
+          "titleEn": "Attendance",
+          "systemImage": "clock.badge.checkmark",
+          "order": 25
+        }
+      },
+      "permissions": [
+        {
+          "kind": "storage.pluginKV",
+          "reason": "在插件专属隔离目录本地保存每日上下班打卡记录与亮屏时长统计，不上传网络。"
+        },
+        {
+          "kind": "system.telemetry",
+          "reason": "只读读取本机显示器开关与系统电源日志，用于统计每日亮屏时长及首次/最后亮屏时间，不读取屏幕内容。"
         }
       ]
     }
