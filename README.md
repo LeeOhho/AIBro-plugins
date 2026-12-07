@@ -15,6 +15,7 @@ AI Pro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 | `com.aibro.plugin.attendance` | 考勤助手 | Swift 常驻陪伴插件 | 一键打卡（多次点击最早记上班、最晚记下班）、工作日一键按亮屏首尾补齐空白考勤（跳过周末与安装前日期，支持撤销）、手动修改每日上下班时间、自动计算每日工时与每月平均工时，并统计有效亮屏时长（排除锁屏与屏保）、首末亮屏时间及零权限匿名每日键盘敲击次数（需 AI Bro v1.2.4+） |
 | `com.aibro.plugin.wifi-schedule` | 定时断网 | Swift 常驻陪伴插件 | 按自定义工作日、自定义时间与限定 Wi-Fi 名单自动关闭/开启本机 Wi-Fi（支持当前 Wi-Fi 一键加入名单、从本机已保存 Wi-Fi 快速添加，非名单 Wi-Fi 定时不生效），支持跨夜次日恢复、多时段自动合并、断网前 1 分钟预警、延后 30 分钟、跳过今日、休眠唤醒补开与手动接管防回弹保护（需 AI Bro v1.2.4+，自动识别当前 Wi-Fi 名称需宿主开放 `host.wifi` 并主动授予定位服务） |
 | `com.aibro.plugin.market-trends` | 投资趋势 | Swift 常驻陪伴插件 | 免 API Key 实时查看纳指 100、标普 500、国际现货黄金（XAU）与国内上金所金价（AU9999）、上证指数、恒生指数的分时 / 5 日 / 30 日示波走势与昨收基准线，支持搜索添加 A 股 / 港股 / 美股自选并钉选顶部菜单栏（需 AI Bro v1.2.4+） |
+| `com.aibro.plugin.custom-triggers` | 自定义触发 | Swift 常驻陪伴插件 | 通过原生文件选择器收录散落在文稿、桌面等位置的本地脚本（`.sh` / `.zsh` / `.py` / `.command` / `.js` / `.scpt` 等，不移动或删除原文件），支持菜单栏一键触发与进程组停止、自定义固定间隔 / 每天 / 工作日 / 指定星期定时自动执行及执行记录审计（需 AI Bro v1.2.4+，一键呼出访达选文件需宿主开放 `ui.filePicker`） |
 
 > 注：旧版独立插件 `com.aibro.plugin.codex-quota` 与 `com.aibro.plugin.api-quota` 已合并至 `com.aibro.plugin.ai-subscriptions`（通过 `manifest.replaces` 在安装后自动停用旧版并迁移菜单栏绑定，保留旧版目录数据）。旧版源码归档于 `_archive/<slug>/`，只能按显式 slug 构建。
 

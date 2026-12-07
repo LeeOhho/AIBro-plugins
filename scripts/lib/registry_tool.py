@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024  # 128 MiB, matching PluginInstaller.maximumArchiveBytes
-CATALOG_SLUGS = ("ai-subscriptions", "local-usage", "mac-monitor", "ai-tasks", "attendance", "wifi-schedule", "market-trends")
+CATALOG_SLUGS = ("ai-subscriptions", "local-usage", "mac-monitor", "ai-tasks", "attendance", "wifi-schedule", "market-trends", "custom-triggers")
 SLUG_TO_ID = {
     "ai-subscriptions": "com.aibro.plugin.ai-subscriptions",
     "local-usage": "com.aibro.plugin.local-usage",
@@ -31,6 +31,7 @@ SLUG_TO_ID = {
     "attendance": "com.aibro.plugin.attendance",
     "wifi-schedule": "com.aibro.plugin.wifi-schedule",
     "market-trends": "com.aibro.plugin.market-trends",
+    "custom-triggers": "com.aibro.plugin.custom-triggers",
     "codex-quota": "com.aibro.plugin.codex-quota",
     "api-quota": "com.aibro.plugin.api-quota",
 }

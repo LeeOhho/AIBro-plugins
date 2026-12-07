@@ -19,6 +19,7 @@
       "ui.rings",
       "ui.compactList",
       "ui.form",
+      "ui.filePicker",
       "host.secrets",
       "host.storage",
       "host.legacyProviders",
@@ -62,7 +63,7 @@
     "proto": "proto/aibro_gateway.proto"
   },
   "documents": {
-    "plugin-protocol.md": "22886156292d17ea354405fb7e4e2b1b7c08f4fb318eab377aafd7eecca1a718",
+    "plugin-protocol.md": "d01280c2219ff8042108994711f13779f2279a38fed9d0f32df406fd33f0da02",
     "plugin-visual-spec.md": "fd854eb37216282b8859ebc3fceafccb4b92b5d7a0fac5062b17146d4120812e",
     "proto/aibro_gateway.proto": "67e40fa4fad7a34a44f56e54e42c7b9dae1220db032c57b8263cc2b4a2f3021f",
     "proto/README.md": "a5bbbfb667281f9d0040dcea5f7942b7bb89c1023a858faf9bd4cac7b9dea628"

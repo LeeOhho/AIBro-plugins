@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.plugin.custom-triggers",
+  "name": "自定义触发",
+  "nameEn": "Custom Triggers",
+  "version": "1.0.0",
+  "minHostVersion": "1.2.4",
+  "summary": "收录散落在文稿、桌面等位置的本地脚本，支持菜单栏一键触发、停止与定时自动执行。",
+  "summaryEn": "Organize scattered local scripts from Documents, Desktop, or anywhere—trigger in one click from the menu bar or run on custom schedules.",
+  "icon": "bolt",
+  "runtime": {
+    "kind": "executable",
+    "entry": "bin/aibro-plugin-custom-triggers",
+    "transport": "stdio-jsonrpc",
+    "lifecycle": "resident"
+  },
+  "capabilities": [
+    "companion",
+    "ui.page",
+    "ui.popover",
+    "host.events"
+  ],
+  "slots": {
+    "menuBarMetrics": true,
+    "overviewCard": false,
+    "popoverCard": true,
+    "sidebarPage": {
+      "id": "custom-triggers",
+      "title": "自定义触发",
+      "titleEn": "Custom Triggers",
+      "systemImage": "bolt",
+      "order": 32
+    }
+  },
+  "permissions": [
+    {
+      "kind": "storage.pluginKV",
+      "reason": "在插件专属隔离目录本地保存已收录脚本清单、定时规则与最近执行记录，不上传网络。"
+    },
+    {
+      "kind": "process.userScripts",
+      "reason": "仅在你手动点击触发或到达你设定的定时计划时执行主动收录的本机脚本文件，不修改或删除原脚本。"
+    },
+    {
+      "kind": "host.notifications",
+      "reason": "在脚本执行失败（或按你的偏好在每次执行后）推送低频桌面提醒。"
+    }
+  ],
+  "optionsSchema": [
+    {
+      "key": "notifyMode",
+      "title": "执行提醒",
+      "kind": "choice",
+      "defaultValue": "failuresOnly",
+      "choices": [
+        { "value": "failuresOnly", "label": "仅失败时提醒（推荐）" },
+        { "value": "all", "label": "每次执行后通知" },
+        { "value": "silent", "label": "静音" }
+      ]
+    }
+  ]
+}
