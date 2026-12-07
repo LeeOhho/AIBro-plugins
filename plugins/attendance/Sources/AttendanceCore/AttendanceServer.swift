@@ -25,6 +25,7 @@ public final class AttendanceServer: @unchecked Sendable {
     private var locale: AttendanceLocale = .zhHans
     private var selectedMonth: YearMonth
     private var banner: StatusBanner?
+    private var lastAutoFillUndo: [String: DailyAttendanceRecord?]?
     private var sampleTimer: DispatchSourceTimer?
     private var backfillInFlight = false
     private var lastBackfillAttemptAt: Date = .distantPast
@@ -75,10 +76,16 @@ public final class AttendanceServer: @unchecked Sendable {
     /// Runs a synchronous historical screen-on backfill (used by tests or explicit sync).
     public func runBackfillSync(now: Date = .now, fullLookback: Bool = false) {
         let isOn = screenProbe.isScreenActivelyOn()
-        let since = computeBackfillStart(now: now, fullLookback: fullLookback)
+        let needsUpgrade = stateLock.withLock { store.needsBackfillUpgrade }
+        let since = computeBackfillStart(now: now, fullLookback: fullLookback || needsUpgrade)
         let intervals = logBackfiller.collectIntervals(since: since, until: now, isCurrentlyOn: isOn)
         let changed = stateLock.withLock {
-            store.mergeBackfillIntervals(intervals, through: now)
+            store.mergeBackfillIntervals(
+                intervals,
+                windowStart: since,
+                through: now,
+                replaceWindow: needsUpgrade
+            )
         }
         if changed {
             pushUpdates(now: now, target: "all")
@@ -199,6 +206,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 let updated = store.clockIn(now: now)
                 selectedMonth = YearMonth(date: now, calendar: store.calendar)
                 banner = nil
+                lastAutoFillUndo = nil
                 return (updated, locale)
             }
             if let inMins = rec.clockInMinutes {
@@ -213,6 +221,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 let updated = store.clockOut(now: now)
                 selectedMonth = YearMonth(date: now, calendar: store.calendar)
                 banner = nil
+                lastAutoFillUndo = nil
                 return (updated, locale)
             }
             if let outMins = rec.clockOutMinutes {
@@ -222,10 +231,69 @@ public final class AttendanceServer: @unchecked Sendable {
             pushUpdates(now: now, target: "popover")
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
+        case "auto-fill-missing":
+            let (result, loc, targetMonth) = stateLock.withLock { () -> (AutoFillResult, AttendanceLocale, YearMonth) in
+                let month = selectedMonth
+                let res = store.autoFillMissingFromScreen(in: month, now: now)
+                if res.filledDays > 0 {
+                    lastAutoFillUndo = res.previousRecords
+                    banner = StatusBanner(
+                        title: locale.t("已完成一键补考勤", "Missing Attendance Filled"),
+                        message: locale.t(
+                            "已按首末亮屏时间补齐 \(res.filledDays) 天空白考勤，原有手动打卡均保持不变。",
+                            "Filled \(res.filledDays) day(s) from first/last screen-on times. Existing punches were kept."
+                        ),
+                        tone: "success",
+                        actionID: "undo-auto-fill",
+                        actionTitle: locale.t("撤销", "Undo")
+                    )
+                } else {
+                    lastAutoFillUndo = nil
+                    banner = StatusBanner(
+                        title: locale.t("无需补充", "Nothing to Fill"),
+                        message: locale.t(
+                            "\(month.displayTitle(locale: locale))有亮屏记录的日期均已打卡，暂无空白项可补。",
+                            "All days with screen-on records in \(month.displayTitle(locale: locale)) already have punches."
+                        ),
+                        tone: "neutral"
+                    )
+                }
+                return (res, locale, month)
+            }
+            if result.filledDays > 0 {
+                sendLog(
+                    level: "info",
+                    message: loc.t(
+                        "一键补考勤（\(targetMonth.id)）：补齐 \(result.filledDays) 天（上班 \(result.filledClockIns) 项，下班 \(result.filledClockOuts) 项）",
+                        "Auto-filled \(targetMonth.id): \(result.filledDays) day(s) (\(result.filledClockIns) clock-in, \(result.filledClockOuts) clock-out)"
+                    )
+                )
+                pushUpdates(now: now, target: "popover")
+            }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        case "undo-auto-fill":
+            let (restoredCount, loc) = stateLock.withLock { () -> (Int, AttendanceLocale) in
+                guard let snapshot = lastAutoFillUndo else {
+                    banner = nil
+                    return (0, locale)
+                }
+                store.restoreRecords(snapshot)
+                lastAutoFillUndo = nil
+                banner = nil
+                return (snapshot.count, locale)
+            }
+            if restoredCount > 0 {
+                sendLog(level: "info", message: loc.t("已撤销一键补考勤（恢复 \(restoredCount) 天）", "Undid auto-fill (\(restoredCount) day(s) restored)"))
+                pushUpdates(now: now, target: "popover")
+            }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
         case "prev-month":
             stateLock.withLock {
                 selectedMonth = selectedMonth.previous()
                 banner = nil
+                lastAutoFillUndo = nil
             }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
@@ -235,6 +303,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 let candidate = selectedMonth.next()
                 selectedMonth = candidate <= current ? candidate : current
                 banner = nil
+                lastAutoFillUndo = nil
             }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
@@ -242,11 +311,15 @@ public final class AttendanceServer: @unchecked Sendable {
             stateLock.withLock {
                 selectedMonth = YearMonth(date: now, calendar: store.calendar)
                 banner = nil
+                lastAutoFillUndo = nil
             }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "dismiss-banner":
-            stateLock.withLock { banner = nil }
+            stateLock.withLock {
+                banner = nil
+                lastAutoFillUndo = nil
+            }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "edit-any-day":
@@ -288,6 +361,7 @@ public final class AttendanceServer: @unchecked Sendable {
             switch res {
             case .success:
                 banner = nil
+                lastAutoFillUndo = nil
                 if let canonical = AttendanceTime.parseDateKey(dateRaw, calendar: store.calendar) {
                     let targetMonth = YearMonth(date: canonical, calendar: store.calendar)
                     let current = YearMonth(date: now, calendar: store.calendar)
@@ -352,15 +426,15 @@ public final class AttendanceServer: @unchecked Sendable {
     }
 
     private func triggerAsyncBackfill(now: Date, fullLookback: Bool) {
-        let shouldRun: Bool = stateLock.withLock {
-            guard !isShuttingDown, !backfillInFlight else { return false }
+        let (shouldRun, needsUpgrade): (Bool, Bool) = stateLock.withLock {
+            guard !isShuttingDown, !backfillInFlight else { return (false, false) }
             backfillInFlight = true
             lastBackfillAttemptAt = now
-            return true
+            return (true, store.needsBackfillUpgrade)
         }
         guard shouldRun else { return }
 
-        let since = computeBackfillStart(now: now, fullLookback: fullLookback)
+        let since = computeBackfillStart(now: now, fullLookback: fullLookback || needsUpgrade)
         backfillQueue.async { [weak self] in
             guard let self else { return }
             let isOn = self.screenProbe.isScreenActivelyOn()
@@ -368,7 +442,12 @@ public final class AttendanceServer: @unchecked Sendable {
             let (changed, shutdown) = self.stateLock.withLock { () -> (Bool, Bool) in
                 self.backfillInFlight = false
                 guard !self.isShuttingDown else { return (false, true) }
-                let didChange = self.store.mergeBackfillIntervals(intervals, through: now)
+                let didChange = self.store.mergeBackfillIntervals(
+                    intervals,
+                    windowStart: since,
+                    through: now,
+                    replaceWindow: needsUpgrade
+                )
                 return (didChange, false)
             }
             if !shutdown && changed {

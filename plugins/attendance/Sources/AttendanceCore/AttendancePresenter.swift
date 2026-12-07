@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.0.0"
+    public static let pluginVersion = "1.0.1"
 
     // MARK: - Menu Bar Payload
 
@@ -203,6 +203,22 @@ public enum AttendancePresenter {
             ],
         ]
 
+        if summary.fillableMissingDaysCount > 0 {
+            let count = summary.fillableMissingDaysCount
+            blocks.append([
+                "type": "actions",
+                "id": "attendance-popover-autofill",
+                "items": [
+                    [
+                        "id": "auto-fill-missing",
+                        "title": locale.t("一键补考勤 (\(count))", "Auto-Fill (\(count))"),
+                        "systemImage": "wand.and.stars",
+                        "style": "secondary",
+                    ],
+                ],
+            ])
+        }
+
         let recentDays = Array(summary.listDays.prefix(4))
         if !recentDays.isEmpty {
             blocks.append([
@@ -277,14 +293,15 @@ public enum AttendancePresenter {
                 "message": banner.message,
                 "tone": banner.tone,
                 "action": [
-                    "id": "dismiss-banner",
-                    "title": locale.t("知道了", "Dismiss"),
+                    "id": banner.actionID ?? "dismiss-banner",
+                    "title": banner.actionTitle ?? locale.t("知道了", "Dismiss"),
                     "style": "quiet",
                 ],
             ])
         }
 
-        // Month navigation + manual arbitrary-date entry toolbar (all secondary/quiet so page keeps <= 1 primary).
+        // Month navigation + one-click auto-fill + manual arbitrary-date entry toolbar
+        // (all secondary/quiet so the page strictly keeps <= 1 signal-orange primary button).
         blocks.append([
             "type": "actions",
             "id": "attendance-month-toolbar",
@@ -292,6 +309,7 @@ public enum AttendancePresenter {
                 selectedMonth: summary.month,
                 currentMonth: currentMonth,
                 todayDateKey: today.dateKey,
+                fillableMissingDaysCount: summary.fillableMissingDaysCount,
                 locale: locale
             ),
         ])
@@ -361,6 +379,7 @@ public enum AttendancePresenter {
         selectedMonth: YearMonth,
         currentMonth: YearMonth,
         todayDateKey: String,
+        fillableMissingDaysCount: Int,
         locale: AttendanceLocale
     ) -> [[String: Any]] {
         var items: [[String: Any]] = [
@@ -393,6 +412,16 @@ public enum AttendancePresenter {
                 ])
             }
         }
+
+        let autoFillTitle: String = fillableMissingDaysCount > 0
+            ? locale.t("一键补考勤 (\(fillableMissingDaysCount))", "Auto-Fill (\(fillableMissingDaysCount))")
+            : locale.t("一键补考勤", "Auto-Fill")
+        items.append([
+            "id": "auto-fill-missing",
+            "title": autoFillTitle,
+            "systemImage": "wand.and.stars",
+            "style": fillableMissingDaysCount > 0 ? "secondary" : "quiet",
+        ])
 
         let defaultDateKey = selectedMonth == currentMonth
             ? todayDateKey

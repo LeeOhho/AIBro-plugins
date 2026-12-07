@@ -1,8 +1,10 @@
 import CoreGraphics
 import Foundation
+import notify
 import OSLog
 
-/// Probes whether the user's Mac display is actively on (awake physical display + unlocked console session).
+/// Probes whether the user's Mac display is actively on:
+/// awake physical display + unlocked foreground console session + no active screensaver.
 public protocol ScreenStateProbing: Sendable {
     func isScreenActivelyOn() -> Bool
 }
@@ -11,6 +13,7 @@ public struct CoreGraphicsScreenProbe: ScreenStateProbing {
     public init() {}
 
     public func isScreenActivelyOn() -> Bool {
+        // 1. Check CGSession lock & foreground console state.
         if let session = CGSessionCopyCurrentDictionary() as? [String: Any] {
             if let locked = session["CGSSessionScreenIsLocked"] as? Bool, locked {
                 return false
@@ -28,6 +31,21 @@ public struct CoreGraphicsScreenProbe: ScreenStateProbing {
             }
         }
 
+        // 2. Check loginwindow Darwin shared notify state for lock screen, shield window, and screensaver
+        //    (covers macOS 14+ aerial/wallpaper screensavers as well as classic screensavers, zero permissions).
+        if Self.isDarwinNotifyFlagActive("com.apple.sessionagent.screenIsLocked")
+            || Self.isDarwinNotifyFlagActive("com.apple.sessionagent.shieldWindowIsShowing")
+            || Self.isDarwinNotifyFlagActive("com.apple.sessionagent.screenLockUIIsShowing")
+            || Self.isDarwinNotifyFlagActive("com.apple.sessionagent.screenSaverIsRunning") {
+            return false
+        }
+
+        // 3. Fallback window check for standalone/legacy ScreenSaverEngine windows (zero Screen Recording TCC needed).
+        if Self.isScreenSaverWindowOnScreen() {
+            return false
+        }
+
+        // 4. Verify at least one physical (non-virtual) display is online and awake.
         var count: UInt32 = 0
         var displays = [CGDirectDisplayID](repeating: 0, count: 16)
         guard CGGetOnlineDisplayList(16, &displays, &count) == .success, count > 0 else {
@@ -50,6 +68,38 @@ public struct CoreGraphicsScreenProbe: ScreenStateProbing {
         }
         return hasPhysicalAwake
     }
+
+    private static func isDarwinNotifyFlagActive(_ name: String) -> Bool {
+        var token: Int32 = 0
+        guard notify_register_check(name, &token) == NOTIFY_STATUS_OK else {
+            return false
+        }
+        defer { notify_cancel(token) }
+        var state: UInt64 = 0
+        guard notify_get_state(token, &state) == NOTIFY_STATUS_OK else {
+            return false
+        }
+        return state != 0
+    }
+
+    private static func isScreenSaverWindowOnScreen() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for window in list {
+            guard let owner = window[kCGWindowOwnerName as String] as? String else { continue }
+            let lower = owner.lowercased()
+            if lower == "screensaverengine" || lower == "legacyscreensaver" {
+                return true
+            }
+            if lower.contains("screensaver"),
+               let layer = window[kCGWindowLayer as String] as? Int,
+               layer >= 1000 {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 public enum ScreenLogSignal: Equatable, Sendable {
@@ -61,6 +111,10 @@ public enum ScreenLogSignal: Equatable, Sendable {
     case systemDisplayOff(off: Bool)
     /// Explicit power/sleep/wake/display event (`pmset` or `powerd`).
     case powerDisplay(on: Bool)
+    /// Lock screen / shield window visibility (`loginwindow`).
+    case screenLock(locked: Bool)
+    /// Screen saver active state (`loginwindow`).
+    case screenSaver(active: Bool)
 }
 
 public struct ScreenLogEvent: Equatable, Sendable {
@@ -100,9 +154,10 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
             let store = try OSLogStore.local()
             let position = store.position(date: since)
             let predicate = NSPredicate(
-                format: "(process == %@ AND (category == %@ OR category == %@ OR category == %@)) OR (process == %@ AND category == %@)",
+                format: "(process == %@ AND (category == %@ OR category == %@ OR category == %@)) OR (process == %@ AND category == %@) OR (process == %@ AND category == %@ AND (composedMessage CONTAINS %@ OR composedMessage CONTAINS %@))",
                 "powerd", "displayState", "systemLoad", "sleepWake",
-                "WindowServer", "DisplayState"
+                "WindowServer", "DisplayState",
+                "loginwindow", "Standard", "sendDistributedNotification:", "setNotifySharedSpace:"
             )
             let entries = try store.getEntries(at: position, matching: predicate)
             var parsed: [ScreenLogEvent] = []
@@ -203,6 +258,34 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
             if message.contains("target_state=off") {
                 return ScreenLogEvent(date: date, signal: .physicalDisplay(displayID: displayID, on: false))
             }
+        } else if process == "loginwindow" {
+            // Lock screen / shield window events
+            if message.contains("com.apple.screenIsLocked")
+                || message.contains("com.apple.shieldWindowRaised")
+                || message.contains("com.apple.screenLockUIIsShown")
+                || message.contains("com.apple.sessionagent.screenIsLocked, to value:1")
+                || message.contains("com.apple.sessionagent.shieldWindowIsShowing, to value:1")
+                || message.contains("com.apple.sessionagent.screenLockUIIsShowing, to value:1") {
+                return ScreenLogEvent(date: date, signal: .screenLock(locked: true))
+            }
+            if message.contains("com.apple.screenIsUnlocked")
+                || message.contains("com.apple.shieldWindowLowered")
+                || message.contains("com.apple.screenLockUIIsHidden")
+                || message.contains("com.apple.sessionagent.screenIsLocked, to value:0")
+                || message.contains("com.apple.sessionagent.shieldWindowIsShowing, to value:0")
+                || message.contains("com.apple.sessionagent.screenLockUIIsShowing, to value:0") {
+                return ScreenLogEvent(date: date, signal: .screenLock(locked: false))
+            }
+            // Screen saver start / stop events
+            if message.contains("com.apple.screensaver.didstart")
+                || message.contains("com.apple.sessionagent.screenSaverIsRunning, to value:1") {
+                return ScreenLogEvent(date: date, signal: .screenSaver(active: true))
+            }
+            if message.contains("com.apple.screensaver.didstop")
+                || message.contains("com.apple.screensaver.willstop")
+                || message.contains("com.apple.sessionagent.screenSaverIsRunning, to value:0") {
+                return ScreenLogEvent(date: date, signal: .screenSaver(active: false))
+            }
         }
         return nil
     }
@@ -231,14 +314,16 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
         return events
     }
 
-    /// Reconstructs clean screen-on intervals from heterogeneous macOS display & power events.
+    /// Reconstructs active screen-on intervals from macOS display, power, lock-screen, and screensaver events.
     ///
     /// Rules:
+    /// - Active screen-on requires: `displayAwake && !isLocked && !isScreenSaverActive`.
+    /// - Lock screen and screensaver periods are strictly excluded from active screen-on duration.
     /// - On desktop Macs emitting `DesktopMode set 0/1 with battery 0`, `desktopExternalDisplay(on: false)`
-    ///   authoritatively turns the screen off even when a Keep-Screen-On assertion keeps `displayOff:0`.
+    ///   authoritatively turns the display off even when a Keep-Screen-On assertion keeps `displayOff:0`.
     /// - Physical framebuffer transitions (`IOMFBDisplay`) track each display ID independently.
     /// - On MacBooks (no `with battery 0` DesktopMode events), `systemDisplayOff` and `powerDisplay`
-    ///   drive screen-on intervals directly.
+    ///   drive display-awake state directly.
     public static func reconstructIntervals(
         from rawEvents: [ScreenLogEvent],
         windowStart: Date,
@@ -257,13 +342,17 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
 
         var intervals: [ScreenOnInterval] = []
         var activeStart: Date?
-        var lastOnEvidenceDate: Date?
+        var lastActiveEvidenceDate: Date?
+        var displayAwake = false
+        var isLocked = false
+        var isScreenSaverActive = false
         var desktopModeIsOff = false
         var physicalDisplays: [Int: Bool] = [:]
 
-        func transition(to isOn: Bool, at date: Date) {
-            if isOn {
-                lastOnEvidenceDate = date
+        func syncEffectiveState(at date: Date) {
+            let effectivelyOn = displayAwake && !isLocked && !isScreenSaverActive
+            if effectivelyOn {
+                lastActiveEvidenceDate = date
                 if activeStart == nil {
                     activeStart = date
                 }
@@ -272,7 +361,7 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
                     intervals.append(ScreenOnInterval(start: start.timeIntervalSince1970, end: date.timeIntervalSince1970))
                 }
                 activeStart = nil
-                lastOnEvidenceDate = nil
+                lastActiveEvidenceDate = nil
             }
         }
 
@@ -280,42 +369,56 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
             switch event.signal {
             case let .desktopExternalDisplay(on):
                 desktopModeIsOff = !on
-                transition(to: on, at: event.date)
+                displayAwake = on
+                syncEffectiveState(at: event.date)
 
             case let .physicalDisplay(displayID, on):
                 physicalDisplays[displayID] = on
                 let anyPhysicalOn = physicalDisplays.values.contains(true)
                 if anyPhysicalOn {
                     desktopModeIsOff = false
-                    transition(to: true, at: event.date)
+                    displayAwake = true
                 } else {
-                    transition(to: false, at: event.date)
+                    displayAwake = false
                 }
+                syncEffectiveState(at: event.date)
 
             case let .systemDisplayOff(off):
                 if off {
-                    transition(to: false, at: event.date)
+                    displayAwake = false
+                    syncEffectiveState(at: event.date)
                 } else if !hasDesktopExternalEvents && !desktopModeIsOff {
                     // On battery-less desktop Macs with DesktopMode logs, keep-awake assertions hold displayOff:0
                     // even while the external monitor is turned off; rely on DesktopMode / IOMFBDisplay there.
-                    transition(to: true, at: event.date)
+                    displayAwake = true
+                    syncEffectiveState(at: event.date)
                 } else if activeStart != nil {
-                    lastOnEvidenceDate = event.date
+                    lastActiveEvidenceDate = event.date
                 }
 
             case let .powerDisplay(on):
                 if on {
                     if !(hasDesktopExternalEvents && desktopModeIsOff) {
-                        transition(to: true, at: event.date)
+                        displayAwake = true
+                        syncEffectiveState(at: event.date)
                     }
                 } else {
-                    transition(to: false, at: event.date)
+                    displayAwake = false
+                    syncEffectiveState(at: event.date)
                 }
+
+            case let .screenLock(locked):
+                isLocked = locked
+                syncEffectiveState(at: event.date)
+
+            case let .screenSaver(active):
+                isScreenSaverActive = active
+                syncEffectiveState(at: event.date)
             }
         }
 
         if let start = activeStart {
-            let capEnd = isCurrentlyOn ? windowEnd : (lastOnEvidenceDate ?? start)
+            let capEnd = isCurrentlyOn ? windowEnd : (lastActiveEvidenceDate ?? start)
             if capEnd > start {
                 intervals.append(ScreenOnInterval(start: start.timeIntervalSince1970, end: capEnd.timeIntervalSince1970))
             }

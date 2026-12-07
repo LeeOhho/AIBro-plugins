@@ -4,7 +4,9 @@ import Foundation
 /// All date math honors the injected `Calendar` so unit tests stay deterministic across timezones.
 public final class AttendanceStore {
     public static let ledgerFilename = "attendance.v1.json"
+    public static let currentBackfillVersion = 2
     public static let retentionDays = 400
+    public static let inactiveRetentionDays = 40
     public static let intervalMergeGapSeconds: TimeInterval = 45
     public static let noiseSegmentThresholdSeconds: TimeInterval = 30
     public static let overnightCutoffHour = 5
@@ -23,7 +25,9 @@ public final class AttendanceStore {
 
     public var records: [String: DailyAttendanceRecord] { ledger.records }
     public var screenIntervals: [ScreenOnInterval] { ledger.screenIntervals }
+    public var liveInactiveIntervals: [ScreenOnInterval] { ledger.liveInactiveIntervals }
     public var lastBackfillTimestamp: TimeInterval? { ledger.lastBackfillTimestamp }
+    public var needsBackfillUpgrade: Bool { ledger.backfillVersion < Self.currentBackfillVersion }
 
     /// Configures persistence under the host-assigned plugin `dataDirectory` and loads existing data.
     @discardableResult
@@ -49,6 +53,11 @@ public final class AttendanceStore {
                 decoded.screenIntervals,
                 mergeGap: Self.intervalMergeGapSeconds,
                 retentionCutoff: Date().timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
+            )
+            ledger.liveInactiveIntervals = Self.normalizeIntervals(
+                decoded.liveInactiveIntervals,
+                mergeGap: Self.intervalMergeGapSeconds,
+                retentionCutoff: Date().timeIntervalSince1970 - Double(Self.inactiveRetentionDays) * 86_400
             )
             return nil
         } catch {
@@ -207,9 +216,102 @@ public final class AttendanceStore {
         return .success(updated)
     }
 
+    /// One-click auto-fill: populates ONLY blank attendance times in `month` from each day's
+    /// first and last active screen-on times. Existing manual clock-in or clock-out records are
+    /// strictly preserved and never overwritten.
+    ///
+    /// For today (`isToday`): fills a missing clock-in from today's first screen-on time without
+    /// prematurely closing clock-out while the workday is still in progress.
+    /// For past days: fills both blank clock-in and blank clock-out (or whichever side is missing).
+    public func autoFillMissingFromScreen(in month: YearMonth, now: Date) -> AutoFillResult {
+        let currentMonth = YearMonth(date: now, calendar: calendar)
+        guard month <= currentMonth else {
+            return AutoFillResult(filledDays: 0, filledClockIns: 0, filledClockOuts: 0, previousRecords: [:])
+        }
+
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        let lastDay = (month == currentMonth)
+            ? calendar.component(.day, from: now)
+            : month.dayCount(calendar: calendar)
+
+        var filledDays = 0
+        var filledClockIns = 0
+        var filledClockOuts = 0
+        var previousRecords: [String: DailyAttendanceRecord?] = [:]
+
+        for day in 1...lastDay {
+            let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
+            guard let screen = dailyScreenSummary(for: key, now: now), screen.totalSeconds > 0 else {
+                continue
+            }
+
+            let isToday = (key == todayKey)
+            let existing = ledger.records[key]
+            var updated = existing ?? DailyAttendanceRecord(date: key, updatedAt: now.timeIntervalSince1970)
+            let firstMins = AttendanceTime.minutesOfDay(for: screen.firstOnDate, calendar: calendar)
+            let lastMins = max(firstMins, AttendanceTime.minutesOfDay(for: screen.lastOnDate, calendar: calendar))
+
+            var changed = false
+
+            if updated.clockInMinutes == nil {
+                if let existingOut = updated.clockOutMinutes {
+                    updated.clockInMinutes = min(firstMins, existingOut)
+                } else {
+                    updated.clockInMinutes = firstMins
+                }
+                filledClockIns += 1
+                changed = true
+            }
+
+            if !isToday, updated.clockOutMinutes == nil {
+                if let resolvedIn = updated.clockInMinutes {
+                    updated.clockOutMinutes = max(resolvedIn, lastMins)
+                } else {
+                    updated.clockOutMinutes = lastMins
+                }
+                filledClockOuts += 1
+                changed = true
+            }
+
+            if changed {
+                previousRecords[key] = existing
+                updated.updatedAt = now.timeIntervalSince1970
+                ledger.records[key] = updated
+                filledDays += 1
+            }
+        }
+
+        if filledDays > 0 {
+            saveNow()
+        }
+
+        return AutoFillResult(
+            filledDays: filledDays,
+            filledClockIns: filledClockIns,
+            filledClockOuts: filledClockOuts,
+            previousRecords: previousRecords
+        )
+    }
+
+    /// Restores a snapshot of records captured prior to `autoFillMissingFromScreen` (for one-click Undo).
+    public func restoreRecords(_ previousRecords: [String: DailyAttendanceRecord?]) {
+        guard !previousRecords.isEmpty else { return }
+        for (dateKey, previous) in previousRecords {
+            if let previous {
+                ledger.records[dateKey] = previous
+            } else {
+                ledger.records.removeValue(forKey: dateKey)
+            }
+        }
+        saveNow()
+    }
+
     // MARK: - Screen-On Tracking & Backfill Merging
 
     /// Records a live probe tick (called every ~15s while resident).
+    /// - Active ticks extend `screenIntervals`.
+    /// - Confirmed inactive ticks (off / locked / screensaver) extend `liveInactiveIntervals` so
+    ///   historical OSLog backfills never resurrect confirmed screensaver or lock periods.
     /// Returns `true` if screen-on state transitioned (`on <-> off`), false for steady-state ticks.
     @discardableResult
     public func recordLiveScreenSample(
@@ -226,6 +328,21 @@ public final class AttendanceStore {
         lastLiveSampleWasOn = isScreenOn
 
         guard isScreenOn else {
+            if hadPrevious, !prevWasOn, let prevDate {
+                let delta = nowTS - prevDate.timeIntervalSince1970
+                if delta > 0 && delta <= maxBridgeGap {
+                    let inactiveSpan = ScreenOnInterval(start: prevDate.timeIntervalSince1970, end: nowTS)
+                    let updatedInactive = Self.normalizeIntervals(
+                        ledger.liveInactiveIntervals + [inactiveSpan],
+                        mergeGap: Self.intervalMergeGapSeconds,
+                        retentionCutoff: nowTS - Double(Self.inactiveRetentionDays) * 86_400
+                    )
+                    if updatedInactive != ledger.liveInactiveIntervals {
+                        ledger.liveInactiveIntervals = updatedInactive
+                        screenDirty = true
+                    }
+                }
+            }
             return hadPrevious && prevWasOn
         }
 
@@ -260,26 +377,88 @@ public final class AttendanceStore {
         return stateTransitioned
     }
 
-    /// Merges historical screen-on intervals recovered from macOS logs without erasing locally tracked history.
+    /// Merges historical screen-on intervals recovered from macOS logs while subtracting
+    /// live-confirmed inactive (off / locked / screensaver) spans so they are never resurrected.
     @discardableResult
-    public func mergeBackfillIntervals(_ incoming: [ScreenOnInterval], through watermark: Date) -> Bool {
+    public func mergeBackfillIntervals(
+        _ incoming: [ScreenOnInterval],
+        windowStart: Date? = nil,
+        through watermark: Date,
+        replaceWindow: Bool = false
+    ) -> Bool {
         let previous = ledger.screenIntervals
-        if !incoming.isEmpty {
-            let cutoff = watermark.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
+        let previousVersion = ledger.backfillVersion
+        let cutoff = watermark.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
+        let filteredIncoming = Self.subtractIntervals(incoming, removing: ledger.liveInactiveIntervals)
+
+        if replaceWindow, let windowStart {
+            let winStartTS = windowStart.timeIntervalSince1970
+            let winEndTS = watermark.timeIntervalSince1970
+            let preservedOutsideWindow = Self.subtractIntervals(
+                ledger.screenIntervals,
+                removing: [ScreenOnInterval(start: winStartTS, end: winEndTS)]
+            )
             ledger.screenIntervals = Self.normalizeIntervals(
-                ledger.screenIntervals + incoming,
+                preservedOutsideWindow + filteredIncoming,
+                mergeGap: Self.intervalMergeGapSeconds,
+                retentionCutoff: cutoff
+            )
+        } else if !filteredIncoming.isEmpty {
+            ledger.screenIntervals = Self.normalizeIntervals(
+                ledger.screenIntervals + filteredIncoming,
                 mergeGap: Self.intervalMergeGapSeconds,
                 retentionCutoff: cutoff
             )
         }
         ledger.lastBackfillTimestamp = watermark.timeIntervalSince1970
+        ledger.backfillVersion = Self.currentBackfillVersion
         let changed = ledger.screenIntervals != previous
-        if changed {
+        if changed || previousVersion != ledger.backfillVersion {
             saveNow()
         } else {
             screenDirty = true
         }
         return changed
+    }
+
+    /// Subtracts `cutouts` from `base` intervals, returning normalized remaining intervals.
+    public static func subtractIntervals(
+        _ base: [ScreenOnInterval],
+        removing cutouts: [ScreenOnInterval]
+    ) -> [ScreenOnInterval] {
+        let normBase = normalizeIntervals(base, mergeGap: 0)
+        let normCut = normalizeIntervals(cutouts, mergeGap: 0)
+        guard !normBase.isEmpty, !normCut.isEmpty else { return normBase }
+
+        var result: [ScreenOnInterval] = []
+        var cutIdx = 0
+
+        for interval in normBase {
+            var cursor = interval.start
+            let end = interval.end
+
+            while cutIdx < normCut.count && normCut[cutIdx].end <= cursor {
+                cutIdx += 1
+            }
+
+            var scan = cutIdx
+            while scan < normCut.count && normCut[scan].start < end {
+                let cut = normCut[scan]
+                if cut.start > cursor {
+                    result.append(ScreenOnInterval(start: cursor, end: min(cut.start, end)))
+                }
+                cursor = max(cursor, cut.end)
+                if cursor >= end {
+                    break
+                }
+                scan += 1
+            }
+
+            if cursor < end {
+                result.append(ScreenOnInterval(start: cursor, end: end))
+            }
+        }
+        return result
     }
 
     public static func normalizeIntervals(
@@ -419,6 +598,7 @@ public final class AttendanceStore {
         var totalWorkMinutes = 0
         var screenDays = 0
         var totalScreenSeconds: TimeInterval = 0
+        var fillableMissingDaysCount = 0
         var chartDays: [DayAttendanceSnapshot] = []
         var listDays: [DayAttendanceSnapshot] = []
 
@@ -432,6 +612,13 @@ public final class AttendanceStore {
             if let screen = snap.screen, screen.totalSeconds > 0 {
                 screenDays += 1
                 totalScreenSeconds += screen.totalSeconds
+                if day <= lastChartDay {
+                    let missingIn = snap.record?.clockInMinutes == nil
+                    let missingOut = !snap.isToday && snap.record?.clockOutMinutes == nil
+                    if missingIn || missingOut {
+                        fillableMissingDaysCount += 1
+                    }
+                }
             }
             if day <= lastChartDay {
                 chartDays.append(snap)
@@ -457,6 +644,7 @@ public final class AttendanceStore {
             screenDays: screenDays,
             totalScreenSeconds: totalScreenSeconds,
             averageScreenSeconds: avgScreen,
+            fillableMissingDaysCount: fillableMissingDaysCount,
             listDays: listDays,
             chartDays: chartDays
         )

@@ -335,7 +335,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.0.0")
+        #expect(hs["pluginVersion"] as? String == "1.0.1")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -439,7 +439,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.0.0")
+        #expect(manifest["version"] as? String == "1.0.1")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let options = try #require(manifest["optionsSchema"] as? [Any])
         #expect(options.isEmpty) // Zero-config Direction A discipline
@@ -447,6 +447,195 @@ struct AttendanceCoreTests {
         let sidebar = try #require(slots["sidebarPage"] as? [String: Any])
         #expect(sidebar["title"] as? String == "考勤助手")
         #expect(sidebar["titleEn"] as? String == "Attendance")
+    }
+
+    @Test("Screensaver and lock screen intervals are excluded from active screen-on time")
+    func screensaverAndLockExcludedFromBackfill() {
+        let cal = makeShanghaiCalendar()
+        let windowStart = makeDate(2026, 12, 7, 0, 0, cal: cal)
+        let windowEnd = makeDate(2026, 12, 7, 20, 0, cal: cal)
+
+        let rawEvents: [ScreenLogEvent] = [
+            // 09:00 display turns on
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 7, 9, 0, cal: cal),
+                process: "powerd",
+                category: "displayState",
+                message: "DesktopMode set 1 with battery 0"
+            )!,
+            // 12:00 screensaver starts -> MUST pause active screen-on even while display stays on!
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 7, 12, 0, cal: cal),
+                process: "loginwindow",
+                category: "Standard",
+                message: "sendDistributedNotification: com.apple.screensaver.didstart, with object:501"
+            )!,
+            // 13:30 screensaver stops -> resumes active screen-on
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 7, 13, 30, cal: cal),
+                process: "loginwindow",
+                category: "Standard",
+                message: "sendDistributedNotification: com.apple.screensaver.didstop, with object:501"
+            )!,
+            // 18:00 user locks screen (display stays physically on until 19:00) -> MUST stop at 18:00!
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 7, 18, 0, cal: cal),
+                process: "loginwindow",
+                category: "Standard",
+                message: "setNotifySharedSpace: com.apple.sessionagent.screenIsLocked, to value:1 using token:129"
+            )!,
+            // 19:00 display physically turns off
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 7, 19, 0, cal: cal),
+                process: "powerd",
+                category: "displayState",
+                message: "DesktopMode set 0 with battery 0"
+            )!,
+        ]
+
+        let intervals = MacOSScreenLogBackfiller.reconstructIntervals(
+            from: rawEvents,
+            windowStart: windowStart,
+            windowEnd: windowEnd,
+            isCurrentlyOn: false
+        )
+        // [09:00, 12:00] (180m) + [13:30, 18:00] (270m) = 450m (7h 30m)
+        #expect(intervals.count == 2)
+        let store = AttendanceStore(calendar: cal)
+        store.mergeBackfillIntervals(intervals, windowStart: windowStart, through: windowEnd)
+        let summary = store.dailyScreenSummary(for: "2026-12-07", now: windowEnd)
+        #expect(summary?.totalMinutes == 450)
+        #expect(AttendanceTime.formatClockDate(summary!.firstOnDate, calendar: cal) == "09:00")
+        #expect(AttendanceTime.formatClockDate(summary!.lastOnDate, calendar: cal) == "18:00")
+    }
+
+    @Test("Live-confirmed screensaver/off spans are subtracted from historical backfill and never resurrected")
+    func liveInactiveSpansCarvedOutFromBackfill() {
+        let cal = makeShanghaiCalendar()
+        let store = AttendanceStore(calendar: cal)
+
+        // Simulate live sampler seeing screen OFF (e.g. third-party screensaver) from 14:00 to 14:02 in 30s ticks
+        let t0 = makeDate(2026, 12, 7, 14, 0, 0, cal: cal)
+        let t1 = makeDate(2026, 12, 7, 14, 0, 30, cal: cal)
+        let t2 = makeDate(2026, 12, 7, 14, 1, 0, cal: cal)
+        let t3 = makeDate(2026, 12, 7, 14, 1, 30, cal: cal)
+        let t4 = makeDate(2026, 12, 7, 14, 2, 0, cal: cal)
+        for t in [t0, t1, t2, t3, t4] {
+            store.recordLiveScreenSample(isScreenOn: false, at: t)
+        }
+        #expect(store.liveInactiveIntervals.count == 1)
+
+        // Backfill later arrives with a coarse [13:55, 14:05] physical-on interval (10 min = 600s)
+        let winStart = makeDate(2026, 12, 7, 13, 55, 0, cal: cal)
+        let winEnd = makeDate(2026, 12, 7, 14, 5, 0, cal: cal)
+        let rawBackfill = [ScreenOnInterval(start: winStart.timeIntervalSince1970, end: winEnd.timeIntervalSince1970)]
+        store.mergeBackfillIntervals(rawBackfill, windowStart: winStart, through: winEnd, replaceWindow: true)
+
+        // 14:00–14:02 (120s) MUST remain excluded -> 600s - 120s = 480s (8m)
+        let summary = store.dailyScreenSummary(for: "2026-12-07", now: winEnd)
+        #expect(summary?.totalSeconds == 480)
+        #expect(store.screenIntervals.count == 2)
+    }
+
+    @Test("One-click auto-fill populates only blank times, keeps manual punches, respects today, and supports undo")
+    func oneClickAutoFillAndUndo() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 7, 14, 0, cal: cal)
+        let recorder = MessageRecorder()
+
+        let screenIntervals: [ScreenOnInterval] = [
+            // Dec 4: 09:20 - 18:40 (completely blank -> fills both 09:20 and 18:40)
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 4, 9, 20, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 4, 18, 40, cal: cal).timeIntervalSince1970
+            ),
+            // Dec 5: 10:00 - 19:00 (user manually punched in 09:30, forgot out -> keeps 09:30, fills out 19:00)
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 5, 10, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 5, 19, 0, cal: cal).timeIntervalSince1970
+            ),
+            // Dec 6: 09:15 - 22:00 (user manually completed 09:00 - 18:00 -> MUST NOT overwrite!)
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 6, 9, 15, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 6, 22, 0, cal: cal).timeIntervalSince1970
+            ),
+            // Dec 7 (today, now=14:00): 09:10 - 14:00 (blank -> fills clockIn 09:10 ONLY, keeps clockOut open!)
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 7, 9, 10, cal: cal).timeIntervalSince1970,
+                end: now.timeIntervalSince1970
+            ),
+        ]
+
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            logBackfiller: StubBackfiller(intervals: screenIntervals),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            now: now
+        )
+
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans"],
+        ], now: now)
+        server.runBackfillSync(now: now, fullLookback: true)
+
+        // Manual punches on Dec 5 (clockIn only) & Dec 6 (complete)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 2, "method": "page.action",
+            "params": ["actionId": "edit-day-2026-12-05", "payload": ["date": "2026-12-05", "values": ["clockIn": "09:30", "clockOut": ""]]],
+        ], now: now)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 3, "method": "page.action",
+            "params": ["actionId": "edit-day-2026-12-06", "payload": ["date": "2026-12-06", "values": ["clockIn": "09:00", "clockOut": "18:00"]]],
+        ], now: now)
+
+        // Verify popover shows auto-fill action (3 fillable days: Dec 4, Dec 5 missing out, Dec 7 missing in) with NO form
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "popover.render", "params": [:]], now: now)
+        let popBefore = try #require(recorder.response(for: 4))
+        let popJSON = String(decoding: try JSONSerialization.data(withJSONObject: popBefore), as: UTF8.self)
+        #expect(popJSON.contains("一键补考勤 (3)"))
+        #expect(!popJSON.contains("\"form\""))
+
+        // Trigger one-click auto-fill!
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 5, "method": "page.action",
+            "params": ["actionId": "auto-fill-missing"],
+        ], now: now)
+        let pageFilled = try #require(recorder.response(for: 5))
+        let pageJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageFilled), as: UTF8.self)
+        #expect(pageJSON.contains("已完成一键补考勤"))
+        #expect(pageJSON.contains("undo-auto-fill"))
+        // Dec 4 filled: 09:20–18:40
+        #expect(pageJSON.contains("09:20–18:40"))
+        // Dec 5 kept 09:30 and filled out 19:00 -> 09:30–19:00
+        #expect(pageJSON.contains("09:30–19:00"))
+        // Dec 6 manual 09:00–18:00 untouched!
+        #expect(pageJSON.contains("09:00–18:00"))
+        // Dec 7 today filled clock-in 09:10 ONLY (active working shift, NOT clocked out at 14:00!)
+        #expect((pageFilled["subtitle"] as? String)?.contains("今日 09:10 上班") == true)
+        #expect(countPrimaryActions(in: pageFilled) <= 1)
+
+        // Undo restores original state cleanly!
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 6, "method": "page.action",
+            "params": ["actionId": "undo-auto-fill"],
+        ], now: now)
+        let pageUndone = try #require(recorder.response(for: 6))
+        let undoneBlocks = try #require(pageUndone["blocks"] as? [[String: Any]])
+        let listBlock = try #require(undoneBlocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let undoneRows = try #require(listBlock["rows"] as? [[String: Any]])
+        let dec4Row = try #require(undoneRows.first { ($0["id"] as? String) == "day-2026-12-04" })
+        let dec5Row = try #require(undoneRows.first { ($0["id"] as? String) == "day-2026-12-05" })
+        let dec6Row = try #require(undoneRows.first { ($0["id"] as? String) == "day-2026-12-06" })
+        #expect(dec4Row["secondaryValue"] as? String == "—")
+        #expect(dec4Row["value"] as? String == "—")
+        #expect(dec5Row["secondaryValue"] as? String == "09:30–—")
+        #expect(dec6Row["secondaryValue"] as? String == "09:00–18:00")
+        #expect((pageUndone["subtitle"] as? String)?.contains("今日未打卡") == true)
     }
 }
 

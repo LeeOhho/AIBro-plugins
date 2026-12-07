@@ -12,7 +12,7 @@ AI Pro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 | `com.aibro.plugin.local-usage` | AI用量 | Swift 常驻陪伴插件 | 增量统计 30 个本机 AI 工具的 24 小时与历史 Token 用量、缓存命中率、工具模型层级分布与真实生成速度（需 AI Bro v1.2.4+） |
 | `com.aibro.plugin.mac-monitor` | Mac 状态监控 | Swift 常驻陪伴插件 | 纯只读实时监控网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/SMC 功耗、蓝牙外设电量与失控进程（需 AI Bro v1.1.0+，曲线与柱阵需 v1.2.2+） |
 | `com.aibro.plugin.ai-tasks` | AI任务 | Swift 常驻陪伴插件 | 只读显示正在运行的 AI 代理进程、已运行时长与工作目录名。进程退出即消失，不保留历史，不读取正文或项目文件（需 AI Bro v1.2.2+） |
-| `com.aibro.plugin.attendance` | 考勤助手 | Swift 常驻陪伴插件 | 一键记录上下班打卡时间、支持手动修改每日上下班时间、自动计算每日工时与每月平均工时，并结合每日屏幕亮屏时长与首末亮屏时间辅助核对（需 AI Bro v1.2.4+） |
+| `com.aibro.plugin.attendance` | 考勤助手 | Swift 常驻陪伴插件 | 一键记录上下班打卡时间、一键按亮屏首尾补齐空白考勤（支持撤销）、手动修改每日上下班时间、自动计算每日工时与每月平均工时，并统计有效亮屏时长（排除锁屏与屏保）及首末亮屏时间（需 AI Bro v1.2.4+） |
 
 > 注：旧版独立插件 `com.aibro.plugin.codex-quota` 与 `com.aibro.plugin.api-quota` 已合并至 `com.aibro.plugin.ai-subscriptions`（通过 `manifest.replaces` 在安装后自动停用旧版并迁移菜单栏绑定，保留旧版目录数据）。旧版源码归档于 `_archive/<slug>/`，只能按显式 slug 构建。
 

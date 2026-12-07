@@ -217,6 +217,8 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
     public let screenDays: Int
     public let totalScreenSeconds: TimeInterval
     public let averageScreenSeconds: Double?
+    /// Number of days in this month with blank clock-in/out that can be filled from screen-on first/last times.
+    public let fillableMissingDaysCount: Int
     /// Newest-first days with attendance or screen-on activity (always includes today for current month).
     public let listDays: [DayAttendanceSnapshot]
     /// Chronological days in the month (1...lastVisibleDay) for daily bar chart.
@@ -232,6 +234,7 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         screenDays: Int,
         totalScreenSeconds: TimeInterval,
         averageScreenSeconds: Double?,
+        fillableMissingDaysCount: Int = 0,
         listDays: [DayAttendanceSnapshot],
         chartDays: [DayAttendanceSnapshot]
     ) {
@@ -244,8 +247,28 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         self.screenDays = screenDays
         self.totalScreenSeconds = totalScreenSeconds
         self.averageScreenSeconds = averageScreenSeconds
+        self.fillableMissingDaysCount = fillableMissingDaysCount
         self.listDays = listDays
         self.chartDays = chartDays
+    }
+}
+
+public struct AutoFillResult: Equatable, Sendable {
+    public let filledDays: Int
+    public let filledClockIns: Int
+    public let filledClockOuts: Int
+    public let previousRecords: [String: DailyAttendanceRecord?]
+
+    public init(
+        filledDays: Int,
+        filledClockIns: Int,
+        filledClockOuts: Int,
+        previousRecords: [String: DailyAttendanceRecord?]
+    ) {
+        self.filledDays = filledDays
+        self.filledClockIns = filledClockIns
+        self.filledClockOuts = filledClockOuts
+        self.previousRecords = previousRecords
     }
 }
 
@@ -253,18 +276,40 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var records: [String: DailyAttendanceRecord]
     public var screenIntervals: [ScreenOnInterval]
+    /// Live-confirmed off / lock-screen / screensaver spans that historical backfill must never overwrite.
+    public var liveInactiveIntervals: [ScreenOnInterval]
     public var lastBackfillTimestamp: TimeInterval?
+    /// Tracks backfill algorithm revision (2 = excludes lock screen & screensaver).
+    public var backfillVersion: Int
 
     public init(
         schemaVersion: Int = 1,
         records: [String: DailyAttendanceRecord] = [:],
         screenIntervals: [ScreenOnInterval] = [],
-        lastBackfillTimestamp: TimeInterval? = nil
+        liveInactiveIntervals: [ScreenOnInterval] = [],
+        lastBackfillTimestamp: TimeInterval? = nil,
+        backfillVersion: Int = 2
     ) {
         self.schemaVersion = schemaVersion
         self.records = records
         self.screenIntervals = screenIntervals
+        self.liveInactiveIntervals = liveInactiveIntervals
         self.lastBackfillTimestamp = lastBackfillTimestamp
+        self.backfillVersion = backfillVersion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, records, screenIntervals, liveInactiveIntervals, lastBackfillTimestamp, backfillVersion
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        records = try c.decodeIfPresent([String: DailyAttendanceRecord].self, forKey: .records) ?? [:]
+        screenIntervals = try c.decodeIfPresent([ScreenOnInterval].self, forKey: .screenIntervals) ?? []
+        liveInactiveIntervals = try c.decodeIfPresent([ScreenOnInterval].self, forKey: .liveInactiveIntervals) ?? []
+        lastBackfillTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .lastBackfillTimestamp)
+        backfillVersion = try c.decodeIfPresent(Int.self, forKey: .backfillVersion) ?? 1
     }
 }
 
@@ -272,11 +317,21 @@ public struct StatusBanner: Equatable, Sendable {
     public let title: String
     public let message: String
     public let tone: String
+    public let actionID: String?
+    public let actionTitle: String?
 
-    public init(title: String, message: String, tone: String = "warning") {
+    public init(
+        title: String,
+        message: String,
+        tone: String = "warning",
+        actionID: String? = nil,
+        actionTitle: String? = nil
+    ) {
         self.title = title
         self.message = message
         self.tone = tone
+        self.actionID = actionID
+        self.actionTitle = actionTitle
     }
 }
 
