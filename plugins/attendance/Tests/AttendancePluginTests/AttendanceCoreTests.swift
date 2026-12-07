@@ -353,7 +353,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.0.3")
+        #expect(hs["pluginVersion"] as? String == "1.0.4")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -457,7 +457,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.0.3")
+        #expect(manifest["version"] as? String == "1.0.4")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let options = try #require(manifest["optionsSchema"] as? [Any])
         #expect(options.isEmpty) // Zero-config Direction A discipline
@@ -897,7 +897,17 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "popover.render", "params": [:]], now: nowUI.addingTimeInterval(35))
         let pop = try #require(recorder.response(for: 3))
         let popJSON = String(decoding: try JSONSerialization.data(withJSONObject: pop), as: UTF8.self)
-        #expect(popJSON.contains("1,234 击"))
+        let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
+        let popMetrics = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })
+        let popItems = try #require(popMetrics["items"] as? [[String: Any]])
+        let popItemIDs = popItems.compactMap { $0["id"] as? String }
+        #expect(popItemIDs == ["kpi-monthly-avg", "kpi-today-screen", "kpi-today-keystrokes", "kpi-avg-keystrokes"])
+        let popTodayKeys = try #require(popItems.first { ($0["id"] as? String) == "kpi-today-keystrokes" })
+        #expect(popTodayKeys["label"] as? String == "今日敲击")
+        #expect(popTodayKeys["value"] as? String == "1,234 次")
+        let popAvgKeys = try #require(popItems.first { ($0["id"] as? String) == "kpi-avg-keystrokes" })
+        #expect(popAvgKeys["label"] as? String == "日均敲击")
+        #expect(popAvgKeys["value"] as? String == "1,234 次")
         #expect(!popJSON.contains("\"form\""))
 
         server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "menubar.render", "params": [:]], now: nowUI.addingTimeInterval(40))

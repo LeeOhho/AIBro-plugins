@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.0.3"
+    public static let pluginVersion = "1.0.4"
 
     // MARK: - Menu Bar Payload
 
@@ -198,11 +198,12 @@ public enum AttendancePresenter {
         let avgCard = monthlyAverageMetricCard(summary: summary, locale: locale, compact: true)
         let screenCard = todayScreenMetricCard(
             screen: today.screen,
-            todayKeystrokes: today.keystrokes,
             locale: locale,
             calendar: calendar,
             compact: true
         )
+        let todayKeysCard = todayKeystrokesMetricCard(summary: summary, locale: locale, compact: true)
+        let avgKeysCard = averageKeystrokesMetricCard(summary: summary, locale: locale, compact: true)
 
         var blocks: [[String: Any]] = [
             heroBlock,
@@ -210,7 +211,7 @@ public enum AttendancePresenter {
                 "type": "metrics",
                 "id": "attendance-popover-kpis",
                 "style": "bento",
-                "items": [avgCard, screenCard],
+                "items": [avgCard, screenCard, todayKeysCard, avgKeysCard],
             ],
         ]
 
@@ -331,7 +332,7 @@ public enum AttendancePresenter {
             kpiItems = [
                 todayWorkMetricCard(today: today, locale: locale),
                 monthlyAverageMetricCard(summary: summary, locale: locale, compact: false),
-                todayScreenMetricCard(screen: today.screen, todayKeystrokes: nil, locale: locale, calendar: calendar, compact: false),
+                todayScreenMetricCard(screen: today.screen, locale: locale, calendar: calendar, compact: false),
             ]
         } else {
             kpiItems = [
@@ -354,8 +355,8 @@ public enum AttendancePresenter {
                 "id": "attendance-input-kpis",
                 "style": "bento",
                 "items": [
-                    todayKeystrokesMetricCard(summary: summary, locale: locale),
-                    averageKeystrokesMetricCard(summary: summary, locale: locale),
+                    todayKeystrokesMetricCard(summary: summary, locale: locale, compact: false),
+                    averageKeystrokesMetricCard(summary: summary, locale: locale, compact: false),
                 ],
             ])
         } else if summary.keystrokeDays > 0 {
@@ -364,7 +365,7 @@ public enum AttendancePresenter {
                 "id": "attendance-input-kpis",
                 "style": "bento",
                 "items": [
-                    averageKeystrokesMetricCard(summary: summary, locale: locale),
+                    averageKeystrokesMetricCard(summary: summary, locale: locale, compact: false),
                     monthlyTotalKeystrokesMetricCard(summary: summary, locale: locale),
                 ],
             ])
@@ -676,7 +677,6 @@ public enum AttendancePresenter {
 
     private static func todayScreenMetricCard(
         screen: DailyScreenSummary?,
-        todayKeystrokes: Int?,
         locale: AttendanceLocale,
         calendar: Calendar,
         compact: Bool
@@ -686,11 +686,6 @@ public enum AttendancePresenter {
             "label": locale.t("今日亮屏", "Screen On"),
             "tone": "neutral",
         ]
-        if compact, let keys = todayKeystrokes {
-            let formatted = AttendanceTime.formatCount(keys)
-            card["badge"] = locale.t("\(formatted) 击", "\(formatted) keys")
-            card["badgeTone"] = "neutral"
-        }
         if let screen, screen.totalSeconds > 0 {
             card["value"] = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
             let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
@@ -707,7 +702,8 @@ public enum AttendancePresenter {
 
     private static func todayKeystrokesMetricCard(
         summary: MonthlyAttendanceSummary,
-        locale: AttendanceLocale
+        locale: AttendanceLocale,
+        compact: Bool
     ) -> [String: Any] {
         var card: [String: Any] = [
             "id": "kpi-today-keystrokes",
@@ -719,20 +715,27 @@ public enum AttendancePresenter {
             card["value"] = locale.t("\(formatted) 次", formatted)
             if summary.totalKeystrokes > 0 {
                 let totalFmt = AttendanceTime.formatCount(summary.totalKeystrokes)
-                card["detail"] = locale.t("本月累计 \(totalFmt) 次", "\(totalFmt) this month")
+                card["detail"] = compact
+                    ? locale.t("本月 \(totalFmt) 次", "\(totalFmt) this month")
+                    : locale.t("本月累计 \(totalFmt) 次", "\(totalFmt) this month")
             } else {
-                card["detail"] = locale.t("匿名计数 · 不读取按键内容", "Anonymous count · Zero input reading")
+                card["detail"] = compact
+                    ? locale.t("零权限匿名计数", "Zero-permission")
+                    : locale.t("匿名计数 · 不读取按键内容", "Anonymous count · Zero input reading")
             }
         } else {
             card["value"] = "—"
-            card["detail"] = locale.t("正在初始化键盘计数", "Initializing keystroke counter")
+            card["detail"] = compact
+                ? locale.t("初始化计数中", "Initializing")
+                : locale.t("正在初始化键盘计数", "Initializing keystroke counter")
         }
         return card
     }
 
     private static func averageKeystrokesMetricCard(
         summary: MonthlyAttendanceSummary,
-        locale: AttendanceLocale
+        locale: AttendanceLocale,
+        compact: Bool
     ) -> [String: Any] {
         var card: [String: Any] = [
             "id": "kpi-avg-keystrokes",
@@ -746,16 +749,19 @@ public enum AttendancePresenter {
             card["value"] = locale.t("\(avgFmt) 次", avgFmt)
             if let peak = summary.peakDailyKeystrokes {
                 let peakFmt = AttendanceTime.formatCount(peak)
-                card["detail"] = locale.t(
-                    "\(summary.keystrokeDays) 天 · 峰值 \(peakFmt) 次",
-                    "\(summary.keystrokeDays)d · Peak \(peakFmt)"
-                )
+                card["detail"] = compact
+                    ? locale.t("\(summary.keystrokeDays) 天 · 峰 \(peakFmt)", "\(summary.keystrokeDays)d · Peak \(peakFmt)")
+                    : locale.t("\(summary.keystrokeDays) 天 · 峰值 \(peakFmt) 次", "\(summary.keystrokeDays)d · Peak \(peakFmt)")
             } else {
-                card["detail"] = locale.t("共 \(summary.keystrokeDays) 天有记录", "\(summary.keystrokeDays) recorded days")
+                card["detail"] = compact
+                    ? locale.t("共 \(summary.keystrokeDays) 天", "\(summary.keystrokeDays)d recorded")
+                    : locale.t("共 \(summary.keystrokeDays) 天有记录", "\(summary.keystrokeDays) recorded days")
             }
         } else {
             card["value"] = "—"
-            card["detail"] = locale.t("暂无按键统计", "No keystroke data yet")
+            card["detail"] = compact
+                ? locale.t("暂无敲击记录", "No keystroke data")
+                : locale.t("暂无按键统计", "No keystroke data yet")
         }
         return card
     }
