@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-07T08:07:47Z",
+  "updatedAt": "2026-12-07T08:17:42Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -271,6 +271,48 @@
         {
           "kind": "host.notifications",
           "reason": "在即将自动断网前推送预警，并在自动开关 Wi-Fi 后发送低频桌面提醒。"
+        }
+      ]
+    },
+    {
+      "id": "com.aibro.plugin.market-trends",
+      "name": "投资趋势",
+      "nameEn": "Market Trends",
+      "version": "1.0.0",
+      "minHostVersion": "1.2.4",
+      "summary": "实时查看纳指 100、标普 500、国际与国内金价、上证指数、恒生指数与自选股走势。",
+      "summaryEn": "Track NASDAQ 100, S&P 500, spot & SGE gold, SSE, Hang Seng, and custom watchlist trends.",
+      "icon": "chart.line.uptrend.xyaxis",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/market-trends-v1.0.0/market-trends-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "182d313d5a8e0a821005c596f99ede228f23a05821b57e758174ddb08fa26f4e",
+      "sizeBytes": 206574,
+      "capabilities": [
+        "companion",
+        "ui.page",
+        "ui.popover",
+        "host.events"
+      ],
+      "slots": {
+        "menuBarMetrics": true,
+        "overviewCard": false,
+        "popoverCard": true,
+        "sidebarPage": {
+          "id": "market-trends",
+          "title": "投资趋势",
+          "titleEn": "Market Trends",
+          "systemImage": "chart.line.uptrend.xyaxis",
+          "order": 30
+        }
+      },
+      "permissions": [
+        {
+          "kind": "network.publicMarketData",
+          "reason": "仅向公开财经行情源（新浪、腾讯、东方财富）只读获取指数、黄金与自选股行情和走势，不上传个人数据。"
+        },
+        {
+          "kind": "storage.pluginKV",
+          "reason": "在插件专属隔离目录保存自选股列表、上次所选周期、金价口径与最近一次行情缓存。"
         }
       ]
     }
