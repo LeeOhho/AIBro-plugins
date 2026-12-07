@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-07T09:40:55Z",
+  "updatedAt": "2026-12-07T11:13:38Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -232,15 +232,15 @@
       "id": "com.aibro.plugin.wifi-schedule",
       "name": "定时断网",
       "nameEn": "Wi-Fi Schedule",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "minHostVersion": "1.2.4",
       "summary": "按自定义工作日、自定义时间与限定 Wi-Fi 名单自动关闭和开启本机 Wi-Fi（支持当前 Wi-Fi 一键加入名单，非名单内 Wi-Fi 定时不生效），支持跨夜恢复、延后 30 分钟、跳过今日及手动接管保护。",
       "summaryEn": "Automatically turn local Wi-Fi off and on by custom workdays, schedules, and allowed Wi-Fi SSIDs (1-click add current Wi-Fi; inactive outside listed Wi-Fi), with overnight recovery, 30-min snooze, skip-today, and manual-override protection.",
       "icon": "wifi.slash",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/wifi-schedule-v1.1.0/wifi-schedule-1.1.0-darwin-arm64.tar.gz",
-      "sha256": "39c731e9ac9b86c446a0d08e5f86225175205063a2c649ce2ed20f2f5ecd8f40",
-      "sizeBytes": 286269,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/wifi-schedule-v1.1.1/wifi-schedule-1.1.1-darwin-arm64.tar.gz",
+      "sha256": "ea39724cb8abf3bac279ad462cbc5798a32455b6747a2faf80c0a7ffc5cb5a7f",
+      "sizeBytes": 292210,
       "capabilities": [
         "companion",
         "ui.page",
