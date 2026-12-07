@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-07T05:50:56Z",
+  "updatedAt": "2026-12-07T06:17:40Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -190,15 +190,15 @@
       "id": "com.aibro.plugin.attendance",
       "name": "考勤助手",
       "nameEn": "Attendance",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "minHostVersion": "1.2.4",
-      "summary": "一键打卡与一键补考勤，支持手动修改、每日工时与月均工时统计，自动统计有效亮屏时长（排除锁屏与屏保）及首末亮屏时间。",
-      "summaryEn": "One-click clock in/out and auto-fill from screen-on times, manual edits, daily & monthly average hours, with active screen-on tracking (excluding lock screen & screensaver).",
+      "summary": "一键打卡与工作日一键补考勤（跳过周末），支持手动修改、每日工时与月均工时统计，自动统计有效亮屏时长（排除锁屏与屏保）及首末亮屏时间。",
+      "summaryEn": "One-click clock in/out and workday auto-fill from screen-on times (skipping weekends), manual edits, daily & monthly average hours, with active screen-on tracking (excluding lock screen & screensaver).",
       "icon": "clock.badge.checkmark",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v1.0.1/attendance-1.0.1-darwin-arm64.tar.gz",
-      "sha256": "a58eca7f676204c6a44b0125aa595850942f2c7f4f5883688b3c4bfd15922c3e",
-      "sizeBytes": 171578,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v1.0.2/attendance-1.0.2-darwin-arm64.tar.gz",
+      "sha256": "4088e84c03db64085b33fc56581a3bb9707b96f77ec387a005683a8001f0e139",
+      "sizeBytes": 173270,
       "capabilities": [
         "companion",
         "ui.page",
