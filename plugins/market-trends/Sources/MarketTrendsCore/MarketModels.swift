@@ -225,7 +225,37 @@ public enum CoreInstruments {
         isCore: true
     )
 
+    public static let nqFuture = MarketInstrument(
+        id: "nq_fut",
+        symbol: "NQ",
+        nameZh: "纳指 100 期货",
+        nameEn: "NASDAQ 100 Futures",
+        shortZh: "纳指期",
+        shortEn: "NQ",
+        market: .goldGlobal,
+        sinaCode: "hf_NQ",
+        tencentCode: nil,
+        eastmoneySecID: nil,
+        isCore: false
+    )
+
+    public static let esFuture = MarketInstrument(
+        id: "es_fut",
+        symbol: "ES",
+        nameZh: "标普 500 期货",
+        nameEn: "S&P 500 Futures",
+        shortZh: "标普期",
+        shortEn: "ES",
+        market: .goldGlobal,
+        sinaCode: "hf_ES",
+        tencentCode: nil,
+        eastmoneySecID: nil,
+        isCore: false
+    )
+
     public static let all: [MarketInstrument] = [xau, au9999, ndx, spx, sse, hsi]
+    /// Auxiliary 23x5 US index futures piggybacked on the same Sina batch request to show live pre/after-hours moves.
+    public static let auxiliaryFutures: [MarketInstrument] = [nqFuture, esFuture]
     public static let usIndices: [MarketInstrument] = [ndx, spx]
     public static let apacIndices: [MarketInstrument] = [sse, hsi]
     public static let allIndices: [MarketInstrument] = [ndx, spx, sse, hsi]
@@ -326,7 +356,7 @@ public struct MarketOptions: Codable, Sendable, Equatable {
     public var menuBarSymbol: String
     public var colorConvention: PriceColorConvention
 
-    public init(menuBarSymbol: String = "au9999", colorConvention: PriceColorConvention = .redUp) {
+    public init(menuBarSymbol: String = "xau", colorConvention: PriceColorConvention = .redUp) {
         self.menuBarSymbol = menuBarSymbol
         self.colorConvention = colorConvention
     }
@@ -356,7 +386,7 @@ public struct PersistedMarketState: Codable, Sendable, Equatable {
     public init(
         schemaVersion: Int = 1,
         selectedRange: MarketRange = .intraday,
-        goldMode: GoldQuoteMode = .au9999,
+        goldMode: GoldQuoteMode = .xau,
         pinnedSymbolOverride: String? = nil,
         watchlist: [MarketInstrument] = [],
         cachedQuotes: [String: MarketQuote] = [:],

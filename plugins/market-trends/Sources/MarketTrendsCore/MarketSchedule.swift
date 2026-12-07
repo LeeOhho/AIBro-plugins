@@ -77,13 +77,21 @@ public enum MarketSchedule {
         }
     }
 
-    /// Adaptive snapshot polling cadence: 15s when any watched market is live, 5 minutes during full weekend closure.
-    public static func recommendedSnapshotInterval(for instruments: [MarketInstrument], at date: Date = .now) -> TimeInterval {
+    /// Adaptive snapshot polling cadence:
+    /// - Active UI viewing while any watched market (incl. 24x5 spot gold / US futures) is open: 5s
+    /// - Background idle while open: 15s
+    /// - Full weekend closure: 300s backoff
+    public static func recommendedSnapshotInterval(
+        for instruments: [MarketInstrument],
+        isUIActive: Bool = false,
+        at date: Date = .now
+    ) -> TimeInterval {
         let anyOpen = instruments.contains { sessionState(for: $0.market, at: date) == .open }
-        return anyOpen ? 15 : 300
+        guard anyOpen else { return 300 }
+        return isUIActive ? 5 : 15
     }
 
-    /// Adaptive trend polling cadence: 120s for intraday when open, 10 minutes for multi-day or closed markets.
+    /// Adaptive trend polling cadence: 60s for intraday when open, 5–10 minutes for multi-day or closed markets.
     public static func recommendedTrendInterval(
         for instruments: [MarketInstrument],
         range: MarketRange,
@@ -91,7 +99,7 @@ public enum MarketSchedule {
     ) -> TimeInterval {
         let anyOpen = instruments.contains { sessionState(for: $0.market, at: date) == .open }
         if !anyOpen { return 600 }
-        return range == .intraday ? 120 : 300
+        return range == .intraday ? 60 : 300
     }
 
     private static func weekdayAndMinutes(in tz: TimeZone, at date: Date) -> (Int, Int) {

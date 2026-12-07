@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.0.0"
+    public static let pluginVersion = "1.0.1"
 
     // MARK: - Menu Bar Payload
 
@@ -436,11 +436,26 @@ public enum MarketPresenter {
         let value = quote.map { formatPrice($0.price, market: instrument.market, compact: false) } ?? "—"
         let badge = effectiveChange.map { formatPercent($0, compact: false) }
         let tone = semanticTone(changePercent: effectiveChange, convention: options.colorConvention)
-        let session = MarketSchedule.sessionState(for: instrument.market, at: now).label(for: instrument.market, locale: locale)
+        let sessionState = MarketSchedule.sessionState(for: instrument.market, at: now)
+        let session = sessionState.label(for: instrument.market, locale: locale)
+        let auxFutureQuote: MarketQuote? = {
+            guard state.selectedRange == .intraday, sessionState == .closed else { return nil }
+            if instrument.id == "ndx" { return state.cachedQuotes[CoreInstruments.nqFuture.id] }
+            if instrument.id == "spx" { return state.cachedQuotes[CoreInstruments.esFuture.id] }
+            return nil
+        }()
 
         let detail: String
         if state.selectedRange == .intraday {
-            if compact {
+            if let fut = auxFutureQuote {
+                let futPrice = formatPlainNumber(fut.price, compact: compact)
+                let futPct = fut.changePercent.map { " (\(formatPercent($0, compact: compact)))" } ?? ""
+                if compact {
+                    detail = locale.t("期指 \(futPrice)\(futPct)", "Fut \(futPrice)\(futPct)")
+                } else {
+                    detail = locale.t("期指 \(futPrice)\(futPct) · 现货休市", "Futures \(futPrice)\(futPct) · Cash closed")
+                }
+            } else if compact {
                 if let prev = quote?.previousClose {
                     detail = locale.t("昨收 \(formatPlainNumber(prev)) · \(session)", "Prev \(formatPlainNumber(prev)) · \(session)")
                 } else {
@@ -634,7 +649,7 @@ public enum MarketPresenter {
         if let watch = state.watchlist.first(where: { $0.id == options.menuBarSymbol }) {
             return watch
         }
-        return CoreInstruments.au9999
+        return CoreInstruments.xau
     }
 
     /// Maps price direction cleanly onto Direction A semantic tones while keeping
@@ -703,8 +718,10 @@ public enum MarketPresenter {
 
     public static func formatPercent(_ value: Double, compact: Bool) -> String {
         guard value.isFinite else { return "—" }
-        let sign = value > 0 ? "+" : ""
-        return compact ? String(format: "%@%.1f%%", sign, value) : String(format: "%@%.2f%%", sign, value)
+        let threshold = compact ? 0.05 : 0.005
+        let normalized = abs(value) < threshold ? 0.0 : value
+        let sign = normalized > 0 ? "+" : ""
+        return compact ? String(format: "%@%.1f%%", sign, normalized) : String(format: "%@%.2f%%", sign, normalized)
     }
 
     private static func marketSymbol(for market: MarketKind) -> String {

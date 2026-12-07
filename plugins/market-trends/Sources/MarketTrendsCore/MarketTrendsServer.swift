@@ -25,6 +25,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private var banner: MarketStatusBanner?
     private var sourceLabel: String = "sina+tencent"
     private var lastSnapshotSyncAt: Date?
+    private var lastUIRequestAt: Date = .distantPast
     private var lastTrendSyncAtByRange: [MarketRange: Date] = [:]
     private var snapshotInFlight = false
     private var trendsInFlight: Set<MarketRange> = []
@@ -190,21 +191,32 @@ public final class MarketTrendsServer: @unchecked Sendable {
             sendResponse(id: requestID, result: payload)
 
         case "popover.render":
-            let doc = stateLock.withLock {
-                MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now)
+            let (doc, shouldRefresh) = stateLock.withLock { () -> ([String: Any], Bool) in
+                lastUIRequestAt = now
+                let rendered = MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now)
+                let stale = lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
+                return (rendered, stale)
             }
             sendResponse(id: requestID, result: doc)
-            if enableTimers {
+            if enableTimers && shouldRefresh {
                 triggerAsyncRefresh(includeTrends: false, forceTrends: false)
             }
 
         case "page.render":
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
+            stateLock.withLock { lastUIRequestAt = now }
             if forceRefresh {
                 refreshAllSync(now: now, includeTrends: true)
                 pushUpdates(now: now, target: "popover")
-            } else if enableTimers && stateLock.withLock({ store.state.cachedQuotes.isEmpty }) {
-                triggerAsyncRefresh(includeTrends: true, forceTrends: false)
+            } else if enableTimers {
+                let (isEmpty, isStale) = stateLock.withLock { () -> (Bool, Bool) in
+                    let empty = store.state.cachedQuotes.isEmpty
+                    let stale = lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
+                    return (empty, stale)
+                }
+                if isEmpty || isStale {
+                    triggerAsyncRefresh(includeTrends: isEmpty, forceTrends: false)
+                }
             }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
@@ -222,6 +234,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
     }
 
     private func handlePageAction(requestID: Any?, params: [String: Any], now: Date) {
+        stateLock.withLock { lastUIRequestAt = now }
         let actionID = params["actionId"] as? String ?? ""
         let payload = params["payload"] as? [String: Any] ?? [:]
 
@@ -343,8 +356,8 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private func startTimer() {
         stopTimer()
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
-        // Lightweight heartbeat every 10s; actual network calls respect MarketSchedule adaptive intervals.
-        timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(1))
+        // 5s heartbeat aligns cleanly with active 5s live refresh & idle 15s cadence without skipped ticks.
+        timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let now = Date()
@@ -352,11 +365,17 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 guard !self.isShuttingDown else { return (false, false) }
                 let instruments = self.store.allTrackedInstruments
                 let activeRange = self.store.state.selectedRange
-                let snapInterval = MarketSchedule.recommendedSnapshotInterval(for: instruments, at: now)
+                let isUIActive = now.timeIntervalSince(self.lastUIRequestAt) <= 90
+                let snapInterval = MarketSchedule.recommendedSnapshotInterval(
+                    for: instruments,
+                    isUIActive: isUIActive,
+                    at: now
+                )
                 let trendInterval = MarketSchedule.recommendedTrendInterval(for: instruments, range: activeRange, at: now)
 
-                let snapDue = self.lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= snapInterval } ?? true
-                let trendDue = self.lastTrendSyncAtByRange[activeRange].map { now.timeIntervalSince($0) >= trendInterval } ?? true
+                // Small 0.5s tolerance prevents 4.9s elapsed intervals from skipping an entire timer tick.
+                let snapDue = self.lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= (snapInterval - 0.5) } ?? true
+                let trendDue = self.lastTrendSyncAtByRange[activeRange].map { now.timeIntervalSince($0) >= (trendInterval - 0.5) } ?? true
                 return (snapDue, trendDue)
             }
             if shouldSnap || shouldTrend {
@@ -398,14 +417,19 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
             if runSnap {
                 let snap = self.fetcher.fetchBatchQuotes(instruments: instruments, now: now)
+                var snapUpdated = false
                 self.stateLock.withLock {
                     self.snapshotInFlight = false
                     if !snap.quotes.isEmpty {
                         self.store.updateQuotes(snap.quotes, now: now)
                         self.sourceLabel = snap.primarySourceLabel
                         self.lastSnapshotSyncAt = now
-                        changed = true
+                        snapUpdated = true
                     }
+                }
+                if snapUpdated && !self.stateLock.withLock({ self.isShuttingDown }) {
+                    // Push fresh prices to menu bar and UI immediately without waiting for trend curves.
+                    self.pushUpdates(now: .now, target: "all")
                 }
                 if !snap.warnings.isEmpty && snap.quotes.isEmpty {
                     self.sendLog(level: "warning", message: snap.warnings.joined(separator: "; "))
@@ -426,8 +450,8 @@ public final class MarketTrendsServer: @unchecked Sendable {
                         self.stateLock.withLock { self.store.updateTrend(series, now: now) }
                         fetchedAny = true
                     }
-                    // Gentle 120ms stagger between background trend calls to remain polite to public endpoints.
-                    Thread.sleep(forTimeInterval: 0.12)
+                    // Gentle 100ms stagger between background trend calls to remain polite to public endpoints.
+                    Thread.sleep(forTimeInterval: 0.10)
                 }
                 self.stateLock.withLock {
                     self.trendsInFlight.remove(activeRange)

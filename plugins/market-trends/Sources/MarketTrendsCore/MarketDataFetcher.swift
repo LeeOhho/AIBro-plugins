@@ -33,6 +33,8 @@ public final class URLSessionMarketTransport: MarketHTTPTransport, @unchecked Se
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             forHTTPHeaderField: "User-Agent"
         )
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        req.setValue("no-cache", forHTTPHeaderField: "Pragma")
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
@@ -111,14 +113,22 @@ public final class MarketDataFetcher: @unchecked Sendable {
         var warnings: [String] = []
         var usedSources: [String] = []
 
-        // 1. Sina batch (covers Gold XAU/AU9999 + US/CN/HK indices & stocks in a single request).
-        let sinaCodes = instruments.map(\.sinaCode).joined(separator: ",")
-        if let sinaURL = URL(string: "https://hq.sinajs.cn/list=\(sinaCodes)") {
+        let cacheBust = Int64(now.timeIntervalSince1970 * 1000)
+
+        // 1. Sina batch (covers Gold XAU/AU9999 + US/CN/HK indices & stocks + auxiliary 23x5 US futures in 1 request).
+        let sinaInstruments: [MarketInstrument] = {
+            let needsUSFutures = instruments.contains { $0.id == "ndx" || $0.id == "spx" }
+            guard needsUSFutures else { return instruments }
+            let existing = Set(instruments.map(\.id))
+            return instruments + CoreInstruments.auxiliaryFutures.filter { !existing.contains($0.id) }
+        }()
+        let sinaCodes = sinaInstruments.map(\.sinaCode).joined(separator: ",")
+        if let sinaURL = URL(string: "https://hq.sinajs.cn/rn=\(cacheBust)&list=\(sinaCodes)") {
             do {
                 let res = try transport.get(url: sinaURL, headers: sinaHeaders, timeout: 6)
                 if res.statusCode == 200 {
                     let text = MarketFeedParsers.decodeText(res.data)
-                    let parsed = MarketFeedParsers.parseSinaQuotes(text, instruments: instruments, now: now)
+                    let parsed = MarketFeedParsers.parseSinaQuotes(text, instruments: sinaInstruments, now: now)
                     if !parsed.isEmpty {
                         merged.merge(parsed) { _, new in new }
                         usedSources.append("sina")
@@ -135,7 +145,7 @@ public final class MarketDataFetcher: @unchecked Sendable {
         let tencentInstruments = instruments.filter { $0.tencentCode != nil }
         if !tencentInstruments.isEmpty {
             let qqCodes = tencentInstruments.compactMap(\.tencentCode).joined(separator: ",")
-            if let qqURL = URL(string: "https://qt.gtimg.cn/q=\(qqCodes)") {
+            if let qqURL = URL(string: "https://qt.gtimg.cn/q=\(qqCodes)&_=\(cacheBust)") {
                 do {
                     let res = try transport.get(url: qqURL, headers: [:], timeout: 6)
                     if res.statusCode == 200 {

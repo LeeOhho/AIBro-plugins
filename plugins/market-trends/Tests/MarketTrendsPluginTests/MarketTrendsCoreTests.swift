@@ -162,6 +162,8 @@ final class MarketTrendsCoreTests: XCTestCase {
                 var hq_str_s_sh000001="上证指数,3600.62,-18.07,-0.50,0,0";
                 var hq_str_hkHSI="HSI,恒生指数,22337.25,22272.52,22544.39,22206.53,22346.24,73.72,0.33,0,0,0,0,0,0,0,0,2026/12/07,14:50";
                 var hq_str_gb_aapl="苹果,345.87,-0.28,2026-12-05,-0.98,349.76,350.92,344.27,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,346.85";
+                var hq_str_hf_NQ="26816.080,,26832.250,26833.750,27120.000,26621.500,16:56:53,26937.750,26923.750,0,1,1,2026-12-07,纳斯达克期指,0";
+                var hq_str_hf_ES="7302.743,,7299.000,7299.250,7331.000,7264.000,16:56:54,7305.000,7300.000,0,4,5,2026-12-07,标普500指数期货,0";
                 """
                 return HTTPResponseData(statusCode: 200, data: Data(body.utf8))
             }
@@ -213,13 +215,16 @@ final class MarketTrendsCoreTests: XCTestCase {
         XCTAssertEqual(hs["protocolVersion"] as? Int, 1)
         XCTAssertEqual(hs["pluginID"] as? String, "com.aibro.plugin.market-trends")
 
-        // 2. Force refresh page render
+        // 2. Force refresh page render (at Mon 16:50 CST when US cash is closed and futures are live)
+        var shCal = Calendar(identifier: .gregorian)
+        shCal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let monAfternoon = shCal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 16, minute: 50))!
         server.handleMessageSync([
             "jsonrpc": "2.0",
             "id": 2,
             "method": "page.render",
             "params": ["forceRefresh": true],
-        ])
+        ], now: monAfternoon)
         let pageDoc = try XCTUnwrap(collector.response(id: 2)?["result"] as? [String: Any])
         XCTAssertEqual(pageDoc["title"] as? String, "投资趋势")
         let blocks = try XCTUnwrap(pageDoc["blocks"] as? [[String: Any]])
@@ -228,7 +233,10 @@ final class MarketTrendsCoreTests: XCTestCase {
         XCTAssertEqual(blocks[1]["type"] as? String, "hero")
         XCTAssertNotNil(blocks[1]["sparkline"])
         XCTAssertNotNil(blocks[1]["sparklineSecondary"])
-        XCTAssertEqual((blocks[2]["items"] as? [[String: Any]])?.count, 2)
+        let usItems = try XCTUnwrap(blocks[2]["items"] as? [[String: Any]])
+        XCTAssertEqual(usItems.count, 2)
+        // During US cash closure, NQ/ES live futures appear in card detail
+        XCTAssertTrue((usItems[0]["detail"] as? String ?? "").contains("期指 26,816.08"))
         XCTAssertEqual((blocks[3]["items"] as? [[String: Any]])?.count, 2)
         XCTAssertEqual(blocks[4]["type"] as? String, "empty")
 
@@ -348,9 +356,10 @@ final class MarketTrendsCoreTests: XCTestCase {
         // Saturday afternoon CST -> all markets closed -> 300s backoff
         let sat = cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 15, minute: 0))!
         XCTAssertEqual(MarketSchedule.recommendedSnapshotInterval(for: CoreInstruments.all, at: sat), 300)
-        // Monday 10:00 CST -> CN/HK/Gold open -> 15s live cadence
+        // Monday 10:00 CST -> CN/HK/Gold open -> 5s active UI cadence, 15s idle cadence
         let mon = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10, minute: 0))!
-        XCTAssertEqual(MarketSchedule.recommendedSnapshotInterval(for: CoreInstruments.all, at: mon), 15)
+        XCTAssertEqual(MarketSchedule.recommendedSnapshotInterval(for: CoreInstruments.all, isUIActive: true, at: mon), 5)
+        XCTAssertEqual(MarketSchedule.recommendedSnapshotInterval(for: CoreInstruments.all, isUIActive: false, at: mon), 15)
     }
 }
 
