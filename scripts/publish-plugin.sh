@@ -18,7 +18,7 @@ REGISTRY_TOOL="${SCRIPT_DIR}/lib/registry_tool.py"
 
 REPO_OWNER="${AIBRO_PLUGINS_OWNER:-LeeOhho}"
 REPO_NAME="${AIBRO_PLUGINS_REPO:-AIBro-plugins}"
-CATALOG_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks")
+CATALOG_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks" "attendance")
 
 usage() {
   cat <<'EOF'
@@ -26,7 +26,7 @@ Usage:
   scripts/publish-plugin.sh <slug> [options]
 
 Active catalog plugins:
-  ai-subscriptions | local-usage | mac-monitor | ai-tasks
+  ai-subscriptions | local-usage | mac-monitor | ai-tasks | attendance
 
 Options:
   --tag <release-tag>     Override default tag (<slug>-v<version>); must not contain '/'

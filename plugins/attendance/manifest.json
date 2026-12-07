@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.plugin.attendance",
+  "name": "考勤助手",
+  "nameEn": "Attendance",
+  "version": "1.0.0",
+  "minHostVersion": "1.2.4",
+  "summary": "一键打卡记录上下班时间，支持手动修改、每日工时与月均工时统计，并结合亮屏时长与首末亮屏时间辅助核对。",
+  "summaryEn": "One-click clock in/out with manual edits, daily and monthly average work hours, plus daily screen-on duration and first/last wake times.",
+  "icon": "clock.badge.checkmark",
+  "runtime": {
+    "kind": "executable",
+    "entry": "bin/aibro-plugin-attendance",
+    "transport": "stdio-jsonrpc",
+    "lifecycle": "resident"
+  },
+  "capabilities": [
+    "companion",
+    "ui.page",
+    "ui.popover",
+    "host.events"
+  ],
+  "slots": {
+    "menuBarMetrics": true,
+    "overviewCard": false,
+    "popoverCard": true,
+    "sidebarPage": {
+      "id": "attendance",
+      "title": "考勤助手",
+      "titleEn": "Attendance",
+      "systemImage": "clock.badge.checkmark",
+      "order": 25
+    }
+  },
+  "permissions": [
+    {
+      "kind": "storage.pluginKV",
+      "reason": "在插件专属隔离目录本地保存每日上下班打卡记录与亮屏时长统计，不上传网络。"
+    },
+    {
+      "kind": "system.telemetry",
+      "reason": "只读读取本机显示器开关与系统电源日志，用于统计每日亮屏时长及首次/最后亮屏时间，不读取屏幕内容。"
+    }
+  ],
+  "optionsSchema": []
+}

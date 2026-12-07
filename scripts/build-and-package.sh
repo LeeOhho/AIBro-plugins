@@ -18,8 +18,8 @@ REPO_OWNER="${AIBRO_PLUGINS_OWNER:-LeeOhho}"
 REPO_NAME="${AIBRO_PLUGINS_REPO:-AIBro-plugins}"
 SIGN_IDENTITY="${AIBRO_PLUGIN_SIGN_IDENTITY:--}"
 
-CATALOG_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks")
-ALL_KNOWN_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks" "codex-quota" "api-quota")
+CATALOG_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks" "attendance")
+ALL_KNOWN_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks" "attendance" "codex-quota" "api-quota")
 
 usage() {
   cat <<'EOF'
@@ -28,7 +28,7 @@ Usage:
   scripts/build-and-package.sh --all [--tag <release-tag>] [--skip-tests]
 
 Active catalog plugins:
-  ai-subscriptions | local-usage | mac-monitor | ai-tasks
+  ai-subscriptions | local-usage | mac-monitor | ai-tasks | attendance
 
 Legacy plugins (explicit slug only, source under _archive/):
   codex-quota | api-quota
@@ -197,7 +197,7 @@ build_plugin_binary() {
         GOARCH=arm64 GOOS=darwin "${go_bin}" build -trimpath -o .build/release/aibro-plugin-api-quota ./cmd/aibro-plugin-api-quota
       )
       ;;
-    local-usage|mac-monitor|ai-tasks|codex-quota)
+    local-usage|mac-monitor|ai-tasks|attendance|codex-quota)
       echo "==> Building ${slug} (Swift arm64 Release)"
       (
         cd "${plugin_dir}"

@@ -1,0 +1,319 @@
+import Foundation
+
+public enum AttendanceLocale: String, Sendable, Equatable {
+    case zhHans = "zh-Hans"
+    case en = "en"
+
+    public init(raw: String?) {
+        if let raw, raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("en") {
+            self = .en
+        } else {
+            self = .zhHans
+        }
+    }
+
+    public var isEnglish: Bool { self == .en }
+
+    public func t(_ zh: String, _ en: String) -> String {
+        self == .en ? en : zh
+    }
+}
+
+public struct YearMonth: Codable, Equatable, Hashable, Comparable, Sendable {
+    public let year: Int
+    public let month: Int
+
+    public init(year: Int, month: Int) {
+        self.year = year
+        self.month = min(12, max(1, month))
+    }
+
+    public init(date: Date, calendar: Calendar = .current) {
+        let comps = calendar.dateComponents([.year, .month], from: date)
+        self.year = comps.year ?? 2026
+        self.month = min(12, max(1, comps.month ?? 1))
+    }
+
+    public var id: String {
+        String(format: "%04d-%02d", year, month)
+    }
+
+    public static func < (lhs: YearMonth, rhs: YearMonth) -> Bool {
+        if lhs.year != rhs.year { return lhs.year < rhs.year }
+        return lhs.month < rhs.month
+    }
+
+    public func previous() -> YearMonth {
+        if month == 1 {
+            return YearMonth(year: year - 1, month: 12)
+        }
+        return YearMonth(year: year, month: month - 1)
+    }
+
+    public func next() -> YearMonth {
+        if month == 12 {
+            return YearMonth(year: year + 1, month: 1)
+        }
+        return YearMonth(year: year, month: month + 1)
+    }
+
+    public func firstDayDate(calendar: Calendar = .current) -> Date? {
+        calendar.date(from: DateComponents(year: year, month: month, day: 1))
+    }
+
+    public func dayCount(calendar: Calendar = .current) -> Int {
+        guard let first = firstDayDate(calendar: calendar),
+              let range = calendar.range(of: .day, in: .month, for: first) else {
+            return 30
+        }
+        return range.count
+    }
+
+    public func contains(dateKey: String) -> Bool {
+        dateKey.hasPrefix(id + "-")
+    }
+
+    public func displayTitle(locale: AttendanceLocale) -> String {
+        if locale.isEnglish {
+            let names = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ]
+            let m = names[max(0, min(11, month - 1))]
+            return "\(m) \(year)"
+        }
+        return "\(year) 年 \(month) 月"
+    }
+
+    public func shortTitle(locale: AttendanceLocale) -> String {
+        if locale.isEnglish {
+            let names = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ]
+            return names[max(0, min(11, month - 1))]
+        }
+        return "\(month)月"
+    }
+}
+
+public struct DailyAttendanceRecord: Codable, Equatable, Hashable, Sendable {
+    public let date: String
+    public var clockInMinutes: Int?
+    public var clockOutMinutes: Int?
+    public var updatedAt: TimeInterval
+
+    public init(
+        date: String,
+        clockInMinutes: Int? = nil,
+        clockOutMinutes: Int? = nil,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        self.date = date
+        self.clockInMinutes = clockInMinutes
+        self.clockOutMinutes = clockOutMinutes
+        self.updatedAt = updatedAt
+    }
+
+    /// Completed work duration in minutes when both clock-in and clock-out are present and valid.
+    public var completedWorkMinutes: Int? {
+        guard let clockIn = clockInMinutes, let clockOut = clockOutMinutes, clockOut >= clockIn else {
+            return nil
+        }
+        return clockOut - clockIn
+    }
+
+    public var isEmpty: Bool {
+        clockInMinutes == nil && clockOutMinutes == nil
+    }
+}
+
+public struct ScreenOnInterval: Codable, Equatable, Hashable, Sendable {
+    public let start: TimeInterval
+    public let end: TimeInterval
+
+    public init(start: TimeInterval, end: TimeInterval) {
+        self.start = min(start, end)
+        self.end = max(start, end)
+    }
+
+    public var duration: TimeInterval {
+        max(0, end - start)
+    }
+}
+
+public struct DailyScreenSummary: Equatable, Hashable, Sendable {
+    public let date: String
+    public let totalSeconds: TimeInterval
+    public let firstOnDate: Date
+    public let lastOnDate: Date
+    public let isCurrentlyOn: Bool
+
+    public init(
+        date: String,
+        totalSeconds: TimeInterval,
+        firstOnDate: Date,
+        lastOnDate: Date,
+        isCurrentlyOn: Bool = false
+    ) {
+        self.date = date
+        self.totalSeconds = max(0, totalSeconds)
+        self.firstOnDate = firstOnDate
+        self.lastOnDate = lastOnDate
+        self.isCurrentlyOn = isCurrentlyOn
+    }
+
+    public var totalMinutes: Int {
+        guard totalSeconds > 0 else { return 0 }
+        return max(1, Int((totalSeconds / 60.0).rounded()))
+    }
+}
+
+public struct DayAttendanceSnapshot: Equatable, Sendable {
+    public let dateKey: String
+    public let date: Date
+    public let isToday: Bool
+    public let record: DailyAttendanceRecord?
+    public let screen: DailyScreenSummary?
+    /// Live elapsed minutes since clock-in when clocked in today without clock-out.
+    public let liveWorkMinutes: Int?
+
+    public init(
+        dateKey: String,
+        date: Date,
+        isToday: Bool,
+        record: DailyAttendanceRecord?,
+        screen: DailyScreenSummary?,
+        liveWorkMinutes: Int?
+    ) {
+        self.dateKey = dateKey
+        self.date = date
+        self.isToday = isToday
+        self.record = record
+        self.screen = screen
+        self.liveWorkMinutes = liveWorkMinutes
+    }
+
+    public var completedWorkMinutes: Int? {
+        record?.completedWorkMinutes
+    }
+
+    public var effectiveWorkMinutes: Int? {
+        completedWorkMinutes ?? liveWorkMinutes
+    }
+
+    public var isWorking: Bool {
+        isToday && record?.clockInMinutes != nil && record?.clockOutMinutes == nil
+    }
+}
+
+public struct MonthlyAttendanceSummary: Equatable, Sendable {
+    public let month: YearMonth
+    public let isCurrentMonth: Bool
+    public let today: DayAttendanceSnapshot
+    public let completedDays: Int
+    public let totalWorkMinutes: Int
+    public let averageWorkMinutes: Double?
+    public let screenDays: Int
+    public let totalScreenSeconds: TimeInterval
+    public let averageScreenSeconds: Double?
+    /// Newest-first days with attendance or screen-on activity (always includes today for current month).
+    public let listDays: [DayAttendanceSnapshot]
+    /// Chronological days in the month (1...lastVisibleDay) for daily bar chart.
+    public let chartDays: [DayAttendanceSnapshot]
+
+    public init(
+        month: YearMonth,
+        isCurrentMonth: Bool,
+        today: DayAttendanceSnapshot,
+        completedDays: Int,
+        totalWorkMinutes: Int,
+        averageWorkMinutes: Double?,
+        screenDays: Int,
+        totalScreenSeconds: TimeInterval,
+        averageScreenSeconds: Double?,
+        listDays: [DayAttendanceSnapshot],
+        chartDays: [DayAttendanceSnapshot]
+    ) {
+        self.month = month
+        self.isCurrentMonth = isCurrentMonth
+        self.today = today
+        self.completedDays = completedDays
+        self.totalWorkMinutes = totalWorkMinutes
+        self.averageWorkMinutes = averageWorkMinutes
+        self.screenDays = screenDays
+        self.totalScreenSeconds = totalScreenSeconds
+        self.averageScreenSeconds = averageScreenSeconds
+        self.listDays = listDays
+        self.chartDays = chartDays
+    }
+}
+
+public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
+    public var schemaVersion: Int
+    public var records: [String: DailyAttendanceRecord]
+    public var screenIntervals: [ScreenOnInterval]
+    public var lastBackfillTimestamp: TimeInterval?
+
+    public init(
+        schemaVersion: Int = 1,
+        records: [String: DailyAttendanceRecord] = [:],
+        screenIntervals: [ScreenOnInterval] = [],
+        lastBackfillTimestamp: TimeInterval? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.records = records
+        self.screenIntervals = screenIntervals
+        self.lastBackfillTimestamp = lastBackfillTimestamp
+    }
+}
+
+public struct StatusBanner: Equatable, Sendable {
+    public let title: String
+    public let message: String
+    public let tone: String
+
+    public init(title: String, message: String, tone: String = "warning") {
+        self.title = title
+        self.message = message
+        self.tone = tone
+    }
+}
+
+public enum AttendanceEditError: Error, Equatable, Sendable {
+    case invalidDate(String)
+    case invalidClockIn(String)
+    case invalidClockOut(String)
+    case clockOutBeforeClockIn
+    case noScreenDataAvailable
+
+    public func localizedMessage(locale: AttendanceLocale) -> String {
+        switch self {
+        case let .invalidDate(raw):
+            return locale.t(
+                "日期格式无效（\(raw)），请使用 YYYY-MM-DD（如 2026-12-07）。",
+                "Invalid date (\(raw)). Use YYYY-MM-DD (e.g. 2026-12-07)."
+            )
+        case let .invalidClockIn(raw):
+            return locale.t(
+                "上班时间格式无效（\(raw)），请使用 HH:mm（如 09:05）。",
+                "Invalid clock-in time (\(raw)). Use HH:mm (e.g. 09:05)."
+            )
+        case let .invalidClockOut(raw):
+            return locale.t(
+                "下班时间格式无效（\(raw)），请使用 HH:mm（如 18:30，跨夜可填 24:30）。",
+                "Invalid clock-out time (\(raw)). Use HH:mm (e.g. 18:30, or 24:30 for overnight)."
+            )
+        case .clockOutBeforeClockIn:
+            return locale.t(
+                "下班时间不能早于上班时间（跨夜加班请填写 24:30 等格式）。",
+                "Clock-out cannot be earlier than clock-in (use 24:30 for overnight shifts)."
+            )
+        case .noScreenDataAvailable:
+            return locale.t(
+                "该日期暂无亮屏记录可供填充。",
+                "No screen-on record is available for that date."
+            )
+        }
+    }
+}

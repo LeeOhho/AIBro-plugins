@@ -1,0 +1,479 @@
+import Foundation
+import Testing
+@testable import AttendanceCore
+
+private final class StubScreenProbe: ScreenStateProbing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initial: Bool) {
+        self.value = initial
+    }
+
+    func set(_ next: Bool) {
+        lock.withLock { value = next }
+    }
+
+    func isScreenActivelyOn() -> Bool {
+        lock.withLock { value }
+    }
+}
+
+private struct StubBackfiller: ScreenLogBackfilling {
+    let intervals: [ScreenOnInterval]
+
+    func collectIntervals(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval] {
+        intervals
+    }
+}
+
+private final class MessageRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var messages: [[String: Any]] = []
+
+    func append(_ msg: [String: Any]) {
+        lock.withLock { messages.append(msg) }
+    }
+
+    func all() -> [[String: Any]] {
+        lock.withLock { messages }
+    }
+
+    func response(for id: Int) -> [String: Any]? {
+        lock.withLock {
+            messages.last { ($0["id"] as? Int) == id }?["result"] as? [String: Any]
+        }
+    }
+
+    func clear() {
+        lock.withLock { messages.removeAll() }
+    }
+}
+
+private func makeShanghaiCalendar() -> Calendar {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+    return cal
+}
+
+private func makeDate(_ y: Int, _ m: Int, _ d: Int, _ hh: Int, _ mm: Int, _ ss: Int = 0, cal: Calendar) -> Date {
+    var comps = DateComponents()
+    comps.calendar = cal
+    comps.timeZone = cal.timeZone
+    comps.year = y
+    comps.month = m
+    comps.day = d
+    comps.hour = hh
+    comps.minute = mm
+    comps.second = ss
+    return cal.date(from: comps)!
+}
+
+@Suite("AttendanceCore")
+struct AttendanceCoreTests {
+    @Test("Flexible time parser accepts standard, full-width, 4-digit, and overnight formats")
+    func timeParsing() {
+        #expect(AttendanceTime.parseTimeMinutes("09:05", allowOvernight: false) == 545)
+        #expect(AttendanceTime.parseTimeMinutes("9:05", allowOvernight: false) == 545)
+        #expect(AttendanceTime.parseTimeMinutes("0905", allowOvernight: false) == 545)
+        #expect(AttendanceTime.parseTimeMinutes("０９：０５", allowOvernight: false) == 545)
+        #expect(AttendanceTime.parseTimeMinutes("18:30:45", allowOvernight: false) == 1110)
+
+        // Overnight only permitted when allowOvernight == true
+        #expect(AttendanceTime.parseTimeMinutes("24:30", allowOvernight: false) == nil)
+        #expect(AttendanceTime.parseTimeMinutes("24:30", allowOvernight: true) == 1470)
+        #expect(AttendanceTime.parseTimeMinutes("+1 00:30", allowOvernight: true) == 1470)
+        #expect(AttendanceTime.parseTimeMinutes("次日 01:15", allowOvernight: true) == 1515)
+
+        // Invalid inputs
+        #expect(AttendanceTime.parseTimeMinutes("25:99", allowOvernight: true) == nil)
+        #expect(AttendanceTime.parseTimeMinutes("31:00", allowOvernight: true) == nil)
+        #expect(AttendanceTime.parseTimeMinutes("abc", allowOvernight: true) == nil)
+        #expect(AttendanceTime.parseTimeMinutes("", allowOvernight: true) == nil)
+    }
+
+    @Test("Clock in, live elapsed work hours, clock out, and overnight grace")
+    func clockInAndOut() {
+        let cal = makeShanghaiCalendar()
+        let store = AttendanceStore(calendar: cal)
+
+        let tIn = makeDate(2026, 12, 7, 9, 15, cal: cal)
+        let inRec = store.clockIn(now: tIn)
+        #expect(inRec.date == "2026-12-07")
+        #expect(inRec.clockInMinutes == 9 * 60 + 15)
+        #expect(inRec.clockOutMinutes == nil)
+
+        // Live elapsed at 11:45 = 2h 30m (150 min)
+        let tMid = makeDate(2026, 12, 7, 11, 45, cal: cal)
+        let midSnap = store.daySnapshot(for: "2026-12-07", now: tMid)
+        #expect(midSnap?.isWorking == true)
+        #expect(midSnap?.liveWorkMinutes == 150)
+        #expect(midSnap?.completedWorkMinutes == nil)
+
+        // Clock out at 18:45 = 9h 30m (570 min)
+        let tOut = makeDate(2026, 12, 7, 18, 45, cal: cal)
+        let outRec = store.clockOut(now: tOut)
+        #expect(outRec.completedWorkMinutes == 570)
+
+        // Overnight grace: clock in Dec 8 10:00, clock out Dec 9 00:30 -> closes Dec 8 as 24:30 (14h 30m)
+        store.clockIn(now: makeDate(2026, 12, 8, 10, 0, cal: cal))
+        let lateOut = store.clockOut(now: makeDate(2026, 12, 9, 0, 30, cal: cal))
+        #expect(lateOut.date == "2026-12-08")
+        #expect(lateOut.clockOutMinutes == 24 * 60 + 30)
+        #expect(lateOut.completedWorkMinutes == 14 * 60 + 30)
+    }
+
+    @Test("Manual editing, screen-time autofill, validation, monthly average, and disk persistence")
+    func manualEditMonthlyStatsAndPersistence() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let now = makeDate(2026, 12, 7, 19, 0, cal: cal)
+        let store = AttendanceStore(calendar: cal)
+        store.configure(dataDirectory: tmpDir.path)
+
+        // Day 1: 09:00 - 18:00 (9h = 540m)
+        let r1 = store.editDay(dateRaw: "2026-12-01", clockInRaw: "09:00", clockOutRaw: "18:00", now: now)
+        #expect((try? r1.get()?.completedWorkMinutes) == 540)
+
+        // Day 2: 09:30 - 19:30 (10h = 600m)
+        let r2 = store.editDay(dateRaw: "2026-12-02", clockInRaw: "09:30", clockOutRaw: "19:30", now: now)
+        #expect((try? r2.get()?.completedWorkMinutes) == 600)
+
+        // Day 3: incomplete (only clock-in) -> must NOT skew monthly average!
+        let r3 = store.editDay(dateRaw: "2026-12-03", clockInRaw: "09:00", clockOutRaw: "", now: now)
+        #expect((try? r3.get()?.completedWorkMinutes) == nil)
+
+        // Invalid: clock-out earlier than clock-in
+        let bad = store.editDay(dateRaw: "2026-12-04", clockInRaw: "18:00", clockOutRaw: "09:00", now: now)
+        #expect(bad == .failure(.clockOutBeforeClockIn))
+
+        // Screen-on interval on Dec 4: 09:20 - 18:50 -> fill from screen times
+        let sStart = makeDate(2026, 12, 4, 9, 20, cal: cal)
+        let sEnd = makeDate(2026, 12, 4, 18, 50, cal: cal)
+        store.mergeBackfillIntervals([ScreenOnInterval(start: sStart.timeIntervalSince1970, end: sEnd.timeIntervalSince1970)], through: now)
+        let r4 = store.editDay(dateRaw: "2026-12-04", clockInRaw: "", clockOutRaw: "", useScreenTimes: true, now: now)
+        #expect((try? r4.get()?.clockInMinutes) == 9 * 60 + 20)
+        #expect((try? r4.get()?.clockOutMinutes) == 18 * 60 + 50)
+        #expect((try? r4.get()?.completedWorkMinutes) == 570) // 9.5h
+
+        // Monthly average across 3 completed days: (540 + 600 + 570) / 3 = 570 min = 9.5h
+        let summary = store.monthlySummary(for: YearMonth(year: 2026, month: 12), now: now)
+        #expect(summary.completedDays == 3)
+        #expect(summary.totalWorkMinutes == 1710)
+        #expect(summary.averageWorkMinutes == 570.0)
+
+        // Reload from disk in a fresh AttendanceStore instance
+        let reloaded = AttendanceStore(calendar: cal)
+        reloaded.configure(dataDirectory: tmpDir.path)
+        let reloadedSummary = reloaded.monthlySummary(for: YearMonth(year: 2026, month: 12), now: now)
+        #expect(reloadedSummary.completedDays == 3)
+        #expect(reloadedSummary.averageWorkMinutes == 570.0)
+
+        // Clear Day 2 -> avg becomes (540 + 570) / 2 = 555 min
+        let cleared = reloaded.editDay(dateRaw: "2026-12-02", clockInRaw: "", clockOutRaw: "", clearRecord: true, now: now)
+        #expect((try? cleared.get()) == nil)
+        let afterClear = reloaded.monthlySummary(for: YearMonth(year: 2026, month: 12), now: now)
+        #expect(afterClear.completedDays == 2)
+        #expect(afterClear.averageWorkMinutes == 555.0)
+    }
+
+    @Test("Screen-on log reconstruction handles DesktopMode with Keep-Screen-On noise and overnight first-wake")
+    func desktopScreenOnReconstructionAndOvernightFirstWake() {
+        let cal = makeShanghaiCalendar()
+        let windowStart = makeDate(2026, 12, 6, 0, 0, cal: cal)
+        let now = makeDate(2026, 12, 7, 11, 0, cal: cal)
+
+        let rawEvents: [ScreenLogEvent] = [
+            // Dec 6 morning monitor turns ON at 09:20
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 6, 9, 20, cal: cal),
+                process: "powerd",
+                category: "displayState",
+                message: "DesktopMode set 1 with battery 0"
+            )!,
+            // Dec 7 01:08 monitor turns OFF
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 7, 1, 8, cal: cal),
+                process: "powerd",
+                category: "displayState",
+                message: "DesktopMode set 0 with battery 0"
+            )!,
+            // Keep-Screen-On assertion noise at 04:00 while monitor is physically OFF -> MUST be ignored!
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 7, 4, 0, cal: cal),
+                process: "powerd",
+                category: "systemLoad",
+                message: "hidActive:0 displayOff:0 assertionActivityValid:1"
+            )!,
+            // Dec 7 09:20 monitor turns ON again
+            MacOSScreenLogBackfiller.parseOSLogEntry(
+                date: makeDate(2026, 12, 7, 9, 20, cal: cal),
+                process: "powerd",
+                category: "displayState",
+                message: "DesktopMode set 1 with battery 0"
+            )!,
+            // VirtualDisplay event must be ignored completely
+        ]
+
+        // Verify VirtualDisplay is ignored while IOMFBDisplay is parsed
+        let virt = MacOSScreenLogBackfiller.parseOSLogEntry(
+            date: makeDate(2026, 12, 7, 1, 8, cal: cal),
+            process: "WindowServer",
+            category: "DisplayState",
+            message: "VirtualDisplay::set_display_state display_id=91 current_state=off target_state=on"
+        )
+        #expect(virt == nil)
+
+        let phys = MacOSScreenLogBackfiller.parseOSLogEntry(
+            date: makeDate(2026, 12, 7, 9, 20, cal: cal),
+            process: "WindowServer",
+            category: "DisplayState",
+            message: "IOMFBDisplay::set_display_state display_id=3 current_state=off target_state=on"
+        )
+        #expect(phys?.signal == .physicalDisplay(displayID: 3, on: true))
+
+        let intervals = MacOSScreenLogBackfiller.reconstructIntervals(
+            from: rawEvents,
+            windowStart: windowStart,
+            windowEnd: now,
+            isCurrentlyOn: true
+        )
+        #expect(intervals.count == 2)
+
+        let store = AttendanceStore(calendar: cal)
+        store.mergeBackfillIntervals(intervals, through: now)
+
+        // Dec 7 has overnight tail [00:00, 01:08] (68 min) + morning [09:20, 11:00] (100 min) = 168 min total
+        // First screen-on MUST report 09:20 (fresh morning wake, not midnight carryover 00:00!)
+        // Last screen-on reports 11:00
+        let dec7 = store.dailyScreenSummary(for: "2026-12-07", now: now)
+        #expect(dec7 != nil)
+        #expect(dec7?.totalMinutes == 168)
+        #expect(AttendanceTime.formatClockDate(dec7!.firstOnDate, calendar: cal) == "09:20")
+        #expect(AttendanceTime.formatClockDate(dec7!.lastOnDate, calendar: cal) == "11:00")
+    }
+
+    @Test("Pmset fallback parser handles Display on/off, Sleep, Wake, and ignores DarkWake")
+    func pmsetLogParser() {
+        let cal = makeShanghaiCalendar()
+        let sample = """
+        2026-12-07 03:00:00 +0800 Wake                  DarkWake from Deep Idle [CDNP]
+        2026-12-07 09:05:00 +0800 Notification          Display is turned on
+        2026-12-07 12:05:00 +0800 Notification          Display is turned off
+        2026-12-07 13:30:00 +0800 Wake                  Wake from Deep Idle [CDNVA]
+        2026-12-07 18:30:00 +0800 Sleep                 Entering Sleep state due to 'Clamshell Sleep'
+        """
+        let events = MacOSScreenLogBackfiller.parsePmsetLog(sample, calendar: cal)
+        #expect(events.count == 4) // DarkWake excluded!
+
+        let start = makeDate(2026, 12, 7, 0, 0, cal: cal)
+        let end = makeDate(2026, 12, 7, 20, 0, cal: cal)
+        let intervals = MacOSScreenLogBackfiller.reconstructIntervals(
+            from: events,
+            windowStart: start,
+            windowEnd: end,
+            isCurrentlyOn: false
+        )
+        #expect(intervals.count == 2)
+        let totalMinutes = Int((intervals.reduce(0) { $0 + $1.duration } / 60.0).rounded())
+        #expect(totalMinutes == 480) // 3h + 5h = 8h
+    }
+
+    @Test("Live sampler bridges continuous ticks and splits across sleep gaps")
+    func liveSamplerBridgingAndSplitting() {
+        let cal = makeShanghaiCalendar()
+        let store = AttendanceStore(calendar: cal)
+
+        let t0 = makeDate(2026, 12, 7, 9, 0, 0, cal: cal)
+        let t1 = makeDate(2026, 12, 7, 9, 0, 15, cal: cal)
+        let t2 = makeDate(2026, 12, 7, 9, 1, 0, cal: cal)
+        let t3 = makeDate(2026, 12, 7, 10, 0, 0, cal: cal) // 59-min sleep gap!
+        let t4 = makeDate(2026, 12, 7, 10, 0, 30, cal: cal)
+
+        #expect(store.recordLiveScreenSample(isScreenOn: true, at: t0) == true)
+        #expect(store.recordLiveScreenSample(isScreenOn: true, at: t1) == false)
+        #expect(store.recordLiveScreenSample(isScreenOn: true, at: t2) == false)
+        #expect(store.recordLiveScreenSample(isScreenOn: true, at: t3) == false)
+        #expect(store.recordLiveScreenSample(isScreenOn: true, at: t4) == false)
+
+        #expect(store.screenIntervals.count == 2)
+        let summary = store.dailyScreenSummary(for: "2026-12-07", now: t4)
+        #expect(summary?.totalSeconds == 90)
+        #expect(AttendanceTime.formatClockDate(summary!.firstOnDate, calendar: cal) == "09:00")
+        #expect(AttendanceTime.formatClockDate(summary!.lastOnDate, calendar: cal) == "10:00")
+    }
+
+    @Test("JSON-RPC server lifecycle, bilingual switching, Direction A visual rules, and form actions")
+    func jsonRPCEndToEndAndVisualCompliance() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 7, 10, 30, cal: cal)
+        let probe = StubScreenProbe(true)
+        let screenInterval = ScreenOnInterval(
+            start: makeDate(2026, 12, 7, 9, 20, cal: cal).timeIntervalSince1970,
+            end: now.timeIntervalSince1970
+        )
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: probe,
+            logBackfiller: StubBackfiller(intervals: [screenInterval]),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            now: now
+        )
+
+        // 1. Handshake in Chinese
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans"],
+        ], now: now)
+        let hs = try #require(recorder.response(for: 1))
+        #expect(hs["protocolVersion"] as? Int == 1)
+        #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
+        #expect(hs["pluginVersion"] as? String == "1.0.0")
+
+        // Backfill screen-on interval
+        server.runBackfillSync(now: now, fullLookback: true)
+
+        // 2. Render page before clocking in -> verify Direction A visual constraints
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: now)
+        let page1 = try #require(recorder.response(for: 2))
+        #expect(page1["title"] as? String == "考勤助手")
+        let headerActions = try #require(page1["headerActions"] as? [[String: Any]])
+        #expect(headerActions.count == 2)
+        #expect(headerActions[0]["id"] as? String == "clock-in")
+        #expect(headerActions[0]["style"] as? String == "primary")
+        #expect(headerActions[1]["id"] as? String == "clock-out")
+        #expect(headerActions[1]["style"] as? String == "secondary")
+        #expect(countPrimaryActions(in: page1) <= 1)
+
+        // 3. Render popover -> MUST NOT contain any "form" and at most 1 primary action
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "popover.render", "params": [:]], now: now)
+        let pop = try #require(recorder.response(for: 3))
+        let popData = try JSONSerialization.data(withJSONObject: pop)
+        let popJSON = String(decoding: popData, as: UTF8.self)
+        #expect(!popJSON.contains("\"form\""))
+        #expect(countPrimaryActions(in: pop) <= 1)
+
+        // 4. Clock in via page.action -> clock-out becomes the single primary button
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "page.action",
+            "params": ["actionId": "clock-in"],
+        ], now: now)
+        let pageAfterIn = try #require(recorder.response(for: 4))
+        let actionsAfterIn = try #require(pageAfterIn["headerActions"] as? [[String: Any]])
+        #expect(actionsAfterIn[0]["style"] as? String == "secondary")
+        #expect(actionsAfterIn[1]["style"] as? String == "primary")
+        #expect(countPrimaryActions(in: pageAfterIn) <= 1)
+
+        // 5. Clock out 8h 30m later (19:00) -> both header buttons become secondary (calm completed state)
+        let later = makeDate(2026, 12, 7, 19, 0, cal: cal)
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "page.action",
+            "params": ["actionId": "clock-out"],
+        ], now: later)
+        let pageAfterOut = try #require(recorder.response(for: 5))
+        let actionsAfterOut = try #require(pageAfterOut["headerActions"] as? [[String: Any]])
+        #expect(actionsAfterOut[0]["style"] as? String == "secondary")
+        #expect(actionsAfterOut[1]["style"] as? String == "secondary")
+
+        // 6. Manual edit via Host-shaped form payload (`payload.values`)
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "page.action",
+            "params": [
+                "actionId": "edit-day-2026-12-07",
+                "payload": [
+                    "date": "2026-12-07",
+                    "values": [
+                        "clockIn": "09:00",
+                        "clockOut": "18:30",
+                        "useScreenTimes": false,
+                        "clearRecord": false,
+                    ],
+                ],
+            ],
+        ], now: later)
+        let pageEdited = try #require(recorder.response(for: 6))
+        let subtitleEdited = try #require(pageEdited["subtitle"] as? String)
+        #expect(subtitleEdited.contains("09:00–18:30"))
+        #expect(subtitleEdited.contains("9.5h"))
+
+        // 7. Switch locale to English -> page & menubar update cleanly
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "method": "plugin.localeChanged",
+            "params": ["locale": "en"],
+        ], now: later)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.render", "params": [:]], now: later)
+        let enPage = try #require(recorder.response(for: 7))
+        #expect(enPage["title"] as? String == "Attendance")
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "menubar.render", "params": [:]], now: later)
+        let enMenu = try #require(recorder.response(for: 8))
+        #expect(enMenu["pluginName"] as? String == "Attendance")
+        #expect(enMenu["compactText"] as? String == "9.5h")
+    }
+
+    @Test("Manifest satisfies zero-config and bilingual contract")
+    func manifestValidation() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        let pluginRoot = testFile
+            .deletingLastPathComponent() // AttendancePluginTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // attendance
+        let manifestURL = pluginRoot.appendingPathComponent("manifest.json")
+        let data = try Data(contentsOf: manifestURL)
+        let manifest = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
+        #expect(manifest["name"] as? String == "考勤助手")
+        #expect(manifest["nameEn"] as? String == "Attendance")
+        #expect(manifest["version"] as? String == "1.0.0")
+        #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
+        let options = try #require(manifest["optionsSchema"] as? [Any])
+        #expect(options.isEmpty) // Zero-config Direction A discipline
+        let slots = try #require(manifest["slots"] as? [String: Any])
+        let sidebar = try #require(slots["sidebarPage"] as? [String: Any])
+        #expect(sidebar["title"] as? String == "考勤助手")
+        #expect(sidebar["titleEn"] as? String == "Attendance")
+    }
+}
+
+private func countPrimaryActions(in document: [String: Any]) -> Int {
+    var count = 0
+    if let headerActions = document["headerActions"] as? [[String: Any]] {
+        count += headerActions.filter { ($0["style"] as? String) == "primary" }.count
+    }
+    if let blocks = document["blocks"] as? [[String: Any]] {
+        for block in blocks {
+            if let actions = block["actions"] as? [[String: Any]] {
+                count += actions.filter { ($0["style"] as? String) == "primary" }.count
+            }
+            if let items = block["items"] as? [[String: Any]], (block["type"] as? String) == "actions" {
+                count += items.filter { ($0["style"] as? String) == "primary" }.count
+            }
+            if let action = block["action"] as? [String: Any], (action["style"] as? String) == "primary" {
+                count += 1
+            }
+            if let rows = block["rows"] as? [[String: Any]] {
+                for row in rows {
+                    if let action = row["action"] as? [String: Any], (action["style"] as? String) == "primary" {
+                        count += 1
+                    }
+                }
+            }
+        }
+    }
+    return count
+}
