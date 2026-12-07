@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.attendance",
   "name": "考勤助手",
   "nameEn": "Attendance",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "minHostVersion": "1.2.4",
-  "summary": "一键打卡与工作日一键补考勤（跳过周末），支持手动修改、每日/月均工时、有效亮屏时长（排除锁屏与屏保）及今日键盘敲击次数匿名统计。",
-  "summaryEn": "One-click clock in/out and workday auto-fill (skipping weekends), manual edits, daily & monthly average hours, active screen-on tracking (excluding lock screen & screensaver), and zero-permission daily keystroke count.",
+  "summary": "一键打卡（最早记上班、最晚记下班）与工作日一键补考勤（跳过周末），支持手动修改、每日/月均工时、有效亮屏时长（排除锁屏与屏保）及今日键盘敲击次数匿名统计。",
+  "summaryEn": "One-click punch (earliest in, latest out) and workday auto-fill (skipping weekends), manual edits, daily & monthly average hours, active screen-on tracking (excluding lock screen & screensaver), and zero-permission daily keystroke count.",
   "icon": "clock.badge.checkmark",
   "runtime": {
     "kind": "executable",

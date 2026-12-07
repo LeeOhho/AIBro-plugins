@@ -174,7 +174,113 @@ public final class AttendanceStore {
         }
     }
 
-    // MARK: - Clock In / Clock Out / Manual Edit
+    // MARK: - Unified Punch / Legacy Clock In & Out / Manual Edit
+
+    /// Unified single-button punch:
+    /// - First punch of the day sets `clockInMinutes` (上班).
+    /// - Repeated punches keep the earliest punch as `clockInMinutes` (上班) and the latest punch as `clockOutMinutes` (下班).
+    /// - Fully compatible with all existing/legacy `DailyAttendanceRecord` data (including manual edits, partial records, and auto-filled days).
+    /// - Overnight grace: before 05:00, if today has no record yet and yesterday has an open or overnight shift, updates yesterday's clock-out.
+    @discardableResult
+    public func punch(now: Date) -> PunchOutcome {
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        let mins = AttendanceTime.minutesOfDay(for: now, calendar: calendar)
+
+        // Overnight grace: before 05:00, if today has no punches yet, close or extend yesterday's overnight shift.
+        let todayRecord = ledger.records[todayKey]
+        if mins < Self.overnightCutoffHour * 60,
+           (todayRecord == nil || todayRecord?.isEmpty == true),
+           let yesterdayDate = calendar.date(byAdding: .day, value: -1, to: now) {
+            let yesterdayKey = AttendanceTime.dateKey(for: yesterdayDate, calendar: calendar)
+            if var yesterdayRec = ledger.records[yesterdayKey],
+               yesterdayRec.clockInMinutes != nil {
+                let overnightMins = 24 * 60 + mins
+                if yesterdayRec.clockOutMinutes == nil {
+                    yesterdayRec.clockOutMinutes = overnightMins
+                    yesterdayRec.updatedAt = now.timeIntervalSince1970
+                    ledger.records[yesterdayKey] = yesterdayRec
+                    saveNow()
+                    return PunchOutcome(record: yesterdayRec, kind: .overnightClockOut, punchMinutes: overnightMins)
+                }
+                if let existingOut = yesterdayRec.clockOutMinutes, existingOut >= 24 * 60 {
+                    if overnightMins > existingOut {
+                        yesterdayRec.clockOutMinutes = overnightMins
+                        yesterdayRec.updatedAt = now.timeIntervalSince1970
+                        ledger.records[yesterdayKey] = yesterdayRec
+                        saveNow()
+                        return PunchOutcome(record: yesterdayRec, kind: .overnightClockOut, punchMinutes: overnightMins)
+                    } else {
+                        return PunchOutcome(record: yesterdayRec, kind: .unchanged, punchMinutes: overnightMins)
+                    }
+                }
+            }
+        }
+
+        var rec = todayRecord ?? DailyAttendanceRecord(date: todayKey, updatedAt: now.timeIntervalSince1970)
+        switch (rec.clockInMinutes, rec.clockOutMinutes) {
+        case (nil, nil):
+            rec.clockInMinutes = mins
+            rec.clockOutMinutes = nil
+            rec.updatedAt = now.timeIntervalSince1970
+            ledger.records[todayKey] = rec
+            saveNow()
+            return PunchOutcome(record: rec, kind: .clockedIn, punchMinutes: mins)
+
+        case let (existingIn?, nil):
+            if mins > existingIn {
+                rec.clockOutMinutes = mins
+                rec.updatedAt = now.timeIntervalSince1970
+                ledger.records[todayKey] = rec
+                saveNow()
+                return PunchOutcome(record: rec, kind: .clockedOut, punchMinutes: mins)
+            } else if mins < existingIn {
+                rec.clockInMinutes = mins
+                rec.clockOutMinutes = existingIn
+                rec.updatedAt = now.timeIntervalSince1970
+                ledger.records[todayKey] = rec
+                saveNow()
+                return PunchOutcome(record: rec, kind: .extendedEarlierIn, punchMinutes: mins)
+            } else {
+                // Same-minute repeat right after first punch: stay in working state instead of creating a 0m shift.
+                return PunchOutcome(record: rec, kind: .unchanged, punchMinutes: mins)
+            }
+
+        case let (nil, existingOut?):
+            // Legacy partial record with only clock-out: earliest = clockIn, latest = clockOut.
+            if mins < existingOut {
+                rec.clockInMinutes = mins
+                rec.clockOutMinutes = existingOut
+                rec.updatedAt = now.timeIntervalSince1970
+                ledger.records[todayKey] = rec
+                saveNow()
+                return PunchOutcome(record: rec, kind: .extendedEarlierIn, punchMinutes: mins)
+            } else if mins > existingOut {
+                rec.clockInMinutes = existingOut
+                rec.clockOutMinutes = mins
+                rec.updatedAt = now.timeIntervalSince1970
+                ledger.records[todayKey] = rec
+                saveNow()
+                return PunchOutcome(record: rec, kind: .clockedOut, punchMinutes: mins)
+            } else {
+                return PunchOutcome(record: rec, kind: .unchanged, punchMinutes: mins)
+            }
+
+        case let (existingIn?, existingOut?):
+            let earliest = min(existingIn, mins)
+            let latest = max(existingOut, mins)
+            if earliest != existingIn || latest != existingOut {
+                let kind: PunchKind = latest > existingOut ? .clockedOut : .extendedEarlierIn
+                rec.clockInMinutes = earliest
+                rec.clockOutMinutes = latest
+                rec.updatedAt = now.timeIntervalSince1970
+                ledger.records[todayKey] = rec
+                saveNow()
+                return PunchOutcome(record: rec, kind: kind, punchMinutes: mins)
+            } else {
+                return PunchOutcome(record: rec, kind: .unchanged, punchMinutes: mins)
+            }
+        }
+    }
 
     @discardableResult
     public func clockIn(now: Date) -> DailyAttendanceRecord {

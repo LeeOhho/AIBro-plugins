@@ -353,7 +353,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.0.4")
+        #expect(hs["pluginVersion"] as? String == "1.0.5")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -363,46 +363,65 @@ struct AttendanceCoreTests {
         let page1 = try #require(recorder.response(for: 2))
         #expect(page1["title"] as? String == "考勤助手")
         let headerActions = try #require(page1["headerActions"] as? [[String: Any]])
-        #expect(headerActions.count == 2)
-        #expect(headerActions[0]["id"] as? String == "clock-in")
+        #expect(headerActions.count == 1)
+        #expect(headerActions[0]["id"] as? String == "punch")
+        #expect(headerActions[0]["title"] as? String == "打卡")
         #expect(headerActions[0]["style"] as? String == "primary")
-        #expect(headerActions[1]["id"] as? String == "clock-out")
-        #expect(headerActions[1]["style"] as? String == "secondary")
         #expect(countPrimaryActions(in: page1) <= 1)
 
-        // 3. Render popover -> MUST NOT contain any "form" and at most 1 primary action
+        // 3. Render popover -> MUST NOT contain any "form", single unified Punch button, at most 1 primary action
         server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "popover.render", "params": [:]], now: now)
         let pop = try #require(recorder.response(for: 3))
         let popData = try JSONSerialization.data(withJSONObject: pop)
         let popJSON = String(decoding: popData, as: UTF8.self)
+        let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
+        let popHero = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-today-hero" })
+        let popHeroActions = try #require(popHero["actions"] as? [[String: Any]])
+        #expect(popHeroActions.count == 1)
+        #expect(popHeroActions[0]["id"] as? String == "punch")
+        #expect(popHeroActions[0]["title"] as? String == "打卡")
+        #expect(popHeroActions[0]["style"] as? String == "primary")
         #expect(!popJSON.contains("\"form\""))
         #expect(countPrimaryActions(in: pop) <= 1)
 
-        // 4. Clock in via page.action -> clock-out becomes the single primary button
+        // 4. First Punch at 10:30 -> records earliest as clock-in; button remains primary until shift completes
         server.handleMessageSync([
             "jsonrpc": "2.0",
             "id": 4,
             "method": "page.action",
-            "params": ["actionId": "clock-in"],
+            "params": ["actionId": "punch"],
         ], now: now)
         let pageAfterIn = try #require(recorder.response(for: 4))
         let actionsAfterIn = try #require(pageAfterIn["headerActions"] as? [[String: Any]])
-        #expect(actionsAfterIn[0]["style"] as? String == "secondary")
-        #expect(actionsAfterIn[1]["style"] as? String == "primary")
+        #expect(actionsAfterIn.count == 1)
+        #expect(actionsAfterIn[0]["style"] as? String == "primary")
+        #expect((pageAfterIn["subtitle"] as? String)?.contains("10:30") == true)
         #expect(countPrimaryActions(in: pageAfterIn) <= 1)
 
-        // 5. Clock out 8h 30m later (19:00) -> both header buttons become secondary (calm completed state)
+        // 5. Second Punch at 18:00 -> records latest as clock-out; button transitions to calm secondary
+        let midOut = makeDate(2026, 12, 7, 18, 0, cal: cal)
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "page.action",
+            "params": ["actionId": "punch"],
+        ], now: midOut)
+        let pageAfterMidOut = try #require(recorder.response(for: 50))
+        #expect((pageAfterMidOut["subtitle"] as? String)?.contains("10:30–18:00") == true)
+
+        // 5b. Third Punch at 19:00 -> keeps earliest 10:30 and updates latest clock-out to 19:00!
         let later = makeDate(2026, 12, 7, 19, 0, cal: cal)
         server.handleMessageSync([
             "jsonrpc": "2.0",
             "id": 5,
             "method": "page.action",
-            "params": ["actionId": "clock-out"],
+            "params": ["actionId": "punch"],
         ], now: later)
         let pageAfterOut = try #require(recorder.response(for: 5))
         let actionsAfterOut = try #require(pageAfterOut["headerActions"] as? [[String: Any]])
+        #expect(actionsAfterOut.count == 1)
         #expect(actionsAfterOut[0]["style"] as? String == "secondary")
-        #expect(actionsAfterOut[1]["style"] as? String == "secondary")
+        #expect((pageAfterOut["subtitle"] as? String)?.contains("10:30–19:00") == true)
 
         // 6. Manual edit via Host-shaped form payload (`payload.values`)
         server.handleMessageSync([
@@ -436,6 +455,8 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.render", "params": [:]], now: later)
         let enPage = try #require(recorder.response(for: 7))
         #expect(enPage["title"] as? String == "Attendance")
+        let enHeaderActions = try #require(enPage["headerActions"] as? [[String: Any]])
+        #expect(enHeaderActions.first?["title"] as? String == "Punch")
 
         server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "menubar.render", "params": [:]], now: later)
         let enMenu = try #require(recorder.response(for: 8))
@@ -457,7 +478,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.0.4")
+        #expect(manifest["version"] as? String == "1.0.5")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let options = try #require(manifest["optionsSchema"] as? [Any])
         #expect(options.isEmpty) // Zero-config Direction A discipline
@@ -913,6 +934,114 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "menubar.render", "params": [:]], now: nowUI.addingTimeInterval(40))
         let menu = try #require(recorder.response(for: 4))
         #expect((menu["tooltip"] as? String)?.contains("1,234 次") == true)
+    }
+
+    @Test("Unified Punch keeps earliest as clock-in, latest as clock-out, handles overnight and legacy records")
+    func unifiedPunchEarliestInLatestOutAndLegacyCompat() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-unified-punch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // Seed a legacy v1.0.4 ledger with:
+        // - Dec 7: legacy clock-in only (09:00)
+        // - Dec 8: legacy clock-out only (18:00)
+        // - Dec 9: legacy completed shift (09:10 - 17:50)
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "backfillVersion": 2,
+          "weekendCleanupVersion": 1,
+          "preInstallCleanupVersion": 1,
+          "installedDateKey": "2026-12-07",
+          "records": {
+            "2026-12-07": { "date": "2026-12-07", "clockInMinutes": 540, "updatedAt": 1796600000 },
+            "2026-12-08": { "date": "2026-12-08", "clockOutMinutes": 1080, "updatedAt": 1796600000 },
+            "2026-12-09": { "date": "2026-12-09", "clockInMinutes": 550, "clockOutMinutes": 1070, "updatedAt": 1796600000 }
+          }
+        }
+        """
+        let ledgerURL = tmpDir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        try Data(legacyJSON.utf8).write(to: ledgerURL)
+
+        let store = AttendanceStore(calendar: cal)
+        store.configure(dataDirectory: tmpDir.path, now: makeDate(2026, 12, 10, 9, 0, cal: cal))
+
+        // 1. Fresh day (Dec 10): multiple clicks -> earliest = clockIn, latest = clockOut
+        let p1 = store.punch(now: makeDate(2026, 12, 10, 9, 5, cal: cal))
+        #expect(p1.kind == .clockedIn)
+        #expect(p1.record.clockInMinutes == 9 * 60 + 5)
+        #expect(p1.record.clockOutMinutes == nil)
+
+        // Same-minute repeat tap stays open instead of closing with 0m duration
+        let pSame = store.punch(now: makeDate(2026, 12, 10, 9, 5, 40, cal: cal))
+        #expect(pSame.kind == .unchanged)
+        #expect(pSame.record.clockOutMinutes == nil)
+
+        // Second punch at 12:15 -> sets clockOut
+        let p2 = store.punch(now: makeDate(2026, 12, 10, 12, 15, cal: cal))
+        #expect(p2.kind == .clockedOut)
+        #expect(p2.record.clockInMinutes == 9 * 60 + 5)
+        #expect(p2.record.clockOutMinutes == 12 * 60 + 15)
+
+        // Third & fourth punches update latest clockOut while preserving earliest 09:05
+        let p3 = store.punch(now: makeDate(2026, 12, 10, 18, 30, cal: cal))
+        #expect(p3.kind == .clockedOut)
+        #expect(p3.record.clockInMinutes == 9 * 60 + 5)
+        #expect(p3.record.clockOutMinutes == 18 * 60 + 30)
+
+        let p4 = store.punch(now: makeDate(2026, 12, 10, 19, 45, cal: cal))
+        #expect(p4.kind == .clockedOut)
+        #expect(p4.record.clockInMinutes == 9 * 60 + 5)
+        #expect(p4.record.clockOutMinutes == 19 * 60 + 45)
+
+        // Punch inside [09:05, 19:45] leaves earliest and latest intact
+        let pMid = store.punch(now: makeDate(2026, 12, 10, 15, 0, cal: cal))
+        #expect(pMid.kind == .unchanged)
+        #expect(pMid.record.clockInMinutes == 9 * 60 + 5)
+        #expect(pMid.record.clockOutMinutes == 19 * 60 + 45)
+
+        // 2. Legacy compatibility checks
+        // Dec 7 legacy clockIn-only (09:00) + punch at 18:10 -> 09:00–18:10
+        let dec7 = store.punch(now: makeDate(2026, 12, 7, 18, 10, cal: cal))
+        #expect(dec7.kind == .clockedOut)
+        #expect(dec7.record.clockInMinutes == 9 * 60)
+        #expect(dec7.record.clockOutMinutes == 18 * 60 + 10)
+
+        // Dec 8 legacy clockOut-only (18:00) + punch at 09:15 -> 09:15–18:00
+        let dec8 = store.punch(now: makeDate(2026, 12, 8, 9, 15, cal: cal))
+        #expect(dec8.kind == .extendedEarlierIn)
+        #expect(dec8.record.clockInMinutes == 9 * 60 + 15)
+        #expect(dec8.record.clockOutMinutes == 18 * 60)
+
+        // Dec 9 legacy completed (09:10–17:50) -> later punch extends out; earlier punch extends in
+        let dec9Late = store.punch(now: makeDate(2026, 12, 9, 19, 0, cal: cal))
+        #expect(dec9Late.kind == .clockedOut)
+        #expect(dec9Late.record.clockInMinutes == 9 * 60 + 10)
+        #expect(dec9Late.record.clockOutMinutes == 19 * 60)
+        let dec9Early = store.punch(now: makeDate(2026, 12, 9, 8, 40, cal: cal))
+        #expect(dec9Early.kind == .extendedEarlierIn)
+        #expect(dec9Early.record.clockInMinutes == 8 * 60 + 40)
+        #expect(dec9Early.record.clockOutMinutes == 19 * 60)
+
+        // 3. Pre-05:00 overnight shift: Dec 11 open -> Dec 12 01:20 closes & 01:45 extends Dec 11
+        _ = store.punch(now: makeDate(2026, 12, 11, 9, 30, cal: cal))
+        let over1 = store.punch(now: makeDate(2026, 12, 12, 1, 20, cal: cal))
+        #expect(over1.kind == .overnightClockOut)
+        #expect(over1.record.date == "2026-12-11")
+        #expect(over1.record.clockOutMinutes == 25 * 60 + 20)
+
+        let over2 = store.punch(now: makeDate(2026, 12, 12, 1, 45, cal: cal))
+        #expect(over2.kind == .overnightClockOut)
+        #expect(over2.record.date == "2026-12-11")
+        #expect(over2.record.clockOutMinutes == 25 * 60 + 45)
+
+        // Early morning punch at 04:30 when previous day (Dec 10) was normal closed -> starts new day!
+        let normalEarly = store.punch(now: makeDate(2026, 12, 13, 4, 30, cal: cal))
+        #expect(normalEarly.kind == .clockedIn)
+        #expect(normalEarly.record.date == "2026-12-13")
+        #expect(normalEarly.record.clockInMinutes == 4 * 60 + 30)
     }
 }
 

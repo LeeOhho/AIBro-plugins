@@ -217,6 +217,46 @@ public final class AttendanceServer: @unchecked Sendable {
         let payload = params["payload"] as? [String: Any] ?? [:]
 
         switch actionID {
+        case "punch":
+            let (outcome, loc) = stateLock.withLock { () -> (PunchOutcome, AttendanceLocale) in
+                let result = store.punch(now: now)
+                selectedMonth = YearMonth(date: now, calendar: store.calendar)
+                lastAutoFillUndo = nil
+                if result.kind == .unchanged && result.record.clockOutMinutes == nil,
+                   let inMins = result.record.clockInMinutes {
+                    let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
+                    banner = StatusBanner(
+                        title: locale.t("今日已在 \(inText) 打卡上班", "Already punched in at \(inText)"),
+                        message: locale.t(
+                            "同一分钟内重复点击不会误记下班；跨分钟后再次点击「打卡」将自动更新为下班时间。",
+                            "Repeated clicks within the same minute keep your shift open; punch again in a later minute to record clock-out."
+                        ),
+                        tone: "neutral"
+                    )
+                } else {
+                    banner = nil
+                }
+                return (result, locale)
+            }
+            let rec = outcome.record
+            let punchText = AttendanceTime.formatClockMinutes(outcome.punchMinutes, locale: loc)
+            let inText = rec.clockInMinutes.map { AttendanceTime.formatClockMinutes($0, locale: loc) } ?? "—"
+            let outText = rec.clockOutMinutes.map { AttendanceTime.formatClockMinutes($0, locale: loc) } ?? "—"
+            switch outcome.kind {
+            case .clockedIn:
+                sendLog(level: "info", message: loc.t("已打卡上班：\(rec.date) \(punchText)", "Punched in: \(rec.date) \(punchText)"))
+            case .clockedOut:
+                sendLog(level: "info", message: loc.t("已更新下班打卡：\(rec.date) \(inText)–\(outText)", "Updated clock-out: \(rec.date) \(inText)–\(outText)"))
+            case .extendedEarlierIn:
+                sendLog(level: "info", message: loc.t("已更新最早打卡：\(rec.date) \(inText)–\(outText)", "Updated earliest punch: \(rec.date) \(inText)–\(outText)"))
+            case .overnightClockOut:
+                sendLog(level: "info", message: loc.t("已更新跨夜下班打卡：\(rec.date) \(inText)–\(outText)", "Updated overnight clock-out: \(rec.date) \(inText)–\(outText)"))
+            case .unchanged:
+                sendLog(level: "info", message: loc.t("今日已记录：\(rec.date) \(inText)–\(outText)", "Punch unchanged: \(rec.date) \(inText)–\(outText)"))
+            }
+            pushUpdates(now: now, target: "popover")
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
         case "clock-in":
             let (rec, loc) = stateLock.withLock { () -> (DailyAttendanceRecord, AttendanceLocale) in
                 let updated = store.clockIn(now: now)

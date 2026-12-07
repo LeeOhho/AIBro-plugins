@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.0.4"
+    public static let pluginVersion = "1.0.5"
 
     // MARK: - Menu Bar Payload
 
@@ -140,8 +140,8 @@ public enum AttendancePresenter {
         calendar: Calendar = .current
     ) -> [String: Any] {
         let today = summary.today
-        let hasClockIn = today.record?.clockInMinutes != nil
         let isWorking = today.isWorking
+        let isCompleted = today.completedWorkMinutes != nil
 
         let heroValue: String
         let heroSubtitle: String
@@ -167,22 +167,16 @@ public enum AttendancePresenter {
                 let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
                 heroSubtitle = locale.t("今日首次亮屏 \(first)", "First screen on \(first)")
             } else {
-                heroSubtitle = locale.t("点击右侧按钮记录上下班", "Tap to record clock in / out")
+                heroSubtitle = locale.t("点击打卡 · 最早记上班最晚记下班", "Tap Punch · earliest in, latest out")
             }
             heroTone = "neutral"
         }
 
-        let clockInAction: [String: Any] = [
-            "id": "clock-in",
-            "title": locale.t("上班", "In"),
-            "systemImage": "sunrise",
-            "style": hasClockIn ? "secondary" : "primary",
-        ]
-        let clockOutAction: [String: Any] = [
-            "id": "clock-out",
-            "title": locale.t("下班", "Out"),
-            "systemImage": "sunset",
-            "style": isWorking ? "primary" : "secondary",
+        let punchAction: [String: Any] = [
+            "id": "punch",
+            "title": locale.t("打卡", "Punch"),
+            "systemImage": "clock.badge.checkmark",
+            "style": isCompleted ? "secondary" : "primary",
         ]
 
         let heroBlock: [String: Any] = [
@@ -192,7 +186,7 @@ public enum AttendancePresenter {
             "value": heroValue,
             "subtitle": heroSubtitle,
             "tone": heroTone,
-            "actions": [clockInAction, clockOutAction],
+            "actions": [punchAction],
         ]
 
         let avgCard = monthlyAverageMetricCard(summary: summary, locale: locale, compact: true)
@@ -259,8 +253,8 @@ public enum AttendancePresenter {
         calendar: Calendar = .current
     ) -> [String: Any] {
         let today = summary.today
-        let hasClockIn = today.record?.clockInMinutes != nil
         let isWorking = today.isWorking
+        let isCompleted = today.completedWorkMinutes != nil
 
         let subtitle: String
         if isWorking, let elapsed = today.liveWorkMinutes, let inMins = today.record?.clockInMinutes {
@@ -276,22 +270,16 @@ public enum AttendancePresenter {
             let last = AttendanceTime.formatClockDate(screen.lastOnDate, calendar: calendar)
             subtitle = locale.t("今日未打卡 · 亮屏 \(first) – \(last)", "Not clocked in · Screen \(first) – \(last)")
         } else {
-            subtitle = locale.t("点击上班或下班按钮记录今日考勤", "Clock in or out to record daily hours")
+            subtitle = locale.t("点击打卡记录今日考勤（最早记上班，最晚记下班）", "Click Punch to record attendance (earliest in, latest out)")
         }
 
-        // Top-right headerActions: strictly <= 2 actions, at most 1 signal-orange primary button per page.
+        // Top-right headerActions: unified single Punch button (primary until completed, calm secondary afterward).
         let headerActions: [[String: Any]] = [
             [
-                "id": "clock-in",
-                "title": locale.t("上班打卡", "Clock In"),
-                "systemImage": "sunrise",
-                "style": hasClockIn ? "secondary" : "primary",
-            ],
-            [
-                "id": "clock-out",
-                "title": locale.t("下班打卡", "Clock Out"),
-                "systemImage": "sunset",
-                "style": isWorking ? "primary" : "secondary",
+                "id": "punch",
+                "title": locale.t("打卡", "Punch"),
+                "systemImage": "clock.badge.checkmark",
+                "style": isCompleted ? "secondary" : "primary",
             ],
         ]
 

@@ -371,6 +371,26 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     }
 }
 
+public enum PunchKind: String, Equatable, Sendable {
+    case clockedIn
+    case clockedOut
+    case extendedEarlierIn
+    case overnightClockOut
+    case unchanged
+}
+
+public struct PunchOutcome: Equatable, Sendable {
+    public let record: DailyAttendanceRecord
+    public let kind: PunchKind
+    public let punchMinutes: Int
+
+    public init(record: DailyAttendanceRecord, kind: PunchKind, punchMinutes: Int) {
+        self.record = record
+        self.kind = kind
+        self.punchMinutes = punchMinutes
+    }
+}
+
 public struct StatusBanner: Equatable, Sendable {
     public let title: String
     public let message: String
