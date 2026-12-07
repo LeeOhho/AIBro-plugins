@@ -1,7 +1,47 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import notify
 import OSLog
+
+/// Snapshot of macOS WindowServer's anonymous monotonic key-up counter and kernel boot time.
+/// Requires zero Accessibility or Input Monitoring permissions and cannot observe key contents.
+public struct KeyboardCounterReading: Equatable, Sendable {
+    public let totalKeyUpCount: UInt32
+    public let bootTimeSeconds: Int64
+
+    public init(totalKeyUpCount: UInt32, bootTimeSeconds: Int64) {
+        self.totalKeyUpCount = totalKeyUpCount
+        self.bootTimeSeconds = bootTimeSeconds
+    }
+}
+
+public protocol KeyboardCounterProbing: Sendable {
+    func currentReading() -> KeyboardCounterReading?
+}
+
+public struct CoreGraphicsKeyboardProbe: KeyboardCounterProbing {
+    public init() {}
+
+    public func currentReading() -> KeyboardCounterReading? {
+        // Use .combinedSessionState + .keyUp:
+        // - Counts physical releases without key-repeat inflation when holding down a key.
+        // - Covers both local hardware keyboards and remote desktop inputs (e.g. Screen Sharing / UURemote).
+        // - Requires zero TCC permissions and physically cannot inspect which keys were pressed.
+        let count = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyUp)
+        let bootTime = Self.systemBootTimeSeconds()
+        return KeyboardCounterReading(totalKeyUpCount: count, bootTimeSeconds: bootTime)
+    }
+
+    public static func systemBootTimeSeconds() -> Int64 {
+        var tv = timeval()
+        var size = MemoryLayout<timeval>.stride
+        guard sysctlbyname("kern.boottime", &tv, &size, nil, 0) == 0 else {
+            return 0
+        }
+        return Int64(tv.tv_sec)
+    }
+}
 
 /// Probes whether the user's Mac display is actively on:
 /// awake physical display + unlocked foreground console session + no active screensaver.

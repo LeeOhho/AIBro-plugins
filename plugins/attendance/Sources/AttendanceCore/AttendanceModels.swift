@@ -169,6 +169,20 @@ public struct DailyScreenSummary: Equatable, Hashable, Sendable {
     }
 }
 
+public struct KeyboardCounterCheckpoint: Codable, Equatable, Hashable, Sendable {
+    public let lastCounter: UInt32
+    public let lastBootTime: Int64
+    public let lastDateKey: String
+    public let lastSampleAt: TimeInterval
+
+    public init(lastCounter: UInt32, lastBootTime: Int64, lastDateKey: String, lastSampleAt: TimeInterval) {
+        self.lastCounter = lastCounter
+        self.lastBootTime = lastBootTime
+        self.lastDateKey = lastDateKey
+        self.lastSampleAt = lastSampleAt
+    }
+}
+
 public struct DayAttendanceSnapshot: Equatable, Sendable {
     public let dateKey: String
     public let date: Date
@@ -177,6 +191,8 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
     public let screen: DailyScreenSummary?
     /// Live elapsed minutes since clock-in when clocked in today without clock-out.
     public let liveWorkMinutes: Int?
+    /// Daily keyboard press count (nil when no sampling occurred on this date).
+    public let keystrokes: Int?
 
     public init(
         dateKey: String,
@@ -184,7 +200,8 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
         isToday: Bool,
         record: DailyAttendanceRecord?,
         screen: DailyScreenSummary?,
-        liveWorkMinutes: Int?
+        liveWorkMinutes: Int?,
+        keystrokes: Int? = nil
     ) {
         self.dateKey = dateKey
         self.date = date
@@ -192,6 +209,7 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
         self.record = record
         self.screen = screen
         self.liveWorkMinutes = liveWorkMinutes
+        self.keystrokes = keystrokes
     }
 
     public var completedWorkMinutes: Int? {
@@ -217,6 +235,10 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
     public let screenDays: Int
     public let totalScreenSeconds: TimeInterval
     public let averageScreenSeconds: Double?
+    public let keystrokeDays: Int
+    public let totalKeystrokes: Int
+    public let averageDailyKeystrokes: Double?
+    public let peakDailyKeystrokes: Int?
     /// Number of days in this month with blank clock-in/out that can be filled from screen-on first/last times.
     public let fillableMissingDaysCount: Int
     /// Newest-first days with attendance or screen-on activity (always includes today for current month).
@@ -234,6 +256,10 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         screenDays: Int,
         totalScreenSeconds: TimeInterval,
         averageScreenSeconds: Double?,
+        keystrokeDays: Int = 0,
+        totalKeystrokes: Int = 0,
+        averageDailyKeystrokes: Double? = nil,
+        peakDailyKeystrokes: Int? = nil,
         fillableMissingDaysCount: Int = 0,
         listDays: [DayAttendanceSnapshot],
         chartDays: [DayAttendanceSnapshot]
@@ -247,6 +273,10 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         self.screenDays = screenDays
         self.totalScreenSeconds = totalScreenSeconds
         self.averageScreenSeconds = averageScreenSeconds
+        self.keystrokeDays = keystrokeDays
+        self.totalKeystrokes = totalKeystrokes
+        self.averageDailyKeystrokes = averageDailyKeystrokes
+        self.peakDailyKeystrokes = peakDailyKeystrokes
         self.fillableMissingDaysCount = fillableMissingDaysCount
         self.listDays = listDays
         self.chartDays = chartDays
@@ -283,6 +313,15 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var backfillVersion: Int
     /// One-time migration revision (1 = cleared legacy v1.0.0/v1.0.1 weekend records so weekends require manual confirmation).
     public var weekendCleanupVersion: Int
+    /// Daily anonymous keyboard press totals (`"YYYY-MM-DD": count`).
+    public var dailyKeystrokes: [String: Int]
+    /// Last WindowServer counter checkpoint for crash/restart-safe delta accumulation.
+    public var keyboardCheckpoint: KeyboardCounterCheckpoint?
+    /// Local calendar date (`YYYY-MM-DD`) when this plugin was first installed/initialized.
+    /// One-click auto-fill only operates on dates `>= installedDateKey`; earlier dates are display-only unless manually edited.
+    public var installedDateKey: String?
+    /// One-time migration revision (1 = cleared legacy pre-install records that were auto-filled before v1.0.3).
+    public var preInstallCleanupVersion: Int
 
     public init(
         schemaVersion: Int = 1,
@@ -291,7 +330,11 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         liveInactiveIntervals: [ScreenOnInterval] = [],
         lastBackfillTimestamp: TimeInterval? = nil,
         backfillVersion: Int = 2,
-        weekendCleanupVersion: Int = 1
+        weekendCleanupVersion: Int = 1,
+        dailyKeystrokes: [String: Int] = [:],
+        keyboardCheckpoint: KeyboardCounterCheckpoint? = nil,
+        installedDateKey: String? = nil,
+        preInstallCleanupVersion: Int = 1
     ) {
         self.schemaVersion = schemaVersion
         self.records = records
@@ -300,11 +343,16 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         self.lastBackfillTimestamp = lastBackfillTimestamp
         self.backfillVersion = backfillVersion
         self.weekendCleanupVersion = weekendCleanupVersion
+        self.dailyKeystrokes = dailyKeystrokes
+        self.keyboardCheckpoint = keyboardCheckpoint
+        self.installedDateKey = installedDateKey
+        self.preInstallCleanupVersion = preInstallCleanupVersion
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, records, screenIntervals, liveInactiveIntervals, lastBackfillTimestamp
-        case backfillVersion, weekendCleanupVersion
+        case backfillVersion, weekendCleanupVersion, dailyKeystrokes, keyboardCheckpoint
+        case installedDateKey, preInstallCleanupVersion
     }
 
     public init(from decoder: any Decoder) throws {
@@ -316,6 +364,10 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         lastBackfillTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .lastBackfillTimestamp)
         backfillVersion = try c.decodeIfPresent(Int.self, forKey: .backfillVersion) ?? 1
         weekendCleanupVersion = try c.decodeIfPresent(Int.self, forKey: .weekendCleanupVersion) ?? 0
+        dailyKeystrokes = try c.decodeIfPresent([String: Int].self, forKey: .dailyKeystrokes) ?? [:]
+        keyboardCheckpoint = try c.decodeIfPresent(KeyboardCounterCheckpoint.self, forKey: .keyboardCheckpoint)
+        installedDateKey = try c.decodeIfPresent(String.self, forKey: .installedDateKey)
+        preInstallCleanupVersion = try c.decodeIfPresent(Int.self, forKey: .preInstallCleanupVersion) ?? 0
     }
 }
 

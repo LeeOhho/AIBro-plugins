@@ -148,6 +148,21 @@ public enum AttendanceTime {
         return String(format: "%.1fh", hours)
     }
 
+    public static func formatCount(_ count: Int) -> String {
+        let value = max(0, count)
+        let raw = String(value)
+        guard raw.count > 3 else { return raw }
+        var chars: [Character] = []
+        chars.reserveCapacity(raw.count + raw.count / 3)
+        for (offset, ch) in raw.reversed().enumerated() {
+            if offset > 0 && offset % 3 == 0 {
+                chars.append(",")
+            }
+            chars.append(ch)
+        }
+        return String(chars.reversed())
+    }
+
     public static func formatDayLabel(_ date: Date, locale: AttendanceLocale, calendar: Calendar = .current) -> String {
         let comps = calendar.dateComponents([.month, .day, .weekday], from: date)
         let month = comps.month ?? 1

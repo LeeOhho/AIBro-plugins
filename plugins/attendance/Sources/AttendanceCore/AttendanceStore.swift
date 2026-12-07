@@ -6,17 +6,20 @@ public final class AttendanceStore {
     public static let ledgerFilename = "attendance.v1.json"
     public static let currentBackfillVersion = 2
     public static let currentWeekendCleanupVersion = 1
+    public static let currentPreInstallCleanupVersion = 1
     public static let retentionDays = 400
     public static let inactiveRetentionDays = 40
     public static let intervalMergeGapSeconds: TimeInterval = 45
     public static let noiseSegmentThresholdSeconds: TimeInterval = 30
     public static let overnightCutoffHour = 5
+    public static let maxReasonableKeystrokeTickDelta = 500_000
 
     public let calendar: Calendar
     private var fileURL: URL?
     private var ledger = AttendanceLedgerFile()
     private var lastLiveSampleAt: Date?
     private var lastLiveSampleWasOn = false
+    private var hasInProcessKeyboardSample = false
     private var screenDirty = false
     private var lastScreenSaveAt: Date = .distantPast
 
@@ -27,22 +30,81 @@ public final class AttendanceStore {
     public var records: [String: DailyAttendanceRecord] { ledger.records }
     public var screenIntervals: [ScreenOnInterval] { ledger.screenIntervals }
     public var liveInactiveIntervals: [ScreenOnInterval] { ledger.liveInactiveIntervals }
+    public var dailyKeystrokes: [String: Int] { ledger.dailyKeystrokes }
+    public var installedDateKey: String? { ledger.installedDateKey }
     public var lastBackfillTimestamp: TimeInterval? { ledger.lastBackfillTimestamp }
     public var needsBackfillUpgrade: Bool { ledger.backfillVersion < Self.currentBackfillVersion }
 
     /// Configures persistence under the host-assigned plugin `dataDirectory` and loads existing data.
     @discardableResult
-    public func configure(dataDirectory: String?) -> String? {
+    public func configure(dataDirectory: String?, now: Date = .now) -> String? {
         guard let dataDirectory, !dataDirectory.isEmpty else {
             fileURL = nil
+            ensureInstalledDateInitialized(now: now)
             return nil
         }
         let dirURL = URL(fileURLWithPath: dataDirectory, isDirectory: true)
         fileURL = dirURL.appendingPathComponent(Self.ledgerFilename, isDirectory: false)
-        return loadIfPresent()
+        var notes: [String] = []
+        if let loadNote = loadIfPresent(now: now) {
+            notes.append(loadNote)
+        }
+        ensureInstalledDateInitialized(now: now)
+        if let preInstallNote = runPreInstallCleanupIfNeeded() {
+            notes.append(preInstallNote)
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: "；")
     }
 
-    private func loadIfPresent() -> String? {
+    /// Sets `installedDateKey` once (never overwritten once established).
+    /// Checks both `dataDirectory` (created once at first plugin launch and never atomically replaced)
+    /// and `attendance.v1.json` so atomic ledger rewrites on later days never shift the inferred install date forward.
+    public func ensureInstalledDateInitialized(now: Date) {
+        guard ledger.installedDateKey == nil else { return }
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        var earliestKey = todayKey
+        if let fileURL {
+            for candidate in [fileURL.deletingLastPathComponent(), fileURL] {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+                   let createdAt = attrs[.creationDate] as? Date {
+                    let createdKey = AttendanceTime.dateKey(for: createdAt, calendar: calendar)
+                    if createdKey < earliestKey {
+                        earliestKey = createdKey
+                    }
+                }
+            }
+        }
+        ledger.installedDateKey = earliestKey
+        saveNow()
+    }
+
+    /// One-time v1.0.3 migration: clears pre-install attendance records (`date < installedDateKey`)
+    /// that may have been auto-filled by v1.0.1/v1.0.2, while preserving all screen-on history for display
+    /// and all records from `installedDateKey` onward. Future manual edits on any date remain untouched.
+    private func runPreInstallCleanupIfNeeded() -> String? {
+        guard ledger.preInstallCleanupVersion < Self.currentPreInstallCleanupVersion,
+              let installKey = ledger.installedDateKey else {
+            return nil
+        }
+        var removedCount = 0
+        for dateKey in Array(ledger.records.keys) where dateKey < installKey {
+            ledger.records.removeValue(forKey: dateKey)
+            removedCount += 1
+        }
+        ledger.preInstallCleanupVersion = Self.currentPreInstallCleanupVersion
+        saveNow()
+        if removedCount > 0 {
+            return "已自动清理 \(removedCount) 条安装日（\(installKey)）前的历史补录考勤（亮屏历史仍保留展示）"
+        }
+        return nil
+    }
+
+    /// Explicit setter for deterministic unit tests.
+    public func setInstalledDateKey(_ dateKey: String) {
+        ledger.installedDateKey = AttendanceTime.canonicalDateKey(dateKey, calendar: calendar) ?? dateKey
+    }
+
+    private func loadIfPresent(now: Date) -> String? {
         guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
             return nil
         }
@@ -53,12 +115,12 @@ public final class AttendanceStore {
             ledger.screenIntervals = Self.normalizeIntervals(
                 decoded.screenIntervals,
                 mergeGap: Self.intervalMergeGapSeconds,
-                retentionCutoff: Date().timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
+                retentionCutoff: now.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
             )
             ledger.liveInactiveIntervals = Self.normalizeIntervals(
                 decoded.liveInactiveIntervals,
                 mergeGap: Self.intervalMergeGapSeconds,
-                retentionCutoff: Date().timeIntervalSince1970 - Double(Self.inactiveRetentionDays) * 86_400
+                retentionCutoff: now.timeIntervalSince1970 - Double(Self.inactiveRetentionDays) * 86_400
             )
             // One-time v1.0.2 migration: clear weekend records from pre-1.0.2 ledgers (which could have been
             // auto-filled in v1.0.1), so weekends strictly require manual confirmation or single-day fill.
@@ -235,12 +297,14 @@ public final class AttendanceStore {
     }
 
     /// One-click auto-fill: populates ONLY blank attendance times on **weekdays (Mon–Fri)** in `month`
-    /// from each day's first and last active screen-on times.
+    /// starting from the plugin installation date (`installedDateKey`, inclusive) using each day's
+    /// first and last active screen-on times.
+    /// - Dates strictly before `installedDateKey` are display-only and excluded from one-click auto-fill.
     /// - Weekends (Saturday & Sunday) are strictly excluded unless manually punched/edited by the user.
     /// - Existing manual clock-in or clock-out records are strictly preserved and never overwritten.
     /// - For today (`isToday`, if a weekday): fills a missing clock-in from today's first screen-on time
     ///   without prematurely closing clock-out while the workday is still in progress.
-    /// - For past weekdays: fills both blank clock-in and blank clock-out (or whichever side is missing).
+    /// - For past weekdays (`>= installedDateKey`): fills both blank clock-in and blank clock-out (or whichever side is missing).
     public func autoFillMissingFromScreen(in month: YearMonth, now: Date) -> AutoFillResult {
         let currentMonth = YearMonth(date: now, calendar: calendar)
         guard month <= currentMonth else {
@@ -248,6 +312,7 @@ public final class AttendanceStore {
         }
 
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        let minAllowedDateKey = ledger.installedDateKey ?? todayKey
         let lastDay = (month == currentMonth)
             ? calendar.component(.day, from: now)
             : month.dayCount(calendar: calendar)
@@ -259,7 +324,8 @@ public final class AttendanceStore {
 
         for day in 1...lastDay {
             let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
-            guard let dayDate = AttendanceTime.parseDateKey(key, calendar: calendar),
+            guard key >= minAllowedDateKey,
+                  let dayDate = AttendanceTime.parseDateKey(key, calendar: calendar),
                   !calendar.isDateInWeekend(dayDate),
                   let screen = dailyScreenSummary(for: key, now: now),
                   screen.totalSeconds > 0 else {
@@ -396,6 +462,84 @@ public final class AttendanceStore {
             screenDirty = true
         }
         return stateTransitioned
+    }
+
+    /// Accumulates anonymous keyboard key-up deltas into today's counter while cleanly handling:
+    /// - Same-day plugin restarts/upgrades (resumes from persisted checkpoint without losing keystrokes)
+    /// - Midnight rollover and overnight Mac sleep (attributes post-wake deltas to the new day)
+    /// - Same-day Mac reboots (captures keystrokes typed since today's boot)
+    /// - Offline cross-day relaunches (resets baseline instead of attributing yesterday's offline typing to today)
+    /// Returns the non-negative delta added to today's count.
+    @discardableResult
+    public func recordKeyboardSample(_ reading: KeyboardCounterReading, at now: Date) -> Int {
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        let bootDateKey: String? = reading.bootTimeSeconds > 0
+            ? AttendanceTime.dateKey(for: Date(timeIntervalSince1970: TimeInterval(reading.bootTimeSeconds)), calendar: calendar)
+            : nil
+        let isSameDayBoot = (bootDateKey == todayKey)
+        let previous = ledger.keyboardCheckpoint
+        let wasInProcess = hasInProcessKeyboardSample
+        hasInProcessKeyboardSample = true
+
+        var delta = 0
+        if let prev = previous {
+            let sameBoot = (reading.bootTimeSeconds == prev.lastBootTime)
+            let sameDay = (todayKey == prev.lastDateKey)
+            let elapsed = now.timeIntervalSince1970 - prev.lastSampleAt
+
+            if sameBoot {
+                if reading.totalKeyUpCount >= prev.lastCounter {
+                    let rawDelta = Int(reading.totalKeyUpCount - prev.lastCounter)
+                    if sameDay || wasInProcess || (elapsed >= 0 && elapsed <= 180) {
+                        delta = rawDelta
+                    }
+                } else {
+                    // WindowServer session counter reset without a kernel reboot (e.g. logout/login).
+                    if sameDay || wasInProcess || (elapsed >= 0 && elapsed <= 180) {
+                        delta = Int(reading.totalKeyUpCount)
+                    }
+                }
+            } else if isSameDayBoot {
+                // Mac rebooted today: counter started at 0 at today's boot.
+                delta = Int(reading.totalKeyUpCount)
+            }
+        } else if isSameDayBoot {
+            // First launch ever on a Mac freshly booted today: counter is purely from today.
+            delta = Int(reading.totalKeyUpCount)
+        }
+
+        if delta < 0 || delta > Self.maxReasonableKeystrokeTickDelta {
+            delta = 0
+        }
+
+        let nextCheckpoint = KeyboardCounterCheckpoint(
+            lastCounter: reading.totalKeyUpCount,
+            lastBootTime: reading.bootTimeSeconds,
+            lastDateKey: todayKey,
+            lastSampleAt: now.timeIntervalSince1970
+        )
+
+        let hadTodayEntry = ledger.dailyKeystrokes[todayKey] != nil
+        if delta > 0 {
+            ledger.dailyKeystrokes[todayKey, default: 0] += delta
+            screenDirty = true
+        } else if !hadTodayEntry {
+            ledger.dailyKeystrokes[todayKey] = 0
+            screenDirty = true
+        }
+
+        if ledger.keyboardCheckpoint != nextCheckpoint {
+            ledger.keyboardCheckpoint = nextCheckpoint
+            screenDirty = true
+        }
+
+        // Prune keystroke entries older than retention window occasionally when adding a new day.
+        if !hadTodayEntry, let cutoffDate = calendar.date(byAdding: .day, value: -Self.retentionDays, to: now) {
+            let cutoffKey = AttendanceTime.dateKey(for: cutoffDate, calendar: calendar)
+            ledger.dailyKeystrokes = ledger.dailyKeystrokes.filter { $0.key >= cutoffKey }
+        }
+
+        return delta
     }
 
     /// Merges historical screen-on intervals recovered from macOS logs while subtracting
@@ -587,7 +731,8 @@ public final class AttendanceStore {
             isToday: isToday,
             record: record,
             screen: screen,
-            liveWorkMinutes: liveMinutes
+            liveWorkMinutes: liveMinutes,
+            keystrokes: ledger.dailyKeystrokes[dateKey]
         )
     }
 
@@ -612,17 +757,22 @@ public final class AttendanceStore {
             isToday: true,
             record: nil,
             screen: nil,
-            liveWorkMinutes: nil
+            liveWorkMinutes: nil,
+            keystrokes: ledger.dailyKeystrokes[todayKey]
         )
 
         var completedDays = 0
         var totalWorkMinutes = 0
         var screenDays = 0
         var totalScreenSeconds: TimeInterval = 0
+        var keystrokeDays = 0
+        var totalKeystrokes = 0
+        var peakDailyKeystrokes: Int?
         var fillableMissingDaysCount = 0
         var chartDays: [DayAttendanceSnapshot] = []
         var listDays: [DayAttendanceSnapshot] = []
 
+        let minAutoFillDateKey = ledger.installedDateKey ?? todayKey
         for day in 1...totalDaysInMonth {
             let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
             guard let snap = daySnapshot(for: key, now: now) else { continue }
@@ -633,7 +783,7 @@ public final class AttendanceStore {
             if let screen = snap.screen, screen.totalSeconds > 0 {
                 screenDays += 1
                 totalScreenSeconds += screen.totalSeconds
-                if day <= lastChartDay, !calendar.isDateInWeekend(snap.date) {
+                if day <= lastChartDay, key >= minAutoFillDateKey, !calendar.isDateInWeekend(snap.date) {
                     let missingIn = snap.record?.clockInMinutes == nil
                     let missingOut = !snap.isToday && snap.record?.clockOutMinutes == nil
                     if missingIn || missingOut {
@@ -641,10 +791,17 @@ public final class AttendanceStore {
                     }
                 }
             }
+            if let keys = snap.keystrokes, keys > 0 {
+                keystrokeDays += 1
+                totalKeystrokes += keys
+                peakDailyKeystrokes = max(peakDailyKeystrokes ?? 0, keys)
+            }
             if day <= lastChartDay {
                 chartDays.append(snap)
             }
-            let hasActivity = (snap.record != nil && !(snap.record?.isEmpty ?? true)) || snap.screen != nil
+            let hasActivity = (snap.record != nil && !(snap.record?.isEmpty ?? true))
+                || snap.screen != nil
+                || (snap.keystrokes ?? 0) > 0
             if hasActivity || (isCurrentMonth && snap.isToday) {
                 listDays.append(snap)
             }
@@ -654,6 +811,7 @@ public final class AttendanceStore {
 
         let avgWork: Double? = completedDays > 0 ? Double(totalWorkMinutes) / Double(completedDays) : nil
         let avgScreen: Double? = screenDays > 0 ? totalScreenSeconds / Double(screenDays) : nil
+        let avgKeystrokes: Double? = keystrokeDays > 0 ? Double(totalKeystrokes) / Double(keystrokeDays) : nil
 
         return MonthlyAttendanceSummary(
             month: month,
@@ -665,6 +823,10 @@ public final class AttendanceStore {
             screenDays: screenDays,
             totalScreenSeconds: totalScreenSeconds,
             averageScreenSeconds: avgScreen,
+            keystrokeDays: keystrokeDays,
+            totalKeystrokes: totalKeystrokes,
+            averageDailyKeystrokes: avgKeystrokes,
+            peakDailyKeystrokes: peakDailyKeystrokes,
             fillableMissingDaysCount: fillableMissingDaysCount,
             listDays: listDays,
             chartDays: chartDays

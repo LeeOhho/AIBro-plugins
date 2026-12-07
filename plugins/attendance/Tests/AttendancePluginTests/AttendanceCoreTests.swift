@@ -19,6 +19,23 @@ private final class StubScreenProbe: ScreenStateProbing, @unchecked Sendable {
     }
 }
 
+private final class StubKeyboardProbe: KeyboardCounterProbing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var reading: KeyboardCounterReading?
+
+    init(_ initial: KeyboardCounterReading?) {
+        self.reading = initial
+    }
+
+    func set(_ next: KeyboardCounterReading?) {
+        lock.withLock { reading = next }
+    }
+
+    func currentReading() -> KeyboardCounterReading? {
+        lock.withLock { reading }
+    }
+}
+
 private struct StubBackfiller: ScreenLogBackfilling {
     let intervals: [ScreenOnInterval]
 
@@ -319,6 +336,7 @@ struct AttendanceCoreTests {
         let server = AttendanceServer(
             calendar: cal,
             screenProbe: probe,
+            keyboardProbe: StubKeyboardProbe(KeyboardCounterReading(totalKeyUpCount: 50_000, bootTimeSeconds: 1_700_000_000)),
             logBackfiller: StubBackfiller(intervals: [screenInterval]),
             writer: { recorder.append($0) },
             enableTimers: false,
@@ -335,7 +353,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.0.2")
+        #expect(hs["pluginVersion"] as? String == "1.0.3")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -439,7 +457,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.0.2")
+        #expect(manifest["version"] as? String == "1.0.3")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let options = try #require(manifest["optionsSchema"] as? [Any])
         #expect(options.isEmpty) // Zero-config Direction A discipline
@@ -544,7 +562,12 @@ struct AttendanceCoreTests {
         let recorder = MessageRecorder()
 
         let screenIntervals: [ScreenOnInterval] = [
-            // Dec 2 (Wed): 09:20 - 18:40 (blank weekday -> fills both 09:20 and 18:40)
+            // Dec 1 (Tue, BEFORE install date 2026-12-02): 09:00 - 18:30 (display-only -> MUST NOT be auto-filled!)
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 1, 9, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 1, 18, 30, cal: cal).timeIntervalSince1970
+            ),
+            // Dec 2 (Wed, install date): 09:20 - 18:40 (blank weekday -> fills both 09:20 and 18:40)
             ScreenOnInterval(
                 start: makeDate(2026, 12, 2, 9, 20, cal: cal).timeIntervalSince1970,
                 end: makeDate(2026, 12, 2, 18, 40, cal: cal).timeIntervalSince1970
@@ -579,9 +602,11 @@ struct AttendanceCoreTests {
         let server = AttendanceServer(
             calendar: cal,
             screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
             logBackfiller: StubBackfiller(intervals: screenIntervals),
             writer: { recorder.append($0) },
             enableTimers: false,
+            installedDateKey: "2026-12-02",
             now: now
         )
 
@@ -633,7 +658,10 @@ struct AttendanceCoreTests {
             return (id, row)
         })
 
-        // Dec 2 (Wed) filled: 09:20–18:40
+        // Dec 1 (Tue, BEFORE install date) MUST remain display-only ("—")!
+        #expect(rowByID["day-2026-12-01"]?["secondaryValue"] as? String == "—")
+        #expect(rowByID["day-2026-12-01"]?["value"] as? String == "—")
+        // Dec 2 (Wed, install date) filled: 09:20–18:40
         #expect(rowByID["day-2026-12-02"]?["secondaryValue"] as? String == "09:20–18:40")
         // Dec 3 (Thu) kept manual 09:30 and filled out 19:00
         #expect(rowByID["day-2026-12-03"]?["secondaryValue"] as? String == "09:30–19:00")
@@ -697,9 +725,11 @@ struct AttendanceCoreTests {
         let ledgerURL = tmpDir.appendingPathComponent(AttendanceStore.ledgerFilename)
         try Data(legacyJSON.utf8).write(to: ledgerURL)
 
-        // 1. Loading on v1.0.2 clears Sat (12-05) & Sun (12-06), keeps Fri (12-04) & Mon (12-07)!
+        // 1. Loading on v1.0.2/v1.0.3 (with installedDateKey pinned to Dec 4 so we test weekend cleanup in isolation)
+        // clears Sat (12-05) & Sun (12-06), keeps Fri (12-04) & Mon (12-07)!
         let store1 = AttendanceStore(calendar: cal)
-        let note = store1.configure(dataDirectory: tmpDir.path)
+        store1.setInstalledDateKey("2026-12-04")
+        let note = store1.configure(dataDirectory: tmpDir.path, now: makeDate(2026, 12, 4, 14, 0, cal: cal))
         #expect(note?.contains("2 条周末") == true)
         #expect(store1.records["2026-12-04"] != nil)
         #expect(store1.records["2026-12-05"] == nil)
@@ -712,12 +742,167 @@ struct AttendanceCoreTests {
         #expect((try? manualSat.get()?.clockInMinutes) == 11 * 60 + 40)
         #expect((try? manualSat.get()?.clockOutMinutes) == 18 * 60)
 
-        // 3. Reloading in a fresh v1.0.2 instance MUST preserve the user-confirmed Saturday record!
+        // 3. Reloading in a fresh instance MUST preserve the user-confirmed Saturday record!
         let store2 = AttendanceStore(calendar: cal)
-        let note2 = store2.configure(dataDirectory: tmpDir.path)
+        let note2 = store2.configure(dataDirectory: tmpDir.path, now: now)
         #expect(note2 == nil)
         #expect(store2.records["2026-12-05"]?.clockInMinutes == 11 * 60 + 40)
         #expect(store2.records["2026-12-05"]?.clockOutMinutes == 18 * 60)
+    }
+
+    @Test("v1.0.3 one-time migration clears pre-install auto-filled records while preserving screen history and future manual edits")
+    func legacyPreInstallCleanupMigration() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-preinstall-mig-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // Write a v1.0.2 ledger created on 2026-12-07 that still contains auto-filled Dec 1..4 records
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "backfillVersion": 2,
+          "weekendCleanupVersion": 1,
+          "records": {
+            "2026-12-01": { "date": "2026-12-01", "clockInMinutes": 557, "clockOutMinutes": 1439, "updatedAt": 1796600000 },
+            "2026-12-04": { "date": "2026-12-04", "clockInMinutes": 567, "clockOutMinutes": 1334, "updatedAt": 1796600000 },
+            "2026-12-07": { "date": "2026-12-07", "clockInMinutes": 560, "updatedAt": 1796600000 }
+          },
+          "screenIntervals": [
+            { "start": \(makeDate(2026, 12, 4, 9, 27, cal: cal).timeIntervalSince1970), "end": \(makeDate(2026, 12, 4, 22, 14, cal: cal).timeIntervalSince1970) }
+          ]
+        }
+        """
+        let ledgerURL = tmpDir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        try Data(legacyJSON.utf8).write(to: ledgerURL)
+
+        let now = makeDate(2026, 12, 7, 14, 30, cal: cal)
+        let store1 = AttendanceStore(calendar: cal)
+        let note = store1.configure(dataDirectory: tmpDir.path, now: now)
+        #expect(store1.installedDateKey == "2026-12-07")
+        #expect(note?.contains("2 条安装日") == true)
+        // Dec 1 & Dec 4 (< installedDateKey) cleared; Dec 7 (>= installedDateKey) & Dec 4 screen history preserved!
+        #expect(store1.records["2026-12-01"] == nil)
+        #expect(store1.records["2026-12-04"] == nil)
+        #expect(store1.records["2026-12-07"]?.clockInMinutes == 560)
+        #expect(store1.dailyScreenSummary(for: "2026-12-04", now: now) != nil)
+
+        // Subsequent manual edit of Dec 4 MUST persist across reload!
+        _ = store1.editDay(dateRaw: "2026-12-04", clockInRaw: "09:30", clockOutRaw: "18:30", now: now)
+        let store2 = AttendanceStore(calendar: cal)
+        let note2 = store2.configure(dataDirectory: tmpDir.path, now: now)
+        #expect(note2 == nil)
+        #expect(store2.records["2026-12-04"]?.clockInMinutes == 9 * 60 + 30)
+        #expect(store2.records["2026-12-04"]?.clockOutMinutes == 18 * 60 + 30)
+
+        // Also verify dataDirectory creationDate wins over newer atomically-rewritten ledger file creationDate
+        let tmpDirOlder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-preinstall-older-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDirOlder) }
+        try FileManager.default.createDirectory(at: tmpDirOlder, withIntermediateDirectories: true)
+        let olderDate = makeDate(2026, 12, 4, 10, 0, cal: cal)
+        try FileManager.default.setAttributes([.creationDate: olderDate], ofItemAtPath: tmpDirOlder.path)
+        let olderLedgerURL = tmpDirOlder.appendingPathComponent(AttendanceStore.ledgerFilename)
+        try Data(legacyJSON.utf8).write(to: olderLedgerURL)
+
+        let store3 = AttendanceStore(calendar: cal)
+        let note3 = store3.configure(dataDirectory: tmpDirOlder.path, now: now)
+        #expect(store3.installedDateKey == "2026-12-04")
+        #expect(note3?.contains("1 条安装日") == true)
+        #expect(store3.records["2026-12-01"] == nil)
+        #expect(store3.records["2026-12-04"]?.clockInMinutes == 567)
+        #expect(store3.records["2026-12-07"]?.clockInMinutes == 560)
+    }
+
+    @Test("Anonymous keystroke delta tracking handles restarts, midnight rollover, reboots, and UI presentation")
+    func keystrokeTrackingAndPresentation() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-keys-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let oldBoot = Int64(makeDate(2026, 12, 1, 8, 0, cal: cal).timeIntervalSince1970)
+        let store1 = AttendanceStore(calendar: cal)
+        store1.configure(dataDirectory: tmpDir.path)
+
+        // 1. First reading on a Mac booted 6 days ago -> establishes baseline (0 for today, does NOT dump 100,000!)
+        let t1 = makeDate(2026, 12, 7, 14, 0, 0, cal: cal)
+        #expect(store1.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 100_000, bootTimeSeconds: oldBoot), at: t1) == 0)
+        #expect(store1.dailyKeystrokes["2026-12-07"] == 0)
+
+        // 2. Normal typing delta (+420 keys)
+        let t2 = makeDate(2026, 12, 7, 14, 15, 0, cal: cal)
+        #expect(store1.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 100_420, bootTimeSeconds: oldBoot), at: t2) == 420)
+        #expect(store1.dailyKeystrokes["2026-12-07"] == 420)
+        store1.saveNow()
+
+        // 3. Same-day plugin restart: 180 keys typed while plugin was restarting are still captured!
+        let store2 = AttendanceStore(calendar: cal)
+        store2.configure(dataDirectory: tmpDir.path)
+        let t3 = makeDate(2026, 12, 7, 14, 20, 0, cal: cal)
+        #expect(store2.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 100_600, bootTimeSeconds: oldBoot), at: t3) == 180)
+        #expect(store2.dailyKeystrokes["2026-12-07"] == 600)
+
+        // 4. Continuous midnight rollover (+25 keys right after 00:00 on Dec 8 -> attributed to Dec 8)
+        let tBeforeMid = makeDate(2026, 12, 7, 23, 59, 45, cal: cal)
+        #expect(store2.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 101_000, bootTimeSeconds: oldBoot), at: tBeforeMid) == 400)
+        #expect(store2.dailyKeystrokes["2026-12-07"] == 1000)
+
+        let tAfterMid = makeDate(2026, 12, 8, 0, 0, 15, cal: cal)
+        #expect(store2.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 101_025, bootTimeSeconds: oldBoot), at: tAfterMid) == 25)
+        #expect(store2.dailyKeystrokes["2026-12-08"] == 25)
+
+        // 5. Same-day Mac reboot on Dec 8 -> counter resets to 0 at reboot, +300 keys typed before launch are captured!
+        let dec8Boot = Int64(makeDate(2026, 12, 8, 9, 0, 0, cal: cal).timeIntervalSince1970)
+        let tPostBoot = makeDate(2026, 12, 8, 9, 5, 0, cal: cal)
+        #expect(store2.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 300, bootTimeSeconds: dec8Boot), at: tPostBoot) == 300)
+        #expect(store2.dailyKeystrokes["2026-12-08"] == 325)
+        store2.saveNow()
+
+        // 6. Offline cross-day relaunch on Dec 9 (same Dec 8 boot, plugin was quit all afternoon Dec 8) -> resets baseline cleanly!
+        let store3 = AttendanceStore(calendar: cal)
+        store3.configure(dataDirectory: tmpDir.path)
+        let tDec9 = makeDate(2026, 12, 9, 9, 30, 0, cal: cal)
+        #expect(store3.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 5_000, bootTimeSeconds: dec8Boot), at: tDec9) == 0)
+        #expect(store3.dailyKeystrokes["2026-12-09"] == 0)
+
+        // 7. End-to-end UI presentation check (Page Bento cards, Popover badge, MenuBar tooltip)
+        let keyProbe = StubKeyboardProbe(KeyboardCounterReading(totalKeyUpCount: 10_000, bootTimeSeconds: oldBoot))
+        let recorder = MessageRecorder()
+        let nowUI = makeDate(2026, 12, 7, 15, 0, cal: cal)
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: keyProbe,
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            now: nowUI
+        )
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans"],
+        ], now: nowUI)
+
+        // User types 1,234 keys
+        keyProbe.set(KeyboardCounterReading(totalKeyUpCount: 11_234, bootTimeSeconds: oldBoot))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: nowUI.addingTimeInterval(30))
+        let page = try #require(recorder.response(for: 2))
+        let pageJSON = String(decoding: try JSONSerialization.data(withJSONObject: page), as: UTF8.self)
+        #expect(pageJSON.contains("今日敲击"))
+        #expect(pageJSON.contains("1,234 次"))
+        #expect(pageJSON.contains("1,234 击"))
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "popover.render", "params": [:]], now: nowUI.addingTimeInterval(35))
+        let pop = try #require(recorder.response(for: 3))
+        let popJSON = String(decoding: try JSONSerialization.data(withJSONObject: pop), as: UTF8.self)
+        #expect(popJSON.contains("1,234 击"))
+        #expect(!popJSON.contains("\"form\""))
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "menubar.render", "params": [:]], now: nowUI.addingTimeInterval(40))
+        let menu = try #require(recorder.response(for: 4))
+        #expect((menu["tooltip"] as? String)?.contains("1,234 次") == true)
     }
 }
 

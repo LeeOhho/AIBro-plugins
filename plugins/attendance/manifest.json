@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.attendance",
   "name": "考勤助手",
   "nameEn": "Attendance",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "minHostVersion": "1.2.4",
-  "summary": "一键打卡与工作日一键补考勤（跳过周末），支持手动修改、每日工时与月均工时统计，自动统计有效亮屏时长（排除锁屏与屏保）及首末亮屏时间。",
-  "summaryEn": "One-click clock in/out and workday auto-fill from screen-on times (skipping weekends), manual edits, daily & monthly average hours, with active screen-on tracking (excluding lock screen & screensaver).",
+  "summary": "一键打卡与工作日一键补考勤（跳过周末），支持手动修改、每日/月均工时、有效亮屏时长（排除锁屏与屏保）及今日键盘敲击次数匿名统计。",
+  "summaryEn": "One-click clock in/out and workday auto-fill (skipping weekends), manual edits, daily & monthly average hours, active screen-on tracking (excluding lock screen & screensaver), and zero-permission daily keystroke count.",
   "icon": "clock.badge.checkmark",
   "runtime": {
     "kind": "executable",
@@ -39,7 +39,7 @@
     },
     {
       "kind": "system.telemetry",
-      "reason": "只读读取本机显示器开关、锁屏与屏保状态及系统电源日志，用于统计有效亮屏时长（排除锁屏与屏保）及首次/最后亮屏时间，不读取屏幕内容。"
+      "reason": "只读读取本机显示器开关、锁屏与屏保状态、系统电源日志及 WindowServer 匿名全局按键计数，用于统计有效亮屏时长与今日敲击次数，绝不读取屏幕或按键内容。"
     }
   ],
   "optionsSchema": []

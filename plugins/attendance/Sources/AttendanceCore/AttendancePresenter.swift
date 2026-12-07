@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.0.2"
+    public static let pluginVersion = "1.0.3"
 
     // MARK: - Menu Bar Payload
 
@@ -124,6 +124,11 @@ public enum AttendancePresenter {
             )
         }
 
+        if let keys = today.keystrokes {
+            let formatted = AttendanceTime.formatCount(keys)
+            lines.append(locale.t("今日敲击：\(formatted) 次", "Keystrokes: \(formatted)"))
+        }
+
         return lines.joined(separator: "\n")
     }
 
@@ -191,7 +196,13 @@ public enum AttendancePresenter {
         ]
 
         let avgCard = monthlyAverageMetricCard(summary: summary, locale: locale, compact: true)
-        let screenCard = todayScreenMetricCard(screen: today.screen, locale: locale, calendar: calendar, compact: true)
+        let screenCard = todayScreenMetricCard(
+            screen: today.screen,
+            todayKeystrokes: today.keystrokes,
+            locale: locale,
+            calendar: calendar,
+            compact: true
+        )
 
         var blocks: [[String: Any]] = [
             heroBlock,
@@ -320,7 +331,7 @@ public enum AttendancePresenter {
             kpiItems = [
                 todayWorkMetricCard(today: today, locale: locale),
                 monthlyAverageMetricCard(summary: summary, locale: locale, compact: false),
-                todayScreenMetricCard(screen: today.screen, locale: locale, calendar: calendar, compact: false),
+                todayScreenMetricCard(screen: today.screen, todayKeystrokes: nil, locale: locale, calendar: calendar, compact: false),
             ]
         } else {
             kpiItems = [
@@ -335,6 +346,29 @@ public enum AttendancePresenter {
             "style": "bento",
             "items": kpiItems,
         ])
+
+        // 2-column Bento keystroke row (always visible for current month; shown for past months when records exist)
+        if summary.isCurrentMonth {
+            blocks.append([
+                "type": "metrics",
+                "id": "attendance-input-kpis",
+                "style": "bento",
+                "items": [
+                    todayKeystrokesMetricCard(summary: summary, locale: locale),
+                    averageKeystrokesMetricCard(summary: summary, locale: locale),
+                ],
+            ])
+        } else if summary.keystrokeDays > 0 {
+            blocks.append([
+                "type": "metrics",
+                "id": "attendance-input-kpis",
+                "style": "bento",
+                "items": [
+                    averageKeystrokesMetricCard(summary: summary, locale: locale),
+                    monthlyTotalKeystrokesMetricCard(summary: summary, locale: locale),
+                ],
+            ])
+        }
 
         // Daily bar chart for the selected month (work hours when punched, else screen-on hours)
         if let barsBlock = dailyBarsBlock(summary: summary, locale: locale, calendar: calendar) {
@@ -642,6 +676,7 @@ public enum AttendancePresenter {
 
     private static func todayScreenMetricCard(
         screen: DailyScreenSummary?,
+        todayKeystrokes: Int?,
         locale: AttendanceLocale,
         calendar: Calendar,
         compact: Bool
@@ -651,6 +686,11 @@ public enum AttendancePresenter {
             "label": locale.t("今日亮屏", "Screen On"),
             "tone": "neutral",
         ]
+        if compact, let keys = todayKeystrokes {
+            let formatted = AttendanceTime.formatCount(keys)
+            card["badge"] = locale.t("\(formatted) 击", "\(formatted) keys")
+            card["badgeTone"] = "neutral"
+        }
         if let screen, screen.totalSeconds > 0 {
             card["value"] = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
             let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
@@ -661,6 +701,81 @@ public enum AttendancePresenter {
         } else {
             card["value"] = "—"
             card["detail"] = locale.t("正在采集亮屏记录", "Sampling display activity")
+        }
+        return card
+    }
+
+    private static func todayKeystrokesMetricCard(
+        summary: MonthlyAttendanceSummary,
+        locale: AttendanceLocale
+    ) -> [String: Any] {
+        var card: [String: Any] = [
+            "id": "kpi-today-keystrokes",
+            "label": locale.t("今日敲击", "Keystrokes"),
+            "tone": "neutral",
+        ]
+        if let keys = summary.today.keystrokes {
+            let formatted = AttendanceTime.formatCount(keys)
+            card["value"] = locale.t("\(formatted) 次", formatted)
+            if summary.totalKeystrokes > 0 {
+                let totalFmt = AttendanceTime.formatCount(summary.totalKeystrokes)
+                card["detail"] = locale.t("本月累计 \(totalFmt) 次", "\(totalFmt) this month")
+            } else {
+                card["detail"] = locale.t("匿名计数 · 不读取按键内容", "Anonymous count · Zero input reading")
+            }
+        } else {
+            card["value"] = "—"
+            card["detail"] = locale.t("正在初始化键盘计数", "Initializing keystroke counter")
+        }
+        return card
+    }
+
+    private static func averageKeystrokesMetricCard(
+        summary: MonthlyAttendanceSummary,
+        locale: AttendanceLocale
+    ) -> [String: Any] {
+        var card: [String: Any] = [
+            "id": "kpi-avg-keystrokes",
+            "label": locale.t("日均敲击", "Avg Keys/Day"),
+            "badge": summary.month.shortTitle(locale: locale),
+            "badgeTone": "neutral",
+            "tone": "neutral",
+        ]
+        if let avg = summary.averageDailyKeystrokes, summary.keystrokeDays > 0 {
+            let avgFmt = AttendanceTime.formatCount(Int(avg.rounded()))
+            card["value"] = locale.t("\(avgFmt) 次", avgFmt)
+            if let peak = summary.peakDailyKeystrokes {
+                let peakFmt = AttendanceTime.formatCount(peak)
+                card["detail"] = locale.t(
+                    "\(summary.keystrokeDays) 天 · 峰值 \(peakFmt) 次",
+                    "\(summary.keystrokeDays)d · Peak \(peakFmt)"
+                )
+            } else {
+                card["detail"] = locale.t("共 \(summary.keystrokeDays) 天有记录", "\(summary.keystrokeDays) recorded days")
+            }
+        } else {
+            card["value"] = "—"
+            card["detail"] = locale.t("暂无按键统计", "No keystroke data yet")
+        }
+        return card
+    }
+
+    private static func monthlyTotalKeystrokesMetricCard(
+        summary: MonthlyAttendanceSummary,
+        locale: AttendanceLocale
+    ) -> [String: Any] {
+        var card: [String: Any] = [
+            "id": "kpi-monthly-keystrokes",
+            "label": locale.t("月总敲击", "Monthly Keys"),
+            "tone": "neutral",
+        ]
+        if summary.totalKeystrokes > 0 {
+            let totalFmt = AttendanceTime.formatCount(summary.totalKeystrokes)
+            card["value"] = locale.t("\(totalFmt) 次", totalFmt)
+            card["detail"] = locale.t("共 \(summary.keystrokeDays) 天有记录", "\(summary.keystrokeDays) recorded days")
+        } else {
+            card["value"] = "—"
+            card["detail"] = locale.t("该月暂无按键统计", "No keystroke data")
         }
         return card
     }
@@ -813,16 +928,23 @@ public enum AttendancePresenter {
             badgeTone = "neutral"
         }
 
-        let subtitle: String
+        let baseSubtitle: String
         if let screen = day.screen, screen.totalSeconds > 0 {
             let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
             let last = AttendanceTime.formatClockDate(screen.lastOnDate, calendar: calendar)
             let dur = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
-            subtitle = locale.t("亮屏 \(first)–\(last) · \(dur)", "Screen \(first)–\(last) · \(dur)")
+            baseSubtitle = locale.t("亮屏 \(first)–\(last) · \(dur)", "Screen \(first)–\(last) · \(dur)")
         } else if day.record == nil || (day.record?.isEmpty ?? true) {
-            subtitle = locale.t("未打卡 · 暂无亮屏记录", "No punch · No screen log")
+            baseSubtitle = locale.t("未打卡 · 暂无亮屏记录", "No punch · No screen log")
         } else {
-            subtitle = locale.t("无亮屏记录", "No screen log")
+            baseSubtitle = locale.t("无亮屏记录", "No screen log")
+        }
+        let subtitle: String
+        if let keys = day.keystrokes, keys > 0 {
+            let keysFmt = AttendanceTime.formatCount(keys)
+            subtitle = locale.t("\(baseSubtitle) · \(keysFmt) 击", "\(baseSubtitle) · \(keysFmt) keys")
+        } else {
+            subtitle = baseSubtitle
         }
 
         let secondaryValue: String

@@ -18,6 +18,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private let store: AttendanceStore
     private let screenProbe: any ScreenStateProbing
+    private let keyboardProbe: any KeyboardCounterProbing
     private let logBackfiller: any ScreenLogBackfilling
     private let customWriter: LineWriter?
     private let enableTimers: Bool
@@ -35,13 +36,19 @@ public final class AttendanceServer: @unchecked Sendable {
     public init(
         calendar: Calendar = .current,
         screenProbe: (any ScreenStateProbing)? = nil,
+        keyboardProbe: (any KeyboardCounterProbing)? = nil,
         logBackfiller: (any ScreenLogBackfilling)? = nil,
         writer: LineWriter? = nil,
         enableTimers: Bool = true,
+        installedDateKey: String? = nil,
         now: Date = .now
     ) {
         self.store = AttendanceStore(calendar: calendar)
+        if let installedDateKey {
+            self.store.setInstalledDateKey(installedDateKey)
+        }
         self.screenProbe = screenProbe ?? CoreGraphicsScreenProbe()
+        self.keyboardProbe = keyboardProbe ?? CoreGraphicsKeyboardProbe()
         self.logBackfiller = logBackfiller ?? MacOSScreenLogBackfiller()
         self.customWriter = writer
         self.enableTimers = enableTimers
@@ -94,7 +101,12 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func beginShutdown() {
         stopTimer()
+        let keyReading = keyboardProbe.currentReading()
+        let now = Date()
         stateLock.withLock {
+            if let keyReading {
+                _ = store.recordKeyboardSample(keyReading, at: now)
+            }
             isShuttingDown = true
             store.flushIfDirty(force: true)
         }
@@ -113,13 +125,17 @@ public final class AttendanceServer: @unchecked Sendable {
             let loadWarning: String? = stateLock.withLock {
                 locale = incomingLocale
                 selectedMonth = YearMonth(date: now, calendar: store.calendar)
-                return store.configure(dataDirectory: dataDirectory)
+                return store.configure(dataDirectory: dataDirectory, now: now)
             }
 
-            // Record an immediate live display sample (<1ms) so today's screen status is fresh right away.
+            // Record an immediate live display + anonymous keyboard counter sample (<1ms).
             let isOn = screenProbe.isScreenActivelyOn()
+            let keyReading = keyboardProbe.currentReading()
             stateLock.withLock {
                 _ = store.recordLiveScreenSample(isScreenOn: isOn, at: now)
+                if let keyReading {
+                    _ = store.recordKeyboardSample(keyReading, at: now)
+                }
                 lastMinuteBucket = Int(now.timeIntervalSince1970 / 60)
             }
 
@@ -240,8 +256,8 @@ public final class AttendanceServer: @unchecked Sendable {
                     banner = StatusBanner(
                         title: locale.t("已完成一键补考勤", "Missing Attendance Filled"),
                         message: locale.t(
-                            "已按首末亮屏补齐 \(res.filledDays) 个工作日空白考勤（已跳过周末，原有打卡不变）。",
-                            "Filled \(res.filledDays) workday(s) from screen-on times (weekends skipped; existing punches kept)."
+                            "已按首末亮屏补齐 \(res.filledDays) 个工作日空白考勤（仅含安装日起工作日，已跳过周末与已有打卡）。",
+                            "Filled \(res.filledDays) workday(s) from install date onward (weekends & existing punches skipped)."
                         ),
                         tone: "success",
                         actionID: "undo-auto-fill",
@@ -249,11 +265,12 @@ public final class AttendanceServer: @unchecked Sendable {
                     )
                 } else {
                     lastAutoFillUndo = nil
+                    let sinceLabel = store.installedDateKey ?? AttendanceTime.dateKey(for: now, calendar: store.calendar)
                     banner = StatusBanner(
                         title: locale.t("无需补充", "Nothing to Fill"),
                         message: locale.t(
-                            "\(month.displayTitle(locale: locale))有亮屏记录的工作日均已打卡（周末仅支持手动记录）。",
-                            "All workdays with screen-on records in \(month.displayTitle(locale: locale)) already have punches (weekends are manual-only)."
+                            "自安装日（\(sinceLabel)）起，当前月份有亮屏记录的工作日均已打卡（安装前日期与周末不参与一键补齐）。",
+                            "All workdays with screen-on logs since install (\(sinceLabel)) already have punches (earlier dates & weekends are excluded)."
                         ),
                         tone: "neutral"
                     )
@@ -395,8 +412,10 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func sampleLiveScreen(now: Date, shouldPush: Bool) {
         let isOn = screenProbe.isScreenActivelyOn()
-        let (stateTransitioned, minuteChanged, isWorking) = stateLock.withLock { () -> (Bool, Bool, Bool) in
+        let keyReading = keyboardProbe.currentReading()
+        let (stateTransitioned, keystrokeDelta, minuteChanged, isWorking) = stateLock.withLock { () -> (Bool, Int, Bool, Bool) in
             let transitioned = store.recordLiveScreenSample(isScreenOn: isOn, at: now)
+            let delta = keyReading.map { store.recordKeyboardSample($0, at: now) } ?? 0
             store.flushIfDirty(now: now, minInterval: 60)
             let bucket = Int(now.timeIntervalSince1970 / 60)
             let minuteChanged = bucket != lastMinuteBucket
@@ -405,9 +424,9 @@ public final class AttendanceServer: @unchecked Sendable {
             }
             let todayKey = AttendanceTime.dateKey(for: now, calendar: store.calendar)
             let working = store.records[todayKey]?.clockInMinutes != nil && store.records[todayKey]?.clockOutMinutes == nil
-            return (transitioned, minuteChanged, working)
+            return (transitioned, delta, minuteChanged, working)
         }
-        if shouldPush && (stateTransitioned || (minuteChanged && (isWorking || isOn))) {
+        if shouldPush && (stateTransitioned || keystrokeDelta > 0 || (minuteChanged && (isWorking || isOn))) {
             pushUpdates(now: now, target: "all")
         }
     }
