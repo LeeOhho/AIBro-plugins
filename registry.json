@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-07T11:13:38Z",
+  "updatedAt": "2026-12-07T15:09:43Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -317,6 +317,52 @@
         {
           "kind": "storage.pluginKV",
           "reason": "在插件专属隔离目录保存自选股列表、上次所选周期、金价口径与最近一次行情缓存。"
+        }
+      ]
+    },
+    {
+      "id": "com.aibro.plugin.custom-triggers",
+      "name": "自定义触发",
+      "nameEn": "Custom Triggers",
+      "version": "1.0.0",
+      "minHostVersion": "1.2.4",
+      "summary": "收录散落在文稿、桌面等位置的本地脚本，支持菜单栏一键触发、停止与定时自动执行。",
+      "summaryEn": "Organize scattered local scripts from Documents, Desktop, or anywhere—trigger in one click from the menu bar or run on custom schedules.",
+      "icon": "bolt",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/custom-triggers-v1.0.0/custom-triggers-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "1a5a7b7fb93f2ecd8472b9658ed169ddd2cf50fde53143f2f616fc015ef52da7",
+      "sizeBytes": 266562,
+      "capabilities": [
+        "companion",
+        "ui.page",
+        "ui.popover",
+        "host.events"
+      ],
+      "slots": {
+        "menuBarMetrics": true,
+        "overviewCard": false,
+        "popoverCard": true,
+        "sidebarPage": {
+          "id": "custom-triggers",
+          "title": "自定义触发",
+          "titleEn": "Custom Triggers",
+          "systemImage": "bolt",
+          "order": 32
+        }
+      },
+      "permissions": [
+        {
+          "kind": "storage.pluginKV",
+          "reason": "在插件专属隔离目录本地保存已收录脚本清单、定时规则与最近执行记录，不上传网络。"
+        },
+        {
+          "kind": "process.userScripts",
+          "reason": "仅在你手动点击触发或到达你设定的定时计划时执行主动收录的本机脚本文件，不修改或删除原脚本。"
+        },
+        {
+          "kind": "host.notifications",
+          "reason": "在脚本执行失败（或按你的偏好在每次执行后）推送低频桌面提醒。"
         }
       ]
     }
