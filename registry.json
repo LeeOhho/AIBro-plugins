@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-07T07:24:59Z",
+  "updatedAt": "2026-12-07T08:07:47Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -225,6 +225,52 @@
         {
           "kind": "system.telemetry",
           "reason": "只读读取本机显示器开关、锁屏与屏保状态、系统电源日志及 WindowServer 匿名全局按键计数，用于统计有效亮屏时长与今日敲击次数，绝不读取屏幕或按键内容。"
+        }
+      ]
+    },
+    {
+      "id": "com.aibro.plugin.wifi-schedule",
+      "name": "定时断网",
+      "nameEn": "Wi-Fi Schedule",
+      "version": "1.0.0",
+      "minHostVersion": "1.2.4",
+      "summary": "按自定义工作日与自定义时间自动关闭和开启本机 Wi-Fi，支持跨夜恢复、延后 30 分钟、跳过今日及手动接管保护。",
+      "summaryEn": "Automatically turn local Wi-Fi off and on by custom workdays and schedules, with overnight recovery, 30-min snooze, skip-today, and manual-override protection.",
+      "icon": "wifi.slash",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/wifi-schedule-v1.0.0/wifi-schedule-1.0.0-darwin-arm64.tar.gz",
+      "sha256": "1924aeb586305ceff326146fc60346062c9b554da15917ae6fb0f5698ef6c3b9",
+      "sizeBytes": 237247,
+      "capabilities": [
+        "companion",
+        "ui.page",
+        "ui.popover",
+        "host.events"
+      ],
+      "slots": {
+        "menuBarMetrics": true,
+        "overviewCard": false,
+        "popoverCard": true,
+        "sidebarPage": {
+          "id": "wifi-schedule",
+          "title": "定时断网",
+          "titleEn": "Wi-Fi Schedule",
+          "systemImage": "wifi.slash",
+          "order": 28
+        }
+      },
+      "permissions": [
+        {
+          "kind": "storage.pluginKV",
+          "reason": "在插件专属隔离目录本地保存自定义工作日、定时规则与最近执行记录，不上传网络。"
+        },
+        {
+          "kind": "system.networkControl",
+          "reason": "读取本机 Wi-Fi 开关状态，并仅在命中的定时计划或手动操作时自动关闭/开启本机 Wi-Fi，不触碰有线网络、不修改代理或密码，也不读取 Wi-Fi 名称。"
+        },
+        {
+          "kind": "host.notifications",
+          "reason": "在即将自动断网前推送预警，并在自动开关 Wi-Fi 后发送低频桌面提醒。"
         }
       ]
     }
