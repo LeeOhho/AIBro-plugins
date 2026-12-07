@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.plugin.market-trends",
+  "name": "投资趋势",
+  "nameEn": "Market Trends",
+  "version": "1.0.0",
+  "minHostVersion": "1.2.4",
+  "summary": "实时查看纳指 100、标普 500、国际与国内金价、上证指数、恒生指数与自选股走势。",
+  "summaryEn": "Track NASDAQ 100, S&P 500, spot & SGE gold, SSE, Hang Seng, and custom watchlist trends.",
+  "icon": "chart.line.uptrend.xyaxis",
+  "runtime": {
+    "kind": "executable",
+    "entry": "bin/aibro-plugin-market-trends",
+    "transport": "stdio-jsonrpc",
+    "lifecycle": "resident"
+  },
+  "capabilities": [
+    "companion",
+    "ui.page",
+    "ui.popover",
+    "host.events"
+  ],
+  "slots": {
+    "menuBarMetrics": true,
+    "overviewCard": false,
+    "popoverCard": true,
+    "sidebarPage": {
+      "id": "market-trends",
+      "title": "投资趋势",
+      "titleEn": "Market Trends",
+      "systemImage": "chart.line.uptrend.xyaxis",
+      "order": 30
+    }
+  },
+  "permissions": [
+    {
+      "kind": "network.publicMarketData",
+      "reason": "仅向公开财经行情源（新浪、腾讯、东方财富）只读获取指数、黄金与自选股行情和走势，不上传个人数据。"
+    },
+    {
+      "kind": "storage.pluginKV",
+      "reason": "在插件专属隔离目录保存自选股列表、上次所选周期、金价口径与最近一次行情缓存。"
+    }
+  ],
+  "optionsSchema": [
+    {
+      "key": "menuBarSymbol",
+      "title": "菜单栏常驻标的",
+      "kind": "choice",
+      "defaultValue": "au9999",
+      "choices": [
+        { "value": "au9999", "label": "国内金价 (AU9999)" },
+        { "value": "xau", "label": "国际金价 (XAU)" },
+        { "value": "ndx", "label": "纳指 100 (NDX)" },
+        { "value": "spx", "label": "标普 500 (SPX)" },
+        { "value": "sse", "label": "上证指数 (000001)" },
+        { "value": "hsi", "label": "恒生指数 (HSI)" }
+      ]
+    },
+    {
+      "key": "colorConvention",
+      "title": "涨跌配色",
+      "kind": "choice",
+      "defaultValue": "redUp",
+      "choices": [
+        { "value": "redUp", "label": "红涨绿跌（中式）" },
+        { "value": "greenUp", "label": "绿涨红跌（国际）" }
+      ]
+    }
+  ]
+}

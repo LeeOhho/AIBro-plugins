@@ -1,0 +1,541 @@
+import Darwin
+import Foundation
+
+/// Resident JSON-RPC 2.0 stdio server for `com.aibro.plugin.market-trends` (投资趋势).
+///
+/// Concurrency & Reliability:
+/// - `plugin.handshake` returns immediately with local cached state; live network sync runs asynchronously on `fetchQueue`.
+/// - Adaptive polling throttles to 15s while watched markets are open and automatically backs off to 5m during weekend closure.
+/// - `plugin.shutdown` stops timers and flushes local state cleanly so host teardown never hangs.
+public final class MarketTrendsServer: @unchecked Sendable {
+    public typealias LineWriter = @Sendable ([String: Any]) -> Void
+
+    private let writeLock = NSLock()
+    private let stateLock = NSLock()
+    private let workQueue = DispatchQueue(label: "com.aibro.plugin.market-trends.work", qos: .userInitiated)
+    private let fetchQueue = DispatchQueue(label: "com.aibro.plugin.market-trends.fetch", qos: .utility)
+
+    private let store: MarketStore
+    private let fetcher: MarketDataFetcher
+    private let customWriter: LineWriter?
+    private let enableTimers: Bool
+
+    private var locale: MarketLocale = .zhHans
+    private var options: MarketOptions = MarketOptions()
+    private var banner: MarketStatusBanner?
+    private var sourceLabel: String = "sina+tencent"
+    private var lastSnapshotSyncAt: Date?
+    private var lastTrendSyncAtByRange: [MarketRange: Date] = [:]
+    private var snapshotInFlight = false
+    private var trendsInFlight: Set<MarketRange> = []
+    private var pollTimer: DispatchSourceTimer?
+    private var isShuttingDown = false
+
+    public init(
+        store: MarketStore = MarketStore(),
+        fetcher: MarketDataFetcher = MarketDataFetcher(),
+        writer: LineWriter? = nil,
+        enableTimers: Bool = true
+    ) {
+        self.store = store
+        self.fetcher = fetcher
+        self.customWriter = writer
+        self.enableTimers = enableTimers
+    }
+
+    public func run() {
+        while let line = readLine(strippingNewline: true) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let data = trimmed.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            if (object["method"] as? String) == "plugin.shutdown" {
+                beginShutdown()
+                break
+            }
+            let box = UncheckedJSONObject(object)
+            workQueue.async { [weak self] in
+                self?.handleMessage(box.value)
+            }
+        }
+        beginShutdown()
+    }
+
+    /// Synchronous message entrypoint for deterministic unit tests and protocol checks.
+    public func handleMessageSync(_ message: [String: Any], now: Date = .now) {
+        handleMessage(message, now: now)
+    }
+
+    /// Runs a synchronous snapshot + active-range trend refresh (used by tests and `forceRefresh`).
+    public func refreshAllSync(now: Date = .now, includeTrends: Bool = true) {
+        let (instruments, activeRange) = stateLock.withLock {
+            (store.allTrackedInstruments, store.state.selectedRange)
+        }
+        let snapshot = fetcher.fetchBatchQuotes(instruments: instruments, now: now)
+        stateLock.withLock {
+            if !snapshot.quotes.isEmpty {
+                store.updateQuotes(snapshot.quotes, now: now)
+                sourceLabel = snapshot.primarySourceLabel
+                lastSnapshotSyncAt = now
+            }
+        }
+        if includeTrends {
+            refreshCoreTrendsSync(range: activeRange, now: now)
+        }
+    }
+
+    private func refreshCoreTrendsSync(range: MarketRange, now: Date) {
+        let quotesSnapshot = stateLock.withLock { store.state.cachedQuotes }
+        let group = DispatchGroup()
+        let collector = TrendCollectorBox()
+
+        let concurrentQueue = DispatchQueue.global(qos: .userInitiated)
+        for inst in CoreInstruments.all {
+            if stateLock.withLock({ isShuttingDown }) { return }
+            group.enter()
+            concurrentQueue.async { [weak self] in
+                defer { group.leave() }
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                if let series = self.fetcher.fetchTrend(
+                    for: inst,
+                    range: range,
+                    currentQuote: quotesSnapshot[inst.id],
+                    now: now
+                ) {
+                    collector.append(series)
+                }
+            }
+        }
+        _ = group.wait(timeout: .now() + 8.0)
+
+        let collected = collector.snapshot()
+        if !collected.isEmpty {
+            stateLock.withLock {
+                for series in collected {
+                    store.updateTrend(series, now: now)
+                }
+                lastTrendSyncAtByRange[range] = now
+            }
+        }
+    }
+
+    private func beginShutdown() {
+        stopTimer()
+        stateLock.withLock {
+            isShuttingDown = true
+            store.flushIfDirty(force: true)
+        }
+    }
+
+    private func handleMessage(_ message: [String: Any], now: Date = .now) {
+        guard !stateLock.withLock({ isShuttingDown }) else { return }
+        guard let method = message["method"] as? String else { return }
+        let requestID = message["id"]
+        let params = message["params"] as? [String: Any] ?? [:]
+
+        switch method {
+        case "plugin.handshake":
+            let incomingLocale = MarketLocale(raw: params["locale"] as? String)
+            let dataDirectory = params["dataDirectory"] as? String
+            let incomingOptions = params["options"] as? [String: Any] ?? [:]
+
+            let loadWarning: String? = stateLock.withLock {
+                locale = incomingLocale
+                applyOptionsLocked(incomingOptions, clearPinOverride: false)
+                return store.configure(dataDirectory: dataDirectory)
+            }
+
+            sendResponse(id: requestID, result: [
+                "protocolVersion": 1,
+                "pluginID": MarketPresenter.pluginID,
+                "pluginVersion": MarketPresenter.pluginVersion,
+                "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
+            ])
+
+            if let loadWarning {
+                sendLog(level: "warning", message: loadWarning)
+            }
+            sendLog(
+                level: "info",
+                message: incomingLocale.t(
+                    "投资趋势 v\(MarketPresenter.pluginVersion) 已就绪（纳指 100 · 标普 500 · 金价 · 上证 · 恒生）",
+                    "Market Trends v\(MarketPresenter.pluginVersion) ready"
+                )
+            )
+            pushUpdates(now: now, target: "all")
+
+            if enableTimers {
+                triggerAsyncRefresh(includeTrends: true, forceTrends: true)
+                startTimer()
+            }
+
+        case "plugin.localeChanged":
+            let incomingLocale = MarketLocale(raw: params["locale"] as? String)
+            stateLock.withLock { locale = incomingLocale }
+            pushUpdates(now: now, target: "all")
+
+        case "plugin.optionsChanged":
+            let optionMap = (params["options"] as? [String: Any]) ?? params
+            stateLock.withLock {
+                applyOptionsLocked(optionMap, clearPinOverride: optionMap["menuBarSymbol"] != nil)
+            }
+            pushUpdates(now: now, target: "all")
+
+        case "menubar.render":
+            let payload = stateLock.withLock {
+                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now)
+            }
+            sendResponse(id: requestID, result: payload)
+
+        case "popover.render":
+            let doc = stateLock.withLock {
+                MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now)
+            }
+            sendResponse(id: requestID, result: doc)
+            if enableTimers {
+                triggerAsyncRefresh(includeTrends: false, forceTrends: false)
+            }
+
+        case "page.render":
+            let forceRefresh = (params["forceRefresh"] as? Bool) == true
+            if forceRefresh {
+                refreshAllSync(now: now, includeTrends: true)
+                pushUpdates(now: now, target: "popover")
+            } else if enableTimers && stateLock.withLock({ store.state.cachedQuotes.isEmpty }) {
+                triggerAsyncRefresh(includeTrends: true, forceTrends: false)
+            }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        case "page.action":
+            handlePageAction(requestID: requestID, params: params, now: now)
+
+        case "plugin.shutdown":
+            beginShutdown()
+
+        default:
+            if let requestID {
+                sendError(id: requestID, code: -32601, message: "Unsupported method: \(method)")
+            }
+        }
+    }
+
+    private func handlePageAction(requestID: Any?, params: [String: Any], now: Date) {
+        let actionID = params["actionId"] as? String ?? ""
+        let payload = params["payload"] as? [String: Any] ?? [:]
+
+        switch actionID {
+        case "set-range-1d", "set-range-5d", "set-range-30d":
+            let targetRange: MarketRange
+            switch actionID {
+            case "set-range-5d": targetRange = .fiveDay
+            case "set-range-30d": targetRange = .thirtyDay
+            default: targetRange = .intraday
+            }
+            let needsTrendFetch: Bool = stateLock.withLock {
+                store.setRange(targetRange)
+                banner = nil
+                let hasAll = CoreInstruments.all.allSatisfy {
+                    store.trend(for: $0.id, range: targetRange) != nil
+                }
+                return !hasAll
+            }
+            if needsTrendFetch {
+                // Fetch missing range trends concurrently (typically ~250ms) so the switched range renders immediately with curves.
+                refreshCoreTrendsSync(range: targetRange, now: now)
+            }
+            pushUpdates(now: now, target: "popover")
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        case "set-gold-xau", "set-gold-au9999":
+            let mode: GoldQuoteMode = actionID == "set-gold-xau" ? .xau : .au9999
+            stateLock.withLock {
+                store.setGoldMode(mode)
+                banner = nil
+            }
+            pushUpdates(now: now, target: "popover")
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        case "add-watchlist":
+            let values = (payload["values"] as? [String: Any]) ?? payload
+            let query = (values["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let marketFilter = (values["market"] as? String ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+            let loc = stateLock.withLock { locale }
+
+            guard !query.isEmpty else {
+                stateLock.withLock {
+                    banner = MarketStatusBanner(
+                        title: loc.t("请输入股票代码或名称", "Enter a ticker or name"),
+                        message: loc.t("例如 AAPL、NVDA、00700 或 600519。", "Try AAPL, NVDA, 00700, or 600519."),
+                        tone: "warning"
+                    )
+                }
+                sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+                return
+            }
+
+            if let resolved = fetcher.resolveStock(query: query, marketFilter: marketFilter, now: now) {
+                let added = stateLock.withLock { () -> Bool in
+                    banner = nil
+                    return store.addWatchlist(resolved.instrument, quote: resolved.quote)
+                }
+                if added {
+                    sendLog(
+                        level: "info",
+                        message: loc.t(
+                            "已添加自选：\(resolved.instrument.displayName(locale: loc)) (\(resolved.instrument.symbol))",
+                            "Added watchlist: \(resolved.instrument.displayName(locale: loc)) (\(resolved.instrument.symbol))"
+                        )
+                    )
+                    pushUpdates(now: now, target: "popover")
+                }
+            } else {
+                stateLock.withLock {
+                    banner = MarketStatusBanner(
+                        title: loc.t("未找到「\(query)」", "Symbol Not Found: \(query)"),
+                        message: loc.t(
+                            "请检查代码是否正确（美股如 AAPL，港股如 00700，A 股如 600519），或稍后重试。",
+                            "Check the ticker format (e.g. AAPL, 00700, 600519) or try again."
+                        ),
+                        tone: "warning"
+                    )
+                }
+            }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        case "dismiss-banner":
+            stateLock.withLock { banner = nil }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        default:
+            if actionID.hasPrefix("manage-watch-") {
+                let instID = (payload["instrumentId"] as? String)
+                    ?? String(actionID.dropFirst("manage-watch-".count))
+                let values = (payload["values"] as? [String: Any]) ?? payload
+                let shouldPin = boolValue(values["pinToMenuBar"])
+                let shouldRemove = boolValue(values["remove"])
+                let loc = stateLock.withLock { locale }
+
+                stateLock.withLock {
+                    banner = nil
+                    if shouldRemove {
+                        _ = store.removeWatchlist(id: instID)
+                    } else if shouldPin {
+                        store.setPinnedSymbolOverride(instID)
+                    } else if store.state.pinnedSymbolOverride == instID {
+                        store.setPinnedSymbolOverride(nil)
+                    }
+                }
+                if shouldRemove {
+                    sendLog(level: "info", message: loc.t("已移除自选：\(instID)", "Removed watchlist: \(instID)"))
+                }
+                pushUpdates(now: now, target: "popover")
+                sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+            } else {
+                sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+            }
+        }
+    }
+
+    // MARK: - Adaptive Background Polling
+
+    private func startTimer() {
+        stopTimer()
+        let timer = DispatchSource.makeTimerSource(queue: workQueue)
+        // Lightweight heartbeat every 10s; actual network calls respect MarketSchedule adaptive intervals.
+        timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            let (shouldSnap, shouldTrend) = self.stateLock.withLock { () -> (Bool, Bool) in
+                guard !self.isShuttingDown else { return (false, false) }
+                let instruments = self.store.allTrackedInstruments
+                let activeRange = self.store.state.selectedRange
+                let snapInterval = MarketSchedule.recommendedSnapshotInterval(for: instruments, at: now)
+                let trendInterval = MarketSchedule.recommendedTrendInterval(for: instruments, range: activeRange, at: now)
+
+                let snapDue = self.lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= snapInterval } ?? true
+                let trendDue = self.lastTrendSyncAtByRange[activeRange].map { now.timeIntervalSince($0) >= trendInterval } ?? true
+                return (snapDue, trendDue)
+            }
+            if shouldSnap || shouldTrend {
+                self.triggerAsyncRefresh(includeTrends: shouldTrend, forceTrends: shouldTrend)
+            }
+        }
+        stateLock.withLock { pollTimer = timer }
+        timer.resume()
+    }
+
+    private func stopTimer() {
+        let existing = stateLock.withLock { () -> DispatchSourceTimer? in
+            let current = pollTimer
+            pollTimer = nil
+            return current
+        }
+        existing?.cancel()
+    }
+
+    private func triggerAsyncRefresh(includeTrends: Bool, forceTrends: Bool) {
+        let (runSnap, runTrend, instruments, activeRange) = stateLock.withLock { () -> (Bool, Bool, [MarketInstrument], MarketRange) in
+            guard !isShuttingDown else { return (false, false, [], .intraday) }
+            let range = store.state.selectedRange
+            let canSnap = !snapshotInFlight
+            if canSnap { snapshotInFlight = true }
+            let canTrend = includeTrends
+                && !trendsInFlight.contains(range)
+                && (forceTrends || lastTrendSyncAtByRange[range] == nil)
+            if canTrend { trendsInFlight.insert(range) }
+            return (canSnap, canTrend, store.allTrackedInstruments, range)
+        }
+
+        guard runSnap || runTrend else { return }
+
+        fetchQueue.async { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            var changed = false
+
+            if runSnap {
+                let snap = self.fetcher.fetchBatchQuotes(instruments: instruments, now: now)
+                self.stateLock.withLock {
+                    self.snapshotInFlight = false
+                    if !snap.quotes.isEmpty {
+                        self.store.updateQuotes(snap.quotes, now: now)
+                        self.sourceLabel = snap.primarySourceLabel
+                        self.lastSnapshotSyncAt = now
+                        changed = true
+                    }
+                }
+                if !snap.warnings.isEmpty && snap.quotes.isEmpty {
+                    self.sendLog(level: "warning", message: snap.warnings.joined(separator: "; "))
+                }
+            }
+
+            if runTrend {
+                let quotesSnapshot = self.stateLock.withLock { self.store.state.cachedQuotes }
+                var fetchedAny = false
+                for inst in CoreInstruments.all {
+                    if self.stateLock.withLock({ self.isShuttingDown }) { break }
+                    if let series = self.fetcher.fetchTrend(
+                        for: inst,
+                        range: activeRange,
+                        currentQuote: quotesSnapshot[inst.id],
+                        now: now
+                    ) {
+                        self.stateLock.withLock { self.store.updateTrend(series, now: now) }
+                        fetchedAny = true
+                    }
+                    // Gentle 120ms stagger between background trend calls to remain polite to public endpoints.
+                    Thread.sleep(forTimeInterval: 0.12)
+                }
+                self.stateLock.withLock {
+                    self.trendsInFlight.remove(activeRange)
+                    if fetchedAny {
+                        self.lastTrendSyncAtByRange[activeRange] = now
+                        changed = true
+                    }
+                }
+            }
+
+            if changed && !self.stateLock.withLock({ self.isShuttingDown }) {
+                self.pushUpdates(now: .now, target: "all")
+            }
+        }
+    }
+
+    // MARK: - Helpers & JSON-RPC Transport
+
+    private func applyOptionsLocked(_ map: [String: Any], clearPinOverride: Bool) {
+        if let rawSymbol = map["menuBarSymbol"] as? String,
+           !rawSymbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            options.menuBarSymbol = rawSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clearPinOverride {
+                store.setPinnedSymbolOverride(nil)
+            }
+        }
+        if let rawColor = map["colorConvention"] as? String {
+            options.colorConvention = PriceColorConvention(raw: rawColor)
+        }
+    }
+
+    private func buildCurrentPageDocument(now: Date) -> [String: Any] {
+        stateLock.withLock {
+            MarketPresenter.pageDocument(
+                state: store.state,
+                options: options,
+                sourceLabel: sourceLabel,
+                banner: banner,
+                locale: locale,
+                lastSyncAt: lastSnapshotSyncAt,
+                now: now
+            )
+        }
+    }
+
+    private func pushUpdates(now: Date, target: String) {
+        let payload = stateLock.withLock {
+            MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now)
+        }
+        sendNotification(method: "host.menubar.push", params: payload)
+        sendNotification(method: "host.ui.invalidate", params: ["target": target])
+    }
+
+    private func boolValue(_ raw: Any?) -> Bool {
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        if let s = raw as? String {
+            let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower == "true" || lower == "1" || lower == "yes"
+        }
+        return false
+    }
+
+    private func sendLog(level: String, message: String) {
+        sendNotification(method: "host.log", params: ["level": level, "message": message])
+    }
+
+    private func sendNotification(method: String, params: [String: Any]) {
+        writeLine(["jsonrpc": "2.0", "method": method, "params": params])
+    }
+
+    private func sendResponse(id: Any?, result: Any) {
+        guard let id else { return }
+        writeLine(["jsonrpc": "2.0", "id": id, "result": result])
+    }
+
+    private func sendError(id: Any, code: Int, message: String) {
+        writeLine(["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]])
+    }
+
+    private func writeLine(_ object: [String: Any]) {
+        if let customWriter {
+            customWriter(object)
+            return
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        var line = data
+        line.append(0x0A)
+        writeLock.withLock {
+            FileHandle.standardOutput.write(line)
+        }
+    }
+}
+
+private struct UncheckedJSONObject: @unchecked Sendable {
+    let value: [String: Any]
+    init(_ value: [String: Any]) { self.value = value }
+}
+
+private final class TrendCollectorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [MarketTrendSeries] = []
+
+    func append(_ series: MarketTrendSeries) {
+        lock.withLock { items.append(series) }
+    }
+
+    func snapshot() -> [MarketTrendSeries] {
+        lock.withLock { items }
+    }
+}
