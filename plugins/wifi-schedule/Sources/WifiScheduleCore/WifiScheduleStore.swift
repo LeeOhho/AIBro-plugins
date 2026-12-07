@@ -4,6 +4,7 @@ public final class WifiScheduleStore: @unchecked Sendable {
     public static let maxPersistedLogs = 30
     public static let firedRetentionSeconds: TimeInterval = 7 * 86_400
     public static let warnedRetentionSeconds: TimeInterval = 3 * 86_400
+    public static let allowedWifiRecoveryRetentionSeconds: TimeInterval = 48 * 3600
 
     public let calendar: Calendar
     public private(set) var config: WifiScheduleConfig
@@ -15,8 +16,6 @@ public final class WifiScheduleStore: @unchecked Sendable {
         self.config = initialConfig
     }
 
-    /// Configures persistence under `dataDirectory` and loads `schedule.json` if present.
-    /// Returns a human-readable warning string if an existing file could not be decoded.
     @discardableResult
     public func configure(dataDirectory: String?, now: Date = .now) -> String? {
         guard let raw = dataDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
@@ -75,7 +74,7 @@ public final class WifiScheduleStore: @unchecked Sendable {
         }
     }
 
-    // MARK: - Workdays & Rules CRUD
+    // MARK: - Workdays, Allowed Wi-Fi SSIDs & Rules CRUD
 
     public func updateWorkdays(_ days: [Int], now: Date = .now) -> Result<[Int], ScheduleValidationError> {
         let sanitized = ScheduleWeekdays.sanitize(days)
@@ -83,13 +82,122 @@ public final class WifiScheduleStore: @unchecked Sendable {
             return .failure(.emptyWorkdays)
         }
         config.workdays = sanitized
-        // Refresh updatedAt on workday-bound rules so past events on newly added workdays do not fire retroactively.
         for idx in config.rules.indices where config.rules[idx].dayScope == .workdays || config.rules[idx].dayScope == .nonWorkdays {
             config.rules[idx].updatedAt = now
         }
         dirty = true
         flushIfDirty()
         return .success(sanitized)
+    }
+
+    @discardableResult
+    public func updateAllowedSSIDs(
+        rawText: String,
+        addCurrentSSID: Bool,
+        pickSavedSSID: String,
+        clearAll: Bool,
+        currentSSID: String?,
+        now: Date = .now
+    ) -> [String] {
+        if clearAll {
+            config.allowedSSIDs = []
+            config.pendingAllowedWifiRecoveryKeys = [:]
+            config.pendingAllowedWifiDisconnectAt = nil
+            dirty = true
+            flushIfDirty()
+            return []
+        }
+
+        var list = WifiSSIDMatcher.parseList(rawText)
+
+        if addCurrentSSID,
+           let cleanCurrent = WifiSSIDMatcher.normalize(currentSSID),
+           !WifiSSIDMatcher.contains(ssid: cleanCurrent, in: list) {
+            list.append(cleanCurrent)
+        }
+
+        if let picked = WifiSSIDMatcher.normalize(pickSavedSSID),
+           picked != "__none__",
+           !WifiSSIDMatcher.contains(ssid: picked, in: list) {
+            list.append(picked)
+        }
+
+        config.allowedSSIDs = list
+        if list.isEmpty {
+            config.pendingAllowedWifiRecoveryKeys = [:]
+            config.pendingAllowedWifiDisconnectAt = nil
+        }
+        for idx in config.rules.indices {
+            config.rules[idx].updatedAt = now
+        }
+        dirty = true
+        flushIfDirty()
+        return list
+    }
+
+    /// 1-click enrollment of a Wi-Fi SSID into the allowed list.
+    public func addAllowedSSID(_ rawSSID: String, now: Date = .now) -> Result<(ssid: String, alreadyPresent: Bool), ScheduleValidationError> {
+        guard let clean = WifiSSIDMatcher.normalize(rawSSID) else {
+            return .failure(.emptyWifiName)
+        }
+        if WifiSSIDMatcher.contains(ssid: clean, in: config.allowedSSIDs) {
+            return .success((clean, true))
+        }
+        config.allowedSSIDs.append(clean)
+        for idx in config.rules.indices {
+            config.rules[idx].updatedAt = now
+        }
+        dirty = true
+        flushIfDirty()
+        return .success((clean, false))
+    }
+
+    @discardableResult
+    public func removeAllowedSSID(_ rawSSID: String, now: Date = .now) -> Bool {
+        guard let clean = WifiSSIDMatcher.normalize(rawSSID) else { return false }
+        let target = clean.lowercased()
+        let before = config.allowedSSIDs.count
+        config.allowedSSIDs.removeAll { WifiSSIDMatcher.normalize($0)?.lowercased() == target }
+        guard config.allowedSSIDs.count != before else { return false }
+        if config.allowedSSIDs.isEmpty {
+            config.pendingAllowedWifiRecoveryKeys = [:]
+            config.pendingAllowedWifiDisconnectAt = nil
+        }
+        for idx in config.rules.indices {
+            config.rules[idx].updatedAt = now
+        }
+        dirty = true
+        flushIfDirty()
+        return true
+    }
+
+    public func recordAllowedWifiDisconnect(windowEndKey: String?, at now: Date) {
+        if let windowEndKey {
+            config.pendingAllowedWifiRecoveryKeys[windowEndKey] = now
+        }
+        config.pendingAllowedWifiDisconnectAt = now
+        pruneExpiredRuntimeState(now: now)
+        dirty = true
+        flushIfDirty()
+    }
+
+    public func clearPendingAllowedWifiDisconnect(matchingEventKey: String? = nil) {
+        var changed = false
+        if let matchingEventKey, config.pendingAllowedWifiRecoveryKeys.removeValue(forKey: matchingEventKey) != nil {
+            changed = true
+        }
+        if matchingEventKey == nil && !config.pendingAllowedWifiRecoveryKeys.isEmpty {
+            config.pendingAllowedWifiRecoveryKeys.removeAll()
+            changed = true
+        }
+        if config.pendingAllowedWifiDisconnectAt != nil {
+            config.pendingAllowedWifiDisconnectAt = nil
+            changed = true
+        }
+        if changed {
+            dirty = true
+            flushIfDirty()
+        }
     }
 
     public func addRule(
@@ -213,13 +321,12 @@ public final class WifiScheduleStore: @unchecked Sendable {
         return rule
     }
 
-    // MARK: - Runtime Controls (Pause, Skip Today, Snooze)
+    // MARK: - Runtime Controls
 
     @discardableResult
     public func toggleGlobalPaused(now: Date = .now) -> Bool {
         config.globalPaused.toggle()
         if !config.globalPaused {
-            // Resuming schedule should only apply to future events, never retroactively shock-disconnect.
             for idx in config.rules.indices {
                 config.rules[idx].updatedAt = now
             }
@@ -276,7 +383,6 @@ public final class WifiScheduleStore: @unchecked Sendable {
             addedMinutes: totalAdded
         )
         config.snooze = state
-        // Allow pre-disconnect warning to fire again for the new snoozed target time.
         config.warnedEventKeys.removeValue(forKey: event.key)
         dirty = true
         flushIfDirty()
@@ -290,7 +396,7 @@ public final class WifiScheduleStore: @unchecked Sendable {
         flushIfDirty()
     }
 
-    // MARK: - Event Deduplication & Logs
+    // MARK: - Deduplication & Logs
 
     public func markEventsFired(_ keys: [String], at now: Date) {
         guard !keys.isEmpty else { return }
@@ -340,6 +446,12 @@ public final class WifiScheduleStore: @unchecked Sendable {
 
         let warnedCutoff = now.addingTimeInterval(-Self.warnedRetentionSeconds)
         config.warnedEventKeys = config.warnedEventKeys.filter { $0.value >= warnedCutoff }
+
+        let recoveryCutoff = now.addingTimeInterval(-Self.allowedWifiRecoveryRetentionSeconds)
+        config.pendingAllowedWifiRecoveryKeys = config.pendingAllowedWifiRecoveryKeys.filter { $0.value >= recoveryCutoff }
+        if let lastOff = config.pendingAllowedWifiDisconnectAt, lastOff < recoveryCutoff {
+            config.pendingAllowedWifiDisconnectAt = nil
+        }
 
         let todayKey = ScheduleTime.dateKey(for: now, calendar: calendar)
         if let skipped = config.skippedDateKey, skipped < todayKey {

@@ -2,7 +2,7 @@ import Foundation
 
 public enum WifiSchedulePresenter {
     public static let pluginID = "com.aibro.plugin.wifi-schedule"
-    public static let pluginVersion = "1.0.0"
+    public static let pluginVersion = "1.1.0"
 
     // MARK: - Menu Bar Payload
 
@@ -61,32 +61,57 @@ public enum WifiSchedulePresenter {
             needsAttention = false
         } else if hardware.isPowerOn {
             symbol = "wifi"
-            if let nextOff = snapshot.nextTurnOff {
-                let lead = nextOff.scheduledAt.timeIntervalSince(now)
-                let clock = ScheduleTime.formatClockDate(nextOff.scheduledAt, calendar: calendar)
-                if lead > 0 && lead <= 300 {
-                    let cd = ScheduleTime.formatCompactCountdown(seconds: lead)
-                    compact = locale.t("\(cd) 断", "Off \(cd)")
-                    standard = locale.t("\(cd) 后断网", "Off in \(cd)")
-                    detailed = locale.t("Wi-Fi 将于 \(clock)（\(cd) 后）自动关闭", "Wi-Fi turning off at \(clock) (in \(cd))")
-                    tone = "warning"
+            switch snapshot.wifiMatchStatus {
+            case let .notMatched(currentSSID):
+                let nameHint = currentSSID ?? locale.t("未连接", "Disconnected")
+                compact = locale.t("非名单", "Other")
+                standard = locale.t("Wi-Fi 开 · 非名单", "Wi-Fi On · Other")
+                detailed = locale.t(
+                    "当前 Wi-Fi（\(nameHint)）不在生效名单内，定时不生效",
+                    "Wi-Fi (\(nameHint)) is not in the allowlist; schedules inactive"
+                )
+                tone = "neutral"
+                needsAttention = false
+
+            case .unavailable:
+                compact = locale.t("需授权", "Auth")
+                standard = locale.t("Wi-Fi 需授权", "Auth Needed")
+                detailed = locale.t(
+                    "已限定 Wi-Fi 名单，需授予定位服务以读取当前 Wi-Fi 名称",
+                    "Location Services authorization required to read current Wi-Fi SSID"
+                )
+                tone = "warning"
+                needsAttention = false
+
+            case .unrestricted, .matched:
+                if let nextOff = snapshot.nextTurnOff {
+                    let lead = nextOff.scheduledAt.timeIntervalSince(now)
+                    let clock = ScheduleTime.formatClockDate(nextOff.scheduledAt, calendar: calendar)
+                    if lead > 0 && lead <= 300 {
+                        let cd = ScheduleTime.formatCompactCountdown(seconds: lead)
+                        compact = locale.t("\(cd) 断", "Off \(cd)")
+                        standard = locale.t("\(cd) 后断网", "Off in \(cd)")
+                        detailed = locale.t("Wi-Fi 将于 \(clock)（\(cd) 后）自动关闭", "Wi-Fi turning off at \(clock) (in \(cd))")
+                        tone = "warning"
+                    } else {
+                        compact = locale.t("\(clock) 断", "Off \(clock)")
+                        standard = locale.t("Wi-Fi 开 · \(clock) 断", "Wi-Fi On · Off \(clock)")
+                        let rel = ScheduleTime.relativeDayLabel(for: nextOff.scheduledAt, now: now, locale: locale, calendar: calendar)
+                        detailed = locale.t("Wi-Fi 已开启 · 下次 \(rel) \(clock) 关闭", "Wi-Fi On · Next off \(rel) \(clock)")
+                        tone = "neutral"
+                    }
                 } else {
-                    compact = locale.t("\(clock) 断", "Off \(clock)")
-                    standard = locale.t("Wi-Fi 开 · \(clock) 断", "Wi-Fi On · Off \(clock)")
-                    let rel = ScheduleTime.relativeDayLabel(for: nextOff.scheduledAt, now: now, locale: locale, calendar: calendar)
-                    detailed = locale.t("Wi-Fi 已开启 · 下次 \(rel) \(clock) 关闭", "Wi-Fi On · Next off \(rel) \(clock)")
+                    compact = locale.t("已开", "On")
+                    standard = locale.t("Wi-Fi 已开", "Wi-Fi On")
+                    detailed = locale.t("Wi-Fi 已开启 · 暂无断网计划", "Wi-Fi On · No disconnect scheduled")
                     tone = "neutral"
                 }
-            } else {
-                compact = locale.t("已开", "On")
-                standard = locale.t("Wi-Fi 已开", "Wi-Fi On")
-                detailed = locale.t("Wi-Fi 已开启 · 暂无断网计划", "Wi-Fi On · No disconnect scheduled")
-                tone = "neutral"
+                needsAttention = false
             }
-            needsAttention = false
         } else {
             symbol = "wifi.slash"
-            if let nextOn = snapshot.nextTurnOn {
+            if let nextOn = snapshot.nextTurnOn,
+               snapshot.wifiMatchStatus.isAllowedForScheduledOff || snapshot.isPendingWifiRecovery {
                 let clock = ScheduleTime.formatClockDate(nextOn.scheduledAt, calendar: calendar)
                 let rel = ScheduleTime.relativeDayLabel(for: nextOn.scheduledAt, now: now, locale: locale, calendar: calendar)
                 compact = locale.t("\(clock) 开", "On \(clock)")
@@ -136,10 +161,9 @@ public enum WifiSchedulePresenter {
         if !hardware.hasWifiInterface {
             lines.append(locale.t("本机 Wi-Fi：未检测到网卡", "Local Wi-Fi: No interface detected"))
         } else {
-            let stateStr = hardware.isPowerOn
-                ? locale.t("已开启", "On")
-                : locale.t("已关闭", "Off")
-            lines.append(locale.t("本机 Wi-Fi\(ifaceTag)：\(stateStr)", "Local Wi-Fi\(ifaceTag): \(stateStr)"))
+            let stateStr = hardware.isPowerOn ? locale.t("已开启", "On") : locale.t("已关闭", "Off")
+            let ssidSuffix = hardware.currentSSID.map { " · \($0)" } ?? ""
+            lines.append(locale.t("本机 Wi-Fi\(ifaceTag)：\(stateStr)\(ssidSuffix)", "Local Wi-Fi\(ifaceTag): \(stateStr)\(ssidSuffix)"))
         }
 
         if config.globalPaused {
@@ -148,6 +172,22 @@ public enum WifiSchedulePresenter {
             lines.append(locale.t("调度状态：今日已跳过", "Schedule: Skipped today"))
         } else if snapshot.isManualOverride {
             lines.append(locale.t("调度状态：手动接管中（不重复强制断网）", "Schedule: Manual override (won't re-disconnect)"))
+        }
+
+        switch snapshot.wifiMatchStatus {
+        case .unrestricted:
+            lines.append(locale.t("Wi-Fi 限定：未限定（任意 Wi-Fi 均生效）", "Wi-Fi Filter: All networks"))
+        case let .matched(ssid):
+            lines.append(locale.t("Wi-Fi 限定：已命中「\(ssid)」（定时生效）", "Wi-Fi Filter: Matched \"\(ssid)\" (Active)"))
+        case let .notMatched(current):
+            if snapshot.isPendingWifiRecovery {
+                lines.append(locale.t("Wi-Fi 限定：已按名单计划断网，等待定时恢复", "Wi-Fi Filter: Disconnected per allowlist, awaiting auto-on"))
+            } else {
+                let label = current ?? locale.t("未连接", "Disconnected")
+                lines.append(locale.t("Wi-Fi 限定：当前「\(label)」不在名单内，定时不生效", "Wi-Fi Filter: \"\(label)\" not in list (Inactive)"))
+            }
+        case .unavailable:
+            lines.append(locale.t("Wi-Fi 限定：需授予定位服务读取当前 Wi-Fi 名称", "Wi-Fi Filter: Location permission required to read SSID"))
         }
 
         if let nextOff = snapshot.nextTurnOff {
@@ -182,8 +222,10 @@ public enum WifiSchedulePresenter {
     ) -> [String: Any] {
         var blocks: [[String: Any]] = []
 
-        // 1. Hero block with direct 1-click Wi-Fi power toggle
         let heroTitle: String = {
+            if let ssid = hardware.currentSSID, hardware.isPowerOn {
+                return locale.t("本机 Wi-Fi · \(ssid)", "Wi-Fi · \(ssid)")
+            }
             if let iface = hardware.interfaceName {
                 return locale.t("本机 Wi-Fi · \(iface)", "Local Wi-Fi · \(iface)")
             }
@@ -201,15 +243,23 @@ public enum WifiSchedulePresenter {
             heroSubtitle = locale.t("未发现可用 Wi-Fi 硬件接口", "No Wi-Fi hardware interface detected")
         } else {
             let isCountdownWarning: Bool = {
-                guard hardware.isPowerOn, let nextOff = snapshot.nextTurnOff else { return false }
+                guard hardware.isPowerOn,
+                      snapshot.wifiMatchStatus.isAllowedForScheduledOff,
+                      let nextOff = snapshot.nextTurnOff else { return false }
                 let lead = nextOff.scheduledAt.timeIntervalSince(now)
                 return lead > 0 && lead <= 300
+            }()
+            let isAuthWarning: Bool = {
+                if case .unavailable = snapshot.wifiMatchStatus { return true }
+                return false
             }()
 
             heroValue = hardware.isPowerOn
                 ? locale.t("已开启", "Wi-Fi On")
                 : locale.t("已关闭", "Wi-Fi Off")
-            heroTone = hardware.lastError != nil ? "critical" : (isCountdownWarning ? "warning" : "neutral")
+            heroTone = hardware.lastError != nil
+                ? "critical"
+                : ((isCountdownWarning || isAuthWarning) ? "warning" : "neutral")
             heroSubtitle = buildHeroSubtitle(
                 config: config,
                 hardware: hardware,
@@ -249,7 +299,6 @@ public enum WifiSchedulePresenter {
             ])
         }
 
-        // 2. 2-column Bento KPI strip (Next Off / Next On)
         blocks.append([
             "type": "metrics",
             "id": "wifi-schedule-popover-kpis",
@@ -260,10 +309,30 @@ public enum WifiSchedulePresenter {
             ],
         ])
 
-        // 3. 1-click quick override bar
+        // 1-click quick override bar (includes 1-click add current Wi-Fi or request Location auth!)
+        var quickItems: [[String: Any]] = []
+        if hardware.isPowerOn, let ssid = hardware.currentSSID, !snapshot.wifiMatchStatus.isMatched {
+            quickItems.append([
+                "id": "add-current-wifi",
+                "title": locale.t("当前 Wi-Fi 加入名单", "Add Wi-Fi"),
+                "systemImage": "plus",
+                "style": "secondary",
+                "payload": ["ssid": ssid],
+            ])
+        } else if hardware.isPowerOn,
+                  hardware.currentSSID == nil,
+                  hardware.locationAuthStatus != .authorized,
+                  hardware.locationAuthStatus != .hostUpgradeRequired {
+            quickItems.append([
+                "id": "request-wifi-auth",
+                "title": locale.t("授权读取 Wi-Fi", "Allow Wi-Fi Read"),
+                "systemImage": "location",
+                "style": "secondary",
+            ])
+        }
+
         if !config.rules.isEmpty {
-            var quickItems: [[String: Any]] = []
-            if !config.globalPaused && snapshot.nextTurnOff != nil {
+            if !config.globalPaused && snapshot.nextTurnOff != nil && snapshot.wifiMatchStatus.isAllowedForScheduledOff {
                 quickItems.append([
                     "id": "snooze-30",
                     "title": locale.t("延后 30 分", "+30m"),
@@ -289,14 +358,15 @@ public enum WifiSchedulePresenter {
                 "systemImage": config.globalPaused ? "play.fill" : "pause.fill",
                 "style": "quiet",
             ])
+        }
+        if !quickItems.isEmpty {
             blocks.append([
                 "type": "actions",
                 "id": "wifi-schedule-popover-controls",
-                "items": quickItems,
+                "items": Array(quickItems.prefix(4)),
             ])
         }
 
-        // 4. Compact rules summary (up to 3 rows, 1-click enable/disable) or 1-click preset
         if config.rules.isEmpty {
             blocks.append([
                 "type": "empty",
@@ -304,7 +374,7 @@ public enum WifiSchedulePresenter {
                 "systemImage": "calendar.badge.clock",
                 "title": locale.t("尚未配置断网计划", "No Schedules Yet"),
                 "message": locale.t(
-                    "可一键启用工作日 22:30 断网、08:30 恢复，或在主窗口自定义时间与工作日。",
+                    "可一键启用工作日 22:30 断网、08:30 恢复，或在主窗口自定义时间、工作日与限定 Wi-Fi。",
                     "Start with the default workday 22:30–08:30 schedule, or customize in the main window."
                 ),
                 "action": [
@@ -352,7 +422,6 @@ public enum WifiSchedulePresenter {
         )
 
         let hasRules = !config.rules.isEmpty
-        // Keep <= 1 primary button across the entire page (when empty, the empty-state CTA owns primary).
         let headerActions: [[String: Any]] = [
             addRuleAction(workdays: config.workdays, locale: locale, style: hasRules ? "primary" : "secondary"),
             editWorkdaysAction(workdays: config.workdays, locale: locale),
@@ -360,7 +429,6 @@ public enum WifiSchedulePresenter {
 
         var blocks: [[String: Any]] = []
 
-        // Hardware/permission error callout takes priority; otherwise show transient feedback banner.
         if let error = hardware.lastError {
             blocks.append([
                 "type": "callout",
@@ -397,7 +465,7 @@ public enum WifiSchedulePresenter {
             ],
         ])
 
-        // 2. Manual & temporary override toolbar (all secondary/quiet so page keeps <= 1 primary button)
+        // 2. Manual & temporary override toolbar
         var toolbarItems: [[String: Any]] = []
         if hardware.hasWifiInterface {
             toolbarItems.append([
@@ -409,7 +477,7 @@ public enum WifiSchedulePresenter {
                 "style": "secondary",
             ])
         }
-        if hasRules && !config.globalPaused && snapshot.nextTurnOff != nil {
+        if hasRules && !config.globalPaused && snapshot.nextTurnOff != nil && snapshot.wifiMatchStatus.isAllowedForScheduledOff {
             toolbarItems.append([
                 "id": "snooze-30",
                 "title": locale.t("延后 30 分钟", "Snooze 30m"),
@@ -453,7 +521,17 @@ public enum WifiSchedulePresenter {
             ])
         }
 
-        // 3. Weekly 7-day coverage bars (when rules exist)
+        // 3. Allowed Wi-Fi SSID allowlist section (live current Wi-Fi + 1-click add + list manager)
+        blocks.append(
+            allowedWifiSectionBlock(
+                config: config,
+                hardware: hardware,
+                snapshot: snapshot,
+                locale: locale
+            )
+        )
+
+        // 4. Weekly 7-day coverage bars (when rules exist)
         if hasRules {
             let workSummary = ScheduleWeekdays.summary(config.workdays, locale: locale)
             let barItems: [[String: Any]] = snapshot.weeklyCoverage.map { day in
@@ -474,7 +552,7 @@ public enum WifiSchedulePresenter {
             ])
         }
 
-        // 4. Rules list or empty state
+        // 5. Rules list or empty state
         if !hasRules {
             blocks.append([
                 "type": "empty",
@@ -502,7 +580,7 @@ public enum WifiSchedulePresenter {
             ])
         }
 
-        // 5. Recent execution logs (up to 10 entries)
+        // 6. Recent execution logs
         let recentLogs = Array(config.logs.prefix(10))
         if !recentLogs.isEmpty {
             blocks.append([
@@ -524,7 +602,273 @@ public enum WifiSchedulePresenter {
         ]
     }
 
-    // MARK: - Forms (<= 7 Fields Each, Fits Comfortably in 460pt Native Sheet)
+    // MARK: - Allowed Wi-Fi Section & Forms
+
+    private static func allowedWifiSectionBlock(
+        config: WifiScheduleConfig,
+        hardware: WifiHardwareStatus,
+        snapshot: ScheduleSnapshot,
+        locale: ScheduleLocale
+    ) -> [String: Any] {
+        // Row 1: Current Wi-Fi + direct 1-click "一键加入名单" or Location authorization
+        let currentTitle: String
+        let currentSubtitle: String
+        let currentAction: [String: Any]
+        var currentBadge: String?
+        var currentBadgeTone = "neutral"
+
+        if !hardware.hasWifiInterface {
+            currentTitle = locale.t("当前 Wi-Fi：未检测到网卡", "Current Wi-Fi: Unavailable")
+            currentSubtitle = locale.t("当前 Mac 未发现可用 Wi-Fi 硬件接口", "No Wi-Fi hardware interface detected")
+            currentAction = [
+                "id": "refresh-wifi",
+                "title": locale.t("重新检测", "Refresh"),
+                "style": "quiet",
+            ]
+        } else if !hardware.isPowerOn {
+            currentTitle = locale.t("当前 Wi-Fi：已关闭", "Current Wi-Fi: Off")
+            if snapshot.isPendingWifiRecovery {
+                currentSubtitle = locale.t("已按限定名单断网，到达开启时间将自动恢复", "Disconnected per allowlist; will auto-restore on schedule")
+                currentBadge = locale.t("待恢复", "Pending On")
+            } else {
+                currentSubtitle = locale.t("开启并连接目标 Wi-Fi 后可一键加入名单", "Turn on and join your target Wi-Fi to add it in 1 click")
+            }
+            currentAction = [
+                "id": "wifi-on",
+                "title": locale.t("开启 Wi-Fi", "Turn On"),
+                "systemImage": "wifi",
+                "style": "quiet",
+            ]
+        } else if let ssid = hardware.currentSSID {
+            currentTitle = locale.t("当前 Wi-Fi：\(ssid)", "Current Wi-Fi: \(ssid)")
+            switch snapshot.wifiMatchStatus {
+            case .unrestricted:
+                currentSubtitle = locale.t("未限定名单（任意 Wi-Fi 均生效）· 点击右侧可一键设为限定 Wi-Fi", "No allowlist set (active on all Wi-Fi) · Tap to restrict to this Wi-Fi")
+                currentAction = [
+                    "id": "add-current-wifi",
+                    "title": locale.t("一键加入名单", "Add to List"),
+                    "systemImage": "plus",
+                    "style": "secondary",
+                    "payload": ["ssid": ssid],
+                ]
+            case .matched:
+                currentSubtitle = locale.t("已命中生效名单 · 定时开关正常生效", "Matched allowlist · Schedules active")
+                currentBadge = locale.t("已命中", "Matched")
+                currentBadgeTone = "accent"
+                currentAction = [
+                    "id": "remove-current-wifi",
+                    "title": locale.t("移出名单", "Remove"),
+                    "style": "quiet",
+                    "payload": ["ssid": ssid],
+                ]
+            case .notMatched:
+                currentSubtitle = locale.t("不在生效名单内 · 定时开关不生效", "Not in allowlist · Schedules inactive")
+                currentBadge = locale.t("非名单", "Other")
+                currentAction = [
+                    "id": "add-current-wifi",
+                    "title": locale.t("一键加入名单", "Add to List"),
+                    "systemImage": "plus",
+                    "style": "secondary",
+                    "payload": ["ssid": ssid],
+                ]
+            case .unavailable:
+                currentSubtitle = locale.t("需要授权读取 Wi-Fi 名称", "Authorization needed to read Wi-Fi name")
+                currentAction = [
+                    "id": "request-wifi-auth",
+                    "title": locale.t("授权读取", "Authorize"),
+                    "style": "secondary",
+                ]
+            }
+        } else if hardware.locationAuthStatus == .authorized {
+            currentTitle = locale.t("当前 Wi-Fi：未连接网络", "Current Wi-Fi: Not Connected")
+            currentSubtitle = config.hasWifiRestriction
+                ? locale.t("尚未连接任何 Wi-Fi · 定时开关暂不生效", "Not connected to any Wi-Fi · Schedules inactive")
+                : locale.t("连接 Wi-Fi 后将自动显示名称并支持一键加入名单", "Connect to a Wi-Fi network to add it in 1 click")
+            currentAction = [
+                "id": "refresh-wifi",
+                "title": locale.t("重新检测", "Refresh"),
+                "style": "quiet",
+            ]
+        } else {
+            currentTitle = locale.t("当前 Wi-Fi：需授权读取名称", "Current Wi-Fi: Permission Needed")
+            currentBadge = locale.t("需授权", "Auth")
+            currentBadgeTone = config.hasWifiRestriction ? "warning" : "neutral"
+            switch hardware.locationAuthStatus {
+            case .notDetermined:
+                currentSubtitle = locale.t(
+                    "macOS 14+ 读取当前 Wi-Fi 名称需授予定位服务（仅识别 Wi-Fi，不上传位置）",
+                    "macOS 14+ requires Location Services to read Wi-Fi SSID (never uploads location)"
+                )
+                currentAction = [
+                    "id": "request-wifi-auth",
+                    "title": locale.t("授权读取 Wi-Fi", "Authorize"),
+                    "systemImage": "location",
+                    "style": "secondary",
+                ]
+            case .denied, .restricted, .disabled:
+                currentSubtitle = locale.t(
+                    "请在「系统设置 → 隐私与安全性 → 定位服务」中开启 AI Bro 后重试",
+                    "Enable AI Bro in System Settings → Privacy & Security → Location Services"
+                )
+                currentAction = [
+                    "id": "request-wifi-auth",
+                    "title": locale.t("打开定位设置", "Open Settings"),
+                    "systemImage": "gear",
+                    "style": "secondary",
+                ]
+            case .hostUpgradeRequired:
+                currentSubtitle = locale.t(
+                    "需升级 AI Bro 基座以授权自动读取当前 Wi-Fi；下方可先从本机已保存 Wi-Fi 挑选或手动录入",
+                    "Upgrade AI Bro Host to auto-detect current SSID; you can still pick saved Wi-Fi below"
+                )
+                currentAction = [
+                    "id": "refresh-wifi",
+                    "title": locale.t("重新检测", "Refresh"),
+                    "style": "quiet",
+                ]
+            case .authorized:
+                currentSubtitle = locale.t("未连接到 Wi-Fi 网络", "Not connected to Wi-Fi")
+                currentAction = [
+                    "id": "refresh-wifi",
+                    "title": locale.t("重新检测", "Refresh"),
+                    "style": "quiet",
+                ]
+            }
+        }
+
+        var currentRow: [String: Any] = [
+            "id": "allowed-wifi-current-row",
+            "symbol": "wifi",
+            "title": currentTitle,
+            "subtitle": currentSubtitle,
+            "badgeTone": currentBadgeTone,
+            "action": currentAction,
+        ]
+        if let currentBadge {
+            currentRow["badge"] = currentBadge
+        }
+
+        // Row 2: Allowed Wi-Fi list + form editor
+        let listSummary = formatAllowedSSIDSummary(config.allowedSSIDs, locale: locale)
+        let listTitle = config.allowedSSIDs.isEmpty
+            ? locale.t("限定 Wi-Fi 名单（未限定）", "Allowed Wi-Fi List (All)")
+            : locale.t("限定 Wi-Fi 名单（\(config.allowedSSIDs.count) 个）", "Allowed Wi-Fi List (\(config.allowedSSIDs.count))")
+        let listSubtitle = config.allowedSSIDs.isEmpty
+            ? locale.t("未限定时在任意 Wi-Fi 均生效；录入后仅连接名单内 Wi-Fi 才触发定时开关", "Active on all Wi-Fi when empty; add Wi-Fi names to restrict schedules")
+            : listSummary
+
+        var listRow: [String: Any] = [
+            "id": "allowed-wifi-list-row",
+            "symbol": "checklist",
+            "title": listTitle,
+            "subtitle": listSubtitle,
+            "badgeTone": "neutral",
+            "action": editAllowedWifisAction(config: config, hardware: hardware, locale: locale),
+        ]
+        if config.allowedSSIDs.isEmpty {
+            listRow["value"] = locale.t("全部 Wi-Fi", "All")
+        }
+
+        return [
+            "type": "list",
+            "id": "wifi-schedule-allowed-wifi",
+            "title": locale.t("限定 Wi-Fi 名单", "Allowed Wi-Fi Networks"),
+            "layout": "compact",
+            "rows": [currentRow, listRow],
+        ]
+    }
+
+    private static func editAllowedWifisAction(
+        config: WifiScheduleConfig,
+        hardware: WifiHardwareStatus,
+        locale: ScheduleLocale
+    ) -> [String: Any] {
+        var fields: [[String: Any]] = [
+            [
+                "key": "allowedSSIDs",
+                "label": locale.t("限定 Wi-Fi 名称（每行一个）", "Allowed Wi-Fi Names (one per line)"),
+                "kind": "multiline",
+                "placeholder": locale.t("例如：\nCompany-5G\nOffice Wi-Fi", "e.g.\nCompany-5G\nOffice Wi-Fi"),
+                "defaultValue": config.allowedSSIDs.joined(separator: "\n"),
+                "required": false,
+            ],
+        ]
+
+        if let currentSSID = hardware.currentSSID,
+           !WifiSSIDMatcher.contains(ssid: currentSSID, in: config.allowedSSIDs) {
+            fields.append([
+                "key": "addCurrentWifi",
+                "label": locale.t("加入当前 Wi-Fi（\(currentSSID)）", "Add Current Wi-Fi (\(currentSSID))"),
+                "kind": "toggle",
+                "defaultValue": false,
+            ])
+        }
+
+        let pickableSaved = hardware.savedSSIDs.filter { saved in
+            !WifiSSIDMatcher.contains(ssid: saved, in: config.allowedSSIDs)
+        }
+        if !pickableSaved.isEmpty {
+            var choices: [[String: Any]] = [
+                ["value": "__none__", "label": locale.t("不添加", "None")],
+            ]
+            for ssid in pickableSaved.prefix(15) {
+                choices.append(["value": ssid, "label": ssid])
+            }
+            fields.append([
+                "key": "pickSavedWifi",
+                "label": locale.t("从本机已保存 Wi-Fi 快速添加", "Quick-Add Saved Wi-Fi"),
+                "kind": "choice",
+                "defaultValue": "__none__",
+                "choices": choices,
+            ])
+        }
+
+        if !config.allowedSSIDs.isEmpty {
+            fields.append([
+                "key": "clearAllowedWifis",
+                "label": locale.t("清空名单（恢复在全部 Wi-Fi 生效）", "Clear List (Run on All Wi-Fi)"),
+                "kind": "toggle",
+                "defaultValue": false,
+            ])
+        }
+
+        let subtitle: String = {
+            if let current = hardware.currentSSID {
+                return locale.t(
+                    "当前连接：\(current)。到预定时间时，仅当本机连接名单内 Wi-Fi 才自动开关；留空则在全部 Wi-Fi 生效。",
+                    "Connected to \(current). Schedules only activate on listed Wi-Fi networks; leave blank for all."
+                )
+            }
+            return locale.t(
+                "每行填写一个 Wi-Fi 名称（支持含空格名称）；到预定时间仅连接名单内 Wi-Fi 才生效，留空则在全部 Wi-Fi 生效。",
+                "Enter one Wi-Fi name per line (spaces supported). Schedules only run on listed Wi-Fi; leave blank for all."
+            )
+        }()
+
+        return [
+            "id": "edit-allowed-wifis",
+            "title": config.allowedSSIDs.isEmpty
+                ? locale.t("编辑名单", "Edit List")
+                : locale.t("管理名单", "Manage"),
+            "style": "quiet",
+            "form": [
+                "title": locale.t("限定 Wi-Fi 名单", "Allowed Wi-Fi List"),
+                "subtitle": subtitle,
+                "submitTitle": locale.t("保存", "Save"),
+                "fields": fields,
+            ],
+        ]
+    }
+
+    private static func formatAllowedSSIDSummary(_ ssids: [String], locale: ScheduleLocale) -> String {
+        guard !ssids.isEmpty else { return locale.t("无", "None") }
+        let shown = Array(ssids.prefix(3))
+        let joined = locale.t(shown.joined(separator: "、"), shown.joined(separator: ", "))
+        if ssids.count > 3 {
+            return locale.t("\(joined) 等 \(ssids.count) 个", "\(joined) +\(ssids.count - 3)")
+        }
+        return joined
+    }
 
     private static func editWorkdaysAction(workdays: [Int], locale: ScheduleLocale) -> [String: Any] {
         let daySet = Set(workdays)
@@ -561,11 +905,7 @@ public enum WifiSchedulePresenter {
             "title": locale.t("新增规则", "Add Rule"),
             "systemImage": "plus",
             "style": style,
-            "form": ruleFormSpec(
-                existing: nil,
-                workdays: workdays,
-                locale: locale
-            ),
+            "form": ruleFormSpec(existing: nil, workdays: workdays, locale: locale),
         ]
     }
 
@@ -575,11 +915,7 @@ public enum WifiSchedulePresenter {
             "title": locale.t("编辑", "Edit"),
             "style": "quiet",
             "payload": ["ruleId": rule.id],
-            "form": ruleFormSpec(
-                existing: rule,
-                workdays: workdays,
-                locale: locale
-            ),
+            "form": ruleFormSpec(existing: rule, workdays: workdays, locale: locale),
         ]
     }
 
@@ -686,6 +1022,22 @@ public enum WifiSchedulePresenter {
         if snapshot.isTodaySkipped {
             return locale.t("今日已跳过全部定时，明日 00:00 恢复", "Skipped today; resumes tomorrow 00:00")
         }
+        switch snapshot.wifiMatchStatus {
+        case .unavailable:
+            return locale.t("已限定 Wi-Fi 名单，需授权读取当前 Wi-Fi 名称", "Authorize Location Services to match Wi-Fi name")
+        case let .notMatched(current):
+            if snapshot.isPendingWifiRecovery, let nextOn = snapshot.nextTurnOn {
+                let rel = ScheduleTime.relativeDayLabel(for: nextOn.scheduledAt, now: now, locale: locale, calendar: calendar)
+                let clock = ScheduleTime.formatClockDate(nextOn.scheduledAt, calendar: calendar)
+                return locale.t("已按名单计划断网 · \(rel) \(clock) 自动开启", "Disconnected per allowlist · Auto-on \(rel) \(clock)")
+            }
+            if hardware.isPowerOn {
+                let nameHint = current ?? locale.t("未连接", "Disconnected")
+                return locale.t("「\(nameHint)」不在生效名单内 · 定时不生效", "\"\(nameHint)\" not in list · Schedules inactive")
+            }
+        case .unrestricted, .matched:
+            break
+        }
         if snapshot.isManualOverride {
             if let nextOn = snapshot.nextTurnOn {
                 let clock = ScheduleTime.formatClockDate(nextOn.scheduledAt, calendar: calendar)
@@ -698,6 +1050,12 @@ public enum WifiSchedulePresenter {
             let clock = ScheduleTime.formatClockDate(next.scheduledAt, calendar: calendar)
             let verb = next.action == .turnOff ? locale.t("自动关闭", "Auto-Off") : locale.t("自动开启", "Auto-On")
             let snoozeTag = next.isSnoozed ? locale.t("（已延后）", " (snoozed)") : ""
+            if case let .matched(ssid) = snapshot.wifiMatchStatus {
+                return locale.t(
+                    "命中「\(ssid)」· \(rel) \(clock) \(verb)\(snoozeTag)",
+                    "Matched \(ssid) · \(rel) \(clock) \(verb)\(snoozeTag)"
+                )
+            }
             return "\(rel) \(clock) \(verb)\(snoozeTag) · \(next.ruleName)"
         }
         if hardware.hasActiveEthernet {
@@ -772,12 +1130,14 @@ public enum WifiSchedulePresenter {
             card["detail"] = locale.t("手动接管中 · 不重复强制断网", "Manual override · stays connected")
         } else if !hardware.isPowerOn, let active = snapshot.activeOfflineInterval {
             card["detail"] = locale.t("按计划断网中 · \(active.startRuleName)", "Scheduled offline · \(active.startRuleName)")
+        } else if let ssid = hardware.currentSSID, hardware.isPowerOn {
+            card["detail"] = locale.t("当前连接：\(ssid)", "Connected: \(ssid)")
         } else if hardware.hasActiveEthernet {
             card["detail"] = locale.t("仅控制 Wi-Fi（有线网保持连接）", "Wi-Fi only (Ethernet untouched)")
         } else if config.globalPaused {
             card["detail"] = locale.t("自动定时已暂停", "Auto-schedule paused")
         } else {
-            card["detail"] = locale.t("实时监测中 · 零定位权限", "Live monitor · zero location access")
+            card["detail"] = locale.t("实时监测中", "Live monitor")
         }
 
         return card
@@ -819,6 +1179,19 @@ public enum WifiSchedulePresenter {
         let countdown = ScheduleTime.formatCountdown(seconds: lead, locale: locale)
 
         card["value"] = clock
+        if !snapshot.wifiMatchStatus.isAllowedForScheduledOff && !snapshot.isPendingWifiRecovery {
+            if case .unavailable = snapshot.wifiMatchStatus {
+                card["badge"] = locale.t("需授权", "Auth")
+                card["badgeTone"] = "warning"
+                card["detail"] = locale.t("授权读取 Wi-Fi 后按名单生效", "Authorize Wi-Fi read to activate")
+            } else {
+                card["badge"] = locale.t("非名单", "Other")
+                card["badgeTone"] = "neutral"
+                card["detail"] = locale.t("\(rel) · 当前 Wi-Fi 不在名单，不触发", "\(rel) · Wi-Fi not in list, inactive")
+            }
+            return card
+        }
+
         if next.action == .turnOff {
             card["badge"] = locale.t("关闭", "Off")
             card["badgeTone"] = (lead <= 900 && hardware.isPowerOn) ? "warning" : "neutral"
@@ -895,7 +1268,10 @@ public enum WifiSchedulePresenter {
         let rel = ScheduleTime.relativeDayLabel(for: nextOff.scheduledAt, now: now, locale: locale, calendar: calendar)
         let lead = nextOff.scheduledAt.timeIntervalSince(now)
         card["value"] = clock
-        if lead <= 300 {
+        if !snapshot.wifiMatchStatus.isAllowedForScheduledOff {
+            card["badge"] = locale.t("不生效", "Off")
+            card["badgeTone"] = "neutral"
+        } else if lead <= 300 {
             card["badge"] = ScheduleTime.formatCompactCountdown(seconds: lead)
             card["badgeTone"] = "warning"
         } else if nextOff.isSnoozed {
@@ -966,7 +1342,7 @@ public enum WifiSchedulePresenter {
             "title": rule.displayName(locale: locale),
             "subtitle": subtitle,
             "value": rule.timeRangeText(locale: locale),
-            "badgeTone": rule.enabled ? "neutral" : "neutral",
+            "badgeTone": "neutral",
             "action": editRuleAction(rule, workdays: workdays, locale: locale),
         ]
         if !rule.enabled {
@@ -1044,6 +1420,16 @@ public enum WifiSchedulePresenter {
         case .skippedSleep:
             title = locale.t("休眠已跳过自动断网", "Skipped Disconnect During Sleep")
             symbol = "forward.end"
+        case .skippedOutsideAllowedWifi:
+            title = entry.action == .turnOff
+                ? locale.t("非名单 Wi-Fi，已跳过断网", "Skipped Auto-Off (Unlisted Wi-Fi)")
+                : locale.t("非名单 Wi-Fi，已跳过开启", "Skipped Auto-On (Unlisted Wi-Fi)")
+            symbol = "wifi"
+        case .skippedWifiUnreadable:
+            title = locale.t("未授权读取 Wi-Fi 名称，已跳过", "Skipped (Wi-Fi SSID Unreadable)")
+            symbol = "location.slash"
+            badge = locale.t("需授权", "Auth")
+            badgeTone = "warning"
         case .failedPermission:
             title = entry.action == .turnOff
                 ? locale.t("关闭 Wi-Fi 权限受限", "Wi-Fi Off Blocked")
@@ -1061,7 +1447,9 @@ public enum WifiSchedulePresenter {
         }
 
         let subtitle: String? = {
-            let parts = [entry.ruleName, entry.detail].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let parts = [entry.ruleName, entry.detail]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             return parts.isEmpty ? nil : parts.joined(separator: " · ")
         }()
 

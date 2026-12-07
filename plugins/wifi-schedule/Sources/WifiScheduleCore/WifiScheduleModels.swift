@@ -56,7 +56,6 @@ public enum ScheduleWeekdays {
 
     public static func isoWeekday(for date: Date, calendar: Calendar) -> Int {
         let foundationWeekday = calendar.component(.weekday, from: date)
-        // Foundation: 1=Sun, 2=Mon, ..., 7=Sat -> ISO: 1=Mon, ..., 6=Sat, 7=Sun
         return foundationWeekday == 1 ? 7 : (foundationWeekday - 1)
     }
 
@@ -98,7 +97,6 @@ public enum ScheduleWeekdays {
             return locale.t("周末", "Weekends")
         }
 
-        // Collapse contiguous runs of length >= 3 (e.g. 1...5 -> 周一至周五 / Mon–Fri)
         var runs: [(start: Int, end: Int)] = []
         for day in days {
             if let last = runs.last, day == last.end + 1 {
@@ -133,7 +131,6 @@ public enum ScheduleWeekdays {
         return locale.t(parts.joined(separator: "、"), parts.joined(separator: ", "))
     }
 
-    /// Parses user-entered weekday expressions like "1,3,5", "1-5", "周一、三、五", "Mon,Wed,Fri".
     public static func parseCustomWeekdays(_ raw: String) -> [Int]? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -205,7 +202,6 @@ public enum ScheduleTime {
         return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
     }
 
-    /// Parses "HH:mm" / "H:mm" (accepts full-width colon "："). Returns 0...1439.
     public static func parseClockMinutes(_ raw: String) -> Int? {
         let trimmed = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -305,6 +301,105 @@ public enum ScheduleTime {
             let wd = ScheduleWeekdays.isoWeekday(for: target, calendar: calendar)
             return ScheduleWeekdays.fullName(wd, locale: locale)
         }
+    }
+}
+
+// MARK: - Wi-Fi SSID Allowlist Matching
+
+public enum WifiLocationAuthStatus: String, Codable, Equatable, Hashable, Sendable {
+    case authorized
+    case notDetermined
+    case denied
+    case restricted
+    case disabled
+    case hostUpgradeRequired
+
+    public init(rawHostValue: String?) {
+        switch (rawHostValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "authorized": self = .authorized
+        case "notDetermined": self = .notDetermined
+        case "denied": self = .denied
+        case "restricted": self = .restricted
+        case "disabled": self = .disabled
+        default: self = .notDetermined
+        }
+    }
+}
+
+public enum WifiMatchStatus: Equatable, Hashable, Sendable {
+    case unrestricted
+    case matched(ssid: String)
+    case notMatched(currentSSID: String?)
+    case unavailable(authStatus: WifiLocationAuthStatus)
+
+    public var isAllowedForScheduledOff: Bool {
+        switch self {
+        case .unrestricted, .matched: true
+        case .notMatched, .unavailable: false
+        }
+    }
+
+    public var isMatched: Bool {
+        if case .matched = self { return true }
+        return false
+    }
+}
+
+public enum WifiSSIDMatcher {
+    public static func normalize(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "<redacted>" else { return nil }
+        return String(trimmed.prefix(64))
+    }
+
+    /// Parses multiline or comma-separated Wi-Fi SSID names while preserving internal spaces
+    /// (e.g. "Infinix GT 50 Pro", "Company Guest 5G"). Deduplicates case-insensitively.
+    public static func parseList(_ raw: String) -> [String] {
+        let normalized = raw
+            .replacingOccurrences(of: "，", with: "\n")
+            .replacingOccurrences(of: "；", with: "\n")
+            .replacingOccurrences(of: ";", with: "\n")
+            .replacingOccurrences(of: ",", with: "\n")
+
+        var result: [String] = []
+        var seenLower: Set<String> = []
+        for segment in normalized.split(whereSeparator: \.isNewline) {
+            guard let clean = normalize(String(segment)) else { continue }
+            if seenLower.insert(clean.lowercased()).inserted {
+                result.append(clean)
+            }
+        }
+        return result
+    }
+
+    public static func contains(ssid: String, in allowedSSIDs: [String]) -> Bool {
+        guard let clean = normalize(ssid) else { return false }
+        let target = clean.lowercased()
+        return allowedSSIDs.contains { normalize($0)?.lowercased() == target }
+    }
+
+    public static func evaluate(
+        allowedSSIDs: [String],
+        hardware: WifiHardwareStatus
+    ) -> WifiMatchStatus {
+        let cleanList = allowedSSIDs.compactMap { normalize($0) }
+        guard !cleanList.isEmpty else {
+            return .unrestricted
+        }
+        guard hardware.isPowerOn else {
+            return .notMatched(currentSSID: nil)
+        }
+        if let current = normalize(hardware.currentSSID) {
+            if contains(ssid: current, in: cleanList) {
+                return .matched(ssid: current)
+            }
+            return .notMatched(currentSSID: current)
+        }
+        if hardware.locationAuthStatus != .authorized {
+            return .unavailable(authStatus: hardware.locationAuthStatus)
+        }
+        return .notMatched(currentSSID: nil)
     }
 }
 
@@ -458,6 +553,8 @@ public enum WifiLogOutcome: String, Codable, Equatable, Hashable, Sendable {
     case succeeded
     case alreadyInState
     case skippedSleep
+    case skippedOutsideAllowedWifi
+    case skippedWifiUnreadable
     case failedPermission
     case failedError
 }
@@ -508,38 +605,74 @@ public struct WifiScheduleConfig: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var workdays: [Int]
     public var rules: [WifiScheduleRule]
+    public var allowedSSIDs: [String]
     public var globalPaused: Bool
     public var skippedDateKey: String?
     public var snooze: WifiSnoozeState?
     public var firedEventKeys: [String: Date]
     public var warnedEventKeys: [String: Date]
+    public var pendingAllowedWifiRecoveryKeys: [String: Date]
+    public var pendingAllowedWifiDisconnectAt: Date?
     public var logs: [WifiExecutionLogEntry]
 
     public init(
         schemaVersion: Int = 1,
         workdays: [Int] = ScheduleWeekdays.defaultWorkdays,
         rules: [WifiScheduleRule] = [],
+        allowedSSIDs: [String] = [],
         globalPaused: Bool = false,
         skippedDateKey: String? = nil,
         snooze: WifiSnoozeState? = nil,
         firedEventKeys: [String: Date] = [:],
         warnedEventKeys: [String: Date] = [:],
+        pendingAllowedWifiRecoveryKeys: [String: Date] = [:],
+        pendingAllowedWifiDisconnectAt: Date? = nil,
         logs: [WifiExecutionLogEntry] = []
     ) {
         self.schemaVersion = schemaVersion
         self.workdays = ScheduleWeekdays.sanitize(workdays)
         self.rules = rules
+        self.allowedSSIDs = WifiSSIDMatcher.parseList(allowedSSIDs.joined(separator: "\n"))
         self.globalPaused = globalPaused
         self.skippedDateKey = skippedDateKey
         self.snooze = snooze
         self.firedEventKeys = firedEventKeys
         self.warnedEventKeys = warnedEventKeys
+        self.pendingAllowedWifiRecoveryKeys = pendingAllowedWifiRecoveryKeys
+        self.pendingAllowedWifiDisconnectAt = pendingAllowedWifiDisconnectAt
         self.logs = logs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, workdays, rules, allowedSSIDs, globalPaused
+        case skippedDateKey, snooze, firedEventKeys, warnedEventKeys
+        case pendingAllowedWifiRecoveryKeys, pendingAllowedWifiDisconnectAt, logs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        workdays = ScheduleWeekdays.sanitize(try c.decodeIfPresent([Int].self, forKey: .workdays) ?? ScheduleWeekdays.defaultWorkdays)
+        rules = try c.decodeIfPresent([WifiScheduleRule].self, forKey: .rules) ?? []
+        let rawSSIDs = try c.decodeIfPresent([String].self, forKey: .allowedSSIDs) ?? []
+        allowedSSIDs = WifiSSIDMatcher.parseList(rawSSIDs.joined(separator: "\n"))
+        globalPaused = try c.decodeIfPresent(Bool.self, forKey: .globalPaused) ?? false
+        skippedDateKey = try c.decodeIfPresent(String.self, forKey: .skippedDateKey)
+        snooze = try c.decodeIfPresent(WifiSnoozeState.self, forKey: .snooze)
+        firedEventKeys = try c.decodeIfPresent([String: Date].self, forKey: .firedEventKeys) ?? [:]
+        warnedEventKeys = try c.decodeIfPresent([String: Date].self, forKey: .warnedEventKeys) ?? [:]
+        pendingAllowedWifiRecoveryKeys = try c.decodeIfPresent([String: Date].self, forKey: .pendingAllowedWifiRecoveryKeys) ?? [:]
+        pendingAllowedWifiDisconnectAt = try c.decodeIfPresent(Date.self, forKey: .pendingAllowedWifiDisconnectAt)
+        logs = try c.decodeIfPresent([WifiExecutionLogEntry].self, forKey: .logs) ?? []
     }
 
     public func isSkippedToday(now: Date, calendar: Calendar) -> Bool {
         guard let skippedDateKey else { return false }
         return skippedDateKey == ScheduleTime.dateKey(for: now, calendar: calendar)
+    }
+
+    public var hasWifiRestriction: Bool {
+        !allowedSSIDs.isEmpty
     }
 }
 
@@ -582,17 +715,26 @@ public enum WifiControlError: Error, Equatable, Hashable, Sendable {
 public struct WifiHardwareStatus: Equatable, Hashable, Sendable {
     public let interfaceName: String?
     public let isPowerOn: Bool
+    public let currentSSID: String?
+    public let savedSSIDs: [String]
+    public let locationAuthStatus: WifiLocationAuthStatus
     public let hasActiveEthernet: Bool
     public let lastError: WifiControlError?
 
     public init(
         interfaceName: String?,
         isPowerOn: Bool,
+        currentSSID: String? = nil,
+        savedSSIDs: [String] = [],
+        locationAuthStatus: WifiLocationAuthStatus = .authorized,
         hasActiveEthernet: Bool = false,
         lastError: WifiControlError? = nil
     ) {
         self.interfaceName = interfaceName
         self.isPowerOn = isPowerOn
+        self.currentSSID = WifiSSIDMatcher.normalize(currentSSID)
+        self.savedSSIDs = savedSSIDs
+        self.locationAuthStatus = locationAuthStatus
         self.hasActiveEthernet = hasActiveEthernet
         self.lastError = lastError
     }
@@ -611,6 +753,7 @@ public enum ScheduleValidationError: Error, Equatable, Sendable {
     case identicalOffAndOnTime
     case invalidCustomWeekdays
     case emptyWorkdays
+    case emptyWifiName
     case ruleNotFound
 
     public func localizedMessage(locale: ScheduleLocale) -> String {
@@ -644,6 +787,11 @@ public enum ScheduleValidationError: Error, Equatable, Sendable {
             return locale.t(
                 "请至少勾选一天作为自定义工作日。",
                 "Select at least one day as a custom workday."
+            )
+        case .emptyWifiName:
+            return locale.t(
+                "Wi-Fi 名称不能为空。",
+                "Wi-Fi name cannot be empty."
             )
         case .ruleNotFound:
             return locale.t("未找到对应规则。", "Rule not found.")

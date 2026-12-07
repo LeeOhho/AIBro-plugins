@@ -14,12 +14,18 @@ private final class MockWifiController: WifiControlling, @unchecked Sendable {
     init(
         interfaceName: String? = "en1",
         isPowerOn: Bool = true,
+        currentSSID: String? = nil,
+        savedSSIDs: [String] = [],
+        locationAuthStatus: WifiLocationAuthStatus = .authorized,
         hasActiveEthernet: Bool = false,
         forcedError: WifiControlError? = nil
     ) {
         self.status = WifiHardwareStatus(
             interfaceName: interfaceName,
             isPowerOn: isPowerOn,
+            currentSSID: currentSSID,
+            savedSSIDs: savedSSIDs,
+            locationAuthStatus: locationAuthStatus,
             hasActiveEthernet: hasActiveEthernet,
             lastError: nil
         )
@@ -42,6 +48,9 @@ private final class MockWifiController: WifiControlling, @unchecked Sendable {
             status = WifiHardwareStatus(
                 interfaceName: iface,
                 isPowerOn: enabled,
+                currentSSID: enabled ? status.currentSSID : nil,
+                savedSSIDs: status.savedSSIDs,
+                locationAuthStatus: status.locationAuthStatus,
                 hasActiveEthernet: status.hasActiveEthernet,
                 lastError: nil
             )
@@ -57,11 +66,14 @@ private final class MockWifiController: WifiControlling, @unchecked Sendable {
         lock.withLock { monitorHandler = nil }
     }
 
-    func simulateExternalSwitch(isPowerOn: Bool) {
+    func simulateExternalSwitch(isPowerOn: Bool, ssid: String? = nil) {
         let (updated, handler) = lock.withLock { () -> (WifiHardwareStatus, (@Sendable (WifiHardwareStatus) -> Void)?) in
             status = WifiHardwareStatus(
                 interfaceName: status.interfaceName,
                 isPowerOn: isPowerOn,
+                currentSSID: isPowerOn ? (ssid ?? status.currentSSID) : nil,
+                savedSSIDs: status.savedSSIDs,
+                locationAuthStatus: status.locationAuthStatus,
                 hasActiveEthernet: status.hasActiveEthernet,
                 lastError: nil
             )
@@ -654,6 +666,229 @@ func validationOneWayAndAlertModes() throws {
     server.runTickSync(now: makeDate(2026, 12, 7, 23, 45, 0, calendar: cal))
     #expect(controller.powerCalls == [false])
     #expect(captured.notifications(named: "host.notify").isEmpty)
+}
+
+// MARK: - Wi-Fi SSID Allowlist, 1-Click Add, Closed-Loop Recovery & Host RPC Tests
+
+@Test("Wi-Fi SSID allowlist preserves spaces, skips unlisted Wi-Fi, and recovers overnight after allowed disconnect")
+func wifiSSIDAllowlistAndClosedLoopRecovery() throws {
+    let cal = makeUTC8Calendar()
+    let createdAt = makeDate(2026, 12, 7, 10, 0, calendar: cal) // Monday
+    let rule = WifiScheduleRule(
+        id: "night",
+        name: "下班断网",
+        offTimeMinutes: 22 * 60 + 30,
+        onTimeMinutes: 8 * 60 + 30,
+        dayScope: .workdays,
+        createdAt: createdAt,
+        updatedAt: createdAt
+    )
+
+    // Parser preserves spaces inside SSIDs and deduplicates case-insensitively
+    let parsed = WifiSSIDMatcher.parseList("Company Guest 5G\ncompany guest 5g, NJDPD\n<redacted>")
+    #expect(parsed == ["Company Guest 5G", "NJDPD"])
+
+    // Case 1: Connected to Home-5G (NOT in allowlist) -> no warning and no disconnect at 22:30!
+    let homeController = MockWifiController(
+        interfaceName: "en1",
+        isPowerOn: true,
+        currentSSID: "Home-5G",
+        locationAuthStatus: .authorized
+    )
+    let homeCaptured = CapturedMessages()
+    let homeServer = WifiScheduleServer(
+        calendar: cal,
+        wifiController: homeController,
+        initialConfig: WifiScheduleConfig(
+            workdays: [1, 2, 3, 4, 5],
+            rules: [rule],
+            allowedSSIDs: ["Company Guest 5G"]
+        ),
+        writer: { homeCaptured.append($0) },
+        enableTimers: false
+    )
+    homeServer.runTickSync(now: makeDate(2026, 12, 7, 22, 29, 30, calendar: cal))
+    #expect(homeCaptured.notifications(named: "host.notify").isEmpty)
+    homeServer.runTickSync(now: makeDate(2026, 12, 7, 22, 30, 0, calendar: cal))
+    #expect(homeController.powerCalls.isEmpty)
+    #expect(homeController.currentStatus().isPowerOn == true)
+
+    // Case 2: Connected to "Company Guest 5G" (IN allowlist) -> disconnects at 22:30 AND recovers ON at 08:30 next morning even while Wi-Fi is OFF (ssid == nil)!
+    let officeController = MockWifiController(
+        interfaceName: "en1",
+        isPowerOn: true,
+        currentSSID: "Company Guest 5G",
+        locationAuthStatus: .authorized
+    )
+    let officeCaptured = CapturedMessages()
+    let officeServer = WifiScheduleServer(
+        calendar: cal,
+        wifiController: officeController,
+        initialConfig: WifiScheduleConfig(
+            workdays: [1, 2, 3, 4, 5],
+            rules: [rule],
+            allowedSSIDs: ["Company Guest 5G"]
+        ),
+        writer: { officeCaptured.append($0) },
+        enableTimers: false
+    )
+    officeServer.runTickSync(now: makeDate(2026, 12, 7, 22, 29, 30, calendar: cal))
+    #expect(officeCaptured.notifications(named: "host.notify").count == 1)
+
+    officeServer.runTickSync(now: makeDate(2026, 12, 7, 22, 30, 0, calendar: cal))
+    #expect(officeController.powerCalls == [false])
+    #expect(officeController.currentStatus().isPowerOn == false)
+    #expect(officeController.currentStatus().currentSSID == nil)
+
+    // Next morning 08:30 -> Wi-Fi is OFF (ssid is nil), MUST still recover ON because disconnect happened on allowed Wi-Fi!
+    officeServer.runTickSync(now: makeDate(2026, 12, 8, 8, 30, 0, calendar: cal))
+    #expect(officeController.powerCalls == [false, true])
+    #expect(officeController.currentStatus().isPowerOn == true)
+
+    // Case 3: Location permission NOT authorized -> fail-safe, must NOT disconnect unknown Wi-Fi!
+    let unauthController = MockWifiController(
+        interfaceName: "en1",
+        isPowerOn: true,
+        currentSSID: nil,
+        locationAuthStatus: .notDetermined
+    )
+    let unauthServer = WifiScheduleServer(
+        calendar: cal,
+        wifiController: unauthController,
+        initialConfig: WifiScheduleConfig(
+            workdays: [1, 2, 3, 4, 5],
+            rules: [rule],
+            allowedSSIDs: ["Company Guest 5G"]
+        ),
+        writer: { _ in },
+        enableTimers: false
+    )
+    unauthServer.runTickSync(now: makeDate(2026, 12, 7, 22, 30, 0, calendar: cal))
+    #expect(unauthController.powerCalls.isEmpty)
+    #expect(unauthController.currentStatus().isPowerOn == true)
+}
+
+@Test("1-click add current Wi-Fi via host.wifi RPC, undo, saved Wi-Fi pick, and v1.0.0 config backward compatibility")
+func oneClickAddCurrentWifiAndHostRpc() throws {
+    let cal = makeUTC8Calendar()
+    let now = makeDate(2026, 12, 7, 15, 0, calendar: cal)
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wifi-schedule-ssid-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // Write a legacy v1.0.0 schedule.json without allowedSSIDs / recovery fields
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    let legacyJSON = """
+    {
+      "schemaVersion": 1,
+      "workdays": [1, 2, 3, 4, 5],
+      "rules": [],
+      "globalPaused": false,
+      "firedEventKeys": {},
+      "warnedEventKeys": {},
+      "logs": []
+    }
+    """
+    try Data(legacyJSON.utf8).write(to: tempDir.appendingPathComponent("schedule.json"))
+
+    let controller = MockWifiController(
+        interfaceName: "en1",
+        isPowerOn: true,
+        currentSSID: nil,
+        savedSSIDs: ["NJDPD", "Office-5G"],
+        locationAuthStatus: .notDetermined
+    )
+    let captured = CapturedMessages()
+    let server = WifiScheduleServer(
+        calendar: cal,
+        wifiController: controller,
+        writer: { captured.append($0) },
+        hostCaller: { method, _ in
+            if method == "host.wifi.status" || method == "host.wifi.requestAuthorization" {
+                return [
+                    "authorizationStatus": "authorized",
+                    "interfaceName": "en1",
+                    "powerOn": true,
+                    "ssid": "Office-5G",
+                    "savedSSIDs": ["Office-5G", "NJDPD"],
+                ]
+            }
+            return nil
+        },
+        enableTimers: false
+    )
+
+    // Handshake advertising host.wifi triggers Host SSID overlay
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "plugin.handshake",
+        "params": [
+            "protocolVersion": 1,
+            "hostVersion": "1.3.3",
+            "locale": "zh-Hans",
+            "dataDirectory": tempDir.path,
+            "hostCapabilities": ["design.hostFirst.v1", "host.wifi"],
+        ],
+    ], now: now)
+
+    // Page displays detected current Wi-Fi ("Office-5G") with 1-click "add-current-wifi" button
+    server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: now)
+    let page = try #require(captured.response(forID: 2)?["result"] as? [String: Any])
+    let blocks = try #require(page["blocks"] as? [[String: Any]])
+    let wifiBlock = try #require(blocks.first { ($0["id"] as? String) == "wifi-schedule-allowed-wifi" })
+    let rows = try #require(wifiBlock["rows"] as? [[String: Any]])
+    #expect((rows[0]["title"] as? String) == "当前 Wi-Fi：Office-5G")
+    #expect(((rows[0]["action"] as? [String: Any])?["id"] as? String) == "add-current-wifi")
+
+    // Popover also exposes 1-click add-current-wifi without any form!
+    server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "popover.render", "params": [:]], now: now)
+    let popover = try #require(captured.response(forID: 3)?["result"] as? [String: Any])
+    #expect(containsAnyForm(in: popover) == false)
+
+    // Click 1-click add-current-wifi
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "page.action",
+        "params": ["actionId": "add-current-wifi"],
+    ], now: now)
+
+    let reloaded = WifiScheduleStore(calendar: cal)
+    #expect(reloaded.configure(dataDirectory: tempDir.path, now: now) == nil)
+    #expect(reloaded.config.allowedSSIDs == ["Office-5G"])
+
+    // Undo quick-add removes it cleanly
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "page.action",
+        "params": ["actionId": "undo-add-current-wifi"],
+    ], now: now)
+    let reloadedAfterUndo = WifiScheduleStore(calendar: cal)
+    #expect(reloadedAfterUndo.configure(dataDirectory: tempDir.path, now: now) == nil)
+    #expect(reloadedAfterUndo.config.allowedSSIDs.isEmpty)
+
+    // Pick saved Wi-Fi via form
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "page.action",
+        "params": [
+            "actionId": "edit-allowed-wifis",
+            "payload": [
+                "values": [
+                    "allowedSSIDs": "",
+                    "addCurrentWifi": true,
+                    "pickSavedWifi": "NJDPD",
+                    "clearAllowedWifis": false,
+                ],
+            ],
+        ],
+    ], now: now)
+    let reloadedAfterForm = WifiScheduleStore(calendar: cal)
+    #expect(reloadedAfterForm.configure(dataDirectory: tempDir.path, now: now) == nil)
+    #expect(reloadedAfterForm.config.allowedSSIDs == ["Office-5G", "NJDPD"])
 }
 
 // MARK: - Visual Invariant Helpers

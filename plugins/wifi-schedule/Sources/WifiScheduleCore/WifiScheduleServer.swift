@@ -4,36 +4,45 @@ import Foundation
 /// Resident JSON-RPC 2.0 stdio server for `com.aibro.plugin.wifi-schedule` (定时断网).
 ///
 /// Design guarantees:
-/// - Stdin loop handles `plugin.shutdown` immediately so host teardown never stalls.
+/// - Stdin loop handles `plugin.shutdown` immediately AND resolves bidirectional Plugin -> Host
+///   RPC replies (`host.wifi.status` / `host.wifi.requestAuthorization`) without deadlocking `workQueue`.
 /// - Uses wall-clock `DispatchSourceTimer` (`wallDeadline`) so macOS sleep/wake and clock jumps
 ///   re-evaluate immediately without requiring AppKit RunLoop.
-/// - Real-time `CWEventDelegate` reflects manual Control Center Wi-Fi switches within <100ms
-///   and respects manual overrides without bouncing Wi-Fi back off.
+/// - Real-time `CWEventDelegate` reflects manual Control Center Wi-Fi switches and SSID changes,
+///   respecting manual overrides without bouncing Wi-Fi back off.
 public final class WifiScheduleServer: @unchecked Sendable {
     public typealias LineWriter = @Sendable ([String: Any]) -> Void
+    public typealias HostCaller = @Sendable (String, [String: Any]) -> [String: Any]?
 
     private let writeLock = NSLock()
     private let stateLock = NSLock()
+    private let hostCallLock = NSLock()
     private let workQueue = DispatchQueue(label: "com.aibro.plugin.wifi-schedule.work", qos: .utility)
 
     private let store: WifiScheduleStore
     private let wifiController: any WifiControlling
     private let customWriter: LineWriter?
+    private let customHostCaller: HostCaller?
     private let enableTimers: Bool
 
     private var locale: ScheduleLocale = .zhHans
     private var alertMode: DisconnectAlertMode = .warnAndNotify
+    private var hostSupportsWifiRPC = false
     private var hardwareStatus: WifiHardwareStatus
     private var banner: StatusBanner?
+    private var lastQuickAddedSSID: String?
     private var tickTimer: DispatchSourceTimer?
     private var lastMenuBarSignature: String?
     private var isShuttingDown = false
+    private var hostRequestSeq = 0
+    private var pendingHostCalls: [String: PendingHostReply] = [:]
 
     public init(
         calendar: Calendar = .current,
         wifiController: (any WifiControlling)? = nil,
         initialConfig: WifiScheduleConfig = WifiScheduleConfig(),
         writer: LineWriter? = nil,
+        hostCaller: HostCaller? = nil,
         enableTimers: Bool = true
     ) {
         self.store = WifiScheduleStore(calendar: calendar, initialConfig: initialConfig)
@@ -41,6 +50,7 @@ public final class WifiScheduleServer: @unchecked Sendable {
         self.wifiController = controller
         self.hardwareStatus = controller.currentStatus()
         self.customWriter = writer
+        self.customHostCaller = hostCaller
         self.enableTimers = enableTimers
     }
 
@@ -52,6 +62,13 @@ public final class WifiScheduleServer: @unchecked Sendable {
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
             }
+
+            // Route Host -> Plugin reply for an outbound Plugin -> Host RPC request (`method == nil && id != nil`).
+            if object["method"] == nil, let replyID = object["id"] {
+                resolvePendingHostCall(id: replyID, envelope: object)
+                continue
+            }
+
             if (object["method"] as? String) == "plugin.shutdown" {
                 beginShutdown()
                 break
@@ -77,6 +94,7 @@ public final class WifiScheduleServer: @unchecked Sendable {
     private func beginShutdown() {
         stopTimer()
         wifiController.stopMonitoring()
+        cancelAllPendingHostCalls()
         stateLock.withLock {
             isShuttingDown = true
             store.flushIfDirty(force: true)
@@ -97,15 +115,19 @@ public final class WifiScheduleServer: @unchecked Sendable {
             let dataDirectory = params["dataDirectory"] as? String
             let options = params["options"] as? [String: Any] ?? [:]
             let incomingAlert = DisconnectAlertMode(rawOption: options["disconnectAlert"])
-            let freshStatus = wifiController.currentStatus()
+            let hostCaps = params["hostCapabilities"] as? [String] ?? []
+            let supportsHostWifi = hostCaps.contains("host.wifi")
+            let baseStatus = wifiController.currentStatus()
 
             let loadWarning: String? = stateLock.withLock {
                 locale = incomingLocale
                 alertMode = incomingAlert
-                hardwareStatus = freshStatus
+                hostSupportsWifiRPC = supportsHostWifi
+                hardwareStatus = applyHostCapabilityFallback(baseStatus, supportsHostWifi: supportsHostWifi)
                 return store.configure(dataDirectory: dataDirectory, now: now)
             }
 
+            // Reply to handshake immediately before issuing any outbound Host RPCs.
             sendResponse(id: requestID, result: [
                 "protocolVersion": 1,
                 "pluginID": WifiSchedulePresenter.pluginID,
@@ -116,11 +138,17 @@ public final class WifiScheduleServer: @unchecked Sendable {
             if let loadWarning {
                 sendLog(level: "warning", message: loadWarning)
             }
+
+            if supportsHostWifi {
+                refreshHardwareStatus(requestAuthorization: false)
+            }
+
+            let currentIface = stateLock.withLock { hardwareStatus.interfaceName ?? "未检测" }
             sendLog(
                 level: "info",
                 message: incomingLocale.t(
-                    "定时断网 v\(WifiSchedulePresenter.pluginVersion) 已就绪（接口：\(freshStatus.interfaceName ?? "未检测")）",
-                    "Wi-Fi Schedule v\(WifiSchedulePresenter.pluginVersion) ready (interface: \(freshStatus.interfaceName ?? "none"))"
+                    "定时断网 v\(WifiSchedulePresenter.pluginVersion) 已就绪（接口：\(currentIface)）",
+                    "Wi-Fi Schedule v\(WifiSchedulePresenter.pluginVersion) ready (interface: \(currentIface))"
                 )
             )
 
@@ -147,18 +175,18 @@ public final class WifiScheduleServer: @unchecked Sendable {
             pushUpdates(now: now, target: "all")
 
         case "menubar.render":
-            refreshHardwareStatus()
+            refreshHardwareStatus(requestAuthorization: false)
             let payload = buildCurrentMenuBarPayload(now: now)
             sendResponse(id: requestID, result: payload)
 
         case "popover.render":
-            refreshHardwareStatus()
+            refreshHardwareStatus(requestAuthorization: false)
             let doc = buildCurrentPopoverDocument(now: now)
             sendResponse(id: requestID, result: doc)
 
         case "page.render":
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
-            refreshHardwareStatus()
+            refreshHardwareStatus(requestAuthorization: false)
             if forceRefresh {
                 evaluateSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
                 pushUpdates(now: now, target: "popover")
@@ -213,6 +241,25 @@ public final class WifiScheduleServer: @unchecked Sendable {
 
         case "edit-workdays":
             handleEditWorkdays(payload: payload, requestID: requestID, now: now)
+
+        case "edit-allowed-wifis":
+            handleEditAllowedWifis(payload: payload, requestID: requestID, now: now)
+
+        case "add-current-wifi":
+            handleAddCurrentWifi(payload: payload, requestID: requestID, now: now)
+
+        case "remove-current-wifi":
+            handleRemoveCurrentWifi(payload: payload, requestID: requestID, now: now)
+
+        case "undo-add-current-wifi":
+            handleUndoAddCurrentWifi(requestID: requestID, now: now)
+
+        case "request-wifi-auth":
+            handleRequestWifiAuth(requestID: requestID, now: now)
+
+        case "refresh-wifi":
+            refreshHardwareStatus(requestAuthorization: false)
+            rearmTimerAndPush(now: now, requestID: requestID)
 
         case "snooze-30":
             handleSnooze(addMinutes: 30, requestID: requestID, now: now)
@@ -287,8 +334,11 @@ public final class WifiScheduleServer: @unchecked Sendable {
         let (loc, errOpt) = stateLock.withLock { () -> (ScheduleLocale, WifiControlError?) in
             switch result {
             case let .success(status):
-                hardwareStatus = status
+                hardwareStatus = applyHostCapabilityFallback(status, supportsHostWifi: hostSupportsWifiRPC)
                 banner = nil
+                if enable {
+                    store.clearPendingAllowedWifiDisconnect()
+                }
                 store.appendLog(
                     WifiExecutionLogEntry(
                         timestamp: now,
@@ -302,6 +352,9 @@ public final class WifiScheduleServer: @unchecked Sendable {
                 hardwareStatus = WifiHardwareStatus(
                     interfaceName: hardwareStatus.interfaceName,
                     isPowerOn: hardwareStatus.isPowerOn,
+                    currentSSID: hardwareStatus.currentSSID,
+                    savedSSIDs: hardwareStatus.savedSSIDs,
+                    locationAuthStatus: hardwareStatus.locationAuthStatus,
                     hasActiveEthernet: hardwareStatus.hasActiveEthernet,
                     lastError: err
                 )
@@ -320,6 +373,10 @@ public final class WifiScheduleServer: @unchecked Sendable {
                 )
                 return (locale, err)
             }
+        }
+
+        if errOpt == nil && enable {
+            refreshHardwareStatus(requestAuthorization: false)
         }
 
         if let errOpt {
@@ -486,6 +543,193 @@ public final class WifiScheduleServer: @unchecked Sendable {
         rearmTimerAndPush(now: now, requestID: requestID)
     }
 
+    private func handleEditAllowedWifis(payload: [String: Any], requestID: Any?, now: Date) {
+        refreshHardwareStatus(requestAuthorization: false)
+        let values = payload["values"] as? [String: Any] ?? payload
+        let rawText = (values["allowedSSIDs"] as? String) ?? ""
+        let addCurrent = boolValue(values["addCurrentWifi"])
+        let pickSaved = (values["pickSavedWifi"] as? String) ?? ""
+        let clearAll = boolValue(values["clearAllowedWifis"])
+
+        let (list, loc) = stateLock.withLock { () -> ([String], ScheduleLocale) in
+            lastQuickAddedSSID = nil
+            let updated = store.updateAllowedSSIDs(
+                rawText: rawText,
+                addCurrentSSID: addCurrent,
+                pickSavedSSID: pickSaved,
+                clearAll: clearAll,
+                currentSSID: hardwareStatus.currentSSID,
+                now: now
+            )
+            if updated.isEmpty {
+                banner = StatusBanner(
+                    title: locale.t("已清空限定 Wi-Fi 名单", "Allowed Wi-Fi List Cleared"),
+                    message: locale.t(
+                        "定时开关 Wi-Fi 现已在全部 Wi-Fi 下生效。",
+                        "Wi-Fi schedules now apply on all Wi-Fi networks."
+                    ),
+                    tone: "neutral"
+                )
+            } else {
+                banner = StatusBanner(
+                    title: locale.t("已保存限定 Wi-Fi 名单（\(updated.count) 个）", "Allowed Wi-Fi List Saved (\(updated.count))"),
+                    message: locale.t(
+                        "到预定时间时仅连接名单内 Wi-Fi 才执行定时开关，非名单内 Wi-Fi 自动不生效。",
+                        "Schedules only run when connected to a listed Wi-Fi network."
+                    ),
+                    tone: "success"
+                )
+            }
+            return (updated, locale)
+        }
+
+        let desc = list.isEmpty ? loc.t("清空（全部 Wi-Fi）", "cleared (all Wi-Fi)") : list.joined(separator: ", ")
+        sendLog(level: "info", message: loc.t("限定 Wi-Fi 名单已更新：\(desc)", "Updated allowed Wi-Fi list: \(desc)"))
+        rearmTimerAndPush(now: now, requestID: requestID)
+    }
+
+    private func handleAddCurrentWifi(payload: [String: Any], requestID: Any?, now: Date) {
+        refreshHardwareStatus(requestAuthorization: false)
+        let explicitSSID = WifiSSIDMatcher.normalize(payload["ssid"] as? String)
+
+        let (result, loc) = stateLock.withLock { () -> (Result<(ssid: String, alreadyPresent: Bool), ScheduleValidationError>?, ScheduleLocale) in
+            let target = hardwareStatus.currentSSID ?? explicitSSID
+            guard let target else {
+                banner = StatusBanner(
+                    title: locale.t("无法获取当前 Wi-Fi 名称", "Current Wi-Fi Name Unavailable"),
+                    message: locale.t(
+                        "请先连接目标 Wi-Fi 并授权读取 Wi-Fi 名称，再点击「一键加入名单」。",
+                        "Connect to your Wi-Fi and authorize Wi-Fi SSID access first."
+                    ),
+                    tone: "warning"
+                )
+                return (nil, locale)
+            }
+
+            let res = store.addAllowedSSID(target, now: now)
+            switch res {
+            case let .success(info):
+                if info.alreadyPresent {
+                    lastQuickAddedSSID = nil
+                    banner = StatusBanner(
+                        title: locale.t("当前 Wi-Fi 已在名单内", "Wi-Fi Already in List"),
+                        message: locale.t(
+                            "「\(info.ssid)」已在限定名单中，定时开关正常生效。",
+                            "\"\(info.ssid)\" is already in your allowlist."
+                        ),
+                        tone: "neutral"
+                    )
+                } else {
+                    lastQuickAddedSSID = info.ssid
+                    banner = StatusBanner(
+                        title: locale.t("已将当前 Wi-Fi 加入名单", "Added Current Wi-Fi to List"),
+                        message: locale.t(
+                            "已加入「\(info.ssid)」。到预定时间仅当连接名单内 Wi-Fi 才执行定时开关。",
+                            "Added \"\(info.ssid)\". Schedules will only run on listed Wi-Fi networks."
+                        ),
+                        tone: "success",
+                        actionID: "undo-add-current-wifi",
+                        actionTitle: locale.t("撤销", "Undo")
+                    )
+                }
+            case let .failure(err):
+                lastQuickAddedSSID = nil
+                banner = StatusBanner(
+                    title: locale.t("无法加入名单", "Could Not Add Wi-Fi"),
+                    message: err.localizedMessage(locale: locale),
+                    tone: "warning"
+                )
+            }
+            return (res, locale)
+        }
+
+        if let result, case let .success(info) = result, !info.alreadyPresent {
+            sendLog(level: "info", message: loc.t("已一键将当前 Wi-Fi 加入名单：\(info.ssid)", "Quick-added Wi-Fi to list: \(info.ssid)"))
+        }
+        rearmTimerAndPush(now: now, requestID: requestID)
+    }
+
+    private func handleRemoveCurrentWifi(payload: [String: Any], requestID: Any?, now: Date) {
+        let explicitSSID = WifiSSIDMatcher.normalize(payload["ssid"] as? String)
+        let (removed, loc) = stateLock.withLock { () -> (String?, ScheduleLocale) in
+            let target = explicitSSID ?? hardwareStatus.currentSSID
+            guard let target, store.removeAllowedSSID(target, now: now) else {
+                return (nil, locale)
+            }
+            lastQuickAddedSSID = nil
+            banner = StatusBanner(
+                title: locale.t("已从名单移除「\(target)」", "Removed \"\(target)\""),
+                message: store.config.allowedSSIDs.isEmpty
+                    ? locale.t("名单已空，定时开关现已在全部 Wi-Fi 生效。", "Allowlist is now empty; schedules apply on all Wi-Fi.")
+                    : locale.t("「\(target)」已移出生效名单，连接该 Wi-Fi 时定时将不再触发。", "\"\(target)\" removed; schedules will not run on this Wi-Fi."),
+                tone: "neutral"
+            )
+            return (target, locale)
+        }
+        if let removed {
+            sendLog(level: "info", message: loc.t("已将 Wi-Fi 移出名单：\(removed)", "Removed Wi-Fi from list: \(removed)"))
+        }
+        rearmTimerAndPush(now: now, requestID: requestID)
+    }
+
+    private func handleUndoAddCurrentWifi(requestID: Any?, now: Date) {
+        let (removed, loc) = stateLock.withLock { () -> (String?, ScheduleLocale) in
+            guard let target = lastQuickAddedSSID else {
+                banner = nil
+                return (nil, locale)
+            }
+            _ = store.removeAllowedSSID(target, now: now)
+            lastQuickAddedSSID = nil
+            banner = nil
+            return (target, locale)
+        }
+        if let removed {
+            sendLog(level: "info", message: loc.t("已撤销加入 Wi-Fi：\(removed)", "Undid adding Wi-Fi: \(removed)"))
+        }
+        rearmTimerAndPush(now: now, requestID: requestID)
+    }
+
+    private func handleRequestWifiAuth(requestID: Any?, now: Date) {
+        refreshHardwareStatus(requestAuthorization: true)
+        let loc = stateLock.withLock { () -> ScheduleLocale in
+            switch hardwareStatus.locationAuthStatus {
+            case .authorized:
+                if let ssid = hardwareStatus.currentSSID {
+                    banner = StatusBanner(
+                        title: locale.t("已识别当前 Wi-Fi：\(ssid)", "Detected Wi-Fi: \(ssid)"),
+                        message: locale.t("可直接点击「一键加入名单」限定该 Wi-Fi。", "Tap Add to List to restrict schedules to this Wi-Fi."),
+                        tone: "success",
+                        actionID: WifiSSIDMatcher.contains(ssid: ssid, in: store.config.allowedSSIDs) ? nil : "add-current-wifi",
+                        actionTitle: WifiSSIDMatcher.contains(ssid: ssid, in: store.config.allowedSSIDs) ? nil : locale.t("一键加入名单", "Add to List")
+                    )
+                } else {
+                    banner = nil
+                }
+            case .notDetermined:
+                banner = StatusBanner(
+                    title: locale.t("请在系统弹窗中点击「允许」", "Click Allow in the System Prompt"),
+                    message: locale.t("授权后将自动识别当前 Wi-Fi 名称（仅用于匹配名单，绝不上传位置）。", "Once allowed, your current Wi-Fi name will appear automatically."),
+                    tone: "neutral"
+                )
+            case .denied, .restricted, .disabled:
+                banner = StatusBanner(
+                    title: locale.t("已打开系统定位服务设置", "Opened Location Services Settings"),
+                    message: locale.t("请开启「定位服务」并勾选 AI Bro，完成后返回点击刷新。", "Enable Location Services and toggle AI Bro on, then refresh."),
+                    tone: "warning"
+                )
+            case .hostUpgradeRequired:
+                banner = StatusBanner(
+                    title: locale.t("请升级 AI Bro 基座", "Upgrade AI Bro Host"),
+                    message: locale.t("当前基座版本尚未开放宿主 Wi-Fi 名称读取接口；更新基座后即可授权自动检测当前 Wi-Fi。", "Current host lacks host.wifi capability; update AI Bro to enable SSID detection."),
+                    tone: "warning"
+                )
+            }
+            return locale
+        }
+        sendLog(level: "info", message: loc.t("已触发 Wi-Fi 名称读取授权请求", "Requested Wi-Fi SSID authorization"))
+        rearmTimerAndPush(now: now, requestID: requestID)
+    }
+
     private func handleSnooze(addMinutes: Int, requestID: Any?, now: Date) {
         let (snoozed, loc) = stateLock.withLock { () -> (WifiSnoozeState?, ScheduleLocale) in
             let snap = WifiScheduleEngine.buildSnapshot(
@@ -522,10 +766,21 @@ public final class WifiScheduleServer: @unchecked Sendable {
     // MARK: - Scheduler Evaluation & Hardware Events
 
     private func handleExternalHardwareChange(_ status: WifiHardwareStatus, now: Date) {
+        let supportsHost = stateLock.withLock { hostSupportsWifiRPC }
+        if supportsHost {
+            refreshHardwareStatus(requestAuthorization: false)
+            pushUpdates(now: now, target: "all")
+            return
+        }
+
         let changed = stateLock.withLock { () -> Bool in
             guard !isShuttingDown else { return false }
-            let diff = status != hardwareStatus
-            hardwareStatus = status
+            let resolved = applyHostCapabilityFallback(status, supportsHostWifi: false)
+            if resolved.isPowerOn && !hardwareStatus.isPowerOn {
+                store.clearPendingAllowedWifiDisconnect()
+            }
+            let diff = resolved != hardwareStatus
+            hardwareStatus = resolved
             return diff
         }
         if changed {
@@ -533,26 +788,76 @@ public final class WifiScheduleServer: @unchecked Sendable {
         }
     }
 
-    private func refreshHardwareStatus() {
-        let fresh = wifiController.currentStatus()
+    private func refreshHardwareStatus(requestAuthorization: Bool) {
+        let base = wifiController.currentStatus()
+        let supportsHost = stateLock.withLock { hostSupportsWifiRPC }
+
+        let merged: WifiHardwareStatus
+        if supportsHost,
+           let hostResult = callHostSync(
+               method: requestAuthorization ? "host.wifi.requestAuthorization" : "host.wifi.status",
+               params: [:]
+           ) {
+            let hostAuth = WifiLocationAuthStatus(rawHostValue: hostResult["authorizationStatus"] as? String)
+            let hostSSID = WifiSSIDMatcher.normalize(hostResult["ssid"] as? String)
+            let hostSaved = (hostResult["savedSSIDs"] as? [String]) ?? base.savedSSIDs
+            let hostIface = (hostResult["interfaceName"] as? String) ?? base.interfaceName
+            let hostPower = (hostResult["powerOn"] as? Bool) ?? base.isPowerOn
+
+            merged = WifiHardwareStatus(
+                interfaceName: hostIface,
+                isPowerOn: hostPower,
+                currentSSID: hostSSID ?? base.currentSSID,
+                savedSSIDs: hostSaved.isEmpty ? base.savedSSIDs : hostSaved,
+                locationAuthStatus: (hostSSID != nil || base.currentSSID != nil) ? .authorized : hostAuth,
+                hasActiveEthernet: base.hasActiveEthernet,
+                lastError: base.lastError
+            )
+        } else {
+            merged = applyHostCapabilityFallback(base, supportsHostWifi: supportsHost)
+        }
+
         stateLock.withLock {
-            // Preserve lastError from failed write attempts unless hardware state changed or recovered.
-            if fresh.lastError == nil, hardwareStatus.lastError != nil, fresh.isPowerOn == hardwareStatus.isPowerOn {
+            if merged.isPowerOn && !hardwareStatus.isPowerOn {
+                store.clearPendingAllowedWifiDisconnect()
+            }
+            if merged.lastError == nil, hardwareStatus.lastError != nil, merged.isPowerOn == hardwareStatus.isPowerOn {
                 hardwareStatus = WifiHardwareStatus(
-                    interfaceName: fresh.interfaceName,
-                    isPowerOn: fresh.isPowerOn,
-                    hasActiveEthernet: fresh.hasActiveEthernet,
+                    interfaceName: merged.interfaceName,
+                    isPowerOn: merged.isPowerOn,
+                    currentSSID: merged.currentSSID,
+                    savedSSIDs: merged.savedSSIDs,
+                    locationAuthStatus: merged.locationAuthStatus,
+                    hasActiveEthernet: merged.hasActiveEthernet,
                     lastError: hardwareStatus.lastError
                 )
             } else {
-                hardwareStatus = fresh
+                hardwareStatus = merged
             }
         }
     }
 
+    private func applyHostCapabilityFallback(
+        _ status: WifiHardwareStatus,
+        supportsHostWifi: Bool
+    ) -> WifiHardwareStatus {
+        guard !supportsHostWifi, status.currentSSID == nil, status.locationAuthStatus != .authorized else {
+            return status
+        }
+        return WifiHardwareStatus(
+            interfaceName: status.interfaceName,
+            isPowerOn: status.isPowerOn,
+            currentSSID: status.currentSSID,
+            savedSSIDs: status.savedSSIDs,
+            locationAuthStatus: .hostUpgradeRequired,
+            hasActiveEthernet: status.hasActiveEthernet,
+            lastError: status.lastError
+        )
+    }
+
     private func evaluateSchedule(now: Date, refreshHardware: Bool, pushIfUnchanged: Bool) {
         if refreshHardware {
-            refreshHardwareStatus()
+            refreshHardwareStatus(requestAuthorization: false)
         }
 
         let (outcome, loc, currentAlertMode, currentHardware) = stateLock.withLock {
@@ -589,13 +894,51 @@ public final class WifiScheduleServer: @unchecked Sendable {
                     )
                 )
             }
+            for skipped in tick.skippedByWifiFilterEvents {
+                let outcomeKind: WifiLogOutcome
+                let detail: String
+                switch tick.wifiMatchStatus {
+                case .unavailable:
+                    outcomeKind = .skippedWifiUnreadable
+                    detail = locale.t("需授予定位服务读取当前 Wi-Fi 名称", "Location permission needed to read Wi-Fi SSID")
+                case let .notMatched(current):
+                    outcomeKind = .skippedOutsideAllowedWifi
+                    detail = current.map { locale.t("当前 Wi-Fi：\($0)", "Current Wi-Fi: \($0)") }
+                        ?? locale.t("当前未连接 Wi-Fi", "Not connected to Wi-Fi")
+                case .unrestricted, .matched:
+                    outcomeKind = .skippedOutsideAllowedWifi
+                    detail = ""
+                }
+                store.appendLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: skipped.action,
+                        source: .scheduled,
+                        outcome: outcomeKind,
+                        ruleName: skipped.ruleName,
+                        detail: detail
+                    )
+                )
+            }
             if let warn = tick.warningEvent {
                 store.markEventWarned(warn.key, at: now)
             }
             return (tick, locale, alertMode, hardwareStatus)
         }
 
+        for skipped in outcome.skippedByWifiFilterEvents {
+            let verb = skipped.action == .turnOff ? loc.t("关闭", "off") : loc.t("开启", "on")
+            sendLog(
+                level: "info",
+                message: loc.t(
+                    "到达预定时间但当前 Wi-Fi 未命中生效名单，已跳过自动\(verb)（\(skipped.ruleName)）",
+                    "Current Wi-Fi not in allowlist; skipped auto-\(verb) (\(skipped.ruleName))"
+                )
+            )
+        }
+
         var didMutateUI = !outcome.missedOffEventsToLog.isEmpty
+            || !outcome.skippedByWifiFilterEvents.isEmpty
             || outcome.shouldClearExpiredSnooze
             || outcome.shouldClearExpiredSkipDate
 
@@ -619,6 +962,7 @@ public final class WifiScheduleServer: @unchecked Sendable {
             executeScheduledEvent(
                 event,
                 source: outcome.actionSource,
+                wifiMatchStatus: outcome.wifiMatchStatus,
                 currentHardware: currentHardware,
                 alertMode: currentAlertMode,
                 locale: loc,
@@ -641,12 +985,19 @@ public final class WifiScheduleServer: @unchecked Sendable {
     private func executeScheduledEvent(
         _ event: ScheduledWifiEvent,
         source: WifiLogSource,
+        wifiMatchStatus: WifiMatchStatus,
         currentHardware: WifiHardwareStatus,
         alertMode: DisconnectAlertMode,
         locale: ScheduleLocale,
         now: Date
     ) {
         let targetOn = (event.action == .turnOn)
+        let matchedWifiDetail: String? = {
+            if case let .matched(ssid) = wifiMatchStatus {
+                return locale.t("命中 Wi-Fi：\(ssid)", "Matched Wi-Fi: \(ssid)")
+            }
+            return nil
+        }()
 
         if !currentHardware.hasWifiInterface {
             stateLock.withLock {
@@ -675,7 +1026,8 @@ public final class WifiScheduleServer: @unchecked Sendable {
                         action: event.action,
                         source: source,
                         outcome: .alreadyInState,
-                        ruleName: event.ruleName
+                        ruleName: event.ruleName,
+                        detail: matchedWifiDetail
                     )
                 )
             }
@@ -686,9 +1038,14 @@ public final class WifiScheduleServer: @unchecked Sendable {
         switch result {
         case let .success(updatedStatus):
             stateLock.withLock {
-                hardwareStatus = updatedStatus
+                hardwareStatus = applyHostCapabilityFallback(updatedStatus, supportsHostWifi: hostSupportsWifiRPC)
                 if store.config.snooze?.eventKey == event.key {
                     store.clearSnooze()
+                }
+                if !targetOn && wifiMatchStatus.isMatched {
+                    store.recordAllowedWifiDisconnect(windowEndKey: event.windowEndKey, at: now)
+                } else if targetOn {
+                    store.clearPendingAllowedWifiDisconnect(matchingEventKey: event.key)
                 }
                 store.appendLog(
                     WifiExecutionLogEntry(
@@ -696,7 +1053,8 @@ public final class WifiScheduleServer: @unchecked Sendable {
                         action: event.action,
                         source: source,
                         outcome: .succeeded,
-                        ruleName: event.ruleName
+                        ruleName: event.ruleName,
+                        detail: matchedWifiDetail
                     )
                 )
             }
@@ -741,6 +1099,9 @@ public final class WifiScheduleServer: @unchecked Sendable {
                 hardwareStatus = WifiHardwareStatus(
                     interfaceName: hardwareStatus.interfaceName,
                     isPowerOn: hardwareStatus.isPowerOn,
+                    currentSSID: hardwareStatus.currentSSID,
+                    savedSSIDs: hardwareStatus.savedSSIDs,
+                    locationAuthStatus: hardwareStatus.locationAuthStatus,
                     hasActiveEthernet: hardwareStatus.hasActiveEthernet,
                     lastError: err
                 )
@@ -768,7 +1129,67 @@ public final class WifiScheduleServer: @unchecked Sendable {
         }
     }
 
-    // MARK: - Wall-Clock Timer (Sleep/Wake Responsive)
+    // MARK: - Bidirectional Plugin -> Host RPC
+
+    private func callHostSync(method: String, params: [String: Any], timeoutSeconds: TimeInterval = 2.5) -> [String: Any]? {
+        if let customHostCaller {
+            return customHostCaller(method, params)
+        }
+        // In unit tests with customWriter (no stdin loop), do not block on stdio.
+        if customWriter != nil {
+            return nil
+        }
+
+        let reqID: String = hostCallLock.withLock {
+            hostRequestSeq += 1
+            return "wifi-host-\(hostRequestSeq)"
+        }
+        let pending = PendingHostReply()
+        hostCallLock.withLock {
+            pendingHostCalls[reqID] = pending
+        }
+
+        writeLine([
+            "jsonrpc": "2.0",
+            "id": reqID,
+            "method": method,
+            "params": params,
+        ])
+
+        let waited = pending.semaphore.wait(timeout: .now() + timeoutSeconds)
+        hostCallLock.withLock {
+            _ = pendingHostCalls.removeValue(forKey: reqID)
+        }
+        guard waited == .success else { return nil }
+        return pending.result()
+    }
+
+    private func resolvePendingHostCall(id: Any, envelope: [String: Any]) {
+        let key: String
+        if let s = id as? String {
+            key = s
+        } else if let n = id as? NSNumber {
+            key = n.stringValue
+        } else {
+            return
+        }
+        let pending = hostCallLock.withLock { pendingHostCalls.removeValue(forKey: key) }
+        guard let pending else { return }
+        pending.complete(result: envelope["result"] as? [String: Any])
+    }
+
+    private func cancelAllPendingHostCalls() {
+        let all = hostCallLock.withLock { () -> [PendingHostReply] in
+            let values = Array(pendingHostCalls.values)
+            pendingHostCalls.removeAll()
+            return values
+        }
+        for item in all {
+            item.complete(result: nil)
+        }
+    }
+
+    // MARK: - Wall-Clock Timer
 
     private func armTimer(afterSeconds seconds: TimeInterval) {
         stopTimer()
@@ -776,7 +1197,6 @@ public final class WifiScheduleServer: @unchecked Sendable {
 
         let delay = max(1.0, min(30.0, seconds))
         let source = DispatchSource.makeTimerSource(queue: workQueue)
-        // Use wallDeadline so macOS sleep/wake immediately fires any overdue schedule check.
         source.schedule(
             wallDeadline: .now() + delay,
             repeating: .never,
@@ -948,6 +1368,21 @@ public final class WifiScheduleServer: @unchecked Sendable {
         writeLock.withLock {
             FileHandle.standardOutput.write(line)
         }
+    }
+}
+
+private final class PendingHostReply: @unchecked Sendable {
+    let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var payload: [String: Any]?
+
+    func complete(result: [String: Any]?) {
+        lock.withLock { payload = result }
+        semaphore.signal()
+    }
+
+    func result() -> [String: Any]? {
+        lock.withLock { payload }
     }
 }
 

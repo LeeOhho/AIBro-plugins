@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.wifi-schedule",
   "name": "定时断网",
   "nameEn": "Wi-Fi Schedule",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minHostVersion": "1.2.4",
-  "summary": "按自定义工作日与自定义时间自动关闭和开启本机 Wi-Fi，支持跨夜恢复、延后 30 分钟、跳过今日及手动接管保护。",
-  "summaryEn": "Automatically turn local Wi-Fi off and on by custom workdays and schedules, with overnight recovery, 30-min snooze, skip-today, and manual-override protection.",
+  "summary": "按自定义工作日、自定义时间与限定 Wi-Fi 名单自动关闭和开启本机 Wi-Fi（支持当前 Wi-Fi 一键加入名单，非名单内 Wi-Fi 定时不生效），支持跨夜恢复、延后 30 分钟、跳过今日及手动接管保护。",
+  "summaryEn": "Automatically turn local Wi-Fi off and on by custom workdays, schedules, and allowed Wi-Fi SSIDs (1-click add current Wi-Fi; inactive outside listed Wi-Fi), with overnight recovery, 30-min snooze, skip-today, and manual-override protection.",
   "icon": "wifi.slash",
   "runtime": {
     "kind": "executable",
@@ -35,11 +35,15 @@
   "permissions": [
     {
       "kind": "storage.pluginKV",
-      "reason": "在插件专属隔离目录本地保存自定义工作日、定时规则与最近执行记录，不上传网络。"
+      "reason": "在插件专属隔离目录本地保存自定义工作日、定时规则、限定 Wi-Fi 名单与最近执行记录，不上传网络。"
     },
     {
       "kind": "system.networkControl",
-      "reason": "读取本机 Wi-Fi 开关状态，并仅在命中的定时计划或手动操作时自动关闭/开启本机 Wi-Fi，不触碰有线网络、不修改代理或密码，也不读取 Wi-Fi 名称。"
+      "reason": "读取本机 Wi-Fi 开关状态，并仅在命中的定时计划或手动操作时自动关闭/开启本机 Wi-Fi，不触碰有线网络、不修改代理或密码。"
+    },
+    {
+      "kind": "system.wifiSSID",
+      "reason": "经由基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表以匹配生效名单（需用户主动授予定位服务，绝不记录或上传地理位置）。"
     },
     {
       "kind": "host.notifications",

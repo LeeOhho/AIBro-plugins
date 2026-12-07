@@ -10,8 +10,9 @@ public protocol WifiControlling: Sendable {
 }
 
 /// Real macOS Wi-Fi controller built on CoreWLAN (`CWInterface.setPower(_:)`) with
-/// `/usr/sbin/networksetup` fallback and real-time `CWEventDelegate` power monitoring.
-/// Never queries SSID so macOS Location Services permission is never requested.
+/// `/usr/sbin/networksetup` fallback and real-time `CWEventDelegate` power/link/SSID monitoring.
+/// When running under a Host advertising `host.wifi`, `WifiScheduleServer` overlays the
+/// CoreLocation-authorized SSID read inside the signed `AI Pro.app` bundle.
 public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable {
     private let lock = NSLock()
     private let callbackQueue = DispatchQueue(label: "com.aibro.plugin.wifi-schedule.wlan-events", qos: .utility)
@@ -23,28 +24,23 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
 
     public func currentStatus() -> WifiHardwareStatus {
         let err = lock.withLock { lastError }
-        let hasEth = detectActiveEthernet(excluding: nil)
 
         if let iface = resolvePrimaryInterface() {
             let name = iface.interfaceName
             lock.withLock { cachedInterfaceName = name }
-            let eth = detectActiveEthernet(excluding: name)
-            return WifiHardwareStatus(
-                interfaceName: name,
-                isPowerOn: iface.powerOn(),
-                hasActiveEthernet: eth,
-                lastError: err
-            )
+            return buildStatus(interface: iface, interfaceName: name, isPowerOn: iface.powerOn(), lastError: err)
         }
 
         if let fallbackName = discoverInterfaceNameViaNetworksetup() {
             lock.withLock { cachedInterfaceName = fallbackName }
             let powerOn = readPowerViaNetworksetup(interfaceName: fallbackName) ?? false
-            let eth = detectActiveEthernet(excluding: fallbackName)
             return WifiHardwareStatus(
                 interfaceName: fallbackName,
                 isPowerOn: powerOn,
-                hasActiveEthernet: eth,
+                currentSSID: nil,
+                savedSSIDs: listPreferredNetworksViaNetworksetup(interfaceName: fallbackName),
+                locationAuthStatus: .notDetermined,
+                hasActiveEthernet: detectActiveEthernet(excluding: fallbackName),
                 lastError: err
             )
         }
@@ -52,7 +48,10 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
         return WifiHardwareStatus(
             interfaceName: nil,
             isPowerOn: false,
-            hasActiveEthernet: hasEth,
+            currentSSID: nil,
+            savedSSIDs: [],
+            locationAuthStatus: .notDetermined,
+            hasActiveEthernet: detectActiveEthernet(excluding: nil),
             lastError: .noInterface
         )
     }
@@ -64,14 +63,7 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
             do {
                 try iface.setPower(enabled)
                 lock.withLock { lastError = nil }
-                let eth = detectActiveEthernet(excluding: name)
-                let status = WifiHardwareStatus(
-                    interfaceName: name,
-                    isPowerOn: iface.powerOn(),
-                    hasActiveEthernet: eth,
-                    lastError: nil
-                )
-                return .success(status)
+                return .success(buildStatus(interface: iface, interfaceName: name, isPowerOn: iface.powerOn(), lastError: nil))
             } catch {
                 let nsError = error as NSError
                 if Self.isAuthorizationError(nsError) {
@@ -79,7 +71,6 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
                     lock.withLock { lastError = mapped }
                     return .failure(mapped)
                 }
-                // Non-authorization CoreWLAN error: try networksetup fallback before failing.
                 if let bsdName = name {
                     return setPowerViaNetworksetup(interfaceName: bsdName, enabled: enabled)
                 }
@@ -97,18 +88,26 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
     }
 
     public func startMonitoring(onPowerChange: @escaping @Sendable (WifiHardwareStatus) -> Void) {
-        let proxy = WifiEventDelegateProxy { [weak self] in
+        let notify: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             self.callbackQueue.async {
                 onPowerChange(self.currentStatus())
             }
+            // Follow-up refresh once Wi-Fi association finishes settling.
+            self.callbackQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self else { return }
+                onPowerChange(self.currentStatus())
+            }
         }
+        let proxy = WifiEventDelegateProxy(onChange: notify)
         let client = CWWiFiClient.shared()
         lock.withLock {
             delegateProxy = proxy
         }
         client.delegate = proxy
         try? client.startMonitoringEvent(with: .powerDidChange)
+        try? client.startMonitoringEvent(with: .linkDidChange)
+        try? client.startMonitoringEvent(with: .ssidDidChange)
     }
 
     public func stopMonitoring() {
@@ -121,6 +120,25 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
     }
 
     // MARK: - Private Helpers
+
+    private func buildStatus(
+        interface: CWInterface,
+        interfaceName: String?,
+        isPowerOn: Bool,
+        lastError: WifiControlError?
+    ) -> WifiHardwareStatus {
+        let directSSID = isPowerOn ? WifiSSIDMatcher.normalize(interface.ssid()) : nil
+        let saved = extractSavedSSIDs(from: interface)
+        return WifiHardwareStatus(
+            interfaceName: interfaceName,
+            isPowerOn: isPowerOn,
+            currentSSID: directSSID,
+            savedSSIDs: saved,
+            locationAuthStatus: directSSID != nil ? .authorized : .notDetermined,
+            hasActiveEthernet: detectActiveEthernet(excluding: interfaceName),
+            lastError: lastError
+        )
+    }
 
     private func resolvePrimaryInterface() -> CWInterface? {
         let client = CWWiFiClient.shared()
@@ -137,6 +155,22 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
         return nil
     }
 
+    private func extractSavedSSIDs(from interface: CWInterface) -> [String] {
+        guard let profiles = interface.configuration()?.networkProfiles.array as? [CWNetworkProfile] else {
+            return []
+        }
+        var result: [String] = []
+        var seen: Set<String> = []
+        for profile in profiles {
+            guard let ssid = WifiSSIDMatcher.normalize(profile.ssid) else { continue }
+            if seen.insert(ssid.lowercased()).inserted {
+                result.append(ssid)
+            }
+            if result.count >= 25 { break }
+        }
+        return result
+    }
+
     private func discoverInterfaceNameViaNetworksetup() -> String? {
         let result = runNetworksetup(["-listallhardwareports"])
         guard result.exitCode == 0 else { return nil }
@@ -148,13 +182,26 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
                 sawWifiPort = lower.contains("wi-fi") || lower.contains("wifi") || lower.contains("airport")
             } else if sawWifiPort && line.hasPrefix("Device:") {
                 let dev = line.dropFirst("Device:".count).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !dev.isEmpty {
-                    return dev
-                }
+                if !dev.isEmpty { return dev }
                 sawWifiPort = false
             }
         }
         return nil
+    }
+
+    private func listPreferredNetworksViaNetworksetup(interfaceName: String) -> [String] {
+        let result = runNetworksetup(["-listpreferredwirelessnetworks", interfaceName])
+        guard result.exitCode == 0 else { return [] }
+        var out: [String] = []
+        var seen: Set<String> = []
+        for rawLine in result.stdout.split(whereSeparator: \.isNewline).dropFirst() {
+            guard let clean = WifiSSIDMatcher.normalize(String(rawLine)) else { continue }
+            if seen.insert(clean.lowercased()).inserted {
+                out.append(clean)
+            }
+            if out.count >= 25 { break }
+        }
+        return out
     }
 
     private func readPowerViaNetworksetup(interfaceName: String) -> Bool? {
@@ -171,12 +218,14 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
         if result.exitCode == 0 {
             lock.withLock { lastError = nil }
             let actualOn = readPowerViaNetworksetup(interfaceName: interfaceName) ?? enabled
-            let eth = detectActiveEthernet(excluding: interfaceName)
             return .success(
                 WifiHardwareStatus(
                     interfaceName: interfaceName,
                     isPowerOn: actualOn,
-                    hasActiveEthernet: eth,
+                    currentSSID: nil,
+                    savedSSIDs: listPreferredNetworksViaNetworksetup(interfaceName: interfaceName),
+                    locationAuthStatus: .notDetermined,
+                    hasActiveEthernet: detectActiveEthernet(excluding: interfaceName),
                     lastError: nil
                 )
             )
@@ -223,8 +272,6 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
         )
     }
 
-    /// Lightweight zero-subprocess check via `getifaddrs` to detect whether another `en*` interface
-    /// (typically wired Ethernet on Mac Studio / Mac mini / docks) has an active non-link-local IPv4 address.
     private func detectActiveEthernet(excluding wifiName: String?) -> Bool {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return false }
@@ -244,11 +291,10 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
             let name = String(cString: current.pointee.ifa_name)
             guard name.hasPrefix("en"), name != wifiName else { continue }
 
-            // Exclude link-local 169.254.x.x self-assigned addresses.
             let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
             let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
             let isLinkLocal = (ip & 0xFFFF_0000) == 0xA9FE_0000
-            if !isLinkLocal {
+            if ip != 0 && !isLinkLocal {
                 return true
             }
         }
@@ -256,7 +302,6 @@ public final class CoreWLANWifiController: WifiControlling, @unchecked Sendable 
     }
 
     private static func isAuthorizationError(_ error: NSError) -> Bool {
-        // CoreWLAN CWError.errNoPermission / errNotPermitted / Security errAuthorizationDenied (-60005/-60006)
         if [-3930, -3908, -60005, -60006, 1, 13].contains(error.code) {
             return true
         }
@@ -277,6 +322,14 @@ private final class WifiEventDelegateProxy: NSObject, CWEventDelegate, @unchecke
     }
 
     func powerStateDidChangeForWiFiInterface(withName interfaceName: String) {
+        onChange()
+    }
+
+    func linkDidChangeForWiFiInterface(withName interfaceName: String) {
+        onChange()
+    }
+
+    func ssidDidChangeForWiFiInterface(withName interfaceName: String) {
         onChange()
     }
 

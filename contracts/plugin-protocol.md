@@ -34,7 +34,7 @@
 ```json
 {
   "protocolVersion": 1,
-  "hostVersion": "1.3.3",
+  "hostVersion": "1.3.4",
   "locale": "zh-Hans",
   "pluginID": "com.aibro.plugin.mac-monitor",
   "dataDirectory": "/Users/.../Application Support/AI Bro/plugins/data/com.aibro.plugin.mac-monitor",
@@ -52,6 +52,7 @@
     "host.secrets",
     "host.storage",
     "host.legacyProviders",
+    "host.wifi",
     "host.locale",
     "manifest.replaces"
   ]
@@ -76,6 +77,7 @@
 - `host.secrets.get` / `set` / `delete` / `list`（受 `secrets.pluginVault` 权限门控）
 - `host.storage.get` / `set` / `delete` / `list`（隔离键值存储）
 - `host.legacyProviders.export`（空参数 `{}`；双门控只读一次性继承旧版 `aibro.sqlite3` + `credentials.v1.aibro` API 服务与加密 Key，仅当已启用插件同时声明权限 `"migration.legacyApiProviders"` 且 `replaces` 包含 `"com.aibro.plugin.api-quota"` 时放行，绝不删除宿主旧库数据）
+- `host.wifi.status` / `host.wifi.requestAuthorization`（受 `system.wifiSSID` 权限门控；由宿主签名 `.app` 包按需通过 CoreLocation + CoreWLAN 只读返回当前 Wi-Fi 名称 `ssid`、定位授权态 `authorizationStatus` 与本机已保存 Wi-Fi 列表 `savedSSIDs`；冷启动绝不主动申请定位权限，仅在用户显式点击触发 `requestAuthorization` 时弹出系统授权或跳转定位设置）
 - `host.context.read`（只读共享无密钥摘要，需声明 `contextReads`）
 
 ---
