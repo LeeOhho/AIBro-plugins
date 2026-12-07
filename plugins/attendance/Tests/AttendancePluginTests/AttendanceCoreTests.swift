@@ -335,7 +335,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.0.1")
+        #expect(hs["pluginVersion"] as? String == "1.0.2")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -439,7 +439,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.0.1")
+        #expect(manifest["version"] as? String == "1.0.2")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let options = try #require(manifest["optionsSchema"] as? [Any])
         #expect(options.isEmpty) // Zero-config Direction A discipline
@@ -537,29 +537,39 @@ struct AttendanceCoreTests {
         #expect(store.screenIntervals.count == 2)
     }
 
-    @Test("One-click auto-fill populates only blank times, keeps manual punches, respects today, and supports undo")
+    @Test("One-click auto-fill fills blank weekdays only, skips weekends, keeps manual records, respects today, and supports undo")
     func oneClickAutoFillAndUndo() throws {
         let cal = makeShanghaiCalendar()
-        let now = makeDate(2026, 12, 7, 14, 0, cal: cal)
+        let now = makeDate(2026, 12, 7, 14, 0, cal: cal) // Monday
         let recorder = MessageRecorder()
 
         let screenIntervals: [ScreenOnInterval] = [
-            // Dec 4: 09:20 - 18:40 (completely blank -> fills both 09:20 and 18:40)
+            // Dec 2 (Wed): 09:20 - 18:40 (blank weekday -> fills both 09:20 and 18:40)
             ScreenOnInterval(
-                start: makeDate(2026, 12, 4, 9, 20, cal: cal).timeIntervalSince1970,
-                end: makeDate(2026, 12, 4, 18, 40, cal: cal).timeIntervalSince1970
+                start: makeDate(2026, 12, 2, 9, 20, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 2, 18, 40, cal: cal).timeIntervalSince1970
             ),
-            // Dec 5: 10:00 - 19:00 (user manually punched in 09:30, forgot out -> keeps 09:30, fills out 19:00)
+            // Dec 3 (Thu): 10:00 - 19:00 (manual clockIn 09:30, missing out -> keeps 09:30, fills out 19:00)
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 3, 10, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 3, 19, 0, cal: cal).timeIntervalSince1970
+            ),
+            // Dec 4 (Fri): 09:15 - 22:00 (manual complete 09:00 - 18:00 -> MUST NOT overwrite!)
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 4, 9, 15, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 4, 22, 0, cal: cal).timeIntervalSince1970
+            ),
+            // Dec 5 (Sat, WEEKEND): 10:00 - 19:00 (blank weekend -> MUST BE SKIPPED by auto-fill!)
             ScreenOnInterval(
                 start: makeDate(2026, 12, 5, 10, 0, cal: cal).timeIntervalSince1970,
                 end: makeDate(2026, 12, 5, 19, 0, cal: cal).timeIntervalSince1970
             ),
-            // Dec 6: 09:15 - 22:00 (user manually completed 09:00 - 18:00 -> MUST NOT overwrite!)
+            // Dec 6 (Sun, WEEKEND): 10:00 - 18:00 (manual weekend overtime 10:00 - 16:00 -> manual record kept & counted!)
             ScreenOnInterval(
-                start: makeDate(2026, 12, 6, 9, 15, cal: cal).timeIntervalSince1970,
-                end: makeDate(2026, 12, 6, 22, 0, cal: cal).timeIntervalSince1970
+                start: makeDate(2026, 12, 6, 10, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 6, 18, 0, cal: cal).timeIntervalSince1970
             ),
-            // Dec 7 (today, now=14:00): 09:10 - 14:00 (blank -> fills clockIn 09:10 ONLY, keeps clockOut open!)
+            // Dec 7 (Mon, today, now=14:00): 09:10 - 14:00 (blank -> fills clockIn 09:10 ONLY, keeps clockOut open!)
             ScreenOnInterval(
                 start: makeDate(2026, 12, 7, 9, 10, cal: cal).timeIntervalSince1970,
                 end: now.timeIntervalSince1970
@@ -583,17 +593,21 @@ struct AttendanceCoreTests {
         ], now: now)
         server.runBackfillSync(now: now, fullLookback: true)
 
-        // Manual punches on Dec 5 (clockIn only) & Dec 6 (complete)
+        // Manual punches on Dec 3 (Thu clockIn only), Dec 4 (Fri complete), Dec 6 (Sun manual overtime)
         server.handleMessageSync([
             "jsonrpc": "2.0", "id": 2, "method": "page.action",
-            "params": ["actionId": "edit-day-2026-12-05", "payload": ["date": "2026-12-05", "values": ["clockIn": "09:30", "clockOut": ""]]],
+            "params": ["actionId": "edit-day-2026-12-03", "payload": ["date": "2026-12-03", "values": ["clockIn": "09:30", "clockOut": ""]]],
         ], now: now)
         server.handleMessageSync([
             "jsonrpc": "2.0", "id": 3, "method": "page.action",
-            "params": ["actionId": "edit-day-2026-12-06", "payload": ["date": "2026-12-06", "values": ["clockIn": "09:00", "clockOut": "18:00"]]],
+            "params": ["actionId": "edit-day-2026-12-04", "payload": ["date": "2026-12-04", "values": ["clockIn": "09:00", "clockOut": "18:00"]]],
+        ], now: now)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 31, "method": "page.action",
+            "params": ["actionId": "edit-day-2026-12-06", "payload": ["date": "2026-12-06", "values": ["clockIn": "10:00", "clockOut": "16:00"]]],
         ], now: now)
 
-        // Verify popover shows auto-fill action (3 fillable days: Dec 4, Dec 5 missing out, Dec 7 missing in) with NO form
+        // Verify popover shows auto-fill action for ONLY the 3 fillable weekdays (Dec 2, Dec 3, Dec 7) — Sat Dec 5 excluded!
         server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "popover.render", "params": [:]], now: now)
         let popBefore = try #require(recorder.response(for: 4))
         let popJSON = String(decoding: try JSONSerialization.data(withJSONObject: popBefore), as: UTF8.self)
@@ -608,14 +622,30 @@ struct AttendanceCoreTests {
         let pageFilled = try #require(recorder.response(for: 5))
         let pageJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageFilled), as: UTF8.self)
         #expect(pageJSON.contains("已完成一键补考勤"))
+        #expect(pageJSON.contains("已跳过周末"))
         #expect(pageJSON.contains("undo-auto-fill"))
-        // Dec 4 filled: 09:20–18:40
-        #expect(pageJSON.contains("09:20–18:40"))
-        // Dec 5 kept 09:30 and filled out 19:00 -> 09:30–19:00
-        #expect(pageJSON.contains("09:30–19:00"))
-        // Dec 6 manual 09:00–18:00 untouched!
-        #expect(pageJSON.contains("09:00–18:00"))
-        // Dec 7 today filled clock-in 09:10 ONLY (active working shift, NOT clocked out at 14:00!)
+
+        let filledBlocks = try #require(pageFilled["blocks"] as? [[String: Any]])
+        let filledList = try #require(filledBlocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let filledRows = try #require(filledList["rows"] as? [[String: Any]])
+        let rowByID = Dictionary(uniqueKeysWithValues: filledRows.compactMap { row -> (String, [String: Any])? in
+            guard let id = row["id"] as? String else { return nil }
+            return (id, row)
+        })
+
+        // Dec 2 (Wed) filled: 09:20–18:40
+        #expect(rowByID["day-2026-12-02"]?["secondaryValue"] as? String == "09:20–18:40")
+        // Dec 3 (Thu) kept manual 09:30 and filled out 19:00
+        #expect(rowByID["day-2026-12-03"]?["secondaryValue"] as? String == "09:30–19:00")
+        // Dec 4 (Fri) manual 09:00–18:00 untouched
+        #expect(rowByID["day-2026-12-04"]?["secondaryValue"] as? String == "09:00–18:00")
+        // Dec 5 (Sat, WEEKEND) MUST remain blank ("—")!
+        #expect(rowByID["day-2026-12-05"]?["secondaryValue"] as? String == "—")
+        #expect(rowByID["day-2026-12-05"]?["value"] as? String == "—")
+        // Dec 6 (Sun, manual weekend overtime) preserved!
+        #expect(rowByID["day-2026-12-06"]?["secondaryValue"] as? String == "10:00–16:00")
+        #expect(rowByID["day-2026-12-06"]?["value"] as? String == "6h 00m")
+        // Dec 7 (Mon, today) filled clock-in 09:10 ONLY (still working!)
         #expect((pageFilled["subtitle"] as? String)?.contains("今日 09:10 上班") == true)
         #expect(countPrimaryActions(in: pageFilled) <= 1)
 
@@ -628,14 +658,66 @@ struct AttendanceCoreTests {
         let undoneBlocks = try #require(pageUndone["blocks"] as? [[String: Any]])
         let listBlock = try #require(undoneBlocks.first { ($0["id"] as? String) == "attendance-daily-list" })
         let undoneRows = try #require(listBlock["rows"] as? [[String: Any]])
+        let dec2Row = try #require(undoneRows.first { ($0["id"] as? String) == "day-2026-12-02" })
+        let dec3Row = try #require(undoneRows.first { ($0["id"] as? String) == "day-2026-12-03" })
         let dec4Row = try #require(undoneRows.first { ($0["id"] as? String) == "day-2026-12-04" })
-        let dec5Row = try #require(undoneRows.first { ($0["id"] as? String) == "day-2026-12-05" })
         let dec6Row = try #require(undoneRows.first { ($0["id"] as? String) == "day-2026-12-06" })
-        #expect(dec4Row["secondaryValue"] as? String == "—")
-        #expect(dec4Row["value"] as? String == "—")
-        #expect(dec5Row["secondaryValue"] as? String == "09:30–—")
-        #expect(dec6Row["secondaryValue"] as? String == "09:00–18:00")
+        #expect(dec2Row["secondaryValue"] as? String == "—")
+        #expect(dec2Row["value"] as? String == "—")
+        #expect(dec3Row["secondaryValue"] as? String == "09:30–—")
+        #expect(dec4Row["secondaryValue"] as? String == "09:00–18:00")
+        #expect(dec6Row["secondaryValue"] as? String == "10:00–16:00")
         #expect((pageUndone["subtitle"] as? String)?.contains("今日未打卡") == true)
+    }
+
+    @Test("v1.0.2 one-time migration clears legacy weekend records while keeping weekdays and future manual weekend fills")
+    func legacyWeekendCleanupMigration() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-weekend-mig-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // Write a v1.0.1 ledger JSON (without weekendCleanupVersion) containing Fri, Sat, Sun, Mon records
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "backfillVersion": 2,
+          "records": {
+            "2026-12-04": { "date": "2026-12-04", "clockInMinutes": 560, "clockOutMinutes": 1120, "updatedAt": 1796600000 },
+            "2026-12-05": { "date": "2026-12-05", "clockInMinutes": 700, "clockOutMinutes": 1439, "updatedAt": 1796600000 },
+            "2026-12-06": { "date": "2026-12-06", "clockInMinutes": 560, "clockOutMinutes": 1439, "updatedAt": 1796600000 },
+            "2026-12-07": { "date": "2026-12-07", "clockInMinutes": 560, "updatedAt": 1796600000 }
+          },
+          "screenIntervals": [
+            { "start": \(makeDate(2026, 12, 5, 11, 40, cal: cal).timeIntervalSince1970), "end": \(makeDate(2026, 12, 5, 18, 0, cal: cal).timeIntervalSince1970) }
+          ]
+        }
+        """
+        let ledgerURL = tmpDir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        try Data(legacyJSON.utf8).write(to: ledgerURL)
+
+        // 1. Loading on v1.0.2 clears Sat (12-05) & Sun (12-06), keeps Fri (12-04) & Mon (12-07)!
+        let store1 = AttendanceStore(calendar: cal)
+        let note = store1.configure(dataDirectory: tmpDir.path)
+        #expect(note?.contains("2 条周末") == true)
+        #expect(store1.records["2026-12-04"] != nil)
+        #expect(store1.records["2026-12-05"] == nil)
+        #expect(store1.records["2026-12-06"] == nil)
+        #expect(store1.records["2026-12-07"] != nil)
+
+        // 2. User explicitly confirms / fills Sat (12-05) alone using single-day screen-time fill
+        let now = makeDate(2026, 12, 7, 14, 0, cal: cal)
+        let manualSat = store1.editDay(dateRaw: "2026-12-05", clockInRaw: "", clockOutRaw: "", useScreenTimes: true, now: now)
+        #expect((try? manualSat.get()?.clockInMinutes) == 11 * 60 + 40)
+        #expect((try? manualSat.get()?.clockOutMinutes) == 18 * 60)
+
+        // 3. Reloading in a fresh v1.0.2 instance MUST preserve the user-confirmed Saturday record!
+        let store2 = AttendanceStore(calendar: cal)
+        let note2 = store2.configure(dataDirectory: tmpDir.path)
+        #expect(note2 == nil)
+        #expect(store2.records["2026-12-05"]?.clockInMinutes == 11 * 60 + 40)
+        #expect(store2.records["2026-12-05"]?.clockOutMinutes == 18 * 60)
     }
 }
 

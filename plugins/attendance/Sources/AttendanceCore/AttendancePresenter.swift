@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.0.1"
+    public static let pluginVersion = "1.0.2"
 
     // MARK: - Menu Bar Payload
 

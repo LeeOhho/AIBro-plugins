@@ -281,6 +281,8 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var lastBackfillTimestamp: TimeInterval?
     /// Tracks backfill algorithm revision (2 = excludes lock screen & screensaver).
     public var backfillVersion: Int
+    /// One-time migration revision (1 = cleared legacy v1.0.0/v1.0.1 weekend records so weekends require manual confirmation).
+    public var weekendCleanupVersion: Int
 
     public init(
         schemaVersion: Int = 1,
@@ -288,7 +290,8 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         screenIntervals: [ScreenOnInterval] = [],
         liveInactiveIntervals: [ScreenOnInterval] = [],
         lastBackfillTimestamp: TimeInterval? = nil,
-        backfillVersion: Int = 2
+        backfillVersion: Int = 2,
+        weekendCleanupVersion: Int = 1
     ) {
         self.schemaVersion = schemaVersion
         self.records = records
@@ -296,10 +299,12 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         self.liveInactiveIntervals = liveInactiveIntervals
         self.lastBackfillTimestamp = lastBackfillTimestamp
         self.backfillVersion = backfillVersion
+        self.weekendCleanupVersion = weekendCleanupVersion
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, records, screenIntervals, liveInactiveIntervals, lastBackfillTimestamp, backfillVersion
+        case schemaVersion, records, screenIntervals, liveInactiveIntervals, lastBackfillTimestamp
+        case backfillVersion, weekendCleanupVersion
     }
 
     public init(from decoder: any Decoder) throws {
@@ -310,6 +315,7 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         liveInactiveIntervals = try c.decodeIfPresent([ScreenOnInterval].self, forKey: .liveInactiveIntervals) ?? []
         lastBackfillTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .lastBackfillTimestamp)
         backfillVersion = try c.decodeIfPresent(Int.self, forKey: .backfillVersion) ?? 1
+        weekendCleanupVersion = try c.decodeIfPresent(Int.self, forKey: .weekendCleanupVersion) ?? 0
     }
 }
 

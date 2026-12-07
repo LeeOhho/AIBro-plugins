@@ -240,8 +240,8 @@ public final class AttendanceServer: @unchecked Sendable {
                     banner = StatusBanner(
                         title: locale.t("已完成一键补考勤", "Missing Attendance Filled"),
                         message: locale.t(
-                            "已按首末亮屏时间补齐 \(res.filledDays) 天空白考勤，原有手动打卡均保持不变。",
-                            "Filled \(res.filledDays) day(s) from first/last screen-on times. Existing punches were kept."
+                            "已按首末亮屏补齐 \(res.filledDays) 个工作日空白考勤（已跳过周末，原有打卡不变）。",
+                            "Filled \(res.filledDays) workday(s) from screen-on times (weekends skipped; existing punches kept)."
                         ),
                         tone: "success",
                         actionID: "undo-auto-fill",
@@ -252,8 +252,8 @@ public final class AttendanceServer: @unchecked Sendable {
                     banner = StatusBanner(
                         title: locale.t("无需补充", "Nothing to Fill"),
                         message: locale.t(
-                            "\(month.displayTitle(locale: locale))有亮屏记录的日期均已打卡，暂无空白项可补。",
-                            "All days with screen-on records in \(month.displayTitle(locale: locale)) already have punches."
+                            "\(month.displayTitle(locale: locale))有亮屏记录的工作日均已打卡（周末仅支持手动记录）。",
+                            "All workdays with screen-on records in \(month.displayTitle(locale: locale)) already have punches (weekends are manual-only)."
                         ),
                         tone: "neutral"
                     )

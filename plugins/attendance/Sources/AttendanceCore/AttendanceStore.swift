@@ -5,6 +5,7 @@ import Foundation
 public final class AttendanceStore {
     public static let ledgerFilename = "attendance.v1.json"
     public static let currentBackfillVersion = 2
+    public static let currentWeekendCleanupVersion = 1
     public static let retentionDays = 400
     public static let inactiveRetentionDays = 40
     public static let intervalMergeGapSeconds: TimeInterval = 45
@@ -59,6 +60,23 @@ public final class AttendanceStore {
                 mergeGap: Self.intervalMergeGapSeconds,
                 retentionCutoff: Date().timeIntervalSince1970 - Double(Self.inactiveRetentionDays) * 86_400
             )
+            // One-time v1.0.2 migration: clear weekend records from pre-1.0.2 ledgers (which could have been
+            // auto-filled in v1.0.1), so weekends strictly require manual confirmation or single-day fill.
+            if ledger.weekendCleanupVersion < Self.currentWeekendCleanupVersion {
+                var removedWeekendCount = 0
+                for dateKey in Array(ledger.records.keys) {
+                    if let date = AttendanceTime.parseDateKey(dateKey, calendar: calendar),
+                       calendar.isDateInWeekend(date) {
+                        ledger.records.removeValue(forKey: dateKey)
+                        removedWeekendCount += 1
+                    }
+                }
+                ledger.weekendCleanupVersion = Self.currentWeekendCleanupVersion
+                saveNow()
+                if removedWeekendCount > 0 {
+                    return "已清空旧版已补充的 \(removedWeekendCount) 条周末考勤记录（周末需手动确认或单日单独补充）"
+                }
+            }
             return nil
         } catch {
             ledger = AttendanceLedgerFile()
@@ -216,13 +234,13 @@ public final class AttendanceStore {
         return .success(updated)
     }
 
-    /// One-click auto-fill: populates ONLY blank attendance times in `month` from each day's
-    /// first and last active screen-on times. Existing manual clock-in or clock-out records are
-    /// strictly preserved and never overwritten.
-    ///
-    /// For today (`isToday`): fills a missing clock-in from today's first screen-on time without
-    /// prematurely closing clock-out while the workday is still in progress.
-    /// For past days: fills both blank clock-in and blank clock-out (or whichever side is missing).
+    /// One-click auto-fill: populates ONLY blank attendance times on **weekdays (Mon–Fri)** in `month`
+    /// from each day's first and last active screen-on times.
+    /// - Weekends (Saturday & Sunday) are strictly excluded unless manually punched/edited by the user.
+    /// - Existing manual clock-in or clock-out records are strictly preserved and never overwritten.
+    /// - For today (`isToday`, if a weekday): fills a missing clock-in from today's first screen-on time
+    ///   without prematurely closing clock-out while the workday is still in progress.
+    /// - For past weekdays: fills both blank clock-in and blank clock-out (or whichever side is missing).
     public func autoFillMissingFromScreen(in month: YearMonth, now: Date) -> AutoFillResult {
         let currentMonth = YearMonth(date: now, calendar: calendar)
         guard month <= currentMonth else {
@@ -241,7 +259,10 @@ public final class AttendanceStore {
 
         for day in 1...lastDay {
             let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
-            guard let screen = dailyScreenSummary(for: key, now: now), screen.totalSeconds > 0 else {
+            guard let dayDate = AttendanceTime.parseDateKey(key, calendar: calendar),
+                  !calendar.isDateInWeekend(dayDate),
+                  let screen = dailyScreenSummary(for: key, now: now),
+                  screen.totalSeconds > 0 else {
                 continue
             }
 
@@ -612,7 +633,7 @@ public final class AttendanceStore {
             if let screen = snap.screen, screen.totalSeconds > 0 {
                 screenDays += 1
                 totalScreenSeconds += screen.totalSeconds
-                if day <= lastChartDay {
+                if day <= lastChartDay, !calendar.isDateInWeekend(snap.date) {
                     let missingIn = snap.record?.clockInMinutes == nil
                     let missingOut = !snap.isToday && snap.record?.clockOutMinutes == nil
                     if missingIn || missingOut {
