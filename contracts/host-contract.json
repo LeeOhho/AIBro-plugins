@@ -1,12 +1,11 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "owner": "Host",
   "sources": [
     "Host/Sources/AIBroDomain/PluginModels.swift",
-    "Host/Resources/Info.plist",
-    "Contracts/proto/aibro_gateway.proto"
+    "Host/Resources/Info.plist"
   ],
-  "hostVersion": "1.3.8",
+  "hostVersion": "1.4.0",
   "pluginProtocol": {
     "version": 1,
     "maximumFrameBytes": 4194304,
@@ -58,55 +57,9 @@
       "hostWifi": "system.wifiSSID"
     }
   },
-  "gatewayProtocol": {
-    "version": 27,
-    "proto": "proto/aibro_gateway.proto"
-  },
   "documents": {
     "plugin-protocol.md": "d01280c2219ff8042108994711f13779f2279a38fed9d0f32df406fd33f0da02",
-    "plugin-visual-spec.md": "fd854eb37216282b8859ebc3fceafccb4b92b5d7a0fac5062b17146d4120812e",
-    "proto/aibro_gateway.proto": "67e40fa4fad7a34a44f56e54e42c7b9dae1220db032c57b8263cc2b4a2f3021f",
-    "proto/README.md": "a5bbbfb667281f9d0040dcea5f7942b7bb89c1023a858faf9bd4cac7b9dea628"
-  },
-  "sharedSources": [
-    {
-      "plugin": "local-usage",
-      "hostSource": "Host/Sources/AIBroDomain/UsageActivitySegment.swift",
-      "path": "plugins/local-usage/Sources/AIBroDomain/UsageActivitySegment.swift",
-      "sha256": "848eacfdcfdf7e12091a615663ae845107774ba75637568b4d9f1cd15632865b"
-    },
-    {
-      "plugin": "local-usage",
-      "hostSource": "Host/Sources/AIBroDomain/UsageAnalytics.swift",
-      "path": "plugins/local-usage/Sources/AIBroDomain/UsageAnalytics.swift",
-      "sha256": "42828a2c960aee19c450a9318edab2e3a8157509ac0284a61446192f2022937e"
-    },
-    {
-      "plugin": "local-usage",
-      "hostSource": "Host/Sources/AIBroDomain/UsageModels.swift",
-      "path": "plugins/local-usage/Sources/AIBroDomain/UsageModels.swift",
-      "sha256": "0f3a6b7db119eb1198a1f9089c8b7c4af6111ca5aed550d4478ab537c9d52cae"
-    },
-    {
-      "plugin": "local-usage",
-      "hostSource": "Host/Sources/AIBroDomain/UsageReadQuery.swift",
-      "path": "plugins/local-usage/Sources/AIBroDomain/UsageReadQuery.swift",
-      "sha256": "04f3be29f9c7e5ef67a39958bd02d2a4fb1e26bd71c18495a058934e1ae46fd3"
-    },
-    {
-      "plugin": "local-usage",
-      "hostSource": "Host/Sources/AIBroDomain/UsageReport.swift",
-      "path": "plugins/local-usage/Sources/AIBroDomain/UsageReport.swift",
-      "sha256": "81fd397615b4ed6c3294156e490f6a28c6e6adcad2d0e1777f929e5d05b2098c"
-    }
-  ],
-  "generatedSources": [
-    {
-      "plugin": "ai-subscriptions",
-      "path": "plugins/ai-subscriptions/gen/aibro/gateway/v1/aibro_gateway.pb.go",
-      "from": "proto/aibro_gateway.proto",
-      "generator": "protoc-gen-go",
-      "sha256": "1233667cc837f655863f38847d825cdb3716e917961b85e58cf5423976bf83ee"
-    }
-  ]
+    "plugin-visual-spec.md": "a82b3bd85de492dcd5ef01054f61b8d4663239e076338beb4e1af9c81b8668d2",
+    "host-changelog.md": "3672d148f97b08882819a2529412a77661e580c4e7f2508571b4dca8eb62656c"
+  }
 }

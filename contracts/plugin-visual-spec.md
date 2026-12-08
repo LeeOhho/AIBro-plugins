@@ -1,6 +1,6 @@
 # AI Bro 插件统一视觉规范（Direction A · 精密工业仪器）
 
-> **基座唯一视觉权威**：所有官方与第三方插件在接入 AI Bro 基座（`v1.2.7+`）时，必须严格遵循本规范。本文件由宿主基座拥有（`Contracts/plugin-visual-spec.md`），经 `scripts/workspace.sh contracts sync` 同步至插件仓库 `Plugins/contracts/plugin-visual-spec.md` 并受 `host-contract.json` SHA-256 锁定。
+> **基座唯一视觉权威**：所有官方与第三方插件在接入 AI Bro 基座（`v1.2.7+`）时，必须严格遵循本规范。本文件由宿主基座拥有（`AIBro/Contracts/plugin-visual-spec.md`），经 `node scripts/contracts.mjs publish ../AIBro-plugins` 发布至独立插件仓库 `AIBro-plugins/contracts/plugin-visual-spec.md` 并受 `host-contract.json` SHA-256 锁定。
 
 ---
 
@@ -123,4 +123,4 @@ AI Bro 定位为「干净、省心、开箱即用」的桌面辅助仪器。所�
 - [ ] **380pt 弹层与四套背景**：在暖白 / 暖炭 / 纯白 / 纯黑四套背景模式下，菜单栏 380pt 弹层（双环机身框 + 8pt 缝隙）与主窗口最小宽度（`758pt`）均无截断、无重叠、无重复徽章。
 - [ ] **双语与未知态**：完整响应 `zh-Hans` / `en` 实时切换；无数据或未读取时显式展示 `"—"` 或标准 `empty` 块，绝不伪造零值。
 - [ ] **零配置克制**：`optionsSchema` 为空或 ≤ 2 项高价值偏好；无采样/刷新秒数、无与页面切换重复的默认项、无碎片提醒开关、无自建运维/日志按钮。
-- [ ] **合同校验通过**：已运行 `scripts/workspace.sh contracts check` 与 `scripts/workspace.sh check plugin <slug>` 且 0 报错。
+- [ ] **合同校验通过**：在插件仓库已运行 `scripts/test-plugin.sh <slug>`（含合同快照校验）且 0 报错；基座侧协议变更时已运行 `node scripts/contracts.mjs check`。
