@@ -40,6 +40,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private let optimizer: any SystemOptimizing
     private let updater: any EnvironmentUpdating
     private let displayPower: any DisplayPowerControlling
+    private let aiStorage: any AIStorageGoverning
     private let customWriter: LineWriter?
     private let enableTimer: Bool
 
@@ -49,6 +50,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var hostCapabilities: Set<String> = []
     private var uiPrefsFileURL: URL?
     private var updatesExpanded = false
+    private var aiStorageExpanded = false
     private var latestSnapshot: MacSystemSnapshot
     private var latestSnapshotAt: Date = .distantPast
     private var lastUIRequestAt: Date = .distantPast
@@ -56,6 +58,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var lastBadgeSignature: String?
     private var lastDynamicStateSignature: String?
     private var timer: DispatchSourceTimer?
+    private var optimizationUIWorkItems: [DispatchWorkItem] = []
     private var isShuttingDown = false
 
     public init(
@@ -63,6 +66,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         optimizer: (any SystemOptimizing)? = nil,
         updater: (any EnvironmentUpdating)? = nil,
         displayPower: (any DisplayPowerControlling)? = nil,
+        aiStorage: (any AIStorageGoverning)? = nil,
         writer: LineWriter? = nil,
         enableTimer: Bool = true
     ) {
@@ -71,6 +75,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         self.optimizer = optimizer ?? SystemOptimizationCoordinator()
         self.updater = updater ?? EnvironmentUpdateCoordinator()
         self.displayPower = displayPower ?? LiveDisplayPowerController()
+        self.aiStorage = aiStorage ?? AIStorageGovernanceCoordinator()
         self.customWriter = writer
         self.enableTimer = enableTimer
         self.latestSnapshot = resolvedCollector.collect(mode: .fast, processSort: "cpu")
@@ -106,11 +111,30 @@ public final class MacMonitorServer: @unchecked Sendable {
     }
 
     private func beginShutdown() {
-        stateLock.withLock { isShuttingDown = true }
+        let items = stateLock.withLock { () -> [DispatchWorkItem] in
+            isShuttingDown = true
+            let pending = optimizationUIWorkItems
+            optimizationUIWorkItems.removeAll()
+            return pending
+        }
+        for item in items { item.cancel() }
         optimizer.cancel()
         updater.cancel()
+        aiStorage.cancel()
         displayPower.shutdown()
         stopTimer()
+    }
+
+    private func replaceOptimizationUIWorkItems(_ newItems: [DispatchWorkItem]) {
+        let oldItems = stateLock.withLock { () -> [DispatchWorkItem] in
+            let previous = optimizationUIWorkItems
+            optimizationUIWorkItems = isShuttingDown ? [] : newItems
+            return previous
+        }
+        for item in oldItems { item.cancel() }
+        if stateLock.withLock({ isShuttingDown }) {
+            for item in newItems { item.cancel() }
+        }
     }
 
     private func handleMessage(_ msg: [String: Any], now: Date = .now) {
@@ -177,6 +201,14 @@ public final class MacMonitorServer: @unchecked Sendable {
                 // so frequent restarts never re-hammer package registries or silently run unsolicited updates.
                 workQueue.asyncAfter(deadline: .now() + 8.0) { [weak self] in
                     self?.runScheduledUpdateCheckIfDue(now: .now, forceInitialCheck: false)
+                }
+                // Deferred Tier-2 AI storage governance scan 2.5s after startup (cached 10 min, off telemetry path)
+                workQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.aiStorage.refreshIfNeeded(now: .now, force: false) { [weak self] _ in
+                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                    }
                 }
                 ensureTimerCadence(interval: opts.refreshSeconds)
             }
@@ -263,6 +295,12 @@ public final class MacMonitorServer: @unchecked Sendable {
             if forceRefresh {
                 collector.triggerSlowCacheRefresh()
             }
+            if enableTimer {
+                aiStorage.refreshIfNeeded(now: now, force: forceRefresh) { [weak self] _ in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                }
+            }
             let snap = snapshotForUIRequest(now: now, options: opts, forceRefresh: forceRefresh)
             if enableTimer {
                 ensureTimerCadence(interval: opts.refreshSeconds)
@@ -273,11 +311,14 @@ public final class MacMonitorServer: @unchecked Sendable {
                     snapshot: snap,
                     options: opts,
                     supportsBarsBlock: currentSupportsBarsBlock(),
+                    supportsFormAction: currentSupportsFormAction(),
                     locale: loc,
                     optimization: optimizer.currentState(now: now),
                     updates: updater.currentState(now: now),
                     displayPower: displayPower.currentState(now: now),
+                    aiStorage: aiStorage.currentState(now: now),
                     updatesExpanded: currentUpdatesExpanded(),
+                    aiStorageExpanded: currentAIStorageExpanded(),
                     now: now
                 )
             )
@@ -315,9 +356,13 @@ public final class MacMonitorServer: @unchecked Sendable {
             let result = displayPower.toggleOrSleepExternalDisplay(now: now)
             sendLog(level: result.success ? "info" : "warning", message: result.localizedMessage(loc))
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
-            // Schedule a follow-up UI invalidation once WindowServer finishes reconfiguring display topology.
+            // Schedule follow-up UI invalidations once WindowServer/DCP finishes reconfiguring display topology.
             if enableTimer && (result.mode == "external_disabled" || result.mode == "external_enabled") {
-                workQueue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                workQueue.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.pushUpdateUIState(now: .now)
+                }
+                workQueue.asyncAfter(deadline: .now() + 2.3) { [weak self] in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     self.pushUpdateUIState(now: .now)
                 }
@@ -325,6 +370,21 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         case "toggle-updates-expand":
             stateLock.withLock { updatesExpanded.toggle() }
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "toggle-ai-storage-expand":
+            stateLock.withLock { aiStorageExpanded.toggle() }
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "rescan-ai-storage":
+            aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] _ in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+            }
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "ai-storage-dismiss":
+            aiStorage.dismissNotice()
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "check-updates":
@@ -420,55 +480,110 @@ public final class MacMonitorServer: @unchecked Sendable {
                             "，释放磁盘 \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))",
                             ", freed \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))"
                         )
+                        : currentLoc.text("，当前无过期缓存", ", already clean")
+                    let skippedPart = summary.skippedRunningApps > 0
+                        ? currentLoc.text(
+                            "，跳过 \(summary.skippedRunningApps) 个运行中应用",
+                            ", skipped \(summary.skippedRunningApps) running apps"
+                        )
                         : ""
                     self.sendLog(
                         level: "info",
                         message: currentLoc.text(
-                            String(format: "一键优化完成：%d/%d 项%@（%.1fs，累计 %d 次）", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns),
-                            String(format: "One-click optimization done: %d/%d tasks%@ (%.1fs, %d runs)", summary.succeededSteps, summary.totalSteps, freed, summary.durationSeconds, summary.totalRuns)
+                            String(format: "一键优化完成：%d/%d 项%@%@（%.1fs，累计 %d 次）", summary.succeededSteps, summary.totalSteps, freed, skippedPart, summary.durationSeconds, summary.totalRuns),
+                            String(format: "One-click optimization done: %d/%d tasks%@%@ (%.1fs, %d runs)", summary.succeededSteps, summary.totalSteps, freed, skippedPart, summary.durationSeconds, summary.totalRuns)
                         )
                     )
                     self.workQueue.async { [weak self] in
                         self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
                     }
                     if self.enableTimer {
-                        self.workQueue.asyncAfter(deadline: .now() + 3.2) { [weak self] in
-                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                            self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
-                        }
-                        self.workQueue.asyncAfter(deadline: .now() + 10.3) { [weak self] in
-                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                            self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
-                        }
-                        self.workQueue.asyncAfter(deadline: .now() + 25.3) { [weak self] in
+                        self.aiStorage.refreshIfNeeded(now: .now, force: true) { [weak self] _ in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
                         }
+                    }
+                    if self.enableTimer {
+                        let refreshPulse = DispatchWorkItem { [weak self] in
+                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                            self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
+                        }
+                        let clearPopover = DispatchWorkItem { [weak self] in
+                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                            self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+                        }
+                        let clearPage = DispatchWorkItem { [weak self] in
+                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                            self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                        }
+                        self.replaceOptimizationUIWorkItems([refreshPulse, clearPopover, clearPage])
+                        self.workQueue.asyncAfter(deadline: .now() + 3.2, execute: refreshPulse)
+                        self.workQueue.asyncAfter(deadline: .now() + 10.3, execute: clearPopover)
+                        self.workQueue.asyncAfter(deadline: .now() + 25.3, execute: clearPage)
                     }
                 }
             )
 
             switch outcome {
             case .started:
+                replaceOptimizationUIWorkItems([])
                 sendLog(
                     level: "info",
-                    message: loc.text("已启动免密一键优化（深度缓存瘦身 + 系统维护）", "Started passwordless one-click optimization")
+                    message: loc.text("已启动免密一键优化（安全缓存瘦身与残片清理）", "Started passwordless one-click optimization")
                 )
             case .alreadyRunning:
                 break
             case let .coolingDown(remaining):
                 sendLog(
-                    level: "debug",
-                    message: loc.text("刚刚已完成优化（\(remaining)s 冷却中）", "Optimization recently finished (\(remaining)s cooldown)")
+                    level: "info",
+                    message: loc.text("刚刚已完成优化（请 \(remaining)s 后再试）", "Optimization recently finished (retry in \(remaining)s)")
                 )
+                if enableTimer {
+                    let clearCooldownNotice = DispatchWorkItem { [weak self] in
+                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        self.sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+                    }
+                    replaceOptimizationUIWorkItems([clearCooldownNotice])
+                    workQueue.asyncAfter(deadline: .now() + min(3.6, Double(remaining) + 0.15), execute: clearCooldownNotice)
+                }
             }
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "optimize-dismiss":
+            replaceOptimizationUIWorkItems([])
             optimizer.dismissBanner()
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         default:
+            if actionID.hasPrefix("ai-storage-clean::") {
+                let itemID = String(actionID.dropFirst("ai-storage-clean::".count))
+                let payloadDict = params["payload"] as? [String: Any] ?? [:]
+                let values = (payloadDict["values"] as? [String: Any]) ?? payloadDict
+                let retention = AIStorageRetentionPolicy(raw: values["retention"] as? String)
+                let deleteMode = AIStorageDeleteMode(raw: values["deleteMode"] as? String)
+                aiStorage.cleanItem(
+                    itemID: itemID,
+                    retention: retention,
+                    deleteMode: deleteMode,
+                    now: now
+                ) { [weak self] _ in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.workQueue.async { [weak self] in
+                        self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
+                    }
+                }
+                replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+                return
+            }
+            if actionID.hasPrefix("ai-storage-reveal::") {
+                let itemID = String(actionID.dropFirst("ai-storage-reveal::".count))
+                aiStorage.revealItem(itemID: itemID, now: now) { [weak self] _ in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                }
+                replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+                return
+            }
             if actionID == "toggle-sort" {
                 let updatedSort: String = stateLock.withLock {
                     options.processSort = options.processSort == "memory" ? "cpu" : "memory"
@@ -528,11 +643,14 @@ public final class MacMonitorServer: @unchecked Sendable {
                 snapshot: snap,
                 options: opts,
                 supportsBarsBlock: currentSupportsBarsBlock(),
+                supportsFormAction: currentSupportsFormAction(),
                 locale: loc,
                 optimization: optState,
                 updates: updState,
                 displayPower: dispState,
+                aiStorage: aiStorage.currentState(now: now),
                 updatesExpanded: currentUpdatesExpanded(),
+                aiStorageExpanded: currentAIStorageExpanded(),
                 now: now
             )
         )
@@ -844,10 +962,22 @@ public final class MacMonitorServer: @unchecked Sendable {
         stateLock.withLock { updatesExpanded }
     }
 
+    private func currentAIStorageExpanded() -> Bool {
+        stateLock.withLock { aiStorageExpanded }
+    }
+
     private func currentSupportsBarsBlock() -> Bool {
         let (caps, ver) = stateLock.withLock { (hostCapabilities, hostVersion) }
         if !caps.isEmpty {
             return caps.contains("ui.bars")
+        }
+        return TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: ver)
+    }
+
+    private func currentSupportsFormAction() -> Bool {
+        let (caps, ver) = stateLock.withLock { (hostCapabilities, hostVersion) }
+        if !caps.isEmpty {
+            return caps.contains("ui.form")
         }
         return TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: ver)
     }

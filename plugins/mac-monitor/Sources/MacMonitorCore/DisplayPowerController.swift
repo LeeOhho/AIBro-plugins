@@ -123,12 +123,21 @@ public struct PhysicalExternalDisplaySignature: Sendable, Equatable {
     public let productID: UInt32
     public let productName: String
     public let transport: String
+    /// Exact IORegistry service path (`IOService:/.../dispext0@.../IOMobileFramebufferShim`) matching `CoreDisplay` `IODisplayLocation`.
+    public let ioPath: String
 
-    public init(vendorID: UInt32, productID: UInt32, productName: String, transport: String) {
+    public init(
+        vendorID: UInt32,
+        productID: UInt32,
+        productName: String,
+        transport: String,
+        ioPath: String = ""
+    ) {
         self.vendorID = vendorID
         self.productID = productID
         self.productName = productName
         self.transport = transport
+        self.ioPath = ioPath
     }
 }
 
@@ -241,21 +250,24 @@ public enum DisplayPowerControllerLogic {
         // On Apple Silicon where IOMobileFramebuffer exposes real wire transport (DP/HDMI/Thunderbolt),
         // require an explicit physical transport match so AirPlay/Sidecar/virtual screens never masquerade as external monitors.
         if hardwareSignaturesAvailable {
-            return hardwareSignatures.contains { $0.vendorID == vendorID && $0.productID == modelID }
+            return hardwareSignatures.contains { sig in
+                (sig.vendorID == vendorID && sig.productID == modelID)
+                    || (sig.vendorID == 0 && sig.productID == 0)
+            }
         }
         return true
     }
 
     /// Classifies both active AND software-disabled physical external displays without requiring
-    /// prior persisted state (handles displays already disabled by older plugin versions or external tools).
+    /// prior persisted state, while strictly preventing false "disabled" reports when the monitor is ON.
     ///
-    /// Zero-false-positive guarantees:
-    /// - Unused Apple Silicon display pipes (`DisplayVendorID=0`, all-zero UUID, no `IOMobileFramebuffer` Transport)
-    ///   are NEVER flagged as external displays.
-    /// - Virtual/BetterDisplay/AirPlay/Sidecar displays are strictly rejected.
-    /// - Software-disabled real physical displays are discovered via (a) `trackedDisabledIDs`,
-    ///   (b) `CoreDisplay` identity on inactive `CGSGetDisplayList` entries (tolerating `0x0` mm size while disabled),
-    ///   or (c) physical `IOMobileFramebuffer` external transport signatures missing from `activeExternalIDs`.
+    /// Key invariants:
+    /// - Match active displays against `IOMobileFramebuffer` signatures by exact `ioPath` FIRST, then
+    ///   `(vendorID, productID)`, then wildcard `(0, 0)` so EDID `LegacyManufacturerID` quirks never misclassify an ON display.
+    /// - Active mirrored physical external displays (`isActive && isMirrorSlave`) consume their hardware signature
+    ///   so Mirror Mode NEVER triggers a false "External Display Disabled" banner.
+    /// - Pass 2 matches ONLY against `remainingSignatures` (never already-matched `hardwareSignatures`), and NEVER
+    ///   invents untracked disabled displays from stale cached `CGSGetDisplayList` ghost slots when `remainingSignatures` is empty.
     public static func classifyDisplays(
         rawDisplays: [RawDisplayDescriptor],
         onlineIDs: [CGDirectDisplayID],
@@ -266,20 +278,37 @@ public enum DisplayPowerControllerLogic {
         var hasBuiltinActive = false
         var mainID: CGDirectDisplayID?
         var activeExternal: [CGDirectDisplayID] = []
+        var activeExternalVendorModels: Set<UInt64> = []
         var directlyIdentifiedInactive: [CGDirectDisplayID] = []
         var names: [String] = []
 
         // Remaining physical hardware signatures not yet matched to an active/identified display (multiset).
         var remainingSignatures = hardwareSignatures
 
-        func consumeSignature(vendorID: UInt32, modelID: UInt32) -> PhysicalExternalDisplaySignature? {
-            if let idx = remainingSignatures.firstIndex(where: { $0.vendorID == vendorID && $0.productID == modelID }) {
-                return remainingSignatures.remove(at: idx)
+        func vendorModelKey(_ vendorID: UInt32, _ modelID: UInt32) -> UInt64 {
+            (UInt64(vendorID) << 32) | UInt64(modelID)
+        }
+
+        func matchingSignatureIndex(in list: [PhysicalExternalDisplaySignature], for raw: RawDisplayDescriptor) -> Int? {
+            if !raw.ioLocation.isEmpty,
+               let idx = list.firstIndex(where: { !$0.ioPath.isEmpty && $0.ioPath == raw.ioLocation }) {
+                return idx
             }
-            if let idx = remainingSignatures.firstIndex(where: { $0.vendorID == 0 && $0.productID == 0 }) {
-                return remainingSignatures.remove(at: idx)
+            if isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID),
+               let idx = list.firstIndex(where: { $0.vendorID == raw.vendorID && $0.productID == raw.modelID }) {
+                return idx
+            }
+            if let idx = list.firstIndex(where: { $0.vendorID == 0 && $0.productID == 0 }) {
+                return idx
             }
             return nil
+        }
+
+        func consumeSignature(for raw: RawDisplayDescriptor) -> PhysicalExternalDisplaySignature? {
+            guard let idx = matchingSignatureIndex(in: remainingSignatures, for: raw) else {
+                return nil
+            }
+            return remainingSignatures.remove(at: idx)
         }
 
         func appendName(_ raw: String) {
@@ -289,7 +318,7 @@ public enum DisplayPowerControllerLogic {
             }
         }
 
-        // Pass 1: Built-in panel & active physical external displays.
+        // Pass 1: Built-in panel & active physical external displays (including mirrored active physical monitors).
         for raw in rawDisplays {
             if raw.isActive && raw.isMain {
                 mainID = raw.id
@@ -301,32 +330,70 @@ public enum DisplayPowerControllerLogic {
             guard raw.isActive else { continue }
             guard !raw.isVirtualDevice, !raw.isAirPlay else { continue }
 
-            let isPhysical = trackedDisabledIDs.contains(raw.id) || isRealPhysicalExternalDisplay(
-                isBuiltin: false,
-                isMirrorSlave: raw.isMirrorSlave,
-                vendorID: raw.vendorID,
-                modelID: raw.modelID,
-                physicalWidthMM: raw.physicalWidthMM,
-                physicalHeightMM: raw.physicalHeightMM,
-                hardwareSignaturesAvailable: hardwareSignaturesAvailable,
-                hardwareSignatures: hardwareSignatures
-            )
+            // Check exact hardware match (by ioPath or vendor/model) even if mirrored or if EDID IDs differ slightly.
+            let matchedSigIdx = hardwareSignaturesAvailable
+                ? matchingSignatureIndex(in: remainingSignatures, for: raw)
+                : nil
+
+            if raw.isMirrorSlave {
+                // An active mirror-slave external monitor IS physically ON. Consume its hardware signature
+                // so Pass 3 never mistakes a mirrored monitor for a disabled monitor!
+                if let idx = matchedSigIdx {
+                    let sig = remainingSignatures.remove(at: idx)
+                    appendName(sig.productName)
+                    appendName(raw.productName)
+                    activeExternal.append(raw.id)
+                    if isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID) {
+                        activeExternalVendorModels.insert(vendorModelKey(raw.vendorID, raw.modelID))
+                    }
+                }
+                continue
+            }
+
+            let isPhysical: Bool
+            if trackedDisabledIDs.contains(raw.id) {
+                isPhysical = true
+            } else if hardwareSignaturesAvailable {
+                let hasValidPanel = raw.physicalWidthMM >= 50.0 && raw.physicalHeightMM >= 50.0
+                isPhysical = matchedSigIdx != nil && (hasValidPanel || !raw.ioLocation.isEmpty)
+            } else {
+                isPhysical = isRealPhysicalExternalDisplay(
+                    isBuiltin: false,
+                    isMirrorSlave: false,
+                    vendorID: raw.vendorID,
+                    modelID: raw.modelID,
+                    physicalWidthMM: raw.physicalWidthMM,
+                    physicalHeightMM: raw.physicalHeightMM,
+                    hardwareSignaturesAvailable: false,
+                    hardwareSignatures: []
+                )
+            }
             guard isPhysical else { continue }
 
             activeExternal.append(raw.id)
-            if let matched = consumeSignature(vendorID: raw.vendorID, modelID: raw.modelID) {
+            if isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID) {
+                activeExternalVendorModels.insert(vendorModelKey(raw.vendorID, raw.modelID))
+            }
+            if let matched = consumeSignature(for: raw) {
                 appendName(matched.productName)
             }
             appendName(raw.productName)
         }
 
-        // Pass 2: Inactive/disabled physical external displays directly identifiable via tracked IDs or CoreDisplay metadata.
+        // Track whether Apple Silicon hardware reports ZERO unmatched physical external displays right now.
+        let unmatchedSignaturesBeforeInactive = remainingSignatures.count
+
+        // Pass 2: Inactive/disabled physical external displays.
+        // - Explicitly tracked IDs are preserved here (and reconciled by LiveDisplayPowerController outside grace).
+        // - Untracked inactive slots are ONLY accepted when:
+        //   * Apple Silicon (`hardwareSignaturesAvailable`): they match an UNCONSUMED `remainingSignatures` entry;
+        //     stale cached `CGSGetDisplayList` ghost slots when `remainingSignatures` is empty are NEVER flagged!
+        //   * Intel (`!hardwareSignaturesAvailable`): `raw.isOnline == true` AND not a duplicate vendor/model of an already-active display.
         for raw in rawDisplays where !raw.isBuiltin && !raw.isActive {
             let isTracked = trackedDisabledIDs.contains(raw.id)
             if isTracked {
                 directlyIdentifiedInactive.append(raw.id)
-                if isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID),
-                   let matched = consumeSignature(vendorID: raw.vendorID, modelID: raw.modelID) {
+                if let matched = consumeSignature(for: raw) {
                     appendName(matched.productName)
                 }
                 appendName(raw.productName)
@@ -334,30 +401,38 @@ public enum DisplayPowerControllerLogic {
             }
 
             guard !raw.isVirtualDevice, !raw.isAirPlay, !raw.isMirrorSlave else { continue }
-            guard isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID) else { continue }
 
-            // Disabled displays frequently report `CGDisplayScreenSize == (0, 0)` while powered off in WindowServer,
-            // so verify physical identity via IOMobileFramebuffer signature or CoreDisplay metadata instead of mm size.
-            let matchedSig = hardwareSignaturesAvailable
-                ? hardwareSignatures.first(where: { $0.vendorID == raw.vendorID && $0.productID == raw.modelID })
-                : nil
-            let hasIdentitySignal = matchedSig != nil
-                || (hardwareSignaturesAvailable
-                    ? (isExternalIOLocation(raw.ioLocation) && (raw.hasNonZeroUUID || raw.isOnline || raw.transportType > 0))
-                    : (raw.hasNonZeroUUID || raw.isOnline))
-
-            guard hasIdentitySignal else { continue }
-
-            directlyIdentifiedInactive.append(raw.id)
-            if let consumed = consumeSignature(vendorID: raw.vendorID, modelID: raw.modelID) {
+            if hardwareSignaturesAvailable {
+                // If every physically attached external display is already active, do NOT invent ghost disabled displays.
+                guard !remainingSignatures.isEmpty else { continue }
+                guard let matchedIdx = matchingSignatureIndex(in: remainingSignatures, for: raw) else {
+                    continue
+                }
+                let sig = remainingSignatures[matchedIdx]
+                // For wildcard `(0, 0)` signatures, require an external pipe location or non-zero vendor/UUID.
+                if sig.vendorID == 0 && sig.productID == 0 {
+                    guard isExternalIOLocation(raw.ioLocation) || isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID) else {
+                        continue
+                    }
+                }
+                let consumed = remainingSignatures.remove(at: matchedIdx)
+                directlyIdentifiedInactive.append(raw.id)
                 appendName(consumed.productName)
+                appendName(raw.productName)
+            } else {
+                guard isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID) else { continue }
+                guard raw.isOnline else { continue }
+                guard !activeExternalVendorModels.contains(vendorModelKey(raw.vendorID, raw.modelID)) else {
+                    continue
+                }
+                directlyIdentifiedInactive.append(raw.id)
+                appendName(raw.productName)
             }
-            appendName(raw.productName)
         }
 
         // Pass 3: Zero-state hardware mismatch fallback (e.g., monitor disabled by v2.0.1 before upgrade,
         // where WindowServer zeroed out VendorID/UUID on the disabled CGS slot while IOMobileFramebuffer still
-        // detects the physically connected DP/HDMI/TB monitor).
+        // detects the physically connected DP/HDMI/TB monitor with EDID).
         var inactiveCandidates = directlyIdentifiedInactive
         var disabledCountOverride: Int? = nil
 
@@ -390,7 +465,9 @@ public enum DisplayPowerControllerLogic {
             inactiveExternalIDs: inactiveCandidates,
             externalNames: names,
             mainDisplayID: mainID,
-            disabledExternalDisplayCountOverride: disabledCountOverride
+            disabledExternalDisplayCountOverride: disabledCountOverride,
+            hardwareSignaturesAvailable: hardwareSignaturesAvailable,
+            unmatchedHardwareExternalCount: unmatchedSignaturesBeforeInactive
         )
     }
 }
@@ -406,6 +483,9 @@ public struct DisplayTopologySnapshot: Sendable, Equatable {
     public let mainDisplayID: CGDirectDisplayID?
     /// Optional exact physical disabled-display count when `inactiveExternalIDs` holds multiple `dispext*` recovery candidates.
     public let disabledExternalDisplayCountOverride: Int?
+    public let hardwareSignaturesAvailable: Bool
+    /// Number of physically attached `IOMobileFramebuffer` external monitors NOT matched to any active display.
+    public let unmatchedHardwareExternalCount: Int
 
     public init(
         allOnlineIDs: [CGDirectDisplayID],
@@ -414,7 +494,9 @@ public struct DisplayTopologySnapshot: Sendable, Equatable {
         inactiveExternalIDs: [CGDirectDisplayID],
         externalNames: [String],
         mainDisplayID: CGDirectDisplayID? = nil,
-        disabledExternalDisplayCountOverride: Int? = nil
+        disabledExternalDisplayCountOverride: Int? = nil,
+        hardwareSignaturesAvailable: Bool = false,
+        unmatchedHardwareExternalCount: Int = 0
     ) {
         self.allOnlineIDs = allOnlineIDs
         self.hasBuiltinActive = hasBuiltinActive
@@ -423,6 +505,8 @@ public struct DisplayTopologySnapshot: Sendable, Equatable {
         self.externalNames = externalNames
         self.mainDisplayID = mainDisplayID
         self.disabledExternalDisplayCountOverride = disabledExternalDisplayCountOverride
+        self.hardwareSignaturesAvailable = hardwareSignaturesAvailable
+        self.unmatchedHardwareExternalCount = unmatchedHardwareExternalCount
     }
 }
 
@@ -607,7 +691,14 @@ public struct LiveDisplayHardwareBackend: DisplayHardwareBackend {
                 continue
             }
 
+            var pathBuf = [CChar](repeating: 0, count: 512)
+            let ioPath: String = IORegistryEntryGetPath(svc, kIOServicePlane, &pathBuf) == KERN_SUCCESS
+                ? String(decoding: pathBuf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                : ""
             let transportLabel = downstream.isEmpty ? upstream : downstream
+            let hasEDID = (props["EDID UUID"] as? String).map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+            let normalModeActive = (props["NormalModeActive"] as? NSNumber)?.boolValue ?? false
+
             if let attrs = props["DisplayAttributes"] as? [String: Any],
                let prod = attrs["ProductAttributes"] as? [String: Any],
                let vendor = (prod["LegacyManufacturerID"] as? NSNumber)?.uint32Value,
@@ -617,15 +708,19 @@ public struct LiveDisplayHardwareBackend: DisplayHardwareBackend {
                     vendorID: vendor,
                     productID: product,
                     productName: name,
-                    transport: transportLabel
+                    transport: transportLabel,
+                    ioPath: ioPath
                 ))
-            } else {
-                // Physical external wire (DP/HDMI/TB) is connected even if EDID ProductAttributes were cleared while disabled.
+            } else if hasEDID || normalModeActive {
+                // Physical external display completed EDID handshake or is driving active output
+                // even though LegacyManufacturerID/ProductID were omitted.
+                // Empty dock/mux ports (no EDID, no DisplayAttributes, NormalModeActive=0) are strictly ignored!
                 signatures.append(PhysicalExternalDisplaySignature(
                     vendorID: 0,
                     productID: 0,
                     productName: "",
-                    transport: transportLabel
+                    transport: transportLabel,
+                    ioPath: ioPath
                 ))
             }
         }
@@ -700,6 +795,21 @@ private struct PersistedDisabledDisplayRecord: Codable, Sendable {
     let displayIDs: [UInt32]
     let displayNames: [String]
     let disabledAt: Date?
+    let expectedTotalExternalCount: Int?
+
+    init(
+        bootTimeSeconds: Int64,
+        displayIDs: [UInt32],
+        displayNames: [String],
+        disabledAt: Date?,
+        expectedTotalExternalCount: Int? = nil
+    ) {
+        self.bootTimeSeconds = bootTimeSeconds
+        self.displayIDs = displayIDs
+        self.displayNames = displayNames
+        self.disabledAt = disabledAt
+        self.expectedTotalExternalCount = expectedTotalExternalCount
+    }
 }
 
 // MARK: - Native IOKit & CoreGraphics Implementation (Zero Subprocess Keep-Awake, Zero Root)
@@ -708,6 +818,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     private let lock = NSLock()
     private let backend: any DisplayHardwareBackend
     private let disableGraceSeconds: TimeInterval
+    private let enableGraceSeconds: TimeInterval
 
     private var keepAwakeEnabled = false
     private var assertionID: IOPMAssertionID = 0
@@ -716,15 +827,19 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     private var pauseReason: KeepAwakePauseReason?
     private var sessionDisabledExternalIDs: [CGDirectDisplayID] = []
     private var sessionDisabledNames: [String] = []
+    private var expectedTotalExternalCount: Int = 0
     private var lastDisabledAt: Date?
+    private var lastEnabledAt: Date?
     private var persistenceFileURL: URL?
 
     public init(
         backend: any DisplayHardwareBackend = LiveDisplayHardwareBackend(),
-        disableGraceSeconds: TimeInterval = 2.5
+        disableGraceSeconds: TimeInterval = 2.5,
+        enableGraceSeconds: TimeInterval = 2.0
     ) {
         self.backend = backend
         self.disableGraceSeconds = max(0, disableGraceSeconds)
+        self.enableGraceSeconds = max(0, enableGraceSeconds)
     }
 
     deinit {
@@ -758,6 +873,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             if sessionDisabledExternalIDs.isEmpty {
                 sessionDisabledExternalIDs = rec.displayIDs
                 sessionDisabledNames = rec.displayNames
+                expectedTotalExternalCount = rec.expectedTotalExternalCount ?? rec.displayIDs.count
                 lastDisabledAt = rec.disabledAt
             }
             return false
@@ -774,10 +890,15 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
 
         var shouldPersistChange = false
         let state: DisplayPowerState = lock.withLock {
-            let withinGrace: Bool = {
+            let withinDisableGrace: Bool = {
                 guard let disabledAt = lastDisabledAt else { return false }
                 let delta = now.timeIntervalSince(disabledAt)
                 return delta >= -1.0 && delta < disableGraceSeconds
+            }()
+            let withinEnableGrace: Bool = {
+                guard let enabledAt = lastEnabledAt else { return false }
+                let delta = now.timeIntervalSince(enabledAt)
+                return delta >= -1.0 && delta < enableGraceSeconds
             }()
 
             // IMPORTANT:
@@ -785,28 +906,53 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             //    `CGSConfigureDisplayEnabled(..., false)` marks the display offline (`online=0, active=0`).
             // 2. During the short post-disable grace window, ignore transient `active=1` reports while
             //    WindowServer/DCP finishes tearing down the video link asynchronously.
-            if !withinGrace && !sessionDisabledExternalIDs.isEmpty {
+            // 3. Outside grace: clear tracked IDs whenever (a) they become active again, OR
+            //    (b) an external display woke/replugged under a NEW CGDirectDisplayID so active count already
+            //    meets `expectedTotalExternalCount` and hardware reports zero unmatched disabled monitors!
+            if !withinDisableGrace && !sessionDisabledExternalIDs.isEmpty {
                 let activeSet = Set(topology.activeExternalIDs)
                 let beforeCount = sessionDisabledExternalIDs.count
                 sessionDisabledExternalIDs.removeAll { activeSet.contains($0) }
+
+                let allRecoveredOnNewID = !topology.activeExternalIDs.isEmpty
+                    && topology.activeExternalIDs.count >= max(1, expectedTotalExternalCount)
+                    && (!topology.hardwareSignaturesAvailable || topology.unmatchedHardwareExternalCount == 0)
+                if allRecoveredOnNewID {
+                    sessionDisabledExternalIDs.removeAll()
+                }
+
                 if sessionDisabledExternalIDs.count != beforeCount {
                     shouldPersistChange = true
                     if sessionDisabledExternalIDs.isEmpty {
                         sessionDisabledNames.removeAll()
+                        expectedTotalExternalCount = 0
                         lastDisabledAt = nil
                     }
                 }
             }
 
             let trackedSet = Set(sessionDisabledExternalIDs)
-            let effectiveActiveExternal: [CGDirectDisplayID] = withinGrace
+            let effectiveActiveExternal: [CGDirectDisplayID] = withinDisableGrace
                 ? topology.activeExternalIDs.filter { !trackedSet.contains($0) }
                 : topology.activeExternalIDs
 
-            let disabledCount: Int = if let overrideCount = topology.disabledExternalDisplayCountOverride {
-                max(trackedSet.count, overrideCount)
+            // If we just cleared stale tracked IDs (or just clicked Enable within enableGrace),
+            // do not count those pruned tracked IDs as disabled!
+            let effectiveInactiveExternal: [CGDirectDisplayID] = withinEnableGrace
+                ? []
+                : topology.inactiveExternalIDs.filter { id in
+                    // Keep if still tracked OR if it was discovered independently of our stale tracked set.
+                    trackedSet.contains(id) || !trackedSnapshot.contains(id)
+                }
+
+            let disabledCount: Int
+            if withinEnableGrace {
+                disabledCount = 0
+            } else if let overrideCount = topology.disabledExternalDisplayCountOverride {
+                let prunedCount = trackedSnapshot.subtracting(trackedSet).count
+                disabledCount = max(trackedSet.count, max(0, overrideCount - prunedCount))
             } else {
-                trackedSet.union(topology.inactiveExternalIDs).count
+                disabledCount = trackedSet.union(effectiveInactiveExternal).count
             }
 
             var mergedNames = topology.externalNames
@@ -820,7 +966,9 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 keepAwakeStartedAt: startedAt,
                 keepAwakePauseReason: pauseReason,
                 hasBuiltinDisplay: topology.hasBuiltinActive,
-                activeExternalDisplayCount: effectiveActiveExternal.count,
+                activeExternalDisplayCount: withinEnableGrace
+                    ? max(effectiveActiveExternal.count, 1)
+                    : effectiveActiveExternal.count,
                 disabledExternalDisplayCount: disabledCount,
                 externalDisplayNames: mergedNames
             )
@@ -927,7 +1075,11 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             lock.withLock {
                 sessionDisabledExternalIDs.removeAll()
                 sessionDisabledNames.removeAll()
+                expectedTotalExternalCount = 0
                 lastDisabledAt = nil
+                if !restored.isEmpty {
+                    lastEnabledAt = now
+                }
             }
             persistDisabledState()
 
@@ -979,7 +1131,9 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 lock.withLock {
                     sessionDisabledExternalIDs = disabled
                     sessionDisabledNames = topology.externalNames
+                    expectedTotalExternalCount = max(disabled.count, topology.activeExternalIDs.count)
                     lastDisabledAt = now
+                    lastEnabledAt = nil
                 }
                 persistDisabledState()
                 return DisplayPowerActionResult(
@@ -1027,8 +1181,8 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     // MARK: Private Persistence & IOKit Helpers
 
     private func persistDisabledState() {
-        let (url, ids, names, disabledAt) = lock.withLock {
-            (persistenceFileURL, sessionDisabledExternalIDs, sessionDisabledNames, lastDisabledAt)
+        let (url, ids, names, expectedCount, disabledAt) = lock.withLock {
+            (persistenceFileURL, sessionDisabledExternalIDs, sessionDisabledNames, expectedTotalExternalCount, lastDisabledAt)
         }
         guard let url else { return }
         if ids.isEmpty {
@@ -1039,7 +1193,8 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             bootTimeSeconds: backend.currentBootTimeSeconds(),
             displayIDs: ids,
             displayNames: names,
-            disabledAt: disabledAt
+            disabledAt: disabledAt,
+            expectedTotalExternalCount: expectedCount
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

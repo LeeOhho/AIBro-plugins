@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.1.1")
+    #expect(obj["version"] as? String == "2.2.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -771,11 +771,20 @@ func networkPortDisplayNames() {
 private final class MockOptimizationRunner: OptimizationCommandRunning, @unchecked Sendable {
     private let lock = NSLock()
     var calls: [(executable: String, arguments: [String])] = []
+    var receivedCancellation = false
     var shouldSucceed: @Sendable (String, [String]) -> Bool = { _, _ in true }
 
-    func runCommand(executable: String, arguments: [String], timeoutSeconds: Double) -> Bool {
+    func runCommand(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: Double,
+        cancellation: CommandCancellation?
+    ) -> Bool {
         lock.withLock {
             calls.append((executable, arguments))
+            if cancellation != nil {
+                receivedCancellation = true
+            }
         }
         return shouldSucceed(executable, arguments)
     }
@@ -814,16 +823,28 @@ func safeDirectorySweeperGuardrails() throws {
     let oldDate = now.addingTimeInterval(-45 * 86_400)
     let recentDate = now.addingTimeInterval(-5 * 86_400)
 
-    // 1. Stale inactive .savedState -> MUST be planned & removed
+    // 1. Stale inactive .savedState -> MUST be planned & removed (all interior files old too)
     let staleApp = savedDir.appendingPathComponent("com.example.stale.savedState", isDirectory: true)
     try fm.createDirectory(at: staleApp, withIntermediateDirectories: true)
-    try Data(repeating: 0x41, count: 4096).write(to: staleApp.appendingPathComponent("windows.plist"))
+    let stalePlist = staleApp.appendingPathComponent("windows.plist")
+    try Data(repeating: 0x41, count: 4096).write(to: stalePlist)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: stalePlist.path)
     try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleApp.path)
+
+    // 1b. .savedState whose folder mtime is old BUT interior windows.plist is recent -> MUST be preserved!
+    let staleFolderFreshChild = savedDir.appendingPathComponent("com.example.freshchild.savedState", isDirectory: true)
+    try fm.createDirectory(at: staleFolderFreshChild, withIntermediateDirectories: true)
+    let freshChildPlist = staleFolderFreshChild.appendingPathComponent("windows.plist")
+    try Data(repeating: 0x44, count: 4096).write(to: freshChildPlist)
+    try fm.setAttributes([.modificationDate: recentDate], ofItemAtPath: freshChildPlist.path)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleFolderFreshChild.path)
 
     // 2. Old .savedState belonging to currently running app -> MUST be preserved
     let runningApp = savedDir.appendingPathComponent("com.example.active.savedState", isDirectory: true)
     try fm.createDirectory(at: runningApp, withIntermediateDirectories: true)
-    try Data(repeating: 0x42, count: 2048).write(to: runningApp.appendingPathComponent("windows.plist"))
+    let runningPlist = runningApp.appendingPathComponent("windows.plist")
+    try Data(repeating: 0x42, count: 4096).write(to: runningPlist)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: runningPlist.path)
     try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: runningApp.path)
 
     // 3. Recent inactive .savedState -> MUST be preserved
@@ -845,12 +866,13 @@ func safeDirectorySweeperGuardrails() throws {
     )
     #expect(savedPlan.targets.count == 1)
     #expect(savedPlan.targets[0].url.lastPathComponent == "com.example.stale.savedState")
-    #expect(savedPlan.totalBytes == 4096)
+    #expect(savedPlan.totalBytes >= 4096)
 
     let savedResult = SafeDirectorySweeper.execute(plan: savedPlan, allowedBaseDirectory: savedDir)
     #expect(savedResult.removedCount == 1)
-    #expect(savedResult.reclaimedBytes == 4096)
+    #expect(savedResult.reclaimedBytes >= 4096)
     #expect(!fm.fileExists(atPath: staleApp.path))
+    #expect(fm.fileExists(atPath: staleFolderFreshChild.path))
     #expect(fm.fileExists(atPath: runningApp.path))
     #expect(fm.fileExists(atPath: freshApp.path))
     #expect(fm.fileExists(atPath: secretFile.path))
@@ -859,7 +881,7 @@ func safeDirectorySweeperGuardrails() throws {
     let oldIPS = diagDir.appendingPathComponent("app-2026-01-01.ips")
     let recentCrash = diagDir.appendingPathComponent("app-recent.crash")
     let unrelatedTxt = diagDir.appendingPathComponent("notes.txt")
-    try Data(repeating: 0x55, count: 3072).write(to: oldIPS)
+    try Data(repeating: 0x55, count: 4096).write(to: oldIPS)
     try Data(repeating: 0x56, count: 1024).write(to: recentCrash)
     try Data(repeating: 0x57, count: 1024).write(to: unrelatedTxt)
     try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldIPS.path)
@@ -872,104 +894,235 @@ func safeDirectorySweeperGuardrails() throws {
 
     let diagResult = SafeDirectorySweeper.execute(plan: diagPlan, allowedBaseDirectory: diagDir)
     #expect(diagResult.removedCount == 1)
-    #expect(diagResult.reclaimedBytes == 3072)
+    #expect(diagResult.reclaimedBytes >= 4096)
     #expect(!fm.fileExists(atPath: oldIPS.path))
     #expect(fm.fileExists(atPath: recentCrash.path))
     #expect(fm.fileExists(atPath: unrelatedTxt.path))
+
+    // Rotated user logs (.log.1 & dated) should be matched while unrelated files stay untouched
+    let logsDir = root.appendingPathComponent("Logs", isDirectory: true)
+    let subLogDir = logsDir.appendingPathComponent("AppA/nested", isDirectory: true)
+    try fm.createDirectory(at: subLogDir, withIntermediateDirectories: true)
+    let rotatedLog = subLogDir.appendingPathComponent("worker.log.1")
+    let datedLog = subLogDir.appendingPathComponent("worker.log.2026-01-01")
+    let nonLog = subLogDir.appendingPathComponent("state.json")
+    try Data(repeating: 0x61, count: 4096).write(to: rotatedLog)
+    try Data(repeating: 0x62, count: 4096).write(to: datedLog)
+    try Data("{}".utf8).write(to: nonLog)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: rotatedLog.path)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: datedLog.path)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: nonLog.path)
+
+    let logPlan = SafeDirectorySweeper.planGeneralUserLogsCleanup(logsDirectory: logsDir, now: now, minAgeDays: 7)
+    let logRes = SafeDirectorySweeper.execute(plan: logPlan, allowedBaseDirectory: logsDir)
+    #expect(logRes.removedCount == 2)
+    #expect(!fm.fileExists(atPath: rotatedLog.path))
+    #expect(!fm.fileExists(atPath: datedLog.path))
+    #expect(fm.fileExists(atPath: nonLog.path))
 }
 
-@Test("Browser, Electron, and dev cache sweepers reclaim stateless caches while strictly preserving logins, active writes, and recent DerivedData")
+@Test("Browser, Electron, dev, and AI artifact sweepers protect running apps, nested active caches, hardlinks, and completed models")
 func deepCacheSweepersProtectUserData() throws {
     let fakeHome = try makeIsolatedTempDir("deep-caches")
     defer { try? FileManager.default.removeItem(at: fakeHome) }
     let fm = FileManager.default
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let oldTime = now.addingTimeInterval(-3600) // 1 hour ago (> 60s grace)
+    let twoDaysAgo = now.addingTimeInterval(-2 * 86_400) // 2 days ago (< 7d build cache cutoff)
     let veryOldTime = now.addingTimeInterval(-25 * 86_400) // 25 days ago
     let recentWriteTime = now.addingTimeInterval(-10) // 10s ago (< 60s grace -> MUST skip)
 
-    // 1. Chrome Cache + Code Cache (under ~/Library/Caches/Google/Chrome/Default)
+    // 1. Running Chrome -> MUST be skipped completely and reported in skippedRunningAppNames
     let chromeCacheData = fakeHome.appendingPathComponent("Library/Caches/Google/Chrome/Default/Cache/Cache_Data", isDirectory: true)
     try fm.createDirectory(at: chromeCacheData, withIntermediateDirectories: true)
-    let oldBlob = chromeCacheData.appendingPathComponent("f_00001")
-    let activeBlob = chromeCacheData.appendingPathComponent("f_active")
-    try Data(repeating: 0xAA, count: 16_384).write(to: oldBlob)
-    try Data(repeating: 0xBB, count: 4_096).write(to: activeBlob)
-    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: oldBlob.path)
-    try fm.setAttributes([.modificationDate: recentWriteTime], ofItemAtPath: activeBlob.path)
+    let chromeBlob = chromeCacheData.appendingPathComponent("f_00001")
+    try Data(repeating: 0xAA, count: 16_384).write(to: chromeBlob)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: chromeBlob.path)
 
-    // 2. Electron app (Cursor) with GPUCache AND sensitive Cookies + Local Storage (MUST NEVER touch logins!)
-    let cursorDir = fakeHome.appendingPathComponent("Library/Application Support/Cursor", isDirectory: true)
-    let cursorGPU = cursorDir.appendingPathComponent("GPUCache", isDirectory: true)
-    let cursorStorage = cursorDir.appendingPathComponent("Local Storage", isDirectory: true)
-    try fm.createDirectory(at: cursorGPU, withIntermediateDirectories: true)
-    try fm.createDirectory(at: cursorStorage, withIntermediateDirectories: true)
-    let gpuEntry = cursorGPU.appendingPathComponent("data_0")
-    let cookiesFile = cursorDir.appendingPathComponent("Cookies")
-    let localStorageFile = cursorStorage.appendingPathComponent("auth.ldb")
+    // 2. Inactive Electron app (Cherry Studio) with nested Code Cache/js (old dir mtime, one fresh + one old file)
+    //    AND sensitive Cookies + Local Storage (MUST NEVER touch logins!)
+    let cherryDir = fakeHome.appendingPathComponent("Library/Application Support/Cherry Studio", isDirectory: true)
+    let cherryGPU = cherryDir.appendingPathComponent("GPUCache", isDirectory: true)
+    let cherryCodeJS = cherryDir.appendingPathComponent("Code Cache/js", isDirectory: true)
+    let cherryStorage = cherryDir.appendingPathComponent("Local Storage", isDirectory: true)
+    try fm.createDirectory(at: cherryGPU, withIntermediateDirectories: true)
+    try fm.createDirectory(at: cherryCodeJS, withIntermediateDirectories: true)
+    try fm.createDirectory(at: cherryStorage, withIntermediateDirectories: true)
+    let gpuEntry = cherryGPU.appendingPathComponent("data_0")
+    let oldJS = cherryCodeJS.appendingPathComponent("old.bin")
+    let freshJS = cherryCodeJS.appendingPathComponent("fresh.bin")
+    let cookiesFile = cherryDir.appendingPathComponent("Cookies")
+    let localStorageFile = cherryStorage.appendingPathComponent("auth.ldb")
     try Data(repeating: 0xCC, count: 8_192).write(to: gpuEntry)
+    try Data(repeating: 0xCD, count: 4_096).write(to: oldJS)
+    try Data(repeating: 0xCE, count: 4_096).write(to: freshJS)
     try Data("session-cookie".utf8).write(to: cookiesFile)
     try Data("auth-token".utf8).write(to: localStorageFile)
     try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: gpuEntry.path)
+    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: oldJS.path)
+    try fm.setAttributes([.modificationDate: recentWriteTime], ofItemAtPath: freshJS.path)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: cherryCodeJS.path) // old parent dir mtime!
     try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: cookiesFile.path)
     try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: localStorageFile.path)
 
-    let browserPlan = SafeDirectorySweeper.planBrowserAndElectronCacheCleanup(homeDirectory: fakeHome, now: now)
+    // 3. Running Cursor -> MUST be skipped
+    let cursorGPU = fakeHome.appendingPathComponent("Library/Application Support/Cursor/GPUCache", isDirectory: true)
+    try fm.createDirectory(at: cursorGPU, withIntermediateDirectories: true)
+    let cursorBlob = cursorGPU.appendingPathComponent("data_0")
+    try Data(repeating: 0xC1, count: 8_192).write(to: cursorBlob)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: cursorBlob.path)
+
+    let browserPlan = SafeDirectorySweeper.planBrowserAndElectronCacheCleanup(
+        homeDirectory: fakeHome,
+        now: now,
+        runningBundleIDs: ["com.google.chrome", "com.todesktop.230313mzl4w4u92"]
+    )
+    #expect(browserPlan.skippedRunningAppNames == ["Chrome", "Cursor"])
     let browserRes = SafeDirectorySweeper.execute(plan: browserPlan)
     #expect(browserRes.removedCount == 2)
-    #expect(browserRes.reclaimedBytes == 16_384 + 8_192)
-    // Leaf cache dirs kept intact, active write & logins untouched!
-    #expect(fm.fileExists(atPath: chromeCacheData.path))
-    #expect(fm.fileExists(atPath: cursorGPU.path))
-    #expect(!fm.fileExists(atPath: oldBlob.path))
-    #expect(fm.fileExists(atPath: activeBlob.path))
+    #expect(browserRes.reclaimedBytes == 8_192 + 4_096)
+    // Running apps untouched
+    #expect(fm.fileExists(atPath: chromeBlob.path))
+    #expect(fm.fileExists(atPath: cursorBlob.path))
+    // Inactive Cherry Studio stale cache removed, fresh nested file & logins untouched!
+    #expect(fm.fileExists(atPath: cherryGPU.path))
     #expect(!fm.fileExists(atPath: gpuEntry.path))
+    #expect(!fm.fileExists(atPath: oldJS.path))
+    #expect(fm.fileExists(atPath: freshJS.path))
     #expect(fm.fileExists(atPath: cookiesFile.path))
     #expect(fm.fileExists(atPath: localStorageFile.path))
 
-    // 3. Developer caches: Homebrew + DerivedData (stale vs active)
+    // 4. Developer caches:
+    //    (a) Homebrew download archive (removed) vs Homebrew/api metadata (preserved)
     let brewDir = fakeHome.appendingPathComponent("Library/Caches/Homebrew", isDirectory: true)
-    let staleDD = fakeHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/OldApp-abc", isDirectory: true)
-    let activeDD = fakeHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/ActiveApp-xyz", isDirectory: true)
-    try fm.createDirectory(at: brewDir, withIntermediateDirectories: true)
-    try fm.createDirectory(at: staleDD, withIntermediateDirectories: true)
-    try fm.createDirectory(at: activeDD, withIntermediateDirectories: true)
+    let brewAPIDir = brewDir.appendingPathComponent("api", isDirectory: true)
+    try fm.createDirectory(at: brewAPIDir, withIntermediateDirectories: true)
     let bottle = brewDir.appendingPathComponent("foo.bottle.tar.gz")
+    let brewAPI = brewAPIDir.appendingPathComponent("formula.jws.json")
     try Data(repeating: 0xDD, count: 32_768).write(to: bottle)
-    try Data(repeating: 0xEE, count: 12_288).write(to: staleDD.appendingPathComponent("Build.o"))
-    try Data(repeating: 0xFF, count: 12_288).write(to: activeDD.appendingPathComponent("Build.o"))
+    try Data(repeating: 0xD1, count: 8_192).write(to: brewAPI)
     try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: bottle.path)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: brewAPI.path)
+
+    //    (b) Xcode DerivedData:
+    //        - OldApp: both dir and all interior files are 25d old -> REMOVED
+    //        - ActiveOldRoot: top-level dir mtime is 25d old, BUT nested Build/Intermediates.noindex/unit.o is 2d old -> PRESERVED!
+    let staleDD = fakeHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/OldApp-abc", isDirectory: true)
+    let activeOldRootDD = fakeHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/ActiveApp-xyz", isDirectory: true)
+    let activeNestedBuild = activeOldRootDD.appendingPathComponent("Build/Intermediates.noindex", isDirectory: true)
+    try fm.createDirectory(at: staleDD, withIntermediateDirectories: true)
+    try fm.createDirectory(at: activeNestedBuild, withIntermediateDirectories: true)
+    let staleObj = staleDD.appendingPathComponent("Build.o")
+    let activeObj = activeNestedBuild.appendingPathComponent("unit.o")
+    try Data(repeating: 0xEE, count: 12_288).write(to: staleObj)
+    try Data(repeating: 0xFF, count: 12_288).write(to: activeObj)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: staleObj.path)
     try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: staleDD.path)
-    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: activeDD.path)
+    try fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: activeObj.path)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: activeOldRootDD.path)
+
+    //    (c) Nested `.npm/_cacache/content-v2`: old parent dir mtime, 1 fresh file (2d) + 1 stale file (25d)
+    let npmContent = fakeHome.appendingPathComponent(".npm/_cacache/content-v2/sha512/aa", isDirectory: true)
+    try fm.createDirectory(at: npmContent, withIntermediateDirectories: true)
+    let npmFresh = npmContent.appendingPathComponent("fresh_pkg")
+    let npmStale = npmContent.appendingPathComponent("stale_pkg")
+    try Data(repeating: 0x12, count: 4_096).write(to: npmFresh)
+    try Data(repeating: 0x13, count: 4_096).write(to: npmStale)
+    try fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: npmFresh.path)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: npmStale.path)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: fakeHome.appendingPathComponent(".npm/_cacache/content-v2").path)
+
+    //    (d) Active `go-build/0a` shard (recent dir mtime) containing stale file + fresh file
+    let goShard = fakeHome.appendingPathComponent("Library/Caches/go-build/0a", isDirectory: true)
+    try fm.createDirectory(at: goShard, withIntermediateDirectories: true)
+    let goStale = goShard.appendingPathComponent("old-a")
+    let goFresh = goShard.appendingPathComponent("new-a")
+    try Data(repeating: 0x21, count: 4_096).write(to: goStale)
+    try Data(repeating: 0x22, count: 4_096).write(to: goFresh)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: goStale.path)
+    try fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: goFresh.path)
+
+    //    (e) Hardlinked cache file (linkCount == 2): removed from cache without harming external link, reports 0 reclaimed bytes
+    let externalProjectFile = fakeHome.appendingPathComponent("MyProject/node_modules/shared.bin")
+    try fm.createDirectory(at: externalProjectFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(repeating: 0x77, count: 16_384).write(to: externalProjectFile)
+    let pnpmCache = fakeHome.appendingPathComponent("Library/Caches/pnpm/hardlinked.bin")
+    try fm.createDirectory(at: pnpmCache.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.linkItem(at: externalProjectFile, to: pnpmCache)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: pnpmCache.path)
 
     let devPlan = SafeDirectorySweeper.planDeveloperToolCacheCleanup(homeDirectory: fakeHome, now: now, derivedDataMinAgeDays: 14)
     let devRes = SafeDirectorySweeper.execute(plan: devPlan)
-    #expect(devRes.removedCount == 2)
-    #expect(devRes.reclaimedBytes == 32_768 + 12_288)
+    #expect(devRes.removedCount == 5) // bottle + staleDD + npmStale + goStale + hardlinked pnpm file
+    // Hardlinked file MUST contribute 0 bytes to reclaimedBytes!
+    #expect(devRes.reclaimedBytes == 32_768 + 12_288 + 4_096 + 4_096)
     #expect(!fm.fileExists(atPath: bottle.path))
+    #expect(fm.fileExists(atPath: brewAPI.path))
     #expect(!fm.fileExists(atPath: staleDD.path))
-    #expect(fm.fileExists(atPath: activeDD.path))
+    #expect(fm.fileExists(atPath: activeOldRootDD.path))
+    #expect(fm.fileExists(atPath: activeObj.path))
+    #expect(!fm.fileExists(atPath: npmStale.path))
+    #expect(fm.fileExists(atPath: npmFresh.path))
+    #expect(!fm.fileExists(atPath: goStale.path))
+    #expect(fm.fileExists(atPath: goFresh.path))
+    #expect(!fm.fileExists(atPath: pnpmCache.path))
+    #expect(fm.fileExists(atPath: externalProjectFile.path))
+
+    // 5. AI model download partials: clean >24h `.incomplete` & `-partial`, NEVER touch active partials or completed weights
+    let hfBlobs = fakeHome.appendingPathComponent(".cache/huggingface/hub/models--qwen--test/blobs", isDirectory: true)
+    let ollamaBlobs = fakeHome.appendingPathComponent(".ollama/models/blobs", isDirectory: true)
+    try fm.createDirectory(at: hfBlobs, withIntermediateDirectories: true)
+    try fm.createDirectory(at: ollamaBlobs, withIntermediateDirectories: true)
+    let staleHFPartial = hfBlobs.appendingPathComponent("abc123.incomplete")
+    let activeHFPartial = hfBlobs.appendingPathComponent("def456.incomplete")
+    let completedHFWeight = hfBlobs.appendingPathComponent("sha256-completed-model")
+    let staleOllamaPartial = ollamaBlobs.appendingPathComponent("sha256-aaa-partial-0")
+    let completedOllamaWeight = ollamaBlobs.appendingPathComponent("sha256-bbb")
+    try Data(repeating: 0x91, count: 8_192).write(to: staleHFPartial)
+    try Data(repeating: 0x92, count: 8_192).write(to: activeHFPartial)
+    try Data(repeating: 0x93, count: 8_192).write(to: completedHFWeight)
+    try Data(repeating: 0x94, count: 8_192).write(to: staleOllamaPartial)
+    try Data(repeating: 0x95, count: 8_192).write(to: completedOllamaWeight)
+    try fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: staleHFPartial.path)
+    try fm.setAttributes([.modificationDate: oldTime], ofItemAtPath: activeHFPartial.path)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: completedHFWeight.path)
+    try fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: staleOllamaPartial.path)
+    try fm.setAttributes([.modificationDate: veryOldTime], ofItemAtPath: completedOllamaWeight.path)
+
+    let aiPlan = SafeDirectorySweeper.planAIToolArtifactsCleanup(homeDirectory: fakeHome, now: now, minAgeHours: 24)
+    let aiRes = SafeDirectorySweeper.execute(plan: aiPlan)
+    #expect(aiRes.removedCount == 2)
+    #expect(aiRes.reclaimedBytes == 16_384)
+    #expect(!fm.fileExists(atPath: staleHFPartial.path))
+    #expect(!fm.fileExists(atPath: staleOllamaPartial.path))
+    #expect(fm.fileExists(atPath: activeHFPartial.path))
+    #expect(fm.fileExists(atPath: completedHFWeight.path))
+    #expect(fm.fileExists(atPath: completedOllamaWeight.path))
 }
 
-@Test("SystemOptimizationCoordinator runs fixed 6-step passwordless pipeline with live progress, persists history, and enforces cooldown")
+@Test("SystemOptimizationCoordinator runs honest passwordless pipeline, throttles weekly lsregister, reports breakdowns, and persists history")
 func optimizationCoordinatorPipelineAndPersistence() throws {
     let root = try makeIsolatedTempDir("coord")
     defer { try? FileManager.default.removeItem(at: root) }
 
     let fakeHome = root.appendingPathComponent("Home", isDirectory: true)
     let brewDir = fakeHome.appendingPathComponent("Library/Caches/Homebrew", isDirectory: true)
+    let chromeCache = fakeHome.appendingPathComponent("Library/Caches/Google/Chrome/Default/Cache/Cache_Data", isDirectory: true)
     let savedDir = fakeHome.appendingPathComponent("Library/Saved Application State", isDirectory: true)
     let diagDir = fakeHome.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
     let logsDir = fakeHome.appendingPathComponent("Library/Logs", isDirectory: true)
     let dataDir = root.appendingPathComponent("PluginData", isDirectory: true)
     try FileManager.default.createDirectory(at: brewDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: chromeCache, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
 
     let oldBottle = brewDir.appendingPathComponent("demo.bottle.tar.gz")
     let oldIPS = diagDir.appendingPathComponent("stale.ips")
+    let chromeFile = chromeCache.appendingPathComponent("f_001")
     try Data(repeating: 0x22, count: 65_536).write(to: oldBottle)
     try Data(repeating: 0x33, count: 8_192).write(to: oldIPS)
+    try Data(repeating: 0x44, count: 16_384).write(to: chromeFile)
     try FileManager.default.setAttributes(
         [.modificationDate: Date.now.addingTimeInterval(-30 * 86_400)],
         ofItemAtPath: oldBottle.path
@@ -978,11 +1131,15 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
         [.modificationDate: Date.now.addingTimeInterval(-30 * 86_400)],
         ofItemAtPath: oldIPS.path
     )
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date.now.addingTimeInterval(-30 * 86_400)],
+        ofItemAtPath: chromeFile.path
+    )
 
     let runner = MockOptimizationRunner()
     let coordinator = SystemOptimizationCoordinator(
         commandRunner: runner,
-        runningAppsProvider: MockRunningAppsProvider(ids: ["com.apple.finder"]),
+        runningAppsProvider: MockRunningAppsProvider(ids: ["com.apple.finder", "com.google.chrome"]),
         homeDirectory: fakeHome,
         savedStateDirectory: savedDir,
         diagnosticReportsDirectory: diagDir,
@@ -1000,8 +1157,9 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
     }
     let box = SummaryBox()
 
+    let tRun1 = Date.now
     let start = coordinator.startIfEligible(
-        now: .now,
+        now: tRun1,
         locale: .zhHans,
         onStateChange: { state in
             box.lock.withLock {
@@ -1023,49 +1181,107 @@ func optimizationCoordinatorPipelineAndPersistence() throws {
     #expect(summary.totalSteps == 6)
     #expect(summary.reclaimedBytes == 65_536 + 8_192)
     #expect(summary.totalRuns == 1)
+    #expect(summary.skippedRunningAppNames == ["Chrome"])
+    #expect(summary.didCompactLaunchServices == true)
+    #expect(summary.breakdowns.count == 6)
+    #expect(summary.breakdowns.first { $0.kind == .developerToolCaches }?.reclaimedBytes == 65_536)
+    #expect(summary.breakdowns.first { $0.kind == .staleLogsAndStates }?.reclaimedBytes == 8_192)
+    // Chrome was running so its cache MUST remain untouched
+    #expect(FileManager.default.fileExists(atPath: chromeFile.path))
     let fractions = box.lock.withLock { box.observedFractions }
-    #expect(fractions.count >= 5)
+    #expect(fractions.count >= 4)
     #expect((fractions.last ?? 0) > (fractions.first ?? 1))
 
-    // Strictly passwordless: ZERO osascript, sudo, purge, or killall calls!
+    // Strictly passwordless & zero placebo commands: ONLY weekly lsregister -gc (with CommandCancellation!)
     let calls = runner.recordedCalls()
-    #expect(calls.count == 4)
-    #expect(calls[0].executable == "/usr/bin/dscacheutil" && calls[0].arguments == ["-flushcache"])
-    #expect(calls[1].executable == "/usr/bin/qlmanage" && calls[1].arguments == ["-r"])
-    #expect(calls[2].executable == "/usr/bin/qlmanage" && calls[2].arguments == ["-r", "cache"])
-    #expect(calls[3].executable.hasSuffix("/lsregister") && calls[3].arguments == ["-gc"])
+    #expect(calls.count == 1)
+    #expect(calls[0].executable.hasSuffix("/lsregister") && calls[0].arguments == ["-gc"])
+    #expect(runner.receivedCancellation == true)
     #expect(calls.allSatisfy {
         !$0.executable.contains("osascript") &&
         !$0.executable.contains("sudo") &&
         !$0.executable.contains("purge") &&
-        !$0.executable.contains("killall")
+        !$0.executable.contains("killall") &&
+        !$0.executable.contains("dscacheutil") &&
+        !$0.executable.contains("qlmanage")
     })
 
-    // Cooldown prevents immediate double-tap
-    let second = coordinator.startIfEligible(now: .now, locale: .zhHans, onStateChange: { _ in }, onCompleted: { _ in })
+    // Cooldown prevents immediate double-tap AND records visible cooldownNotice
+    let second = coordinator.startIfEligible(now: Date.now, locale: .zhHans, onStateChange: { _ in }, onCompleted: { _ in })
     if case .coolingDown = second {
-        #expect(true)
+        #expect(coordinator.currentState(now: .now).activeCooldownNotice(now: .now) != nil)
     } else {
         Issue.record("Expected coolingDown, got \(second)")
     }
 
-    // History persists across coordinator restart
+    // History persists across coordinator restart, and a second run within 7 days skips lsregister -gc (4 steps only!)
     let reloadedStore = OptimizationHistoryStore(dataDirectory: dataDir)
     #expect(reloadedStore.currentRecord().totalRuns == 1)
     #expect(reloadedStore.currentRecord().lifetimeReclaimedBytes == 65_536 + 8_192)
+    #expect(reloadedStore.currentRecord().lastLaunchServicesGCAt != nil)
+
+    let runner2 = MockOptimizationRunner()
+    let coordinator2 = SystemOptimizationCoordinator(
+        commandRunner: runner2,
+        runningAppsProvider: MockRunningAppsProvider(ids: ["com.apple.finder"]),
+        homeDirectory: fakeHome,
+        savedStateDirectory: savedDir,
+        diagnosticReportsDirectory: diagDir,
+        userLogsDirectory: logsDir,
+        cooldownSeconds: 10.0,
+        minStepDurationSeconds: 0
+    )
+    coordinator2.configureDataDirectory(dataDir.path)
+    // Persisted cooldown also applies right after restart
+    let immediateAfterRestart = coordinator2.startIfEligible(now: Date.now, locale: .zhHans, onStateChange: { _ in }, onCompleted: { _ in })
+    if case .coolingDown = immediateAfterRestart {
+        #expect(true)
+    } else {
+        Issue.record("Expected persisted cooldown after restart, got \(immediateAfterRestart)")
+    }
+
+    // Running 1 hour later succeeds and skips weekly lsregister -gc (4 steps, 0 shell commands!)
+    let done2 = DispatchSemaphore(value: 0)
+    final class Box2: @unchecked Sendable { var summary: OptimizationSummary? }
+    let box2 = Box2()
+    let run2Outcome = coordinator2.startIfEligible(
+        now: Date.now.addingTimeInterval(3600),
+        locale: .en,
+        onStateChange: { _ in },
+        onCompleted: {
+            box2.summary = $0
+            done2.signal()
+        }
+    )
+    #expect(run2Outcome == .started)
+    #expect(done2.wait(timeout: .now() + 5.0) == .success)
+    let summary2 = try #require(box2.summary)
+    #expect(summary2.totalSteps == 5)
+    #expect(summary2.succeededSteps == 5)
+    #expect(summary2.didCompactLaunchServices == false)
+    #expect(runner2.recordedCalls().isEmpty)
 }
 
-@Test("SystemOptimizationCoordinator fails closed on saved states when running app inspection fails")
+@Test("SystemOptimizationCoordinator fails closed on browser caches and saved states when running app inspection fails")
 func optimizationCoordinatorFailsClosed() throws {
     let root = try makeIsolatedTempDir("failclosed")
     defer { try? FileManager.default.removeItem(at: root) }
 
     let fakeHome = root.appendingPathComponent("Home", isDirectory: true)
+    let chromeCache = fakeHome.appendingPathComponent("Library/Caches/Google/Chrome/Default/Cache/Cache_Data", isDirectory: true)
     let savedDir = fakeHome.appendingPathComponent("Library/Saved Application State", isDirectory: true)
     let diagDir = fakeHome.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
     let logsDir = fakeHome.appendingPathComponent("Library/Logs", isDirectory: true)
+    try FileManager.default.createDirectory(at: chromeCache, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+
+    let chromeFile = chromeCache.appendingPathComponent("f_001")
+    try Data(repeating: 0xAA, count: 4096).write(to: chromeFile)
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date.now.addingTimeInterval(-60 * 86_400)],
+        ofItemAtPath: chromeFile.path
+    )
 
     let stale = savedDir.appendingPathComponent("com.example.old.savedState", isDirectory: true)
     try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
@@ -1100,9 +1316,11 @@ func optimizationCoordinatorFailsClosed() throws {
     )
     #expect(done.wait(timeout: .now() + 5.0) == .success)
     let summary = try #require(box.summary)
-    #expect(summary.succeededSteps == 5)
+    // aiUpdaterResiduals, browserAndElectronCaches, aiToolArtifacts, and staleLogsAndStates fail closed when running app inspection returns nil
+    #expect(summary.succeededSteps == 2)
     #expect(summary.totalSteps == 6)
     #expect(FileManager.default.fileExists(atPath: stale.path))
+    #expect(FileManager.default.fileExists(atPath: chromeFile.path))
 }
 
 @Test("Server renders animated 16-segment LED hero sweep, green completion lock-in, menu bar pulse, and live bilingual switch")
@@ -1158,7 +1376,7 @@ func serverOneClickOptimizeAndBilingual() throws {
     #expect(optAction["style"] as? String == "primary")
     #expect(optAction["form"] == nil)
 
-    // Trigger optimize-now -> returns immediately with animated hero LED progress panel
+    // Trigger optimize-now -> returns immediately with compact left-icon + right-operation row (ZERO long progress bar!)
     server.handleMessageSync([
         "id": "a1",
         "method": "page.action",
@@ -1166,10 +1384,15 @@ func serverOneClickOptimizeAndBilingual() throws {
     ], now: t0)
     let actionDoc = try #require(captured.all().first { ($0["id"] as? String) == "a1" }?["result"] as? [String: Any])
     let actionBlocks = try #require(actionDoc["blocks"] as? [[String: Any]])
-    let runningHero = try #require(actionBlocks.first { ($0["id"] as? String) == "opt-status" })
-    #expect(runningHero["type"] as? String == "hero")
-    #expect(runningHero["tone"] as? String == "accent")
-    #expect((runningHero["progress"] as? Double) != nil)
+    let runningBlock = try #require(actionBlocks.first { ($0["id"] as? String) == "opt-status" })
+    #expect(runningBlock["type"] as? String == "list")
+    #expect(runningBlock["layout"] as? String == "compact")
+    #expect(runningBlock["progress"] == nil)
+    let runningRows = try #require(runningBlock["rows"] as? [[String: Any]])
+    let runningRow = try #require(runningRows.first)
+    #expect(runningRow["symbol"] as? String == "arrow.triangle.2.circlepath")
+    #expect(runningRow["badgeTone"] as? String == "accent")
+    #expect(runningRow["progress"] == nil)
 
     // Wait briefly for async mock optimization to finish
     let deadline = Date.now.addingTimeInterval(3.0)
@@ -1177,15 +1400,17 @@ func serverOneClickOptimizeAndBilingual() throws {
         Thread.sleep(forTimeInterval: 0.02)
     }
 
-    // Completed hero panel locks in at progress 1.0 in Swiss Instrument Green with freed space readout
+    // Completed compact row shows checkmark + freed space readout (still zero long progress bar!)
     server.handleMessageSync(["id": "p1", "method": "page.render", "params": [:]], now: .now)
     let page1 = try #require(captured.all().first { ($0["id"] as? String) == "p1" }?["result"] as? [String: Any])
     let blocks1 = try #require(page1["blocks"] as? [[String: Any]])
-    let doneHero = try #require(blocks1.first { ($0["id"] as? String) == "opt-status" })
-    #expect(doneHero["type"] as? String == "hero")
-    #expect(doneHero["tone"] as? String == "success")
-    #expect(doneHero["progress"] as? Double == 1.0)
-    #expect((doneHero["value"] as? String)?.contains("2 MB") == true)
+    let doneBlock = try #require(blocks1.first { ($0["id"] as? String) == "opt-status" })
+    #expect(doneBlock["type"] as? String == "list")
+    #expect(doneBlock["progress"] == nil)
+    let doneRow = try #require((doneBlock["rows"] as? [[String: Any]])?.first)
+    #expect(doneRow["symbol"] as? String == "checkmark.circle")
+    #expect(doneRow["badgeTone"] as? String == "success")
+    #expect((doneRow["title"] as? String)?.contains("2 MB") == true)
 
     // Menu bar immediately shows the 3s green completion pulse
     server.handleMessageSync(["id": "mb1", "method": "menubar.render", "params": [:]], now: .now)
@@ -1194,7 +1419,7 @@ func serverOneClickOptimizeAndBilingual() throws {
     #expect(mb1["gaugeFraction"] as? Double == 1.0)
     #expect((mb1["standardText"] as? String)?.contains("2 MB") == true)
 
-    // Live switch to English via plugin.localeChanged -> hero & actions switch immediately
+    // Live switch to English via plugin.localeChanged -> compact status & actions switch immediately
     server.handleMessageSync([
         "method": "plugin.localeChanged",
         "params": ["locale": "en"],
@@ -1206,10 +1431,11 @@ func serverOneClickOptimizeAndBilingual() throws {
     #expect(enActions.count <= 2)
     #expect(enActions.first { ($0["id"] as? String) == "optimize-now" }?["title"] as? String == "Optimize")
     let enBlocks = try #require(pageEN["blocks"] as? [[String: Any]])
-    let enHero = try #require(enBlocks.first { ($0["id"] as? String) == "opt-status" })
-    #expect((enHero["value"] as? String)?.contains("Freed 2 MB") == true)
+    let enDoneBlock = try #require(enBlocks.first { ($0["id"] as? String) == "opt-status" })
+    let enDoneRow = try #require((enDoneBlock["rows"] as? [[String: Any]])?.first)
+    #expect((enDoneRow["title"] as? String)?.contains("Freed 2 MB") == true)
 
-    // Dismiss hides hero immediately
+    // Dismiss hides status immediately
     server.handleMessageSync([
         "id": "a2",
         "method": "page.action",
@@ -1218,6 +1444,222 @@ func serverOneClickOptimizeAndBilingual() throws {
     let dismissedDoc = try #require(captured.all().first { ($0["id"] as? String) == "a2" }?["result"] as? [String: Any])
     let dismissedBlocks = try #require(dismissedDoc["blocks"] as? [[String: Any]])
     #expect(dismissedBlocks.contains { ($0["id"] as? String) == "opt-status" } == false)
+}
+
+@Test("Optimization UI shows transparent breakdown, honest clean status, running-app hint, and visible cooldown feedback")
+func optimizationUIHonestAndTransparentPresentation() throws {
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    // 1. Breakdown + skipped running apps rendered clearly in zh-Hans and en (compact list, zero progress bar)
+    let richSummary = OptimizationSummary(
+        completedAt: t0,
+        succeededSteps: 5,
+        totalSteps: 5,
+        reclaimedBytes: 524_288_000,
+        removedItems: 42,
+        durationSeconds: 1.3,
+        totalRuns: 3,
+        lifetimeReclaimedBytes: 1_610_612_736,
+        breakdowns: [
+            OptimizationCategoryBreakdown(kind: .aiUpdaterResiduals, reclaimedBytes: 419_430_400, removedItems: 30),
+            OptimizationCategoryBreakdown(kind: .browserAndElectronCaches, reclaimedBytes: 104_857_600, removedItems: 12, skippedRunningApps: 2),
+        ],
+        skippedRunningAppNames: ["Chrome", "Cursor"],
+        didCompactLaunchServices: false
+    )
+    let richState = OptimizationUIState(phase: .finished(summary: richSummary, dismissed: false), totalRuns: 3, lifetimeReclaimedBytes: 1_610_612_736)
+    let zhBlock = try #require(MacMonitorPresenter.optimizationCalloutBlock(state: richState, now: t0, compact: false, locale: .zhHans))
+    #expect(zhBlock["type"] as? String == "list")
+    #expect(zhBlock["progress"] == nil)
+    let zhRow = try #require((zhBlock["rows"] as? [[String: Any]])?.first)
+    let zhSub = try #require(zhRow["subtitle"] as? String)
+    #expect(zhSub.contains("更新残包"))
+    #expect(zhSub.contains("应用缓存"))
+    #expect(zhSub.contains("跳过 2 个运行中应用"))
+
+    let enBlock = try #require(MacMonitorPresenter.optimizationCalloutBlock(state: richState, now: t0, compact: false, locale: .en))
+    let enRow = try #require((enBlock["rows"] as? [[String: Any]])?.first)
+    let enSub = try #require(enRow["subtitle"] as? String)
+    #expect(enSub.contains("Updaters "))
+    #expect(enSub.contains("Apps "))
+    #expect(enSub.contains("2 running skipped"))
+
+    // 2. Honest 0-byte completion with NO placebo DNS/QuickLook claim
+    let cleanSummary = OptimizationSummary(
+        completedAt: t0,
+        succeededSteps: 5,
+        totalSteps: 5,
+        reclaimedBytes: 0,
+        removedItems: 0,
+        durationSeconds: 0.4,
+        totalRuns: 2,
+        lifetimeReclaimedBytes: 524_288_000,
+        breakdowns: [],
+        skippedRunningAppNames: [],
+        didCompactLaunchServices: false
+    )
+    let cleanState = OptimizationUIState(phase: .finished(summary: cleanSummary, dismissed: false))
+    let cleanBlockZH = try #require(MacMonitorPresenter.optimizationCalloutBlock(state: cleanState, now: t0, compact: false, locale: .zhHans))
+    let cleanRowZH = try #require((cleanBlockZH["rows"] as? [[String: Any]])?.first)
+    #expect(cleanRowZH["title"] as? String == "当前环境已很干净")
+    #expect((cleanRowZH["subtitle"] as? String)?.contains("DNS") == false)
+
+    // 3. 0-byte completion when running apps were skipped gives actionable quit hint
+    let skippedOnlySummary = OptimizationSummary(
+        completedAt: t0,
+        succeededSteps: 5,
+        totalSteps: 5,
+        reclaimedBytes: 0,
+        removedItems: 0,
+        durationSeconds: 0.4,
+        totalRuns: 2,
+        lifetimeReclaimedBytes: 0,
+        skippedRunningAppNames: ["Chrome", "Cursor"]
+    )
+    let skippedOnlyState = OptimizationUIState(phase: .finished(summary: skippedOnlySummary, dismissed: false))
+    let skippedBlock = try #require(MacMonitorPresenter.optimizationCalloutBlock(state: skippedOnlyState, now: t0, compact: false, locale: .zhHans))
+    let skippedRow = try #require((skippedBlock["rows"] as? [[String: Any]])?.first)
+    #expect(skippedRow["title"] as? String == "暂无可安全清理项")
+    #expect((skippedRow["subtitle"] as? String)?.contains("Chrome、Cursor") == true)
+
+    // 4. Dismissed banner + active cooldown notice -> shows transient cooldown callout instead of dead silence
+    let cooldownState = OptimizationUIState(
+        phase: .finished(summary: cleanSummary, dismissed: true),
+        cooldownNotice: OptimizationCooldownNotice(remainingSeconds: 6, expiresAt: t0.addingTimeInterval(3.5))
+    )
+    let cooldownBlock = try #require(MacMonitorPresenter.optimizationCalloutBlock(state: cooldownState, now: t0.addingTimeInterval(1.0), compact: false, locale: .zhHans))
+    #expect(cooldownBlock["type"] as? String == "callout")
+    #expect(cooldownBlock["title"] as? String == "刚刚已完成优化")
+    #expect((cooldownBlock["message"] as? String)?.contains("6") == true)
+    // Expires automatically after notice TTL
+    #expect(MacMonitorPresenter.optimizationCalloutBlock(state: cooldownState, now: t0.addingTimeInterval(4.0), compact: false, locale: .zhHans) == nil)
+}
+
+@Test("Optimizer measures APFS allocated bytes on sparse files, treats uv/swiftpm units atomically, and cancels in-flight commands")
+func optimizationSparseAtomicUnitsAndCancellation() throws {
+    let fakeHome = try makeIsolatedTempDir("sparse-atomic-cancel")
+    defer { try? FileManager.default.removeItem(at: fakeHome) }
+    let fm = FileManager.default
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let veryOld = now.addingTimeInterval(-30 * 86_400)
+    let recent = now.addingTimeInterval(-2 * 86_400)
+
+    // 1. Sparse file (16 MB logical, 0 allocated blocks via ftruncate) MUST NOT report 16 MB freed
+    let pipDir = fakeHome.appendingPathComponent("Library/Caches/pip/http-v2", isDirectory: true)
+    try fm.createDirectory(at: pipDir, withIntermediateDirectories: true)
+    let sparseFile = pipDir.appendingPathComponent("sparse.cache")
+    let fd = open(sparseFile.path, O_CREAT | O_RDWR | O_TRUNC, 0o644)
+    #expect(fd >= 0)
+    if fd >= 0 {
+        #expect(ftruncate(fd, 16 * 1_048_576) == 0)
+        close(fd)
+    }
+    try fm.setAttributes([.modificationDate: veryOld], ofItemAtPath: sparseFile.path)
+
+    // 2. uv/archive-v0 atomic units: active unit (old dir mtime, recent interior file) preserved; fully stale unit removed
+    let uvActiveUnit = fakeHome.appendingPathComponent("Library/Caches/uv/archive-v0/active-hash", isDirectory: true)
+    let uvStaleUnit = fakeHome.appendingPathComponent("Library/Caches/uv/archive-v0/stale-hash", isDirectory: true)
+    let uvWheels = fakeHome.appendingPathComponent("Library/Caches/uv/wheels-v5/pypi/demo", isDirectory: true)
+    try fm.createDirectory(at: uvActiveUnit, withIntermediateDirectories: true)
+    try fm.createDirectory(at: uvStaleUnit, withIntermediateDirectories: true)
+    try fm.createDirectory(at: uvWheels, withIntermediateDirectories: true)
+    let uvActiveInner = uvActiveUnit.appendingPathComponent("pkg.py")
+    let uvStaleInner = uvStaleUnit.appendingPathComponent("old.py")
+    let uvStaleWheel = uvWheels.appendingPathComponent("old.rkyv")
+    try Data(repeating: 0x11, count: 4096).write(to: uvActiveInner)
+    try Data(repeating: 0x22, count: 4096).write(to: uvStaleInner)
+    try Data(repeating: 0x33, count: 4096).write(to: uvStaleWheel)
+    try fm.setAttributes([.modificationDate: recent], ofItemAtPath: uvActiveInner.path)
+    try fm.setAttributes([.modificationDate: veryOld], ofItemAtPath: uvActiveUnit.path)
+    try fm.setAttributes([.modificationDate: veryOld], ofItemAtPath: uvStaleInner.path)
+    try fm.setAttributes([.modificationDate: veryOld], ofItemAtPath: uvStaleUnit.path)
+    try fm.setAttributes([.modificationDate: veryOld], ofItemAtPath: uvStaleWheel.path)
+
+    // 3. SwiftPM atomic git repo: old repo root with 1 fresh object -> preserved intact (never partially gutted)
+    let swiftPMRepo = fakeHome.appendingPathComponent("Library/Caches/org.swift.swiftpm/repositories/repo-active/objects", isDirectory: true)
+    try fm.createDirectory(at: swiftPMRepo, withIntermediateDirectories: true)
+    let freshGitObj = swiftPMRepo.appendingPathComponent("pack-fresh")
+    let staleGitObj = swiftPMRepo.appendingPathComponent("pack-old")
+    try Data(repeating: 0x44, count: 4096).write(to: freshGitObj)
+    try Data(repeating: 0x45, count: 4096).write(to: staleGitObj)
+    try fm.setAttributes([.modificationDate: recent], ofItemAtPath: freshGitObj.path)
+    try fm.setAttributes([.modificationDate: veryOld], ofItemAtPath: staleGitObj.path)
+    try fm.setAttributes([.modificationDate: veryOld], ofItemAtPath: swiftPMRepo.deletingLastPathComponent().path)
+
+    let devPlan = SafeDirectorySweeper.planDeveloperToolCacheCleanup(homeDirectory: fakeHome, now: now)
+    let devRes = SafeDirectorySweeper.execute(plan: devPlan)
+    #expect(devRes.removedCount == 3) // sparseFile + uvStaleUnit + uvStaleWheel
+    #expect(devRes.reclaimedBytes < 1_048_576) // Sparse 16 MB file MUST report 0 allocated bytes!
+    #expect(devRes.reclaimedBytes == 4096 + 4096)
+    #expect(!fm.fileExists(atPath: sparseFile.path))
+    #expect(!fm.fileExists(atPath: uvStaleUnit.path))
+    #expect(!fm.fileExists(atPath: uvStaleWheel.path))
+    #expect(fm.fileExists(atPath: uvActiveUnit.path))
+    #expect(fm.fileExists(atPath: uvActiveInner.path))
+    #expect(fm.fileExists(atPath: freshGitObj.path))
+    #expect(fm.fileExists(atPath: staleGitObj.path))
+
+    // 4. Cooperative cancellation propagates to CommandCancellation and aborts without firing onCompleted
+    final class BlockingRunner: OptimizationCommandRunning, @unchecked Sendable {
+        let entered = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var sawCancelledToken = false
+
+        func runCommand(
+            executable: String,
+            arguments: [String],
+            timeoutSeconds: Double,
+            cancellation: CommandCancellation?
+        ) -> Bool {
+            entered.signal()
+            let deadline = Date.now.addingTimeInterval(2.0)
+            while Date.now < deadline {
+                if cancellation?.isCancelled == true {
+                    lock.withLock { sawCancelledToken = true }
+                    return false
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return true
+        }
+    }
+
+    let emptyDir = fakeHome.appendingPathComponent("EmptyCancel", isDirectory: true)
+    try fm.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+    let blockingRunner = BlockingRunner()
+    let cancelCoord = SystemOptimizationCoordinator(
+        commandRunner: blockingRunner,
+        runningAppsProvider: MockRunningAppsProvider(ids: []),
+        homeDirectory: emptyDir,
+        savedStateDirectory: emptyDir,
+        diagnosticReportsDirectory: emptyDir,
+        userLogsDirectory: emptyDir,
+        cooldownSeconds: 0,
+        minStepDurationSeconds: 0
+    )
+
+    final class FlagBox: @unchecked Sendable {
+        let lock = NSLock()
+        var completed = false
+    }
+    let flag = FlagBox()
+    let startOutcome = cancelCoord.startIfEligible(
+        now: .now,
+        locale: .zhHans,
+        onStateChange: { _ in },
+        onCompleted: { _ in flag.lock.withLock { flag.completed = true } }
+    )
+    #expect(startOutcome == .started)
+    #expect(blockingRunner.entered.wait(timeout: .now() + 2.0) == .success)
+    cancelCoord.cancel()
+
+    let waitDeadline = Date.now.addingTimeInterval(2.0)
+    while cancelCoord.currentState(now: .now).isRunning && Date.now < waitDeadline {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    #expect(blockingRunner.lock.withLock { blockingRunner.sawCancelledToken } == true)
+    #expect(cancelCoord.currentState(now: .now).phase == .idle)
+    #expect(flag.lock.withLock { flag.completed } == false)
 }
 
 // MARK: - AI Software & CLI Update Parser, Crypto Installer & Coordinator Tests
@@ -2597,4 +3039,398 @@ func zeroStateDisabledExternalDisplayDiscovery() {
     )
     #expect(topoVirtual.activeExternalIDs.isEmpty)
     #expect(topoVirtual.inactiveExternalIDs.isEmpty)
+}
+
+@Test("DisplayPower never falsely reports external display disabled when active, mirrored, re-ID'd, or alongside ghost CGS slots")
+func displayPowerRejectsFalseDisabledStatesWhenExternalIsActive() throws {
+    let extIOPath = "IOService:/AppleARMPE/arm-io/dispext0@28000000/IOMobileFramebufferShim"
+    let ghostIOPath = "IOService:/AppleARMPE/arm-io/dispext1@0/IOMobileFramebufferShim"
+
+    let builtin = RawDisplayDescriptor(
+        id: 1, isBuiltin: true, isActive: true, isOnline: true, isMain: true,
+        vendorID: 0x0610, modelID: 0xA050, physicalWidthMM: 345, physicalHeightMM: 223,
+        hasNonZeroUUID: true
+    )
+
+    // Case 1: Active external monitor + stale cached CGS ghost slot with same vendor/model & non-zero UUID
+    //         -> MUST report 1 active, 0 disabled (NEVER stuck on "开启外接屏"!)
+    let activeExt = RawDisplayDescriptor(
+        id: 3, isBuiltin: false, isActive: true, isOnline: true,
+        vendorID: 25001, modelID: 12300, physicalWidthMM: 598, physicalHeightMM: 340,
+        hasNonZeroUUID: true, transportType: 1, ioLocation: extIOPath, productName: "Mi Monitor"
+    )
+    let staleGhostSlot = RawDisplayDescriptor(
+        id: 2, isBuiltin: false, isActive: false, isOnline: false,
+        vendorID: 25001, modelID: 12300, physicalWidthMM: 0, physicalHeightMM: 0,
+        hasNonZeroUUID: true, transportType: 1, ioLocation: ghostIOPath, productName: "Old Cached"
+    )
+    let sig1 = PhysicalExternalDisplaySignature(vendorID: 25001, productID: 12300, productName: "Mi Monitor", transport: "DP", ioPath: extIOPath)
+    let topoGhost = DisplayPowerControllerLogic.classifyDisplays(
+        rawDisplays: [builtin, activeExt, staleGhostSlot],
+        onlineIDs: [1, 3],
+        trackedDisabledIDs: [],
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: [sig1]
+    )
+    #expect(topoGhost.activeExternalIDs == [3])
+    #expect(topoGhost.inactiveExternalIDs.isEmpty)
+    #expect(topoGhost.disabledExternalDisplayCountOverride == nil)
+    #expect(topoGhost.unmatchedHardwareExternalCount == 0)
+
+    // Case 2: Mirror Mode (active external monitor has isMirrorSlave == true) -> MUST consume signature & report 0 disabled!
+    let mirroredExt = RawDisplayDescriptor(
+        id: 3, isBuiltin: false, isActive: true, isOnline: true, isMirrorSlave: true,
+        vendorID: 25001, modelID: 12300, physicalWidthMM: 598, physicalHeightMM: 340,
+        hasNonZeroUUID: true, transportType: 1, ioLocation: extIOPath, productName: "Mi Monitor"
+    )
+    let topoMirror = DisplayPowerControllerLogic.classifyDisplays(
+        rawDisplays: [builtin, mirroredExt],
+        onlineIDs: [1, 3],
+        trackedDisabledIDs: [],
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: [sig1]
+    )
+    #expect(topoMirror.activeExternalIDs == [3])
+    #expect(topoMirror.inactiveExternalIDs.isEmpty)
+    #expect(topoMirror.disabledExternalDisplayCountOverride == nil)
+
+    // Case 3: EDID LegacyManufacturerID differs from CGDisplayVendorNumber, matched by exact ioPath -> 1 active, 0 disabled!
+    let mismatchedSig = PhysicalExternalDisplaySignature(vendorID: 99999, productID: 88888, productName: "LG HDR", transport: "HDMI", ioPath: extIOPath)
+    let topoIOPath = DisplayPowerControllerLogic.classifyDisplays(
+        rawDisplays: [builtin, activeExt],
+        onlineIDs: [1, 3],
+        trackedDisabledIDs: [],
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: [mismatchedSig]
+    )
+    #expect(topoIOPath.activeExternalIDs == [3])
+    #expect(topoIOPath.inactiveExternalIDs.isEmpty)
+    #expect(topoIOPath.disabledExternalDisplayCountOverride == nil)
+
+    // Case 4: Persisted stale displayID=2 when monitor woke/replugged under NEW displayID=4 -> auto-prunes stale ID & flips back to "关闭外接屏"!
+    let dataDir = try makeIsolatedTempDir("display-reid")
+    defer { try? FileManager.default.removeItem(at: dataDir) }
+
+    final class ReIDBackend: DisplayHardwareBackend, @unchecked Sendable {
+        let lock = NSLock()
+        var currentPhase = 0 // 0=active id 2, 1=disabled id 2, 2=woke on new id 4
+        func currentBootTimeSeconds() -> Int64 { 1_750_000_000 }
+        func sleepDisplaysNow() -> Bool { true }
+        func inspectTopology(trackedDisabledIDs: Set<CGDirectDisplayID>) -> DisplayTopologySnapshot {
+            let phase = lock.withLock { currentPhase }
+            switch phase {
+            case 0:
+                return DisplayTopologySnapshot(allOnlineIDs: [1, 2], hasBuiltinActive: true, activeExternalIDs: [2], inactiveExternalIDs: [], externalNames: ["Dell"], hardwareSignaturesAvailable: true, unmatchedHardwareExternalCount: 0)
+            case 1:
+                return DisplayTopologySnapshot(allOnlineIDs: [1], hasBuiltinActive: true, activeExternalIDs: [], inactiveExternalIDs: Array(trackedDisabledIDs), externalNames: ["Dell"], hardwareSignaturesAvailable: true, unmatchedHardwareExternalCount: 1)
+            default:
+                return DisplayTopologySnapshot(allOnlineIDs: [1, 4], hasBuiltinActive: true, activeExternalIDs: [4], inactiveExternalIDs: Array(trackedDisabledIDs), externalNames: ["Dell"], hardwareSignaturesAvailable: true, unmatchedHardwareExternalCount: 0)
+            }
+        }
+        func setDisplaysEnabled(_ displayIDs: [CGDirectDisplayID], enabled: Bool) -> [CGDirectDisplayID] {
+            lock.withLock { currentPhase = enabled ? 2 : 1 }
+            return displayIDs
+        }
+    }
+
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let reIDBackend = ReIDBackend()
+    let ctrl = LiveDisplayPowerController(backend: reIDBackend, disableGraceSeconds: 2.0, enableGraceSeconds: 2.0)
+    ctrl.configureDataDirectory(dataDir.path)
+    let offRes = ctrl.toggleOrSleepExternalDisplay(now: t0)
+    #expect(offRes.mode == "external_disabled")
+    #expect(ctrl.currentState(now: t0.addingTimeInterval(0.5)).externalDisplaySessionDisabled == true)
+
+    // User replugs monitor -> macOS assigns NEW CGDirectDisplayID=4 while persisted tracked ID was 2
+    reIDBackend.lock.withLock { reIDBackend.currentPhase = 2 }
+    let healed = ctrl.currentState(now: t0.addingTimeInterval(3.0))
+    #expect(healed.externalDisplaySessionDisabled == false)
+    #expect(healed.disabledExternalDisplayCount == 0)
+    #expect(healed.activeExternalDisplayCount == 1)
+
+    // Case 5: Post-enable grace window prevents immediate snap-back to "开启外接屏" while WindowServer wakes monitor asynchronously
+    final class SlowWakeBackend: DisplayHardwareBackend, @unchecked Sendable {
+        let lock = NSLock()
+        var awake = false
+        func currentBootTimeSeconds() -> Int64 { 1_750_000_000 }
+        func sleepDisplaysNow() -> Bool { true }
+        func inspectTopology(trackedDisabledIDs: Set<CGDirectDisplayID>) -> DisplayTopologySnapshot {
+            let isAwake = lock.withLock { awake }
+            if isAwake {
+                return DisplayTopologySnapshot(allOnlineIDs: [1, 2], hasBuiltinActive: true, activeExternalIDs: [2], inactiveExternalIDs: [], externalNames: ["Dell"], hardwareSignaturesAvailable: true, unmatchedHardwareExternalCount: 0)
+            }
+            return DisplayTopologySnapshot(allOnlineIDs: [1], hasBuiltinActive: true, activeExternalIDs: [], inactiveExternalIDs: [2], externalNames: ["Dell"], disabledExternalDisplayCountOverride: 1, hardwareSignaturesAvailable: true, unmatchedHardwareExternalCount: 1)
+        }
+        func setDisplaysEnabled(_ displayIDs: [CGDirectDisplayID], enabled: Bool) -> [CGDirectDisplayID] {
+            // Simulate WindowServer returning .success before isActive flips to 1!
+            return displayIDs
+        }
+    }
+    let slowWake = SlowWakeBackend()
+    let ctrl2 = LiveDisplayPowerController(backend: slowWake, disableGraceSeconds: 2.0, enableGraceSeconds: 2.0)
+    #expect(ctrl2.currentState(now: t0).externalDisplaySessionDisabled == true)
+    let wakeRes = ctrl2.toggleOrSleepExternalDisplay(now: t0)
+    #expect(wakeRes.mode == "external_enabled")
+    // 0.1s later (WindowServer still waking!) -> grace window prevents snap-back to disabled!
+    let immediatelyAfterEnable = ctrl2.currentState(now: t0.addingTimeInterval(0.1))
+    #expect(immediatelyAfterEnable.externalDisplaySessionDisabled == false)
+    #expect(immediatelyAfterEnable.hasAnyExternalDisplay == true)
+}
+
+@Test("Tier-1 AI junk cleaner reclaims updater zips, new-arch AI caches, MCP _npx, and old browser/CLI versions while protecting runtimes and live DBs")
+func tier1AIUpdaterAndMultiVersionCleanupAndRuntimeProtection() throws {
+    let fakeHome = try makeIsolatedTempDir("tier1-ai-junk")
+    defer { try? FileManager.default.removeItem(at: fakeHome) }
+    let fm = FileManager.default
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let tenDaysAgo = now.addingTimeInterval(-10 * 86_400)
+    let sixHoursAgo = now.addingTimeInterval(-6 * 3_600)
+
+    // 1. Updater residuals: generic *-updater (>48h cleaned, <48h preserved!), *.ShipIt, BundleMigration, electron
+    let dsUpdater = fakeHome.appendingPathComponent("Library/Caches/@deepseek-aidsh-desktop-updater", isDirectory: true)
+    let dsPending = dsUpdater.appendingPathComponent("pending", isDirectory: true)
+    let shipItFresh = fakeHome.appendingPathComponent("Library/Caches/com.anysphere.sand.ShipIt/update.today", isDirectory: true)
+    let shipItStale = fakeHome.appendingPathComponent("Library/Caches/com.anysphere.sand.ShipIt/update.old", isDirectory: true)
+    let workbuddyMig = fakeHome.appendingPathComponent("Library/Caches/com.tencent.workbuddy.mac.BundleMigration/backups/v1", isDirectory: true)
+    let electronCache = fakeHome.appendingPathComponent("Library/Caches/electron/abc", isDirectory: true)
+    for d in [dsPending, shipItFresh, shipItStale, workbuddyMig, electronCache] {
+        try fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    let dsZip1 = dsUpdater.appendingPathComponent("update.zip")
+    let dsZip2 = dsPending.appendingPathComponent("update.zip")
+    let freshShipFile = shipItFresh.appendingPathComponent("App.app")
+    let staleShipFile = shipItStale.appendingPathComponent("App.app")
+    let migFile = workbuddyMig.appendingPathComponent("backup.bin")
+    let electronZip = electronCache.appendingPathComponent("electron-v30.zip")
+    for f in [dsZip1, dsZip2, freshShipFile, staleShipFile, migFile, electronZip] {
+        try Data(repeating: 0xAA, count: 8192).write(to: f)
+    }
+    for f in [dsZip1, dsZip2, staleShipFile, shipItStale, migFile, workbuddyMig, electronZip] {
+        try fm.setAttributes([.modificationDate: tenDaysAgo], ofItemAtPath: f.path)
+    }
+    try fm.setAttributes([.modificationDate: sixHoursAgo], ofItemAtPath: freshShipFile.path)
+    try fm.setAttributes([.modificationDate: sixHoursAgo], ofItemAtPath: shipItFresh.path)
+
+    let updaterPlan = SafeDirectorySweeper.planAIUpdaterResidualsCleanup(homeDirectory: fakeHome, now: now, runningBundleIDs: [])
+    let updaterRes = SafeDirectorySweeper.execute(plan: updaterPlan)
+    #expect(updaterRes.removedCount == 5) // dsZip1, dsZip2, shipItStale, workbuddyMig, electronZip
+    #expect(!fm.fileExists(atPath: dsZip1.path))
+    #expect(!fm.fileExists(atPath: dsZip2.path))
+    #expect(!fm.fileExists(atPath: shipItStale.path))
+    #expect(fm.fileExists(atPath: freshShipFile.path)) // Today's pending ShipIt update MUST stay!
+    #expect(!fm.fileExists(atPath: workbuddyMig.path))
+    #expect(!fm.fileExists(atPath: electronZip.path))
+
+    // 2. New-arch AI caches: ego lite, Codex Partitions, GraphiteDawnCache, Antigravity Partitions (preserving Cookies!)
+    let egoCache = fakeHome.appendingPathComponent("Library/Caches/Citro Labs/ego lite/Profile 1/Cache/Cache_Data", isDirectory: true)
+    let codexPartCache = fakeHome.appendingPathComponent("Library/Caches/Codex/Default/Partitions/p1/Cache/Cache_Data", isDirectory: true)
+    let agPartCache = fakeHome.appendingPathComponent("Library/Application Support/Antigravity/Partitions/p1/Cache/Cache_Data", isDirectory: true)
+    let agPartCookies = fakeHome.appendingPathComponent("Library/Application Support/Antigravity/Partitions/p1/Cookies")
+    let agGraphite = fakeHome.appendingPathComponent("Library/Application Support/Antigravity/GraphiteDawnCache", isDirectory: true)
+    for d in [egoCache, codexPartCache, agPartCache, agGraphite] {
+        try fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    let egoBlob = egoCache.appendingPathComponent("f1")
+    let codexPartBlob = codexPartCache.appendingPathComponent("f2")
+    let agPartBlob = agPartCache.appendingPathComponent("f3")
+    let agGraphiteBlob = agGraphite.appendingPathComponent("shader.bin")
+    for f in [egoBlob, codexPartBlob, agPartBlob, agGraphiteBlob, agPartCookies] {
+        try Data(repeating: 0xBB, count: 4096).write(to: f)
+        try fm.setAttributes([.modificationDate: tenDaysAgo], ofItemAtPath: f.path)
+    }
+    let browserRes = SafeDirectorySweeper.execute(
+        plan: SafeDirectorySweeper.planBrowserAndElectronCacheCleanup(homeDirectory: fakeHome, now: now, runningBundleIDs: [])
+    )
+    #expect(browserRes.removedCount == 4)
+    #expect(!fm.fileExists(atPath: egoBlob.path))
+    #expect(!fm.fileExists(atPath: codexPartBlob.path))
+    #expect(!fm.fileExists(atPath: agPartBlob.path))
+    #expect(!fm.fileExists(atPath: agGraphiteBlob.path))
+    #expect(fm.fileExists(atPath: agPartCookies.path)) // Partition Cookies NEVER touched!
+
+    // 3. Agent temps, MCP _npx, Playwright multi-version dedup, Claude old binaries + STRICT runtime/DB protection!
+    let codexTmp = fakeHome.appendingPathComponent(".codex/.tmp/stale.tmp")
+    let codexRuntime = fakeHome.appendingPathComponent(".cache/codex-runtimes/codex-primary-runtime/bin")
+    let zcodeTools = fakeHome.appendingPathComponent(".zcode/preinstalled-tools/node")
+    let zcodePatcher = fakeHome.appendingPathComponent(".zcode/patcher-backups/app.asar.4.1.2.clean")
+    let codexDB = fakeHome.appendingPathComponent(".codex/logs_2.sqlite")
+    let npxOld = fakeHome.appendingPathComponent(".npm/_npx/deadbeef/pkg.js")
+    let pwOld = fakeHome.appendingPathComponent("Library/Caches/ms-playwright/chromium-1148/chrome")
+    let pwNew = fakeHome.appendingPathComponent("Library/Caches/ms-playwright/chromium-1161/chrome")
+    let claudeOld = fakeHome.appendingPathComponent(".local/share/claude/versions/1.0.10")
+    let claudeNew = fakeHome.appendingPathComponent(".local/share/claude/versions/1.0.20")
+    for f in [codexTmp, codexRuntime, zcodeTools, zcodePatcher, codexDB, npxOld, pwOld, pwNew, claudeOld, claudeNew] {
+        try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0xCC, count: 4096).write(to: f)
+        try fm.setAttributes([.modificationDate: tenDaysAgo], ofItemAtPath: f.path)
+    }
+    try fm.setAttributes([.modificationDate: tenDaysAgo], ofItemAtPath: npxOld.deletingLastPathComponent().path)
+    try fm.setAttributes([.modificationDate: tenDaysAgo], ofItemAtPath: pwOld.deletingLastPathComponent().path)
+    try fm.setAttributes([.modificationDate: tenDaysAgo], ofItemAtPath: pwNew.deletingLastPathComponent().path)
+
+    let aiRes = SafeDirectorySweeper.execute(
+        plan: SafeDirectorySweeper.planAIToolArtifactsCleanup(homeDirectory: fakeHome, now: now, runningBundleIDs: [])
+    )
+    #expect(aiRes.removedCount == 4) // codexTmp, npxOld dir, pwOld dir, claudeOld binary
+    #expect(!fm.fileExists(atPath: codexTmp.path))
+    #expect(!fm.fileExists(atPath: npxOld.path))
+    #expect(!fm.fileExists(atPath: pwOld.path))
+    #expect(fm.fileExists(atPath: pwNew.path)) // Newest Playwright MUST stay!
+    #expect(!fm.fileExists(atPath: claudeOld.path))
+    #expect(fm.fileExists(atPath: claudeNew.path)) // Newest Claude binary MUST stay!
+    // Protected runtimes, patcher backups & SQLite DB MUST NEVER be touched by Tier-1!
+    #expect(fm.fileExists(atPath: codexRuntime.path))
+    #expect(fm.fileExists(atPath: zcodeTools.path))
+    #expect(fm.fileExists(atPath: zcodePatcher.path))
+    #expect(fm.fileExists(atPath: codexDB.path))
+}
+
+@Test("Tier-2 AIStorageGovernance scans bloat accurately, protects active sessions/running apps, defaults to Trash, and wires native form actions")
+func tier2AIStorageGovernanceScanTrashRevealAndServerFlow() throws {
+    let fakeHome = try makeIsolatedTempDir("tier2-ai-storage")
+    defer { try? FileManager.default.removeItem(at: fakeHome) }
+    let fm = FileManager.default
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let fortyDaysAgo = now.addingTimeInterval(-40 * 86_400)
+    let twoDaysAgo = now.addingTimeInterval(-2 * 86_400)
+    let tenMinsAgo = now.addingTimeInterval(-600)
+
+    // 1. Codex sessions: 1 old rollout (40d) + 1 fresh rollout (2d)
+    let codexSessionDir = fakeHome.appendingPathComponent(".codex/sessions/2026/10", isDirectory: true)
+    try fm.createDirectory(at: codexSessionDir, withIntermediateDirectories: true)
+    let oldRollout = codexSessionDir.appendingPathComponent("old.jsonl")
+    let freshRollout = codexSessionDir.appendingPathComponent("fresh.jsonl")
+    try Data(repeating: 0x11, count: 16_384).write(to: oldRollout)
+    try Data(repeating: 0x22, count: 8_192).write(to: freshRollout)
+    try fm.setAttributes([.modificationDate: fortyDaysAgo], ofItemAtPath: oldRollout.path)
+    try fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: freshRollout.path)
+
+    // 2. Antigravity brain: 1 old conversation .system_generated (40d) + 1 active conversation (<1h -> MUST NEVER be cleaned!)
+    let agOldSysGen = fakeHome.appendingPathComponent(".gemini/antigravity/brain/conv-old/.system_generated", isDirectory: true)
+    let agLiveSysGen = fakeHome.appendingPathComponent(".gemini/antigravity/brain/conv-live/.system_generated", isDirectory: true)
+    try fm.createDirectory(at: agOldSysGen, withIntermediateDirectories: true)
+    try fm.createDirectory(at: agLiveSysGen, withIntermediateDirectories: true)
+    let agOldPng = agOldSysGen.appendingPathComponent("shot.png")
+    let agLivePng = agLiveSysGen.appendingPathComponent("live.png")
+    try Data(repeating: 0x33, count: 12_288).write(to: agOldPng)
+    try Data(repeating: 0x44, count: 12_288).write(to: agLivePng)
+    try fm.setAttributes([.modificationDate: fortyDaysAgo], ofItemAtPath: agOldPng.path)
+    try fm.setAttributes([.modificationDate: fortyDaysAgo], ofItemAtPath: agOldSysGen.deletingLastPathComponent().path)
+    try fm.setAttributes([.modificationDate: tenMinsAgo], ofItemAtPath: agLivePng.path)
+    try fm.setAttributes([.modificationDate: tenMinsAgo], ofItemAtPath: agLiveSysGen.deletingLastPathComponent().path)
+
+    // 3. Orphan Cursor workspace vs alive Cursor workspace
+    let aliveProject = fakeHome.appendingPathComponent("Projects/AliveApp", isDirectory: true)
+    try fm.createDirectory(at: aliveProject, withIntermediateDirectories: true)
+    let wsRoot = fakeHome.appendingPathComponent("Library/Application Support/Cursor/User/workspaceStorage", isDirectory: true)
+    let orphanWS = wsRoot.appendingPathComponent("deadhash", isDirectory: true)
+    let aliveWS = wsRoot.appendingPathComponent("alivehash", isDirectory: true)
+    try fm.createDirectory(at: orphanWS, withIntermediateDirectories: true)
+    try fm.createDirectory(at: aliveWS, withIntermediateDirectories: true)
+    try Data("{\"folder\": \"file://\(fakeHome.path)/Projects/DeletedApp\"}".utf8).write(to: orphanWS.appendingPathComponent("workspace.json"))
+    try Data(repeating: 0x55, count: 16_384).write(to: orphanWS.appendingPathComponent("state.vscdb"))
+    try Data("{\"folder\": \"file://\(aliveProject.path)\"}".utf8).write(to: aliveWS.appendingPathComponent("workspace.json"))
+    try Data(repeating: 0x66, count: 16_384).write(to: aliveWS.appendingPathComponent("state.vscdb"))
+
+    // 4. Read-only SQLite DB advisory (never cleanable, revealOnly)
+    let threadDB = fakeHome.appendingPathComponent(".codex/thread_history_1.sqlite")
+    try Data(repeating: 0x77, count: 120 * 1_024).write(to: threadDB) // tested with small threshold below? Note DB min is 100MB in scan; check HF model instead!
+    let hfModel = fakeHome.appendingPathComponent(".cache/huggingface/hub/models--qwen--demo/blobs/w.bin")
+    try fm.createDirectory(at: hfModel.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(repeating: 0x88, count: 32_768).write(to: hfModel)
+    try fm.setAttributes([.modificationDate: fortyDaysAgo], ofItemAtPath: hfModel.path)
+
+    let scanned = AIStorageScanner.scan(homeDirectory: fakeHome, now: now, minItemBytes: 4096, minModelBytes: 16_384)
+    let codexItem = try #require(scanned.first { $0.id == "codex-sessions" })
+    #expect(codexItem.bytesOlderThan7Days == 16_384)
+    #expect(codexItem.bytesOlderThan30Days == 16_384)
+    #expect(codexItem.bytes == 16_384 + 8_192)
+    #expect(scanned.contains { $0.id == "antigravity-generated" })
+    #expect(scanned.contains { $0.id == "orphan-workspaces-cursor" })
+    #expect(scanned.contains { $0.id == "hf-model-models--qwen--demo" })
+
+    // Running Codex blocks Codex session cleanup safely!
+    let blockedOutcome = AIStorageScanner.executeClean(
+        item: codexItem,
+        homeDirectory: fakeHome,
+        retention: .keep7Days,
+        deleteMode: .trash,
+        now: now,
+        runningBundleIDs: ["com.openai.codex"]
+    )
+    #expect(blockedOutcome.succeeded == false)
+    #expect(blockedOutcome.blockedByRunningApp == "Codex")
+    #expect(fm.fileExists(atPath: oldRollout.path))
+
+    // When Codex is closed, retention=.keep7Days + deleteMode=.trash moves ONLY oldRollout to Trash (via injectable handler) and preserves freshRollout!
+    final class TrashBox: @unchecked Sendable {
+        let lock = NSLock()
+        var trashedPaths: [String] = []
+    }
+    let trashBox = TrashBox()
+    let trashHandler: @Sendable (URL) throws -> Void = { url in
+        trashBox.lock.withLock { trashBox.trashedPaths.append(url.path) }
+        try FileManager.default.removeItem(at: url)
+    }
+    let cleanOutcome = AIStorageScanner.executeClean(
+        item: codexItem,
+        homeDirectory: fakeHome,
+        retention: .keep7Days,
+        deleteMode: .trash,
+        now: now,
+        runningBundleIDs: [],
+        trashHandler: trashHandler
+    )
+    #expect(cleanOutcome.succeeded == true)
+    #expect(cleanOutcome.removedItems == 1)
+    #expect(cleanOutcome.reclaimedBytes == 16_384)
+    #expect(!fm.fileExists(atPath: oldRollout.path))
+    #expect(fm.fileExists(atPath: freshRollout.path))
+    #expect(trashBox.lock.withLock { trashBox.trashedPaths.count } == 1)
+
+    // Antigravity cleanup removes old .system_generated and NEVER touches <1h live conversation!
+    let agItem = try #require(scanned.first { $0.id == "antigravity-generated" })
+    let agOutcome = AIStorageScanner.executeClean(
+        item: agItem,
+        homeDirectory: fakeHome,
+        retention: .all,
+        deleteMode: .trash,
+        now: now,
+        runningBundleIDs: [],
+        trashHandler: trashHandler
+    )
+    #expect(agOutcome.removedItems == 1)
+    #expect(!fm.fileExists(atPath: agOldSysGen.path))
+    #expect(fm.fileExists(atPath: agLivePng.path))
+
+    // Orphan workspace cleanup removes deadhash and preserves alivehash!
+    let orphanItem = try #require(scanned.first { $0.id == "orphan-workspaces-cursor" })
+    let orphanOutcome = AIStorageScanner.executeClean(
+        item: orphanItem,
+        homeDirectory: fakeHome,
+        retention: .all,
+        deleteMode: .permanent,
+        now: now,
+        runningBundleIDs: []
+    )
+    #expect(orphanOutcome.removedItems == 1)
+    #expect(!fm.fileExists(atPath: orphanWS.path))
+    #expect(fm.fileExists(atPath: aliveWS.path))
+
+    // Presenter emits native confirmation form defaulting to Trash (`"trash"`) for cleanable items
+    let uiBlocks = MacMonitorPresenter.aiStorageGovernanceBlocks(
+        state: AIStorageGovernanceUIState(items: [codexItem]),
+        expanded: false,
+        supportsFormAction: true,
+        locale: .zhHans,
+        now: now
+    )
+    let listBlock = try #require(uiBlocks.first { ($0["id"] as? String) == "page-ai-storage" })
+    let row0 = try #require((listBlock["rows"] as? [[String: Any]])?.first)
+    let action0 = try #require(row0["action"] as? [String: Any])
+    #expect(action0["id"] as? String == "ai-storage-clean::codex-sessions")
+    let form = try #require(action0["form"] as? [String: Any])
+    let fields = try #require(form["fields"] as? [[String: Any]])
+    let deleteField = try #require(fields.first { ($0["key"] as? String) == "deleteMode" })
+    #expect(deleteField["defaultValue"] as? String == "trash")
 }

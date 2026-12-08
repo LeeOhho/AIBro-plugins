@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.mac-monitor",
   "name": "AI 环境",
   "nameEn": "AI Environment",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "minHostVersion": "1.1.0",
-  "summary": "Mac 硬件遥测、AI 软件（ChatGPT、ZCode 等）与全量 CLI 一键/静默更新、屏幕常亮、关闭外接显示器及免密深度清理。",
-  "summaryEn": "Real-time Mac telemetry with one-click & silent updates for AI desktop apps and all CLIs, Keep Awake, external display off, and passwordless deep cleanup.",
+  "summary": "Mac 硬件遥测、AI 软件与 CLI 更新、屏幕常亮/关外屏、一键清理 AI 垃圾及 AI 空间治理。",
+  "summaryEn": "Real-time Mac telemetry with AI app & CLI updates, Keep Awake, external display control, one-click AI junk cleanup, and AI storage governance.",
   "icon": "cpu",
   "runtime": {
     "kind": "executable",

@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.1.1"
+    public static let pluginVersion = "2.2.0"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
@@ -312,7 +312,7 @@ public enum MacMonitorPresenter {
         return "neutral"
     }
 
-    // MARK: Optimization Live Telemetry & Aha-Moment Hero Panel (16-Segment LED Sweep + Rolling Counter)
+    // MARK: Optimization Live Compact Status Row (Left Icon + Right Active Operation — Zero Progress Bar Line)
 
     public static func optimizationCalloutBlock(
         state: OptimizationUIState,
@@ -323,91 +323,356 @@ public enum MacMonitorPresenter {
         guard state.shouldShowBanner(now: now, compact: compact) else { return nil }
         let blockID = compact ? "pop-opt-status" : "opt-status"
 
+        func cooldownNoticeBlock(_ notice: OptimizationCooldownNotice) -> [String: Any] {
+            [
+                "type": "callout",
+                "id": blockID,
+                "title": locale.text("刚刚已完成优化", "Recently Optimized"),
+                "message": locale.text(
+                    "请 \(notice.remainingSeconds) 秒后再试，避免重复扫盘。",
+                    "Retry in \(notice.remainingSeconds)s to avoid redundant scans."
+                ),
+                "tone": "neutral",
+            ]
+        }
+
         switch state.phase {
         case .idle:
+            if let notice = state.activeCooldownNotice(now: now) {
+                return cooldownNoticeBlock(notice)
+            }
             return nil
 
-        case let .running(stepIndex, totalSteps, currentStep, progressFraction, reclaimedBytesSoFar, removedItemsSoFar, _):
-            let pct = Int((min(0.99, max(0.05, progressFraction)) * 100).rounded())
-            let title = locale.text(
-                "正在优化 · \(stepIndex)/\(totalSteps)（\(pct)%）",
-                "Optimizing · \(stepIndex)/\(totalSteps) (\(pct)%)"
-            )
-            let value: String = if reclaimedBytesSoFar >= 1_024 {
-                locale.text(
-                    "已释放 \(formatBytes(reclaimedBytesSoFar))",
-                    "Freed \(formatBytes(reclaimedBytesSoFar))"
-                )
+        case let .running(stepIndex, totalSteps, currentStep, _, reclaimedBytesSoFar, removedItemsSoFar, _):
+            let opTitle = currentStep.localizedTitle(locale)
+            let rightValue: String = if reclaimedBytesSoFar >= 1_024 {
+                locale.text("已释放 \(formatBytes(reclaimedBytesSoFar))", "Freed \(formatBytes(reclaimedBytesSoFar))")
             } else {
-                "\(pct)%"
+                "\(stepIndex)/\(totalSteps)"
             }
-            let countPart = removedItemsSoFar > 0
-                ? locale.text(" · 已清理 \(removedItemsSoFar) 项", " · \(removedItemsSoFar) items")
-                : ""
+            var row: [String: Any] = [
+                "id": "\(blockID)-row",
+                "symbol": "arrow.triangle.2.circlepath",
+                "title": opTitle,
+                "value": rightValue,
+                "badge": locale.text("优化中", "Running"),
+                "badgeTone": "accent",
+            ]
+            if !compact {
+                let countPart = removedItemsSoFar > 0
+                    ? locale.text(" · 已清理 \(removedItemsSoFar) 项", " · \(removedItemsSoFar) items")
+                    : ""
+                row["subtitle"] = locale.text(
+                    "步骤 \(stepIndex)/\(totalSteps)\(countPart)",
+                    "Step \(stepIndex)/\(totalSteps)\(countPart)"
+                )
+            }
             return [
-                "type": "hero",
+                "type": "list",
                 "id": blockID,
-                "title": title,
-                "value": value,
-                "subtitle": "\(currentStep.localizedTitle(locale))\(countPart)",
-                "progress": min(0.96, max(0.06, progressFraction)),
-                "tone": "accent",
+                "layout": "compact",
+                "rows": [row],
             ]
 
         case let .finished(summary, dismissed):
-            guard !dismissed else { return nil }
-            let allOK = summary.succeededSteps == summary.totalSteps
-            let title = allOK
-                ? locale.text("优化完成 · \(summary.succeededSteps)/\(summary.totalSteps)", "Optimized · \(summary.succeededSteps)/\(summary.totalSteps)")
-                : locale.text("优化完成 · 部分跳过", "Optimized · Partial")
-            let value: String = if summary.reclaimedBytes >= 1_024 {
-                locale.text(
-                    "已释放 \(formatBytes(summary.reclaimedBytes))",
-                    "Freed \(formatBytes(summary.reclaimedBytes))"
-                )
-            } else {
-                locale.text("系统状态已焕新", "System Refreshed")
+            let ttl: TimeInterval = compact ? 10.0 : 25.0
+            let age = now.timeIntervalSince(summary.completedAt)
+            let finishedVisible = !dismissed && age >= -1.0 && age <= ttl
+            guard finishedVisible else {
+                if let notice = state.activeCooldownNotice(now: now) {
+                    return cooldownNoticeBlock(notice)
+                }
+                return nil
             }
+
+            let allOK = summary.succeededSteps == summary.totalSteps
+            let hasFreed = summary.reclaimedBytes >= 1_024
+            let hasRemoved = summary.removedItems > 0
+
+            let title: String = if hasFreed {
+                locale.text(
+                    "优化完成 · 已释放 \(formatBytes(summary.reclaimedBytes))",
+                    "Optimized · Freed \(formatBytes(summary.reclaimedBytes))"
+                )
+            } else if hasRemoved {
+                locale.text(
+                    "优化完成 · 清理 \(summary.removedItems) 项",
+                    "Optimized · Cleaned \(summary.removedItems) items"
+                )
+            } else if summary.skippedRunningApps > 0 {
+                locale.text("暂无可安全清理项", "Nothing Safe to Free")
+            } else {
+                locale.text("当前环境已很干净", "Already Clean")
+            }
+
             let elapsed = String(format: "%.1fs", summary.durationSeconds)
+            let categoryParts: [String] = summary.breakdowns
+                .filter { $0.reclaimedBytes >= 1_024 }
+                .sorted { $0.reclaimedBytes > $1.reclaimedBytes }
+                .prefix(compact ? 2 : 3)
+                .map { "\($0.kind.localizedShortCategory(locale)) \(formatBytes($0.reclaimedBytes))" }
+
             var subParts: [String] = []
-            if summary.removedItems > 0 {
+            if !categoryParts.isEmpty {
+                subParts.append(contentsOf: categoryParts)
+                if summary.skippedRunningApps > 0 {
+                    subParts.append(locale.text(
+                        "跳过 \(summary.skippedRunningApps) 个运行中应用",
+                        "\(summary.skippedRunningApps) running skipped"
+                    ))
+                }
+            } else if hasRemoved {
                 subParts.append(locale.text(
-                    "清理 \(summary.removedItems) 项缓存与日志",
-                    "Cleaned \(summary.removedItems) cache & log items"
+                    "清理 \(summary.removedItems) 项过期缓存与日志",
+                    "Cleaned \(summary.removedItems) stale cache & log items"
+                ))
+                if summary.skippedRunningApps > 0 {
+                    subParts.append(locale.text(
+                        "跳过 \(summary.skippedRunningApps) 个运行中应用",
+                        "\(summary.skippedRunningApps) running skipped"
+                    ))
+                }
+            } else if summary.skippedRunningApps > 0 {
+                if compact {
+                    subParts.append(locale.text(
+                        "已跳过 \(summary.skippedRunningApps) 个运行中应用，退出后再试",
+                        "Skipped \(summary.skippedRunningApps) running apps"
+                    ))
+                } else {
+                    let topNames = summary.skippedRunningAppNames.prefix(3).joined(separator: locale.text("、", ", "))
+                    let more = summary.skippedRunningApps > 3 ? locale.text(" 等", "…") : ""
+                    let namePart = topNames.isEmpty ? "" : locale.text("（\(topNames)\(more)）", " (\(topNames)\(more))")
+                    subParts.append(locale.text(
+                        "已保护 \(summary.skippedRunningApps) 个运行中应用\(namePart)，退出后再优化可释放更多",
+                        "Protected \(summary.skippedRunningApps) running apps\(namePart) — quit them to free more"
+                    ))
+                }
+            } else if summary.didCompactLaunchServices {
+                subParts.append(locale.text(
+                    "无过期缓存或残片 · 已整理关联库",
+                    "No stale caches · Compacted LaunchServices"
                 ))
             } else {
                 subParts.append(locale.text(
-                    "DNS、预览与关联库已刷新",
-                    "DNS, QuickLook & LaunchServices refreshed"
+                    "无过期缓存、AI 残片或陈旧日志",
+                    "No stale caches, AI partials, or old logs"
                 ))
             }
             subParts.append(elapsed)
-            if !compact && summary.totalRuns > 1 && summary.lifetimeReclaimedBytes >= 1_048_576 {
+            if !compact && hasFreed && summary.totalRuns > 1 && summary.lifetimeReclaimedBytes >= 1_048_576 {
                 subParts.append(locale.text(
-                    "累计释放 \(formatBytes(summary.lifetimeReclaimedBytes))",
+                    "累计 \(formatBytes(summary.lifetimeReclaimedBytes))",
                     "Total \(formatBytes(summary.lifetimeReclaimedBytes))"
                 ))
             }
-            var block: [String: Any] = [
-                "type": "hero",
-                "id": blockID,
+
+            var row: [String: Any] = [
+                "id": "\(blockID)-row",
+                "symbol": allOK ? "checkmark.circle" : "exclamationmark.triangle",
                 "title": title,
-                "value": value,
                 "subtitle": subParts.joined(separator: " · "),
-                "progress": 1.0,
-                "tone": allOK ? "success" : "warning",
+                "badge": allOK ? locale.text("完成", "Done") : locale.text("部分跳过", "Partial"),
+                "badgeTone": allOK ? "success" : "warning",
             ]
             if !compact {
-                block["actions"] = [
-                    [
-                        "id": "optimize-dismiss",
-                        "title": locale.text("完成", "Done"),
-                        "style": "quiet",
-                    ],
+                row["action"] = [
+                    "id": "optimize-dismiss",
+                    "title": locale.text("完成", "Done"),
+                    "style": "quiet",
                 ]
             }
-            return block
+            return [
+                "type": "list",
+                "id": blockID,
+                "layout": "compact",
+                "rows": [row],
+            ]
         }
+    }
+
+    // MARK: Tier-2 AI Storage Governance Section (User-Decided Cleanup with Trash Default + Finder Reveal)
+
+    public static func aiStorageGovernanceBlocks(
+        state: AIStorageGovernanceUIState,
+        expanded: Bool,
+        supportsFormAction: Bool,
+        locale: MonitorLocale,
+        now: Date
+    ) -> [[String: Any]] {
+        var blocks: [[String: Any]] = []
+
+        if let notice = state.activeNotice(now: now) {
+            blocks.append([
+                "type": "callout",
+                "id": "page-ai-storage-notice",
+                "title": locale.text(notice.titleZh, notice.titleEn),
+                "message": locale.text(notice.messageZh, notice.messageEn),
+                "tone": notice.tone,
+                "action": [
+                    "id": "ai-storage-dismiss",
+                    "title": locale.text("知道了", "Dismiss"),
+                    "style": "quiet",
+                ],
+            ])
+        }
+
+        guard !state.items.isEmpty else {
+            return blocks
+        }
+
+        let visibleItems = expanded ? Array(state.items.prefix(20)) : Array(state.items.prefix(5))
+        var rows: [[String: Any]] = visibleItems.map { item in
+            let isCleaning = state.isCleaningItemID == item.id
+            var row: [String: Any] = [
+                "id": "ai-storage-\(item.id)",
+                "symbol": isCleaning ? "arrow.triangle.2.circlepath" : item.symbol,
+                "title": item.localizedTitle(locale),
+                "subtitle": item.localizedDetail(locale),
+                "value": formatBytes(item.bytes),
+            ]
+            if isCleaning {
+                row["badge"] = locale.text("处理中", "Cleaning")
+                row["badgeTone"] = "accent"
+            } else if item.bytes >= 1_073_741_824 {
+                row["badge"] = locale.text("超大", "Large")
+                row["badgeTone"] = "warning"
+            }
+
+            if !isCleaning {
+                switch item.actionMode {
+                case .revealOnly:
+                    row["action"] = [
+                        "id": "ai-storage-reveal::\(item.id)",
+                        "title": locale.text("访达", "Reveal"),
+                        "style": "quiet",
+                    ]
+
+                case .cleanableWithAgeFilter, .cleanableWhole:
+                    var action: [String: Any] = [
+                        "id": "ai-storage-clean::\(item.id)",
+                        "title": locale.text("清理", "Clean"),
+                        "style": "secondary",
+                    ]
+                    if supportsFormAction {
+                        action["form"] = aiStorageCleanupFormSpec(for: item, locale: locale)
+                    }
+                    row["action"] = action
+                }
+            }
+            return row
+        }
+
+        let hasOverflow = state.items.count > 5
+        if hasOverflow {
+            rows.append([
+                "id": "ai-storage-toggle-expand",
+                "symbol": expanded ? "chevron.up" : "chevron.down",
+                "title": expanded
+                    ? locale.text("收起 AI 空间治理列表", "Collapse AI Storage")
+                    : locale.text("展开全部 \(state.items.count) 项占用", "Show All \(state.items.count) Items"),
+                "action": [
+                    "id": "toggle-ai-storage-expand",
+                    "title": expanded ? locale.text("收起", "Collapse") : locale.text("展开", "Expand"),
+                    "style": "quiet",
+                ],
+            ])
+        }
+
+        let sectionTitle = locale.text(
+            "AI 空间治理 · 共 \(formatBytes(state.totalBytes))（由你决定）",
+            "AI Storage · \(formatBytes(state.totalBytes)) (Review)"
+        )
+        blocks.append([
+            "type": "list",
+            "id": "page-ai-storage",
+            "title": sectionTitle,
+            "layout": "compact",
+            "rows": rows,
+        ])
+        blocks.append([
+            "type": "actions",
+            "id": "page-ai-storage-controls",
+            "items": [[
+                "id": "rescan-ai-storage",
+                "title": state.isScanning
+                    ? locale.text("扫描中…", "Scanning…")
+                    : locale.text("重新扫描 AI 占用", "Rescan AI Storage"),
+                "systemImage": "arrow.triangle.2.circlepath",
+                "style": "quiet",
+            ]],
+        ])
+
+        return blocks
+    }
+
+    private static func aiStorageCleanupFormSpec(
+        for item: AIStorageGovernanceItem,
+        locale: MonitorLocale
+    ) -> [String: Any] {
+        var fields: [[String: Any]] = []
+
+        if item.actionMode == .cleanableWithAgeFilter {
+            let label7d = item.bytesOlderThan7Days >= 1_024
+                ? locale.text(
+                    "保留最近 7 天（约释放 \(formatBytes(item.bytesOlderThan7Days))）",
+                    "Keep last 7 days (~\(formatBytes(item.bytesOlderThan7Days)))"
+                )
+                : locale.text("保留最近 7 天（当前无可删旧项）", "Keep last 7 days (0 B stale)")
+            let label30d = item.bytesOlderThan30Days >= 1_024
+                ? locale.text(
+                    "保留最近 30 天（约释放 \(formatBytes(item.bytesOlderThan30Days))）",
+                    "Keep last 30 days (~\(formatBytes(item.bytesOlderThan30Days)))"
+                )
+                : locale.text("保留最近 30 天（当前无可删旧项）", "Keep last 30 days (0 B stale)")
+            let labelAll = locale.text(
+                "全部清理（约释放 \(formatBytes(item.bytes))）",
+                "Clean all (~\(formatBytes(item.bytes)))"
+            )
+            fields.append([
+                "key": "retention",
+                "label": locale.text("清理范围", "Retention Scope"),
+                "kind": "choice",
+                "defaultValue": item.bytesOlderThan7Days >= 1_024 ? "7d" : "all",
+                "choices": [
+                    ["value": "7d", "label": label7d],
+                    ["value": "30d", "label": label30d],
+                    ["value": "all", "label": labelAll],
+                ],
+            ])
+        }
+
+        fields.append([
+            "key": "deleteMode",
+            "label": locale.text("删除方式", "Delete Mode"),
+            "kind": "choice",
+            "defaultValue": "trash",
+            "choices": [
+                [
+                    "value": "trash",
+                    "label": locale.text("移至废纸篓（推荐，可随时撤销）", "Move to Trash (Recommended, Reversible)"),
+                ],
+                [
+                    "value": "permanent",
+                    "label": locale.text("永久删除（立即释放磁盘空间）", "Delete Permanently (Free Disk Immediately)"),
+                ],
+            ],
+        ])
+
+        let ownerHint: String = if let owner = item.owningAppName, !item.blockingBundleIDs.isEmpty {
+            locale.text(" · 若 \(owner) 正在运行将自动阻止以防冲突", " · Auto-blocked if \(owner) is running")
+        } else {
+            ""
+        }
+
+        return [
+            "title": locale.text("清理 · \(item.titleZh)", "Clean · \(item.titleEn)"),
+            "subtitle": locale.text(
+                "当前占用 \(formatBytes(item.bytes))（\(item.detailZh)）\(ownerHint)",
+                "Using \(formatBytes(item.bytes)) (\(item.detailEn))\(ownerHint)"
+            ),
+            "submitTitle": locale.text("确认清理", "Confirm Clean"),
+            "fields": fields,
+        ]
     }
 
     // MARK: AI Software & CLI Update Live Progress Hero & Mole-Style List Blocks
@@ -885,18 +1150,18 @@ public enum MacMonitorPresenter {
                     "pluginID": pluginID,
                     "pluginName": localizedPluginName(locale),
                     "symbol": "checkmark.circle",
-                    "compactText": hasFreed ? compactFreed : locale.text("已优化", "Done"),
+                    "compactText": hasFreed ? compactFreed : locale.text("已干净", "Clean"),
                     "standardText": hasFreed
                         ? locale.text("释放 \(freedStr)", "Freed \(freedStr)")
-                        : locale.text("已优化", "Optimized"),
+                        : locale.text("环境干净", "Clean"),
                     "detailedText": hasFreed
                         ? locale.text("优化完成 · 释放 \(freedStr)", "Optimized · Freed \(freedStr)")
-                        : locale.text("优化完成 · \(summary.succeededSteps)/\(summary.totalSteps)", "Optimized · \(summary.succeededSteps)/\(summary.totalSteps)"),
+                        : locale.text("检查完成 · 环境干净", "Checked · Clean"),
                     "gaugeFraction": 1.0,
                     "tone": summary.succeededSteps == summary.totalSteps ? "healthy" : "warning",
                     "tooltip": hasFreed
                         ? locale.text("优化完成：已释放 \(freedStr)", "Optimization complete: freed \(freedStr)")
-                        : locale.text("优化完成：系统缓存与索引已刷新", "Optimization complete: caches & indexes refreshed"),
+                        : locale.text("检查完成：当前无过期缓存需要清理", "Check complete: no stale caches to clean"),
                     "needsAttention": false,
                 ]
 
@@ -1384,7 +1649,7 @@ public enum MacMonitorPresenter {
                 ? locale.text("优化中…", "Working…")
                 : locale.text("一键优化", "Optimize"),
             "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
-            "style": displayPower.keepAwakeEnabled ? "quiet" : "secondary",
+            "style": "secondary",
         ])
 
         blocks.append([
@@ -1405,11 +1670,14 @@ public enum MacMonitorPresenter {
         snapshot: MacSystemSnapshot,
         options: MonitorOptions,
         supportsBarsBlock: Bool = false,
+        supportsFormAction: Bool = true,
         locale: MonitorLocale = .zhHans,
         optimization: OptimizationUIState = .idle,
         updates: EnvironmentUpdateUIState = .empty,
         displayPower: DisplayPowerState = .initial,
+        aiStorage: AIStorageGovernanceUIState = .empty,
         updatesExpanded: Bool = false,
+        aiStorageExpanded: Bool = false,
         now: Date = .now
     ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
@@ -1890,6 +2158,18 @@ public enum MacMonitorPresenter {
                 "style": "bento",
                 "items": btCards,
             ])
+        }
+
+        // Block 5.5: Tier-2 AI Storage Governance (User-Decided Cleanup & Read-Only Bloat Advisories)
+        let aiStorageBlocks = aiStorageGovernanceBlocks(
+            state: aiStorage,
+            expanded: aiStorageExpanded,
+            supportsFormAction: supportsFormAction,
+            locale: locale,
+            now: now
+        )
+        if !aiStorageBlocks.isEmpty {
+            blocks.append(contentsOf: aiStorageBlocks)
         }
 
         // Block 6: Compact App-Grouped High-Usage Processes List (zero metric echo across subtitle/badge/value)
