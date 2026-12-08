@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.2.1"
+    public static let pluginVersion = "2.2.2"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
@@ -1407,7 +1407,6 @@ public enum MacMonitorPresenter {
         now: Date = .now
     ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
-        let gpuInt = snapshot.gpu.deviceUtilization.map { Int($0.rounded()) }
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
         let portName = localizedNetworkPort(snapshot.network.interfaceDisplayName, locale)
 
@@ -1483,6 +1482,7 @@ public enum MacMonitorPresenter {
             "id": "pm-cpu",
             "label": "CPU",
             "value": "\(cpuInt)%",
+            "unit": "%",
             "detail": String(format: "%@ · %@ %.2f", coresStr, loadPrefix, snapshot.cpu.load1),
             "tone": loadTone(percent: snapshot.cpu.usagePercent),
         ]
@@ -1499,24 +1499,6 @@ public enum MacMonitorPresenter {
             popCPUCard["progress"] = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
         }
 
-        let gpuVramStr = snapshot.gpu.inUseMemoryBytes.map { locale.text("显存 \(formatBytes($0))", "VRAM \(formatBytes($0))") }
-        var popGPUCard: [String: Any] = [
-            "id": "pm-gpu",
-            "label": "GPU",
-            "value": gpuInt.map { "\($0)%" } ?? locale.text("空闲", "Idle"),
-            "detail": gpuVramStr ?? snapshot.gpu.modelName,
-            "tone": snapshot.gpu.deviceUtilization.map { loadTone(percent: $0) } ?? "neutral",
-        ]
-        if let gpuTemp = snapshot.sensors.gpuTempCelsius {
-            popGPUCard["badge"] = formatTemp(gpuTemp)
-            popGPUCard["badgeTone"] = tempTone(gpuTemp)
-        }
-        if snapshot.history.gpu.count >= 2 {
-            popGPUCard["sparkline"] = snapshot.history.gpu
-        } else if let gpuUtil = snapshot.gpu.deviceUtilization {
-            popGPUCard["progress"] = min(1, max(0, gpuUtil / 100.0))
-        }
-
         let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "neutral")
         let pressureStr = localizedPressure(snapshot.memory.pressureLevel, locale)
         let memDetail = snapshot.memory.swapUsedBytes > 0
@@ -1526,6 +1508,7 @@ public enum MacMonitorPresenter {
             "id": "pm-mem",
             "label": locale.text("内存", "Memory"),
             "value": "\(memInt)%",
+            "unit": "%",
             "detail": memDetail,
             "progress": snapshot.memory.usedFraction,
             "tone": memTone,
@@ -1535,7 +1518,51 @@ public enum MacMonitorPresenter {
             popMemCard["badgeTone"] = memTone
         }
 
-        let metricItems: [[String: Any]] = [popNetCard, popCPUCard, popGPUCard, popMemCard]
+        // 磁盘卡是弹层里唯一有「格」含义的配额，也是清理动作的作用对象：
+        // 空闲/进行中/完成三态复用同一个 id 原地变形，宿主做数值滚动与 16 段电平填充，
+        // 既拿到动效又不增加弹层高度（380pt 一屏预算不能因为加 hero 被撑爆）。
+        var popDiskCard: [String: Any] = [
+            "id": "pm-disk",
+            "label": locale.text("磁盘", "Disk"),
+            "progress": snapshot.disks.first?.freeFraction ?? 0,
+            "visual": ["form": "segments", "segments": 16],
+            "tone": snapshot.disks.first.map { diskTone($0) } ?? "neutral",
+        ]
+        switch optimization.phase {
+        case let .running(stepIndex, totalSteps, currentStep, progressFraction, reclaimedBytesSoFar, _, _):
+            let fraction = min(1, max(0, progressFraction))
+            popDiskCard["label"] = locale.text("清理中", "Cleaning")
+            popDiskCard["badge"] = locale.text("进行中", "Running")
+            popDiskCard["badgeTone"] = "accent"
+            popDiskCard["value"] = "\(Int((fraction * 100).rounded()))%"
+            popDiskCard["unit"] = "%"
+            popDiskCard["progress"] = fraction
+            popDiskCard["tone"] = "accent"
+            popDiskCard["detail"] = reclaimedBytesSoFar >= 1_024
+                ? "\(stepIndex)/\(totalSteps) · \(locale.text("已释放", "Freed")) \(formatBytes(reclaimedBytesSoFar))"
+                : "\(currentStep.localizedTitle(locale)) · \(stepIndex)/\(totalSteps)"
+        case let .finished(summary, dismissed) where !dismissed:
+            let freed = summary.reclaimedBytes
+            popDiskCard["label"] = locale.text("清理完成", "Cleaned")
+            popDiskCard["badge"] = freed >= 1_024 ? locale.text("已释放", "Freed") : locale.text("已干净", "Clean")
+            popDiskCard["badgeTone"] = "success"
+            popDiskCard["value"] = freed >= 1_024 ? formatBytes(freed) : locale.text("—", "—")
+            popDiskCard["progress"] = 1.0
+            popDiskCard["tone"] = summary.succeededSteps == summary.totalSteps ? "success" : "warning"
+            popDiskCard["detail"] = summary.succeededSteps == summary.totalSteps
+                ? locale.text("未触碰个人文件", "No personal files touched")
+                : locale.text("部分步骤跳过", "Some steps skipped")
+        default:
+            popDiskCard["badge"] = snapshot.disks.first.map { "\("\(Int(($0.usedFraction * 100).rounded()))% \(locale.text("已用", "used"))")" } ?? ""
+            popDiskCard["badgeTone"] = "neutral"
+            popDiskCard["value"] = snapshot.disks.first.map { formatDiskBytes($0.availableBytes) } ?? "—"
+            popDiskCard["detail"] = snapshot.disks.first.map {
+                locale.text("可用 / 共 \(formatDiskBytes($0.totalBytes))", "\(formatDiskBytes($0.totalBytes)) total")
+            } ?? ""
+            if popDiskCard["badge"] as? String == "" { popDiskCard.removeValue(forKey: "badge") }
+        }
+
+        let metricItems: [[String: Any]] = [popNetCard, popCPUCard, popMemCard, popDiskCard]
 
         blocks.append([
             "type": "metrics",
@@ -1863,6 +1890,7 @@ public enum MacMonitorPresenter {
             "id": "m-cpu",
             "label": locale.text("CPU", "CPU"),
             "value": "\(cpuInt)%",
+            "unit": "%",
             "detail": coreDetail,
             "tone": loadTone(percent: snapshot.cpu.usagePercent),
         ]
@@ -1884,6 +1912,7 @@ public enum MacMonitorPresenter {
             "id": "m-gpu",
             "label": locale.text("GPU", "GPU"),
             "value": gpuInt.map { "\($0)%" } ?? locale.text("空闲", "Idle"),
+            "unit": "%",
             "detail": gpuDetailParts.isEmpty ? snapshot.gpu.modelName : gpuDetailParts.joined(separator: " · "),
             "tone": snapshot.gpu.deviceUtilization.map { loadTone(percent: $0) } ?? "neutral",
         ]
@@ -1940,7 +1969,9 @@ public enum MacMonitorPresenter {
                 "badgeTone": "neutral",
                 "value": formatDiskBytes(rootDisk.availableBytes),
                 "detail": diskDetailParts.joined(separator: " · "),
+                // 容量是有「格」含义的配额，用 16 段电平条而不是连续细轨。
                 "progress": rootDisk.freeFraction,
+                "visual": ["form": "segments", "segments": 16],
                 "tone": diskTone(rootDisk),
             ])
         }

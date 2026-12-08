@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.1")
+    #expect(obj["version"] as? String == "2.2.2")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -704,6 +704,118 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(popProcs["layout"] as? String == "compact")
     let popProcRows = try #require(popProcs["rows"] as? [[String: Any]])
     #expect(popProcRows.allSatisfy { $0["subtitle"] == nil && $0["secondaryValue"] != nil })
+}
+
+@Test("Cleanup states morph one popover card in place and every emitted block keeps a legal tone/visual/unit vocabulary")
+func popoverDiskCardMorphsAndVisualContract() throws {
+    let t0 = Date(timeIntervalSince1970: 9_000_000)
+    let snapshot = makeFixtureSnapshot(now: t0)
+    let options = MonitorOptions()
+    let segmentsForm = { (item: [String: Any]) in (item["visual"] as? [String: Any])?["form"] as? String }
+
+    let runningState = OptimizationUIState(
+        phase: .running(
+            stepIndex: 2, totalSteps: 6, currentStep: .browserAndElectronCaches,
+            progressFraction: 0.45, reclaimedBytesSoFar: 8_000_000, removedItemsSoFar: 4, startedAt: t0
+        ),
+        totalRuns: 1, lifetimeReclaimedBytes: 8_000_000
+    )
+    let finishedSummary = OptimizationSummary(
+        completedAt: t0, succeededSteps: 5, totalSteps: 5, reclaimedBytes: 524_288_000,
+        removedItems: 42, durationSeconds: 1.3, totalRuns: 3, lifetimeReclaimedBytes: 1_610_612_736,
+        breakdowns: [], skippedRunningAppNames: [], didCompactLaunchServices: false
+    )
+    let finishedState = OptimizationUIState(
+        phase: .finished(summary: finishedSummary, dismissed: false),
+        totalRuns: 3, lifetimeReclaimedBytes: 1_610_612_736
+    )
+
+    func popoverItems(_ state: OptimizationUIState, locale: MonitorLocale = .zhHans) throws -> (blocks: [[String: Any]], items: [[String: Any]]) {
+        let doc = MacMonitorPresenter.popoverDocument(
+            snapshot: snapshot, options: options, locale: locale,
+            optimization: state, updates: .empty, displayPower: .initial, now: t0
+        )
+        let blocks = try #require(doc["blocks"] as? [[String: Any]])
+        let metrics = try #require(blocks.first { ($0["id"] as? String) == "pop-metrics" })
+        return (blocks, try #require(metrics["items"] as? [[String: Any]]))
+    }
+
+    let idle = try popoverItems(.idle)
+    let running = try popoverItems(runningState)
+    let finished = try popoverItems(finishedState)
+
+    // 1. 弹层保持 4 张 2x2 卡且 id 顺序三态完全一致 —— 宿主才能原地做数值滚动/分段填充，而不是整块重挂载
+    let expectedIDs = ["pm-net", "pm-cpu", "pm-mem", "pm-disk"]
+    for (label, doc) in [("idle", idle), ("running", running), ("finished", finished)] {
+        #expect(doc.items.count == 4, "\(label) should keep 4 cards")
+        #expect(doc.items.compactMap { $0["id"] as? String } == expectedIDs, "\(label) card ids drifted")
+    }
+
+    // 2. 三态里磁盘卡用同一形态（16 段电平），只改 value/progress/tone
+    let idleDisk = try #require(idle.items.first { ($0["id"] as? String) == "pm-disk" })
+    let runDisk = try #require(running.items.first { ($0["id"] as? String) == "pm-disk" })
+    let doneDisk = try #require(finished.items.first { ($0["id"] as? String) == "pm-disk" })
+    for disk in [idleDisk, runDisk, doneDisk] {
+        #expect(segmentsForm(disk) == "segments")
+        #expect((disk["visual"] as? [String: Any])?["segments"] as? Int == 16)
+    }
+    #expect(runDisk["tone"] as? String == "accent")
+    #expect(runDisk["unit"] as? String == "%")
+    #expect(runDisk["progress"] as? Double == 0.45)
+    #expect(doneDisk["tone"] as? String == "success")
+    #expect(doneDisk["progress"] as? Double == 1.0)
+    #expect((doneDisk["value"] as? String)?.isEmpty == false)
+
+    // 3. 视觉契约：tone 只用 5 个合法语义值、visual.form 只出现在白名单内、unit <= 12 字符、每文档 primary <= 1
+    let legalTones: Set<String> = ["neutral", "accent", "success", "warning", "critical"]
+    let legalForms: Set<String> = ["track", "segments", "ring", "readout"]
+    let pageDoc = MacMonitorPresenter.pageDocument(
+        snapshot: snapshot, options: options, locale: .zhHans,
+        optimization: runningState, updates: .empty, displayPower: .initial,
+        updatesExpanded: false, now: t0
+    )
+    let pageBlocks = try #require(pageDoc["blocks"] as? [[String: Any]])
+
+    for (label, blocks) in [("popover", running.blocks), ("page", pageBlocks)] {
+        var primaryCount = 0
+        var heroCount = 0
+        func inspect(_ item: [String: Any]) {
+            if let tone = item["tone"] as? String {
+                #expect(legalTones.contains(tone), "\(label) emitted illegal tone \(tone)")
+            }
+            if let badgeTone = item["badgeTone"] as? String {
+                #expect(legalTones.contains(badgeTone), "\(label) emitted illegal badgeTone \(badgeTone)")
+            }
+            if let form = (item["visual"] as? [String: Any])?["form"] as? String {
+                #expect(legalForms.contains(form), "\(label) emitted illegal visual.form \(form)")
+            }
+            if let unit = item["unit"] as? String {
+                #expect(unit.count <= 12, "\(label) unit too long: \(unit)")
+            }
+            if (item["style"] as? String) == "primary" { primaryCount += 1 }
+        }
+        for block in blocks {
+            if (block["type"] as? String) == "hero" { heroCount += 1 }
+            if let tone = block["tone"] as? String {
+                #expect(legalTones.contains(tone), "\(label) block emitted illegal tone \(tone)")
+            }
+            for key in ["items", "rows"] {
+                for item in (block[key] as? [[String: Any]]) ?? [] { inspect(item) }
+            }
+            if let action = block["action"] as? [String: Any] { inspect(action) }
+            inspect(block)
+        }
+        #expect(primaryCount <= 1, "\(label) emitted \(primaryCount) primary actions")
+        #expect(heroCount <= 1, "\(label) emitted \(heroCount) hero blocks")
+    }
+
+    // 4. 页面磁盘卡同样声明分段形态，且显式单位可被光学拆分
+    let pageMetrics = try #require(pageBlocks.first { ($0["id"] as? String) == "page-metrics" })
+    let pageItems = try #require(pageMetrics["items"] as? [[String: Any]])
+    let pageDisk = try #require(pageItems.first { ($0["id"] as? String) == "m-disk" })
+    #expect(segmentsForm(pageDisk) == "segments")
+    let pageCPU = try #require(pageItems.first { ($0["id"] as? String) == "m-cpu" })
+    #expect(pageCPU["unit"] as? String == "%")
 }
 
 // MARK: - App Grouping, CJK BLE Battery & Friendly Network Port Tests
