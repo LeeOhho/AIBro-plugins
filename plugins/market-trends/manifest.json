@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.market-trends",
   "name": "投资趋势",
   "nameEn": "Market Trends",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "minHostVersion": "1.2.4",
   "summary": "实时查看纳指 100、标普 500、国际与国内金价、上证指数、恒生指数与自选股走势。",
   "summaryEn": "Track NASDAQ 100, S&P 500, spot & SGE gold, SSE, Hang Seng, and custom watchlist trends.",
@@ -36,10 +36,6 @@
     {
       "kind": "network.publicMarketData",
       "reason": "仅向公开财经行情源（新浪、腾讯、东方财富）只读获取指数、黄金与自选股行情和走势，不上传个人数据。"
-    },
-    {
-      "kind": "storage.pluginKV",
-      "reason": "在插件专属隔离目录保存自选股列表、上次所选周期、金价口径与最近一次行情缓存。"
     }
   ],
   "optionsSchema": [
@@ -49,12 +45,30 @@
       "kind": "choice",
       "defaultValue": "xau",
       "choices": [
-        { "value": "xau", "label": "国际金价 (XAU · 24h)" },
-        { "value": "au9999", "label": "国内金价 (AU9999)" },
-        { "value": "ndx", "label": "纳指 100 (NDX)" },
-        { "value": "spx", "label": "标普 500 (SPX)" },
-        { "value": "sse", "label": "上证指数 (000001)" },
-        { "value": "hsi", "label": "恒生指数 (HSI)" }
+        {
+          "value": "xau",
+          "label": "国际金价 (XAU · 24h)"
+        },
+        {
+          "value": "au9999",
+          "label": "国内金价 (AU9999)"
+        },
+        {
+          "value": "ndx",
+          "label": "纳指 100 (NDX)"
+        },
+        {
+          "value": "spx",
+          "label": "标普 500 (SPX)"
+        },
+        {
+          "value": "sse",
+          "label": "上证指数 (000001)"
+        },
+        {
+          "value": "hsi",
+          "label": "恒生指数 (HSI)"
+        }
       ]
     },
     {
@@ -63,8 +77,14 @@
       "kind": "choice",
       "defaultValue": "redUp",
       "choices": [
-        { "value": "redUp", "label": "红涨绿跌（中式）" },
-        { "value": "greenUp", "label": "绿涨红跌（国际）" }
+        {
+          "value": "redUp",
+          "label": "红涨绿跌（中式）"
+        },
+        {
+          "value": "greenUp",
+          "label": "绿涨红跌（国际）"
+        }
       ]
     }
   ]
