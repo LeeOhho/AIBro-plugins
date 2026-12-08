@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "minHostVersion": "1.2.2",
   "summary": "只读监测本机 AI 订阅与自定义 API 额度。",
   "summaryEn": "Track local AI subscriptions and custom API quotas.",
@@ -64,24 +64,9 @@
   ],
   "optionsSchema": [
     {
-      "key": "refreshIntervalSeconds",
-      "title": "刷新间隔（秒）",
-      "description": "60–3600 秒",
-      "kind": "number",
-      "defaultValue": 300,
-      "minValue": 60,
-      "maxValue": 3600
-    },
-    {
-      "key": "enableCodex",
-      "title": "监控 Codex 额度",
-      "kind": "toggle",
-      "defaultValue": true
-    },
-    {
       "key": "enableLocalAutoDetect",
-      "title": "自动探测本机工具额度",
-      "description": "仅只读扫描本地状态，不触碰钥匙串",
+      "title": "本机 AI 工具自动探测",
+      "description": "只读扫描本机已登录工具与 Codex 额度，不触碰钥匙串",
       "kind": "toggle",
       "defaultValue": true
     }

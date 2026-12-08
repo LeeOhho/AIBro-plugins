@@ -3,11 +3,13 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
@@ -79,6 +81,9 @@ type Engine struct {
 	editingTarget    *editTarget
 	loadOnce         sync.Once
 	loadedCh         chan struct{}
+	loadedClose      sync.Once
+	loadedFlag       atomic.Bool
+	loadingFlag      atomic.Bool
 	refreshing       bool
 	codexBusy        bool
 	localBusy        bool
@@ -183,11 +188,17 @@ func (e *Engine) ApplyOptions(raw map[string]any) {
 			e.options.RefreshIntervalSeconds = sec
 		}
 	}
-	if v, ok := raw["enableCodex"].(bool); ok {
+	if v, ok := raw["enableLocalAutoDetect"].(bool); ok {
+		// 单一「本机 AI 工具探测」总开关：同时约束 Codex 官方额度读取与本地工具扫描。
+		// plugin-visual-spec §4.1.4 要求同类探测开关收敛为一个，不再分别暴露。
+		e.options.EnableLocalAutoDetect = v
 		e.options.EnableCodex = v
 	}
-	if v, ok := raw["enableLocalAutoDetect"].(bool); ok {
-		e.options.EnableLocalAutoDetect = v
+	// 旧宿主可能仍在下发已废弃的 enableCodex，保持兼容但不作为独立开关呈现。
+	if v, ok := raw["enableCodex"].(bool); ok {
+		if _, merged := raw["enableLocalAutoDetect"]; !merged {
+			e.options.EnableCodex = v
+		}
 	}
 	e.mu.Unlock()
 
@@ -275,27 +286,65 @@ func (e *Engine) refreshInterval() time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
-func (e *Engine) loadInitialState(ctx context.Context) {
-	e.loadOnce.Do(func() {
-		defer close(e.loadedCh)
-		st, err := store.LoadState(ctx, e.host)
-		e.mu.Lock()
-		if err == nil {
-			e.state = st
-		}
-		e.mu.Unlock()
-		if err != nil && e.host != nil {
-			e.host.Log("warning", "加载插件状态失败，使用空初始状态："+err.Error())
-		}
-		e.pushLiveUpdates()
-	})
+// errStateNotLoaded blocks persistence until the initial host.storage read has
+// succeeded. Without it a single failed/slow host.storage.get leaves the engine
+// on the in-memory default state, and the next automatic save would overwrite
+// the user's real provider list with an empty one (orphaning vault secrets).
+var errStateNotLoaded = errors.New("plugin state not loaded yet")
+
+// saveState persists only after the initial load succeeded. Without that gate a
+// failed host.storage.get leaves the engine on the default in-memory state, and
+// the next automatic save would overwrite the user's real provider list with an
+// empty one (orphaning the vault secrets behind it).
+func (e *Engine) saveState(ctx context.Context, snapshot store.State) error {
+	if e.host == nil || e.loadedFlag.Load() {
+		return store.SaveState(ctx, e.host, snapshot)
+	}
+	return errStateNotLoaded
 }
 
+func (e *Engine) loadInitialState(ctx context.Context) {
+	if e.host == nil {
+		// No host transport (in-memory engine): state is owned by this process,
+		// so there is nothing to load and nothing to overwrite.
+		return
+	}
+	if e.loadedFlag.Load() || !e.loadingFlag.CompareAndSwap(false, true) {
+		return
+	}
+	defer e.loadingFlag.Store(false)
+
+	st, err := store.LoadState(ctx, e.host)
+	if err == nil {
+		e.mu.Lock()
+		e.state = st
+		e.mu.Unlock()
+		e.loadedFlag.Store(true)
+		e.markLoaded()
+	} else if e.host != nil {
+		e.host.Log("warning", "加载插件状态失败，已暂停写入以保护现有配置，将在下次重试："+err.Error())
+	}
+	e.pushLiveUpdates()
+}
+
+// markLoaded closes the ready channel exactly once so waiters unblock.
+func (e *Engine) markLoaded() {
+	e.loadedClose.Do(func() { close(e.loadedCh) })
+}
+
+// EnsureLoaded kicks the initial state load and waits briefly. The wait is
+// capped so a slow or failing host.storage.get delays a render instead of
+// hanging it; a failed load is retried by the next call (guarded so at most one
+// load is in flight) and writes stay blocked until it succeeds.
 func (e *Engine) EnsureLoaded(ctx context.Context) {
+	if e.host == nil || e.loadedFlag.Load() {
+		return
+	}
 	go e.loadInitialState(ctx)
 	select {
 	case <-e.loadedCh:
 	case <-ctx.Done():
+	case <-time.After(1500 * time.Millisecond):
 	}
 }
 
@@ -327,7 +376,7 @@ func (e *Engine) maybeMigrateLegacyProviders(ctx context.Context) {
 		e.state.LegacyMigrated = true
 		snapshot := cloneState(e.state)
 		e.mu.Unlock()
-		_ = store.SaveState(ctx, e.host, snapshot)
+		_ = e.saveState(ctx, snapshot)
 		return
 	}
 
@@ -480,7 +529,7 @@ func (e *Engine) maybeMigrateLegacyProviders(ctx context.Context) {
 	e.state.LegacyMigrated = true
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 
 	if importedProviders > 0 || importedKeys > 0 {
 		e.host.Log("info", fmt.Sprintf("已安全继承原有 %d 个 API 服务（共 %d 把加密 Key）", importedProviders, importedKeys))
@@ -495,7 +544,7 @@ func (e *Engine) maybeMigrateLegacyProviders(ctx context.Context) {
 
 func (e *Engine) persistStateLocked(ctx context.Context) error {
 	snapshot := cloneState(e.state)
-	return store.SaveState(ctx, e.host, snapshot)
+	return e.saveState(ctx, snapshot)
 }
 
 func (e *Engine) pushLiveUpdates() {
@@ -560,6 +609,9 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 // RefreshLocalSubs probes all supported local AI tools in strictly read-only mode (zero Keychain, zero mutations).
 // Only tools that return readable quotas are retained; absent or unavailable tools stay completely hidden.
 func (e *Engine) RefreshLocalSubs(ctx context.Context) {
+	// Same invariant as RefreshCodex: never merge a partial snapshot into a
+	// state that has not been loaded from the host yet.
+	e.ensureLoaded(ctx)
 	e.mu.Lock()
 	scanner := e.localScanner
 	if !e.options.EnableLocalAutoDetect || e.localBusy || scanner == nil {
@@ -584,7 +636,7 @@ func (e *Engine) RefreshLocalSubs(ctx context.Context) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
 
@@ -624,12 +676,15 @@ func (e *Engine) RefreshSingleLocalSub(ctx context.Context, localID string) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
 
 // RefreshCodex performs a read-only official Codex quota query.
 func (e *Engine) RefreshCodex(ctx context.Context) {
+	// A refresh must never run against a not-yet-loaded state: the merge would
+	// write a Codex-only snapshot back over the user's provider list.
+	e.ensureLoaded(ctx)
 	e.mu.Lock()
 	if !e.options.EnableCodex || e.codexBusy || e.codex == nil {
 		e.mu.Unlock()
@@ -724,7 +779,7 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
 
@@ -879,7 +934,7 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
 
@@ -897,7 +952,7 @@ func (e *Engine) applyCredentialMissingSecret(ctx context.Context, providerID, c
 	}
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
 
@@ -988,7 +1043,7 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 	return detail, passed
 }
@@ -1131,7 +1186,7 @@ func (e *Engine) handleFocusSet(ctx context.Context, p actionPayload) {
 	}
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
 
@@ -1175,7 +1230,7 @@ func (e *Engine) handleFocusNext(ctx context.Context) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
 
@@ -1206,7 +1261,7 @@ func (e *Engine) focusProvider(ctx context.Context, providerID string) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	_ = keyCount
 	_ = providerName
 	e.setBanner(nil)
@@ -1328,7 +1383,7 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 		}
 		snapshot := cloneState(e.state)
 		e.mu.Unlock()
-		_ = store.SaveState(ctx, e.host, snapshot)
+		_ = e.saveState(ctx, snapshot)
 		e.pushLiveUpdates()
 		return
 	case "focus":
@@ -1491,7 +1546,7 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
+	if err := e.saveState(ctx, snapshot); err != nil {
 		// Rollback encrypted vault on storage failure.
 		_ = store.DeleteProviderSecrets(ctx, e.host, providerID)
 		e.mu.Lock()
@@ -1653,7 +1708,7 @@ func (e *Engine) appendKeysToProvider(
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
+	if err := e.saveState(ctx, snapshot); err != nil {
 		_ = store.SaveProviderSecrets(ctx, e.host, providerID, existingSecrets)
 		e.setBanner(&statusBanner{Title: tr(en, "保存配置失败", "Failed to Save"), Message: err.Error(), Tone: "critical"})
 		return
@@ -1743,7 +1798,7 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	_ = name
 	e.setBanner(nil)
 	e.pushLiveUpdates()
@@ -1762,7 +1817,7 @@ func (e *Engine) handleToggleExpand(ctx context.Context, providerID string) {
 	}
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
 
@@ -1796,7 +1851,7 @@ func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, va
 	e.mu.Unlock()
 
 	_ = store.DeleteProviderSecrets(ctx, e.host, providerID)
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	_ = removedName
 	e.setBanner(nil)
 	e.pushLiveUpdates()
@@ -1866,7 +1921,7 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 
 	switch op {
 	case "focus":
@@ -1931,7 +1986,7 @@ func (e *Engine) deleteSingleCredential(ctx context.Context, providerID, credID 
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = store.SaveState(ctx, e.host, snapshot)
+	_ = e.saveState(ctx, snapshot)
 	_ = providerName
 	_ = removedLabel
 	e.setBanner(nil)
@@ -2084,7 +2139,7 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
+	if err := e.saveState(ctx, snapshot); err != nil {
 		if keyReplaced {
 			_ = store.SaveProviderSecrets(ctx, e.host, providerID, prevSecrets)
 		}

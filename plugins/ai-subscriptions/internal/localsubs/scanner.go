@@ -83,6 +83,11 @@ func defaultNoCrossHostRedirectClient() *http.Client {
 			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				return http.ErrUseLastResponse
 			}
+			// A redirect must never downgrade TLS: an https -> http hop on the same
+			// host would resend the local tool's OAuth bearer over cleartext.
+			if !strings.EqualFold(req.URL.Scheme, "https") && !isLoopbackTarget(req.URL.Hostname()) {
+				return http.ErrUseLastResponse
+			}
 			return nil
 		},
 	}

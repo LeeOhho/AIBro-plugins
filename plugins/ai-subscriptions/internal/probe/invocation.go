@@ -196,6 +196,9 @@ func validInvocationOutput(data []byte, path string) bool {
 // Build only the fixed, explicit diagnostic. This is not a generic proxy adapter.
 func diagnosticRequest(ctx context.Context, source config.Source, endpoint string, openAIBody []byte) (*http.Request, error) {
 	target := *source.BaseURL
+	if err := guardEndpointScheme(&target); err != nil {
+		return nil, err
+	}
 	body := openAIBody
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/json")

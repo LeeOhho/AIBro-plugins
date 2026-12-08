@@ -166,6 +166,9 @@ func (service *Service) getJSONWithStatus(
 	target *url.URL,
 	source config.Source,
 ) ([]byte, int, error) {
+	if err := guardEndpointScheme(target); err != nil {
+		return nil, 0, err
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, 0, probeError{code: "invalid_endpoint"}
@@ -372,6 +375,7 @@ func publicError(err error) (string, string) {
 	}
 	message := map[string]string{
 		"invalid_endpoint":       "API 地址无效",
+		"insecure_endpoint":      "远程地址必须使用 HTTPS；仅本机地址可用 HTTP",
 		"network_unavailable":    "无法连接 API 服务",
 		"authentication_failed":  "Key 验证失败",
 		"rate_limited":           "请求过于频繁，请稍后再试",
