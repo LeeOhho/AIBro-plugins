@@ -6,15 +6,25 @@ public protocol TelemetryCollecting: AnyObject, Sendable {
     func collect(mode: TelemetryCollectionMode, processSort: String) -> MacSystemSnapshot
     func processSnapshotAge(now: Date) -> TimeInterval
     func sortCachedProcesses(sortBy: String, limit: Int) -> [ProcessSnapshot]
+    func triggerSlowCacheRefresh()
+}
+
+public extension TelemetryCollecting {
+    func triggerSlowCacheRefresh() {}
 }
 
 extension MacTelemetryCollector: TelemetryCollecting {}
+
+private struct PersistedUIPrefs: Codable, Sendable {
+    var processSort: String
+}
 
 /// Resident JSON-RPC 2.0 stdio server for `com.aibro.plugin.mac-monitor` (AI 环境 / AI Environment).
 ///
 /// Key concurrency & efficiency guarantees:
 /// - Stdin reader stays non-blocking so `plugin.shutdown` exits promptly without waiting on slow probes.
-/// - Background timer uses tiered collection + scheduled background AI-app & CLI update checks (with silent auto-update).
+/// - Background timer uses tiered collection + adaptive idle backoff (3s active -> 9s idle) and diff-based
+///   badge/invalidation pushes, plus scheduled background AI-app & CLI update checks respecting `updateCheckHours`.
 /// - `page.render` and `popover.render` reuse a freshly pushed snapshot instead of double-collecting
 ///   right after `host.ui.invalidate`.
 /// - Both one-click optimization and software/CLI updates execute asynchronously on isolated serial queues
@@ -36,10 +46,15 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var options = MonitorOptions()
     private var locale: MonitorLocale = .zhHans
     private var hostVersion: String?
+    private var hostCapabilities: Set<String> = []
+    private var uiPrefsFileURL: URL?
     private var updatesExpanded = false
     private var latestSnapshot: MacSystemSnapshot
     private var latestSnapshotAt: Date = .distantPast
     private var lastUIRequestAt: Date = .distantPast
+    private var currentTimerInterval: TimeInterval = 0
+    private var lastBadgeSignature: String?
+    private var lastDynamicStateSignature: String?
     private var timer: DispatchSourceTimer?
     private var isShuttingDown = false
 
@@ -107,16 +122,30 @@ public final class MacMonitorServer: @unchecked Sendable {
         switch method {
         case "plugin.handshake":
             let incomingHostVersion = params["hostVersion"] as? String
+            let incomingCaps = Set(params["hostCapabilities"] as? [String] ?? [])
             let incomingLocale = MonitorLocale(raw: params["locale"] as? String)
             let incomingDataDir = params["dataDirectory"] as? String
             optimizer.configureDataDirectory(incomingDataDir)
             updater.configureDataDirectory(incomingDataDir)
+            displayPower.configureDataDirectory(incomingDataDir)
+
+            let persistedPrefs = loadUIPrefs(dataDirectory: incomingDataDir)
+            let rawOpts = params["options"] as? [String: Any]
+            let explicitSort = (rawOpts?["processSort"] as? String).flatMap { $0 == "cpu" || $0 == "memory" ? $0 : nil }
 
             stateLock.withLock {
                 hostVersion = incomingHostVersion
+                hostCapabilities = incomingCaps
                 locale = incomingLocale
-                if let opts = params["options"] as? [String: Any] {
-                    options.apply(raw: opts)
+                if let dir = incomingDataDir?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+                    uiPrefsFileURL = URL(fileURLWithPath: dir, isDirectory: true)
+                        .appendingPathComponent("ui-prefs.json", isDirectory: false)
+                }
+                if let rawOpts {
+                    options.apply(raw: rawOpts)
+                }
+                if explicitSort == nil, let saved = persistedPrefs?.processSort, saved == "cpu" || saved == "memory" {
+                    options.processSort = saved
                 }
             }
             let result: [String: Any] = [
@@ -138,22 +167,26 @@ public final class MacMonitorServer: @unchecked Sendable {
                     "AI Environment v\(MacMonitorPresenter.pluginVersion) ready (interval \(Int(opts.refreshSeconds))s\(autoNote))"
                 )
             )
-            refreshAndPush(now: now, forceProcesses: false)
+            refreshAndPush(now: now, forceProcesses: false, forceInvalidate: true)
             if enableTimer {
                 // Warm-up push ~0.85s after startup for live CPU/network/disk deltas
                 workQueue.asyncAfter(deadline: .now() + 0.85) { [weak self] in
-                    self?.refreshAndPush(now: .now, forceProcesses: false)
+                    self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
                 }
-                // Deferred background AI-app & CLI update check 8s after startup so cold start stays zero-network & instant
+                // Deferred background AI-app & CLI update check 8s after startup, honoring `updateCheckHours`
+                // so frequent restarts never re-hammer package registries or silently run unsolicited updates.
                 workQueue.asyncAfter(deadline: .now() + 8.0) { [weak self] in
-                    self?.runScheduledUpdateCheckIfDue(now: .now, forceInitialCheck: true)
+                    self?.runScheduledUpdateCheckIfDue(now: .now, forceInitialCheck: false)
                 }
-                startTimer()
+                ensureTimerCadence(interval: opts.refreshSeconds)
             }
 
         case "plugin.localeChanged":
             let incomingLocale = MonitorLocale(raw: params["locale"] as? String)
-            stateLock.withLock { locale = incomingLocale }
+            stateLock.withLock {
+                locale = incomingLocale
+                lastBadgeSignature = nil
+            }
             let snap = currentSnapshot()
             let opts = currentOptions()
             sendNotification(
@@ -182,9 +215,9 @@ public final class MacMonitorServer: @unchecked Sendable {
                 )
             )
             if enableTimer {
-                startTimer()
+                ensureTimerCadence(interval: opts.refreshSeconds)
             }
-            refreshAndPush(now: now, forceProcesses: false)
+            refreshAndPush(now: now, forceProcesses: false, forceInvalidate: true)
 
         case "menubar.render":
             let snap = currentSnapshot()
@@ -207,6 +240,9 @@ public final class MacMonitorServer: @unchecked Sendable {
             let opts = currentOptions()
             let loc = currentLocale()
             let snap = snapshotForUIRequest(now: now, options: opts)
+            if enableTimer {
+                ensureTimerCadence(interval: opts.refreshSeconds)
+            }
             sendResponse(
                 id: reqID,
                 result: MacMonitorPresenter.popoverDocument(
@@ -224,7 +260,13 @@ public final class MacMonitorServer: @unchecked Sendable {
             let opts = currentOptions()
             let loc = currentLocale()
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
+            if forceRefresh {
+                collector.triggerSlowCacheRefresh()
+            }
             let snap = snapshotForUIRequest(now: now, options: opts, forceRefresh: forceRefresh)
+            if enableTimer {
+                ensureTimerCadence(interval: opts.refreshSeconds)
+            }
             sendResponse(
                 id: reqID,
                 result: MacMonitorPresenter.pageDocument(
@@ -257,6 +299,9 @@ public final class MacMonitorServer: @unchecked Sendable {
         let actionID = params["actionId"] as? String ?? ""
         let loc = currentLocale()
         stateLock.withLock { lastUIRequestAt = now }
+        if enableTimer {
+            ensureTimerCadence(interval: currentOptions().refreshSeconds)
+        }
 
         switch actionID {
         case "toggle-keep-awake":
@@ -270,6 +315,13 @@ public final class MacMonitorServer: @unchecked Sendable {
             let result = displayPower.toggleOrSleepExternalDisplay(now: now)
             sendLog(level: result.success ? "info" : "warning", message: result.localizedMessage(loc))
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+            // Schedule a follow-up UI invalidation once WindowServer finishes reconfiguring display topology.
+            if enableTimer && (result.mode == "external_disabled" || result.mode == "external_enabled") {
+                workQueue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.pushUpdateUIState(now: .now)
+                }
+            }
 
         case "toggle-updates-expand":
             stateLock.withLock { updatesExpanded.toggle() }
@@ -377,12 +429,12 @@ public final class MacMonitorServer: @unchecked Sendable {
                         )
                     )
                     self.workQueue.async { [weak self] in
-                        self?.refreshAndPush(now: .now, forceProcesses: false)
+                        self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
                     }
                     if self.enableTimer {
                         self.workQueue.asyncAfter(deadline: .now() + 3.2) { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                            self.refreshAndPush(now: .now, forceProcesses: false)
+                            self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
                         }
                         self.workQueue.asyncAfter(deadline: .now() + 10.3) { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
@@ -418,9 +470,11 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         default:
             if actionID == "toggle-sort" {
-                stateLock.withLock {
+                let updatedSort: String = stateLock.withLock {
                     options.processSort = options.processSort == "memory" ? "cpu" : "memory"
+                    return options.processSort
                 }
+                persistUIPrefs(processSort: updatedSort)
             }
             let opts = currentOptions()
             let snap: MacSystemSnapshot
@@ -535,7 +589,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         )
 
         if summary.wasSilent && summary.updatedCount > 0 {
-            let preview = summary.updatedNames.prefix(3).joined(separator: "、")
+            let preview = summary.updatedNames.prefix(3).joined(separator: loc.text("、", ", "))
             sendNotification(method: "host.notify", params: [
                 "title": loc.text("AI 环境已静默更新 \(summary.updatedCount) 项", "AI Environment Updated \(summary.updatedCount) Items"),
                 "body": loc.text("已完成更新：\(preview)", "Updated: \(preview)"),
@@ -553,7 +607,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         if enableTimer && !summary.wasSilent {
             workQueue.asyncAfter(deadline: .now() + 3.2) { [weak self] in
                 guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.refreshAndPush(now: .now, forceProcesses: false)
+                self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
             }
             workQueue.asyncAfter(deadline: .now() + 10.3) { [weak self] in
                 guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
@@ -614,17 +668,25 @@ public final class MacMonitorServer: @unchecked Sendable {
         return fresh
     }
 
-    private func startTimer() {
+    private func ensureTimerCadence(interval: TimeInterval) {
+        let normalized = max(1.5, interval)
+        let alreadyScheduled = stateLock.withLock {
+            timer != nil && abs(currentTimerInterval - normalized) < 0.05
+        }
+        guard !alreadyScheduled else { return }
+
         stopTimer()
-        let interval = currentOptions().refreshSeconds
         let source = DispatchSource.makeTimerSource(queue: workQueue)
-        source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(250))
+        source.schedule(deadline: .now() + normalized, repeating: normalized, leeway: .milliseconds(250))
         source.setEventHandler { [weak self] in
             let now = Date.now
             self?.refreshAndPush(now: now, forceProcesses: false)
             self?.runScheduledUpdateCheckIfDue(now: now)
         }
-        stateLock.withLock { timer = source }
+        stateLock.withLock {
+            timer = source
+            currentTimerInterval = normalized
+        }
         source.resume()
     }
 
@@ -632,16 +694,19 @@ public final class MacMonitorServer: @unchecked Sendable {
         let existing = stateLock.withLock { () -> DispatchSourceTimer? in
             let t = timer
             timer = nil
+            currentTimerInterval = 0
             return t
         }
         existing?.cancel()
     }
 
-    public func refreshAndPush(now: Date = .now, forceProcesses: Bool = false) {
+    public func refreshAndPush(now: Date = .now, forceProcesses: Bool = false, forceInvalidate: Bool = false) {
         guard !stateLock.withLock({ isShuttingDown }) else { return }
         let (opts, lastUI, loc) = stateLock.withLock { (options, lastUIRequestAt, locale) }
 
-        let uiActive = now.timeIntervalSince(lastUI) <= max(15.0, opts.refreshSeconds * 4.0)
+        let uiAge = now.timeIntervalSince(lastUI)
+        let uiActive = uiAge <= max(15.0, opts.refreshSeconds * 4.0)
+        let uiRecentlyViewed = uiAge <= 45.0
         let procAge = collector.processSnapshotAge(now: now)
 
         let mode: TelemetryCollectionMode
@@ -666,6 +731,17 @@ public final class MacMonitorServer: @unchecked Sendable {
         let optState = optimizer.currentState(now: now)
         let updState = updater.currentState(now: now)
         let dispState = displayPower.currentState(now: now)
+        let primaryAlert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts, locale: loc)
+
+        // Adaptive background throttling: slow timer cadence when UI is idle and no task is running.
+        if enableTimer {
+            let busy = optState.isRunning || updState.isBusy
+            let targetInterval = (!uiRecentlyViewed && !busy)
+                ? max(9.0, opts.refreshSeconds * 3.0)
+                : opts.refreshSeconds
+            ensureTimerCadence(interval: targetInterval)
+        }
+
         sendNotification(
             method: "host.menubar.push",
             params: MacMonitorPresenter.menuBarPayload(
@@ -678,9 +754,18 @@ public final class MacMonitorServer: @unchecked Sendable {
                 now: now
             )
         )
-        sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
 
-        if let alert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts, locale: loc) {
+        let stateSig = "\(primaryAlert?.id ?? "none")|\(updState.pendingUpdateCount)|\(optState.isRunning)|\(dispState.keepAwakeEnabled)|\(dispState.disabledExternalDisplayCount)"
+        let stateChanged: Bool = stateLock.withLock {
+            let changed = lastDynamicStateSignature != stateSig
+            lastDynamicStateSignature = stateSig
+            return changed
+        }
+        if forceInvalidate || uiRecentlyViewed || optState.isRunning || updState.isBusy || stateChanged {
+            sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+        }
+
+        if let alert = primaryAlert {
             sendNotification(method: "host.notify", params: [
                 "title": alert.title,
                 "body": alert.message,
@@ -698,20 +783,52 @@ public final class MacMonitorServer: @unchecked Sendable {
         locale: MonitorLocale,
         updates: EnvironmentUpdateUIState
     ) {
+        let signature: String
+        let payload: [String: Any]
         if let alert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snapshot, options: options, locale: locale) {
-            sendNotification(method: "host.badge", params: [
+            signature = "alert:\(alert.badgeText):\(alert.tone)"
+            payload = [
                 "text": alert.badgeText,
                 "tone": alert.tone,
                 "ttlSeconds": 300,
-            ])
+            ]
         } else if updates.pendingUpdateCount > 0 {
-            sendNotification(method: "host.badge", params: [
+            signature = "upd:\(updates.pendingUpdateCount)"
+            payload = [
                 "count": updates.pendingUpdateCount,
                 "tone": "accent",
                 "ttlSeconds": 3600,
-            ])
+            ]
         } else {
-            sendNotification(method: "host.badge", params: [:])
+            signature = "clear"
+            payload = [:]
+        }
+
+        let shouldSend: Bool = stateLock.withLock {
+            if lastBadgeSignature == signature { return false }
+            lastBadgeSignature = signature
+            return true
+        }
+        if shouldSend {
+            sendNotification(method: "host.badge", params: payload)
+        }
+    }
+
+    private func loadUIPrefs(dataDirectory: String?) -> PersistedUIPrefs? {
+        guard let dir = dataDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty else {
+            return nil
+        }
+        let url = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("ui-prefs.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(PersistedUIPrefs.self, from: data)
+    }
+
+    private func persistUIPrefs(processSort: String) {
+        guard let url = stateLock.withLock({ uiPrefsFileURL }) else { return }
+        let record = PersistedUIPrefs(processSort: processSort)
+        if let data = try? JSONEncoder().encode(record) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
         }
     }
 
@@ -728,7 +845,10 @@ public final class MacMonitorServer: @unchecked Sendable {
     }
 
     private func currentSupportsBarsBlock() -> Bool {
-        let ver = stateLock.withLock { hostVersion }
+        let (caps, ver) = stateLock.withLock { (hostCapabilities, hostVersion) }
+        if !caps.isEmpty {
+            return caps.contains("ui.bars")
+        }
         return TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: ver)
     }
 

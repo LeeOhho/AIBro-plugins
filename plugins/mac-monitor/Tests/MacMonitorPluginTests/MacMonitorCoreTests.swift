@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import MacMonitorCore
@@ -536,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.0.1")
+    #expect(obj["version"] as? String == "2.1.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -557,6 +558,8 @@ func manifestJSONValid() throws {
     let keys = Set(options.compactMap { $0["key"] as? String })
     #expect(keys.contains("silentAutoUpdate"))
     #expect(keys.contains("menuBarMetric"))
+    let silentOpt = try #require(options.first { ($0["key"] as? String) == "silentAutoUpdate" })
+    #expect(silentOpt["defaultValue"] as? Bool == false)
 }
 
 // MARK: - Ring Buffer, Sparkline Normalization & v1.2.2 Bars Gating Tests
@@ -2000,4 +2003,428 @@ func exhaustiveLayoutMatrixAndAntiBloat() throws {
     let updIdx = try #require(blocksAllLatest.firstIndex { ($0["id"] as? String) == "page-updates" })
     #expect(updIdx > procIdx)
     #expect((blocksAllLatest[updIdx]["rows"] as? [[String: Any]])?.count == 1)
+}
+
+// MARK: - Regression Tests for v2.1.0 Fixes (External Display Recovery, Updater Security, Direction A, Persistence)
+
+private final class MockDisplayHardwareBackend: DisplayHardwareBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    var topology: DisplayTopologySnapshot
+    var bootTimeSeconds: Int64
+    var onSetEnabled: (@Sendable ([CGDirectDisplayID], Bool) -> [CGDirectDisplayID])?
+    var setEnabledCalls: [(ids: [CGDirectDisplayID], enabled: Bool)] = []
+    var sleepCalls = 0
+
+    init(topology: DisplayTopologySnapshot, bootTimeSeconds: Int64 = 1_700_000_000) {
+        self.topology = topology
+        self.bootTimeSeconds = bootTimeSeconds
+    }
+
+    func inspectTopology(trackedDisabledIDs: Set<CGDirectDisplayID>) -> DisplayTopologySnapshot {
+        lock.withLock { topology }
+    }
+
+    func setDisplaysEnabled(_ displayIDs: [CGDirectDisplayID], enabled: Bool) -> [CGDirectDisplayID] {
+        let handler: (@Sendable ([CGDirectDisplayID], Bool) -> [CGDirectDisplayID])? = lock.withLock {
+            setEnabledCalls.append((displayIDs, enabled))
+            return onSetEnabled
+        }
+        return handler?(displayIDs, enabled) ?? displayIDs
+    }
+
+    func sleepDisplaysNow() -> Bool {
+        lock.withLock { sleepCalls += 1 }
+        return true
+    }
+
+    func currentBootTimeSeconds() -> Int64 {
+        lock.withLock { bootTimeSeconds }
+    }
+}
+
+@Test("LiveDisplayPowerController keeps re-enable option after fast offline teardown, async teardown, plugin restart, and partial unplug")
+func liveDisplayPowerControllerExternalRecoveryRegression() throws {
+    let dataDir = try makeIsolatedTempDir("display-recovery")
+    defer { try? FileManager.default.removeItem(at: dataDir) }
+
+    let builtinID: CGDirectDisplayID = 1
+    let extID: CGDirectDisplayID = 2
+    let t0 = Date(timeIntervalSince1970: 7_000_000)
+
+    // Case 1: Fast offline teardown — `CGSConfigureDisplayEnabled(..., false)` immediately drops extID from CGGetOnlineDisplayList!
+    let fastBackend = MockDisplayHardwareBackend(
+        topology: DisplayTopologySnapshot(
+            allOnlineIDs: [builtinID, extID],
+            hasBuiltinActive: true,
+            activeExternalIDs: [extID],
+            inactiveExternalIDs: [],
+            externalNames: ["Studio Display"],
+            mainDisplayID: builtinID
+        ),
+        bootTimeSeconds: 1_700_000_100
+    )
+    fastBackend.onSetEnabled = { [weak fastBackend] ids, enabled in
+        if !enabled {
+            // Simulate real Apple Silicon WindowServer: disabled display disappears from CGGetOnlineDisplayList immediately!
+            fastBackend?.topology = DisplayTopologySnapshot(
+                allOnlineIDs: [builtinID],
+                hasBuiltinActive: true,
+                activeExternalIDs: [],
+                inactiveExternalIDs: [],
+                externalNames: [],
+                mainDisplayID: builtinID
+            )
+        } else {
+            fastBackend?.topology = DisplayTopologySnapshot(
+                allOnlineIDs: [builtinID, extID],
+                hasBuiltinActive: true,
+                activeExternalIDs: [extID],
+                inactiveExternalIDs: [],
+                externalNames: ["Studio Display"],
+                mainDisplayID: builtinID
+            )
+        }
+        return ids
+    }
+
+    let controller = LiveDisplayPowerController(backend: fastBackend, disableGraceSeconds: 2.5)
+    controller.configureDataDirectory(dataDir.path)
+
+    let offRes = controller.toggleOrSleepExternalDisplay(now: t0)
+    #expect(offRes.success == true)
+    #expect(offRes.mode == "external_disabled")
+
+    // Immediately after turning off (even though extID vanished from CGGetOnlineDisplayList), UI MUST still show restore option!
+    let stateAfterOff = controller.currentState(now: t0.addingTimeInterval(0.01))
+    #expect(stateAfterOff.hasAnyExternalDisplay == true)
+    #expect(stateAfterOff.externalDisplaySessionDisabled == true)
+    #expect(stateAfterOff.disabledExternalDisplayCount == 1)
+    #expect(stateAfterOff.externalDisplayNames == ["Studio Display"])
+
+    // Also stays intact well past the grace window while still offline!
+    let stateLater = controller.currentState(now: t0.addingTimeInterval(60.0))
+    #expect(stateLater.hasAnyExternalDisplay == true)
+    #expect(stateLater.externalDisplaySessionDisabled == true)
+
+    // Case 2: Plugin restarts on the SAME boot -> persisted state restores the "Enable External Display" control!
+    let restartedController = LiveDisplayPowerController(backend: fastBackend, disableGraceSeconds: 2.5)
+    restartedController.configureDataDirectory(dataDir.path)
+    let stateAfterRestart = restartedController.currentState(now: t0.addingTimeInterval(65.0))
+    #expect(stateAfterRestart.hasAnyExternalDisplay == true)
+    #expect(stateAfterRestart.externalDisplaySessionDisabled == true)
+    #expect(stateAfterRestart.externalDisplayNames == ["Studio Display"])
+
+    // Clicking toggle re-enables the offline display ID without filtering it out via allOnlineIDs!
+    let onRes = restartedController.toggleOrSleepExternalDisplay(now: t0.addingTimeInterval(70.0))
+    #expect(onRes.success == true)
+    #expect(onRes.mode == "external_enabled")
+    let stateAfterOn = restartedController.currentState(now: t0.addingTimeInterval(71.0))
+    #expect(stateAfterOn.externalDisplaySessionDisabled == false)
+    #expect(stateAfterOn.activeExternalDisplayCount == 1)
+
+    // Case 3: Async teardown — WindowServer still reports extID active for 200ms after disable returns.
+    let asyncBackend = MockDisplayHardwareBackend(
+        topology: DisplayTopologySnapshot(
+            allOnlineIDs: [builtinID, extID],
+            hasBuiltinActive: true,
+            activeExternalIDs: [extID],
+            inactiveExternalIDs: [],
+            externalNames: ["Mi Monitor"],
+            mainDisplayID: builtinID
+        ),
+        bootTimeSeconds: 1_700_000_100
+    )
+    let asyncController = LiveDisplayPowerController(backend: asyncBackend, disableGraceSeconds: 2.5)
+    #expect(asyncController.toggleOrSleepExternalDisplay(now: t0).mode == "external_disabled")
+    // 100ms later, backend still reports activeExternalIDs=[extID] -> grace window prevents wiping tracked ID!
+    let stateDuringAsync = asyncController.currentState(now: t0.addingTimeInterval(0.1))
+    #expect(stateDuringAsync.externalDisplaySessionDisabled == true)
+    #expect(stateDuringAsync.activeExternalDisplayCount == 0)
+    // If monitor genuinely stays active AFTER grace window (e.g. user re-enabled in System Settings), state auto-clears.
+    let stateAfterExternalWake = asyncController.currentState(now: t0.addingTimeInterval(5.0))
+    #expect(stateAfterExternalWake.externalDisplaySessionDisabled == false)
+    #expect(stateAfterExternalWake.activeExternalDisplayCount == 1)
+
+    // Case 4: After system reboot (bootTime changes), stale persisted disabled state is discarded cleanly.
+    let rebootDir = try makeIsolatedTempDir("display-reboot")
+    defer { try? FileManager.default.removeItem(at: rebootDir) }
+    let preRebootController = LiveDisplayPowerController(backend: fastBackend, disableGraceSeconds: 2.5)
+    preRebootController.configureDataDirectory(rebootDir.path)
+    _ = preRebootController.toggleOrSleepExternalDisplay(now: t0)
+
+    let postRebootBackend = MockDisplayHardwareBackend(
+        topology: DisplayTopologySnapshot(
+            allOnlineIDs: [builtinID],
+            hasBuiltinActive: true,
+            activeExternalIDs: [],
+            inactiveExternalIDs: [],
+            externalNames: [],
+            mainDisplayID: builtinID
+        ),
+        bootTimeSeconds: 1_700_099_999 // Different boot!
+    )
+    let postRebootController = LiveDisplayPowerController(backend: postRebootBackend, disableGraceSeconds: 2.5)
+    postRebootController.configureDataDirectory(rebootDir.path)
+    #expect(postRebootController.currentState(now: t0.addingTimeInterval(100)).hasAnyExternalDisplay == false)
+
+    // Case 5: If user physically unplugged the disabled display and clicks restore -> clears zombie state cleanly.
+    let unpluggedBackend = MockDisplayHardwareBackend(
+        topology: DisplayTopologySnapshot(
+            allOnlineIDs: [builtinID, extID],
+            hasBuiltinActive: true,
+            activeExternalIDs: [extID],
+            inactiveExternalIDs: [],
+            externalNames: ["Dell"],
+            mainDisplayID: builtinID
+        )
+    )
+    unpluggedBackend.onSetEnabled = { [weak unpluggedBackend] ids, enabled in
+        if !enabled {
+            unpluggedBackend?.topology = DisplayTopologySnapshot(
+                allOnlineIDs: [builtinID],
+                hasBuiltinActive: true,
+                activeExternalIDs: [],
+                inactiveExternalIDs: [],
+                externalNames: [],
+                mainDisplayID: builtinID
+            )
+            return ids
+        }
+        return [] // Simulate unplugged monitor refusing re-enable
+    }
+    let unpluggedController = LiveDisplayPowerController(backend: unpluggedBackend, disableGraceSeconds: 2.5)
+    #expect(unpluggedController.toggleOrSleepExternalDisplay(now: t0).mode == "external_disabled")
+    let failedRestore = unpluggedController.toggleOrSleepExternalDisplay(now: t0.addingTimeInterval(10))
+    #expect(failedRestore.success == false)
+    #expect(failedRestore.mode == "restore_failed")
+    #expect(unpluggedController.currentState(now: t0.addingTimeInterval(11)).hasAnyExternalDisplay == false)
+}
+
+@Test("Updater enforces AI-only silent auto-update scope, TeamID signing check, chronological Cask arm64 ranking, and HTTPS SSRF guard")
+func updaterSecurityScopeAndParserHardening() throws {
+    // 1. Silent auto-update guardrail: general system formulae & breaking major SemVer upgrades are excluded
+    let postgres = EnvironmentSoftwareItem(
+        id: "brew-postgresql",
+        name: "postgresql",
+        kind: .cli,
+        sourceLabel: "Homebrew",
+        installedVersion: "16.1",
+        latestVersion: "17.0",
+        updateSource: .homebrewFormula(name: "postgresql"),
+        status: .updateAvailable,
+        silentAutoUpdateEligible: EnvironmentUpdateAlgorithms.isCuratedAICLI("postgresql")
+    )
+    #expect(postgres.silentAutoUpdateEligible == false)
+    #expect(postgres.canOneClickUpdate == true)
+    #expect(postgres.canSilentAutoUpdate == false)
+
+    let claudePatch = EnvironmentSoftwareItem(
+        id: "npm-@anthropic-ai/claude-code",
+        name: "@anthropic-ai/claude-code",
+        kind: .cli,
+        sourceLabel: "npm",
+        installedVersion: "2.1.10",
+        latestVersion: "2.1.12",
+        updateSource: .npmGlobal(package: "@anthropic-ai/claude-code", npmExecutable: "/opt/homebrew/bin/npm", binDir: "/opt/homebrew/bin"),
+        status: .updateAvailable,
+        silentAutoUpdateEligible: EnvironmentUpdateAlgorithms.isCuratedAICLI("@anthropic-ai/claude-code")
+    )
+    #expect(claudePatch.canSilentAutoUpdate == true)
+
+    let claudeMajorJump = EnvironmentSoftwareItem(
+        id: "npm-claude-major",
+        name: "@anthropic-ai/claude-code",
+        kind: .cli,
+        sourceLabel: "npm",
+        installedVersion: "2.9.0",
+        latestVersion: "3.0.0",
+        updateSource: .npmGlobal(package: "@anthropic-ai/claude-code", npmExecutable: "/opt/homebrew/bin/npm", binDir: "/opt/homebrew/bin"),
+        status: .updateAvailable,
+        silentAutoUpdateEligible: true
+    )
+    #expect(claudeMajorJump.canOneClickUpdate == true)
+    #expect(claudeMajorJump.canSilentAutoUpdate == false)
+
+    // 2. Homebrew Cask JSON arm64 variation chooses newer macOS codename (tahoe > sequoia > sonoma > ventura), NOT alphabetical
+    let caskJSON = """
+    {
+      "version": "1.0.0",
+      "url": "https://cdn.example.com/x64.zip",
+      "variations": {
+        "arm64_ventura": { "version": "1.0.0", "url": "https://cdn.example.com/ventura.zip" },
+        "arm64_sonoma": { "version": "1.1.0", "url": "https://cdn.example.com/sonoma.zip" },
+        "arm64_sequoia": { "version": "1.2.0", "url": "https://cdn.example.com/sequoia.zip" },
+        "arm64_tahoe": { "version": "1.3.0", "url": "https://cdn.example.com/tahoe.zip" }
+      }
+    }
+    """.data(using: .utf8)!
+    let parsedCask = try #require(EnvironmentUpdateAlgorithms.parseHomebrewCaskJSON(caskJSON, preferArm64: true))
+    #expect(parsedCask.version == "1.3.0")
+    #expect(parsedCask.downloadURL == "https://cdn.example.com/tahoe.zip")
+
+    // 3. ChatGPT / ChatGPT Classic / Codex descriptors stay cleanly separated
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.openai.codex", appFileName: "ChatGPT.app")?.homebrewCaskToken == "chatgpt")
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.openai.chat", appFileName: "ChatGPT.app")?.homebrewCaskToken == "chatgpt-classic")
+    #expect(AIDesktopAppCatalog.match(bundleID: "com.openai.codex.desktop", appFileName: "Codex.app")?.homebrewCaskToken == "codex-app")
+
+    // 4. Codesign TeamIdentifier parser + atomicReplaceApp TeamID mismatch rejection
+    let sampleCodesign = "Executable=/Applications/App.app/Contents/MacOS/App\nTeamIdentifier=ABCDE12345\n"
+    #expect(EnvironmentUpdateAlgorithms.parseCodesignTeamIdentifier(sampleCodesign) == "ABCDE12345")
+    #expect(EnvironmentUpdateAlgorithms.parseCodesignTeamIdentifier("TeamIdentifier=not set\n") == nil)
+
+    let root = try makeIsolatedTempDir("teamid")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let fm = FileManager.default
+    func makeApp(_ name: String) throws -> URL {
+        let app = root.appendingPathComponent("\(name).app", isDirectory: true)
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.example.ai", "CFBundleShortVersionString": "1.0.0"],
+            format: .xml,
+            options: 0
+        )
+        try data.write(to: contents.appendingPathComponent("Info.plist"))
+        return app
+    }
+    let installedApp = try makeApp("Installed")
+    let spoofedApp = try makeApp("Spoofed")
+    let teamMismatch = AtomicAppBundleInstaller.atomicReplaceApp(
+        stagedAppURL: spoofedApp,
+        targetAppURL: installedApp,
+        expectedBundleID: "com.example.ai",
+        verifyCodesign: false,
+        teamIdentifierProvider: { url in url == installedApp ? "LEGITTEAM1" : "EVILTEAM99" }
+    )
+    if case let .failed(reason) = teamMismatch {
+        #expect(reason.contains("签名主体"))
+        #expect(EnvironmentUpdateAlgorithms.localizedFailureReason(reason, locale: .en).contains("Team ID"))
+    } else {
+        Issue.record("Expected TeamIdentifier mismatch failure, got \(teamMismatch)")
+    }
+
+    // 5. HTTPS SSRF / downgrade URL validator & GitHub redirect tag parser
+    #expect(BoundedHTTPSClient.isSafeExternalHTTPSURL(URL(string: "https://formulae.brew.sh/api/cask/chatgpt.json")!) == true)
+    #expect(BoundedHTTPSClient.isSafeExternalHTTPSURL(URL(string: "http://formulae.brew.sh/api/cask/chatgpt.json")!) == false)
+    #expect(BoundedHTTPSClient.isSafeExternalHTTPSURL(URL(string: "https://127.0.0.1/evil")!) == false)
+    #expect(BoundedHTTPSClient.isSafeExternalHTTPSURL(URL(string: "https://[::1]/evil")!) == false)
+    #expect(BoundedHTTPSClient.isSafeExternalHTTPSURL(URL(string: "https://192.168.1.5/evil")!) == false)
+    #expect(BoundedHTTPSClient.isSafeExternalHTTPSURL(URL(string: "https://169.254.169.254/latest")!) == false)
+    #expect(EnvironmentUpdateAlgorithms.parseGitHubRedirectLocationTag("https://github.com/astral-sh/uv/releases/tag/v0.14.2") == "0.14.2")
+}
+
+@Test("Protocol, Direction A tone/hero discipline, hostCapabilities gating, processSort persistence, and 7-day build cache protection")
+func protocolVisualSpecPersistenceAndBuildCacheSafety() throws {
+    let t0 = Date(timeIntervalSince1970: 8_000_000)
+    let snap = makeFixtureSnapshot(now: t0)
+    let opts = MonitorOptions()
+    let allowedMenuBarTones: Set<String> = ["neutral", "healthy", "warning", "critical"]
+
+    // 1. Menu bar tones strictly match PluginMenuBarTone across idle, updating, and optimizing phases
+    let runningUpdate = EnvironmentUpdateUIState(
+        phase: .updating(stepIndex: 1, totalSteps: 2, currentName: "ChatGPT", progressFraction: 0.4, updatedSoFar: 0, wasSilent: false),
+        items: [],
+        lastCheckedAt: t0
+    )
+    let runningOpt = OptimizationUIState(
+        phase: .running(stepIndex: 2, totalSteps: 6, currentStep: .browserAndElectronCaches, progressFraction: 0.35, reclaimedBytesSoFar: 0, removedItemsSoFar: 0, startedAt: t0)
+    )
+    for (optState, updState) in [(OptimizationUIState.idle, EnvironmentUpdateUIState.empty), (.idle, runningUpdate), (runningOpt, .empty)] {
+        let mb = MacMonitorPresenter.menuBarPayload(snapshot: snap, options: opts, locale: .en, optimization: optState, updates: updState, now: t0)
+        let tone = try #require(mb["tone"] as? String)
+        #expect(allowedMenuBarTones.contains(tone), "Invalid menuBar tone: \(tone)")
+    }
+
+    // 2. Main page NEVER emits more than 1 hero block even when both update & optimization finished recently
+    let doneUpd = EnvironmentUpdateUIState(
+        phase: .finished(
+            summary: EnvironmentUpdateSummary(completedAt: t0, updatedCount: 1, deferredCount: 0, failedCount: 0, totalAttempted: 1, durationSeconds: 2.0, wasSilent: false, updatedNames: ["ChatGPT", "uv"]),
+            dismissed: false
+        ),
+        items: [],
+        lastCheckedAt: t0
+    )
+    let doneOpt = OptimizationUIState(
+        phase: .finished(
+            summary: OptimizationSummary(completedAt: t0, succeededSteps: 6, totalSteps: 6, reclaimedBytes: 2_000_000, removedItems: 5, durationSeconds: 1.2, totalRuns: 1, lifetimeReclaimedBytes: 2_000_000),
+            dismissed: false
+        )
+    )
+    let pageEN = MacMonitorPresenter.pageDocument(
+        snapshot: snap,
+        options: opts,
+        supportsBarsBlock: true,
+        locale: .en,
+        optimization: doneOpt,
+        updates: doneUpd,
+        now: t0
+    )
+    let pageBlocks = try #require(pageEN["blocks"] as? [[String: Any]])
+    let heroBlocks = pageBlocks.filter { ($0["type"] as? String) == "hero" }
+    #expect(heroBlocks.count == 1)
+    // English list joiner uses ", " instead of Chinese "、"
+    let heroSub = try #require(heroBlocks[0]["subtitle"] as? String)
+    #expect(heroSub.contains("ChatGPT, uv"))
+    #expect(!heroSub.contains("、"))
+
+    // 3. Server respects `hostCapabilities` (`ui.bars`) and persists `processSort` across restarts
+    let dataDir = try makeIsolatedTempDir("server-prefs")
+    defer { try? FileManager.default.removeItem(at: dataDir) }
+
+    let captured1 = CapturedMessages()
+    let server1 = MacMonitorServer(collector: MockCollector(snapshot: snap), writer: { captured1.append($0) }, enableTimer: false)
+    server1.handleMessageSync([
+        "id": "h1",
+        "method": "plugin.handshake",
+        "params": [
+            "hostVersion": "1.1.0",
+            "hostCapabilities": ["ui.bars", "ui.bentoMetrics"],
+            "dataDirectory": dataDir.path,
+        ],
+    ], now: t0)
+    server1.handleMessageSync(["id": "p1", "method": "page.render", "params": [:]], now: t0.addingTimeInterval(0.05))
+    let p1 = try #require(captured1.all().first { ($0["id"] as? String) == "p1" }?["result"] as? [String: Any])
+    let p1Blocks = try #require(p1["blocks"] as? [[String: Any]])
+    #expect(p1Blocks.contains { ($0["type"] as? String) == "bars" } == true)
+
+    // Toggle sort to memory -> persisted in dataDirectory/ui-prefs.json
+    server1.handleMessageSync(["id": "s1", "method": "page.action", "params": ["actionId": "toggle-sort"]], now: t0.addingTimeInterval(0.1))
+
+    let captured2 = CapturedMessages()
+    let server2 = MacMonitorServer(collector: MockCollector(snapshot: snap), writer: { captured2.append($0) }, enableTimer: false)
+    server2.handleMessageSync([
+        "id": "h2",
+        "method": "plugin.handshake",
+        "params": [
+            "hostVersion": "1.4.0",
+            "hostCapabilities": ["ui.bentoMetrics"], // explicitly without ui.bars
+            "dataDirectory": dataDir.path,
+        ],
+    ], now: t0.addingTimeInterval(1.0))
+    server2.handleMessageSync(["id": "p2", "method": "page.render", "params": [:]], now: t0.addingTimeInterval(1.05))
+    let p2 = try #require(captured2.all().first { ($0["id"] as? String) == "p2" }?["result"] as? [String: Any])
+    let p2Blocks = try #require(p2["blocks"] as? [[String: Any]])
+    #expect(p2Blocks.contains { ($0["type"] as? String) == "bars" } == false)
+    let procsBlock = try #require(p2Blocks.first { ($0["id"] as? String) == "page-processes" })
+    #expect((procsBlock["title"] as? String)?.contains("内存") == true)
+
+    // 4. Build cache 7-day protection: hot go-build cache (2h old) stays warm; stale cache (10d old) is reclaimed
+    let fakeHome = try makeIsolatedTempDir("dev-cache-age")
+    defer { try? FileManager.default.removeItem(at: fakeHome) }
+    let fm = FileManager.default
+    let goCache = fakeHome.appendingPathComponent("Library/Caches/go-build", isDirectory: true)
+    try fm.createDirectory(at: goCache, withIntermediateDirectories: true)
+    let hotObj = goCache.appendingPathComponent("hot.a")
+    let staleObj = goCache.appendingPathComponent("stale.a")
+    try Data(repeating: 0x01, count: 4096).write(to: hotObj)
+    try Data(repeating: 0x02, count: 8192).write(to: staleObj)
+    try fm.setAttributes([.modificationDate: t0.addingTimeInterval(-7200)], ofItemAtPath: hotObj.path)
+    try fm.setAttributes([.modificationDate: t0.addingTimeInterval(-10 * 86_400)], ofItemAtPath: staleObj.path)
+
+    let devPlan = SafeDirectorySweeper.planDeveloperToolCacheCleanup(homeDirectory: fakeHome, now: t0)
+    let devRes = SafeDirectorySweeper.execute(plan: devPlan)
+    #expect(devRes.removedCount == 1)
+    #expect(devRes.reclaimedBytes == 8192)
+    #expect(fm.fileExists(atPath: hotObj.path))
+    #expect(!fm.fileExists(atPath: staleObj.path))
 }

@@ -98,16 +98,23 @@ public enum AIDesktopAppCatalog {
     public static let descriptors: [AIDesktopAppDescriptor] = [
         AIDesktopAppDescriptor(
             displayName: "ChatGPT",
-            bundleIDs: ["com.openai.codex", "com.openai.chat"],
+            bundleIDs: ["com.openai.codex"],
             appNames: ["chatgpt"],
             homebrewCaskToken: "chatgpt",
             fallbackSparkleURL: "https://persistent.oaistatic.com/codex-app-prod/appcast.xml"
         ),
         AIDesktopAppDescriptor(
+            displayName: "ChatGPT Classic",
+            bundleIDs: ["com.openai.chat"],
+            appNames: ["chatgpt classic"],
+            homebrewCaskToken: "chatgpt-classic"
+        ),
+        AIDesktopAppDescriptor(
             displayName: "Codex",
             bundleIDs: ["com.openai.codex.desktop"],
             appNames: ["codex"],
-            homebrewCaskToken: "codex-app"
+            homebrewCaskToken: "codex-app",
+            fallbackSparkleURL: "https://persistent.oaistatic.com/codex-app-prod/appcast.xml"
         ),
         AIDesktopAppDescriptor(
             displayName: "ZCode",
@@ -260,30 +267,89 @@ public enum AIDesktopAppCatalog {
     }
 }
 
-// MARK: - Synchronous Bounded HTTPS Fetcher (For Official Feeds & Archives)
+// MARK: - Synchronous Bounded HTTPS Fetcher (Strict HTTPS + Redirect Downgrade & SSRF Guard)
+
+private final class StrictHTTPSRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let allowRedirects: Bool
+
+    init(allowRedirects: Bool = true) {
+        self.allowRedirects = allowRedirects
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard allowRedirects,
+              let targetURL = request.url,
+              BoundedHTTPSClient.isSafeExternalHTTPSURL(targetURL) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
 
 public enum BoundedHTTPSClient {
     private static let maxFeedBytes = 4 * 1_024 * 1_024
     public static let maxArchiveBytes: Int64 = 2 * 1_073_741_824 // 2 GiB safety cap
 
+    private static let sharedFeedDelegate = StrictHTTPSRedirectDelegate(allowRedirects: true)
+    private static let sharedNoRedirectDelegate = StrictHTTPSRedirectDelegate(allowRedirects: false)
+
+    private static let sharedFeedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10.0
+        config.timeoutIntervalForResource = 15.0
+        return URLSession(configuration: config, delegate: sharedFeedDelegate, delegateQueue: nil)
+    }()
+
+    private static let sharedNoRedirectSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6.0
+        config.timeoutIntervalForResource = 8.0
+        return URLSession(configuration: config, delegate: sharedNoRedirectDelegate, delegateQueue: nil)
+    }()
+
+    /// Validates that a URL is strictly HTTPS targeting a public external host (never loopback/LAN/link-local).
+    public static func isSafeExternalHTTPSURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawHost.isEmpty else {
+            return false
+        }
+        let host = rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+            ? String(rawHost.dropFirst().dropLast())
+            : rawHost
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
+            return false
+        }
+        if host == "::1" || host == "::" || host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
+            return false
+        }
+        // Reject IPv4 loopback, link-local, RFC1918 private networks, and 0.0.0.0
+        let octets = host.split(separator: ".").compactMap { Int($0) }
+        if octets.count == 4 && octets.allSatisfy({ (0...255).contains($0) }) {
+            let a = octets[0]
+            let b = octets[1]
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 169 && b == 254 { return false }
+            if a == 172 && (16...31).contains(b) { return false }
+            if a == 192 && b == 168 { return false }
+        }
+        return true
+    }
+
     public static func fetchData(urlString: String, timeoutSeconds: TimeInterval = 8.0) -> Data? {
-        guard let url = URL(string: urlString),
-              url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
-              !host.isEmpty,
-              host != "localhost",
-              host != "127.0.0.1" else {
+        guard let url = URL(string: urlString), isSafeExternalHTTPSURL(url) else {
             return nil
         }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeoutSeconds
-        config.timeoutIntervalForResource = timeoutSeconds + 2.0
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-
-        var request = URLRequest(url: url)
-        request.setValue("AIBro-AIEnv/2.0 (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+        var request = URLRequest(url: url, timeoutInterval: timeoutSeconds)
+        request.setValue("AIBro-AIEnv/\(MacMonitorPresenter.pluginVersion) (macOS; arm64)", forHTTPHeaderField: "User-Agent")
 
         let sem = DispatchSemaphore(value: 0)
         final class ResultBox: @unchecked Sendable {
@@ -291,7 +357,7 @@ public enum BoundedHTTPSClient {
         }
         let box = ResultBox()
 
-        let task = session.dataTask(with: request) { data, response, error in
+        let task = sharedFeedSession.dataTask(with: request) { data, response, error in
             defer { sem.signal() }
             guard error == nil,
                   let http = response as? HTTPURLResponse,
@@ -303,8 +369,45 @@ public enum BoundedHTTPSClient {
             box.data = data
         }
         task.resume()
-        _ = sem.wait(timeout: .now() + timeoutSeconds + 3.0)
+        if sem.wait(timeout: .now() + timeoutSeconds + 2.0) == .timedOut {
+            task.cancel()
+            return nil
+        }
         return box.data
+    }
+
+    /// Resolves `https://github.com/<owner>/<repo>/releases/latest` via HTTP 302 `Location` header
+    /// without consuming unauthenticated GitHub REST API rate limits (60 req/hr per IP).
+    public static func fetchGitHubLatestTagViaRedirect(repo: String, timeoutSeconds: TimeInterval = 6.0) -> String? {
+        guard let url = URL(string: "https://github.com/\(repo)/releases/latest"),
+              isSafeExternalHTTPSURL(url) else {
+            return nil
+        }
+        var request = URLRequest(url: url, timeoutInterval: timeoutSeconds)
+        request.httpMethod = "HEAD"
+        request.setValue("AIBro-AIEnv/\(MacMonitorPresenter.pluginVersion) (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+
+        let sem = DispatchSemaphore(value: 0)
+        final class LocationBox: @unchecked Sendable { var location: String? }
+        let box = LocationBox()
+
+        let task = sharedNoRedirectSession.dataTask(with: request) { _, response, error in
+            defer { sem.signal() }
+            guard error == nil, let http = response as? HTTPURLResponse else { return }
+            if (300...399).contains(http.statusCode),
+               let loc = http.value(forHTTPHeaderField: "Location") {
+                box.location = loc
+            } else if let finalURL = http.url?.absoluteString {
+                box.location = finalURL
+            }
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + timeoutSeconds + 2.0) == .timedOut {
+            task.cancel()
+            return nil
+        }
+        guard let location = box.location else { return nil }
+        return EnvironmentUpdateAlgorithms.parseGitHubRedirectLocationTag(location)
     }
 
     public static func downloadFile(
@@ -312,23 +415,19 @@ public enum BoundedHTTPSClient {
         to destinationURL: URL,
         timeoutSeconds: TimeInterval = 180.0
     ) -> Bool {
-        guard let url = URL(string: urlString),
-              url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
-              !host.isEmpty,
-              host != "localhost",
-              host != "127.0.0.1" else {
+        guard let url = URL(string: urlString), isSafeExternalHTTPSURL(url) else {
             return false
         }
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20.0
         config.timeoutIntervalForResource = timeoutSeconds
-        let session = URLSession(configuration: config)
+        let delegate = StrictHTTPSRedirectDelegate(allowRedirects: true)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         var request = URLRequest(url: url)
-        request.setValue("AIBro-AIEnv/2.0 (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+        request.setValue("AIBro-AIEnv/\(MacMonitorPresenter.pluginVersion) (macOS; arm64)", forHTTPHeaderField: "User-Agent")
 
         let sem = DispatchSemaphore(value: 0)
         final class Box: @unchecked Sendable { var ok = false }
@@ -353,7 +452,10 @@ public enum BoundedHTTPSClient {
             }
         }
         task.resume()
-        _ = sem.wait(timeout: .now() + timeoutSeconds + 5.0)
+        if sem.wait(timeout: .now() + timeoutSeconds + 5.0) == .timedOut {
+            task.cancel()
+            return false
+        }
         return box.ok
     }
 }
@@ -397,13 +499,28 @@ public enum AtomicAppBundleInstaller {
         return actual == expectedBase64.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Extracts the Apple Developer TeamIdentifier of an `.app` bundle using `/usr/bin/codesign -dv --verbose=2`.
+    public static func readCodesignTeamIdentifier(appURL: URL) -> String? {
+        guard let res = BoundedCommandRunner.runWithResult(
+            executable: "/usr/bin/codesign",
+            arguments: ["-dv", "--verbose=2", appURL.path],
+            timeoutSeconds: 8.0,
+            captureStderr: true
+        ), !res.timedOut, res.exitCode == 0 else {
+            return nil
+        }
+        return EnvironmentUpdateAlgorithms.parseCodesignTeamIdentifier(res.stderrText + "\n" + res.stdoutText)
+    }
+
     /// Atomically swaps `stagedAppURL` into `targetAppURL` with automatic rollback on failure,
-    /// enforcing bundle-ID match, optional codesign verification, and user-writability (zero root prompts).
+    /// enforcing bundle-ID match, optional codesign + signing TeamIdentifier match, same-volume staging,
+    /// and user-writability (zero root prompts).
     public static func atomicReplaceApp(
         stagedAppURL: URL,
         targetAppURL: URL,
         expectedBundleID: String,
-        verifyCodesign: Bool = true
+        verifyCodesign: Bool = true,
+        teamIdentifierProvider: ((URL) -> String?)? = nil
     ) -> InstallResult {
         let fm = FileManager.default
         guard fm.fileExists(atPath: stagedAppURL.path),
@@ -434,25 +551,50 @@ public enum AtomicAppBundleInstaller {
             }
         }
 
+        // Supply-chain guard: if the currently installed app has a Developer TeamIdentifier,
+        // the replacement app MUST be signed by the exact same TeamIdentifier.
+        if verifyCodesign || teamIdentifierProvider != nil {
+            let reader = teamIdentifierProvider ?? readCodesignTeamIdentifier(appURL:)
+            if let existingTeam = reader(targetAppURL), !existingTeam.isEmpty {
+                let stagedTeam = reader(stagedAppURL)
+                guard stagedTeam == existingTeam else {
+                    return .failed("开发者签名主体不匹配，已中止替换")
+                }
+            }
+        }
+
         let parentDir = targetAppURL.deletingLastPathComponent()
-        let backupURL = parentDir.appendingPathComponent(".\(targetAppURL.lastPathComponent).aibro-backup-\(UUID().uuidString)")
+        let token = UUID().uuidString
+        let stagedInParentURL = parentDir.appendingPathComponent(".\(targetAppURL.lastPathComponent).aibro-new-\(token)")
+        let backupURL = parentDir.appendingPathComponent(".\(targetAppURL.lastPathComponent).aibro-backup-\(token)")
+
+        // Stage the complete new bundle on the SAME filesystem before touching `targetAppURL`
+        // so the swap itself is two instant POSIX renames with zero half-copied app window.
+        do {
+            try fm.copyItem(at: stagedAppURL, to: stagedInParentURL)
+        } catch {
+            try? fm.removeItem(at: stagedInParentURL)
+            return .failed("无法准备临时应用副本，已取消替换")
+        }
 
         do {
             try fm.moveItem(at: targetAppURL, to: backupURL)
         } catch {
+            try? fm.removeItem(at: stagedInParentURL)
             return .failed("无法备份现有应用，已取消替换")
         }
 
         do {
-            try fm.copyItem(at: stagedAppURL, to: targetAppURL)
+            try fm.moveItem(at: stagedInParentURL, to: targetAppURL)
         } catch {
-            // Instant rollback on copy/move failure
+            // Instant rollback on rename failure
+            try? fm.removeItem(at: stagedInParentURL)
             try? fm.removeItem(at: targetAppURL)
             try? fm.moveItem(at: backupURL, to: targetAppURL)
             return .failed("写入新版本失败，已自动回滚")
         }
 
-        // Clear quarantine flag ONLY after codesign + checksum already passed
+        // Clear quarantine flag ONLY after codesign + TeamID + checksum already passed
         _ = BoundedCommandRunner.run(
             executable: "/usr/bin/xattr",
             arguments: ["-dr", "com.apple.quarantine", targetAppURL.path],
@@ -472,7 +614,8 @@ public enum AtomicAppBundleInstaller {
         expectedBundleID: String,
         appName: String,
         silent: Bool,
-        runningBundleIDsProvider: any RunningAppBundleProviding
+        runningBundleIDsProvider: any RunningAppBundleProviding,
+        cancellation: CommandCancellation? = nil
     ) -> InstallResult {
         let lowerBundleID = expectedBundleID.lowercased()
         let isRunning = (runningBundleIDsProvider.activeBundleIdentifiers() ?? []).contains(lowerBundleID)
@@ -523,7 +666,8 @@ public enum AtomicAppBundleInstaller {
             guard BoundedCommandRunner.run(
                 executable: "/usr/bin/hdiutil",
                 arguments: ["attach", "-nobrowse", "-readonly", "-noverify", "-mountpoint", mountDir.path, archiveFile.path],
-                timeoutSeconds: 30.0
+                timeoutSeconds: 30.0,
+                cancellation: cancellation
             ) != nil else {
                 return .failed("挂载 DMG 映像失败")
             }
@@ -549,7 +693,8 @@ public enum AtomicAppBundleInstaller {
             guard BoundedCommandRunner.run(
                 executable: "/usr/bin/ditto",
                 arguments: ["-xk", archiveFile.path, extractDir.path],
-                timeoutSeconds: 45.0
+                timeoutSeconds: 45.0,
+                cancellation: cancellation
             ) != nil else {
                 return .failed("解压 ZIP 更新包失败")
             }
@@ -634,18 +779,26 @@ public protocol EnvironmentScanning: Sendable {
 
 public protocol EnvironmentItemUpdating: Sendable {
     func update(item: EnvironmentSoftwareItem, silent: Bool) -> AtomicAppBundleInstaller.InstallResult
+    func verifyInstalledVersion(for item: EnvironmentSoftwareItem) -> String?
+}
+
+public extension EnvironmentItemUpdating {
+    func verifyInstalledVersion(for item: EnvironmentSoftwareItem) -> String? { nil }
 }
 
 public struct LiveEnvironmentScanner: EnvironmentScanning {
     private let homeDirectory: URL
     private let runningAppsProvider: any RunningAppBundleProviding
+    private let cancellation: CommandCancellation?
 
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        runningAppsProvider: any RunningAppBundleProviding = ProcessBundleIdentifierProvider()
+        runningAppsProvider: any RunningAppBundleProviding = ProcessBundleIdentifierProvider(),
+        cancellation: CommandCancellation? = nil
     ) {
         self.homeDirectory = homeDirectory
         self.runningAppsProvider = runningAppsProvider
+        self.cancellation = cancellation
     }
 
     public func scanEnvironment(onProgress: @escaping @Sendable (_ fraction: Double, _ detail: String) -> Void) -> [EnvironmentSoftwareItem] {
@@ -660,48 +813,47 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             installedBrewCasks: installedBrewCasks,
             runningBundleIDs: runningBundleIDs
         )
+        if cancellation?.isCancelled == true { return [] }
 
         onProgress(0.45, "扫描 Homebrew 与 npm CLI…")
         var discoveredCLINames: Set<String> = []
-        if let brewPath {
-            let brewItems = scanHomebrewFormulae(brewPath: brewPath, pathEnv: pathEnv)
-            for item in brewItems {
+        func recordCLIs(_ found: [EnvironmentSoftwareItem]) {
+            for item in found {
                 discoveredCLINames.insert(item.name.lowercased())
+                discoveredCLINames.insert(EnvironmentUpdateAlgorithms.canonicalCLIName(fromPackage: item.name))
                 items.append(item)
             }
         }
 
+        if let brewPath {
+            recordCLIs(scanHomebrewFormulae(brewPath: brewPath, pathEnv: pathEnv))
+        }
         if let npmPath = CLIPathResolver.findExecutable("npm", in: searchDirs) {
             let npmBinDir = (npmPath as NSString).deletingLastPathComponent
-            let npmItems = scanNpmGlobalCLIs(npmPath: npmPath, binDir: npmBinDir, pathEnv: pathEnv)
-            for item in npmItems {
-                discoveredCLINames.insert(item.name.lowercased())
-                items.append(item)
-            }
+            recordCLIs(scanNpmGlobalCLIs(npmPath: npmPath, binDir: npmBinDir, pathEnv: pathEnv))
         }
-
         if let pnpmPath = CLIPathResolver.findExecutable("pnpm", in: searchDirs) {
             let pnpmBinDir = (pnpmPath as NSString).deletingLastPathComponent
-            items.append(contentsOf: scanPnpmGlobalCLIs(pnpmPath: pnpmPath, binDir: pnpmBinDir, pathEnv: pathEnv))
+            recordCLIs(scanPnpmGlobalCLIs(pnpmPath: pnpmPath, binDir: pnpmBinDir, pathEnv: pathEnv))
         }
-
         if let bunPath = CLIPathResolver.findExecutable("bun", in: searchDirs) {
             let bunBinDir = (bunPath as NSString).deletingLastPathComponent
-            items.append(contentsOf: scanBunGlobalCLIs(bunPath: bunPath, binDir: bunBinDir))
+            recordCLIs(scanBunGlobalCLIs(bunPath: bunPath, binDir: bunBinDir))
         }
+        if cancellation?.isCancelled == true { return [] }
 
         onProgress(0.75, "扫描 uv / pipx 与独立 CLI…")
         if let uvPath = CLIPathResolver.findExecutable("uv", in: searchDirs) {
-            items.append(contentsOf: scanUvToolCLIs(uvPath: uvPath, pathEnv: pathEnv))
+            recordCLIs(scanUvToolCLIs(uvPath: uvPath, pathEnv: pathEnv))
         }
         if let pipxPath = CLIPathResolver.findExecutable("pipx", in: searchDirs) {
-            items.append(contentsOf: scanPipxCLIs(pipxPath: pipxPath, pathEnv: pathEnv))
+            recordCLIs(scanPipxCLIs(pipxPath: pipxPath, pathEnv: pathEnv))
         }
 
         items.append(contentsOf: scanStandaloneSelfUpdatingCLIs(
             searchDirs: searchDirs,
             pathEnv: pathEnv,
-            alreadyManagedByBrew: discoveredCLINames
+            alreadyManagedByPackageManager: discoveredCLINames
         ))
 
         onProgress(0.95, "整理版本状态…")
@@ -716,7 +868,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
                   executable: brewPath,
                   arguments: ["list", "--cask"],
                   timeoutSeconds: 6.0,
-                  extraEnvironment: ["PATH": pathEnv, "HOMEBREW_NO_AUTO_UPDATE": "1"]
+                  extraEnvironment: ["PATH": pathEnv, "HOMEBREW_NO_AUTO_UPDATE": "1"],
+                  cancellation: cancellation
               ).map({ String(decoding: $0, as: UTF8.self) }) else {
             return []
         }
@@ -791,6 +944,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
 
         for entry in discovered {
             opQueue.addOperation {
+                guard self.cancellation?.isCancelled != true else { return }
                 let resolved = self.resolveAIAppUpdate(
                     appURL: entry.appURL,
                     sparkleFeedURL: entry.sparkleFeedURL,
@@ -813,7 +967,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
                     installPath: entry.appURL.path,
                     updateSource: resolved.source,
                     status: hasUpdate ? .updateAvailable : .upToDate,
-                    isRunning: entry.isRunning
+                    isRunning: entry.isRunning,
+                    silentAutoUpdateEligible: true
                 )
                 collector.append(built)
             }
@@ -829,7 +984,6 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
         installedVersion: String,
         installedBrewCasks: Set<String>
     ) -> (latestVersion: String?, source: EnvironmentUpdateSource) {
-        // Helper: try Electron app-update.yml
         func tryElectronYML() -> (String, EnvironmentUpdateSource)? {
             let ymlURL = appURL.appendingPathComponent("Contents/Resources/app-update.yml", isDirectory: false)
             guard let cfg = try? String(contentsOf: ymlURL, encoding: .utf8),
@@ -842,7 +996,6 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             return (rel.version, .directArchive(url: rel.downloadURL, sha256: nil, sha512Base64: rel.sha512Base64))
         }
 
-        // Helper: try Homebrew Cask JSON API
         func tryHomebrewCaskAPI() -> (String, EnvironmentUpdateSource)? {
             guard let token = descriptor.homebrewCaskToken else { return nil }
             let apiURL = "https://formulae.brew.sh/api/cask/\(token).json"
@@ -856,11 +1009,11 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             return (rel.version, .directArchive(url: rel.downloadURL, sha256: rel.sha256, sha512Base64: nil))
         }
 
-        // Helper: try Sparkle SUFeedURL or fallback Sparkle feed
         func trySparkle() -> (String, EnvironmentUpdateSource)? {
             let feedURL = sparkleFeedURL ?? descriptor.fallbackSparkleURL
             guard let feedURL,
-                  feedURL.lowercased().hasPrefix("https://"),
+                  let parsedURL = URL(string: feedURL),
+                  BoundedHTTPSClient.isSafeExternalHTTPSURL(parsedURL),
                   let data = BoundedHTTPSClient.fetchData(urlString: feedURL, timeoutSeconds: 6.0),
                   let xml = String(data: data, encoding: .utf8),
                   let rel = EnvironmentUpdateAlgorithms.parseSparkleAppcastXML(xml) else {
@@ -881,7 +1034,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
         return (nil, .checkOnly)
     }
 
-    // MARK: All Local CLIs Discovery & Outdated Checks
+    // MARK: Local CLIs Discovery & Outdated Checks
 
     private func scanHomebrewFormulae(brewPath: String, pathEnv: String) -> [EnvironmentSoftwareItem] {
         let listEnv = ["PATH": pathEnv, "HOMEBREW_NO_AUTO_UPDATE": "1"]
@@ -889,7 +1042,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             executable: brewPath,
             arguments: ["list", "--formula", "--installed-on-request", "--versions"],
             timeoutSeconds: 8.0,
-            extraEnvironment: listEnv
+            extraEnvironment: listEnv,
+            cancellation: cancellation
         ) else {
             return []
         }
@@ -897,13 +1051,13 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
         guard !installed.isEmpty else { return [] }
 
         var outdatedByName: [String: String] = [:]
-        // Refresh Homebrew JSON API index at most once per hour so formula updates stay fresh without slowing every scan.
         let outdatedEnv = ["PATH": pathEnv, "HOMEBREW_AUTO_UPDATE_SECS": "3600"]
         if let outRes = BoundedCommandRunner.runWithResult(
             executable: brewPath,
             arguments: ["outdated", "--formula", "--json=v2"],
             timeoutSeconds: 20.0,
-            extraEnvironment: outdatedEnv
+            extraEnvironment: outdatedEnv,
+            cancellation: cancellation
         ), !outRes.timedOut {
             for entry in EnvironmentUpdateAlgorithms.parseHomebrewOutdatedFormulaeJSON(outRes.stdout) {
                 outdatedByName[entry.name] = entry.latest
@@ -921,7 +1075,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
                 installedVersion: ver,
                 latestVersion: latest ?? ver,
                 updateSource: .homebrewFormula(name: name),
-                status: hasUpdate ? .updateAvailable : .upToDate
+                status: hasUpdate ? .updateAvailable : .upToDate,
+                silentAutoUpdateEligible: EnvironmentUpdateAlgorithms.isCuratedAICLI(name)
             )
         }
     }
@@ -932,7 +1087,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             executable: npmPath,
             arguments: ["ls", "-g", "--depth=0", "--json"],
             timeoutSeconds: 10.0,
-            extraEnvironment: env
+            extraEnvironment: env,
+            cancellation: cancellation
         ), !lsRes.timedOut else {
             return []
         }
@@ -945,7 +1101,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             executable: npmPath,
             arguments: ["outdated", "-g", "--json"],
             timeoutSeconds: 18.0,
-            extraEnvironment: env
+            extraEnvironment: env,
+            cancellation: cancellation
         ), !outRes.timedOut {
             outdatedMap = EnvironmentUpdateAlgorithms.parseNpmOutdatedJSON(outRes.stdout)
         }
@@ -961,7 +1118,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
                 installedVersion: ver,
                 latestVersion: candidate ?? ver,
                 updateSource: .npmGlobal(package: pkg, npmExecutable: npmPath, binDir: binDir),
-                status: hasUpdate ? .updateAvailable : .upToDate
+                status: hasUpdate ? .updateAvailable : .upToDate,
+                silentAutoUpdateEligible: EnvironmentUpdateAlgorithms.isCuratedAICLI(pkg)
             )
         }
     }
@@ -972,7 +1130,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             executable: pnpmPath,
             arguments: ["ls", "-g", "--depth=0", "--json"],
             timeoutSeconds: 8.0,
-            extraEnvironment: env
+            extraEnvironment: env,
+            cancellation: cancellation
         ), !lsRes.timedOut,
               let arr = try? JSONSerialization.jsonObject(with: lsRes.stdout) as? [[String: Any]],
               let first = arr.first,
@@ -980,31 +1139,43 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             return []
         }
 
-        var items: [EnvironmentSoftwareItem] = []
-        for (pkg, rawVal) in deps {
+        let pairs: [(String, String)] = deps.compactMap { pkg, rawVal in
             guard let meta = rawVal as? [String: Any],
-                  let verRaw = meta["version"] as? String else { continue }
-            let ver = EnvironmentUpdateAlgorithms.normalizeVersion(verRaw)
-            let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
-            var latest: String?
-            if let data = BoundedHTTPSClient.fetchData(urlString: "https://registry.npmjs.org/\(encoded)/latest", timeoutSeconds: 5.0),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let l = obj["version"] as? String {
-                latest = EnvironmentUpdateAlgorithms.normalizeVersion(l)
-            }
-            let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
-            items.append(EnvironmentSoftwareItem(
-                id: "pnpm-\(pkg)",
-                name: pkg,
-                kind: .cli,
-                sourceLabel: "pnpm",
-                installedVersion: ver,
-                latestVersion: latest ?? ver,
-                updateSource: .pnpmGlobal(package: pkg, pnpmExecutable: pnpmPath, binDir: binDir),
-                status: hasUpdate ? .updateAvailable : .upToDate
-            ))
+                  let verRaw = meta["version"] as? String else { return nil }
+            return (pkg, EnvironmentUpdateAlgorithms.normalizeVersion(verRaw))
         }
-        return items
+        guard !pairs.isEmpty else { return [] }
+
+        let collector = LockedItemsBox()
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 6
+
+        for (pkg, ver) in pairs {
+            opQueue.addOperation {
+                guard self.cancellation?.isCancelled != true else { return }
+                let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
+                var latest: String?
+                if let data = BoundedHTTPSClient.fetchData(urlString: "https://registry.npmjs.org/\(encoded)/latest", timeoutSeconds: 5.0),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let l = obj["version"] as? String {
+                    latest = EnvironmentUpdateAlgorithms.normalizeVersion(l)
+                }
+                let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+                collector.append(EnvironmentSoftwareItem(
+                    id: "pnpm-\(pkg)",
+                    name: pkg,
+                    kind: .cli,
+                    sourceLabel: "pnpm",
+                    installedVersion: ver,
+                    latestVersion: latest ?? ver,
+                    updateSource: .pnpmGlobal(package: pkg, pnpmExecutable: pnpmPath, binDir: binDir),
+                    status: hasUpdate ? .updateAvailable : .upToDate,
+                    silentAutoUpdateEligible: EnvironmentUpdateAlgorithms.isCuratedAICLI(pkg)
+                ))
+            }
+        }
+        opQueue.waitUntilAllOperationsAreFinished()
+        return collector.snapshot()
     }
 
     private func scanBunGlobalCLIs(bunPath: String, binDir: String) -> [EnvironmentSoftwareItem] {
@@ -1020,6 +1191,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
 
         for (pkg, ver) in packages {
             opQueue.addOperation {
+                guard self.cancellation?.isCancelled != true else { return }
                 let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
                 var latest: String?
                 if let regData = BoundedHTTPSClient.fetchData(urlString: "https://registry.npmjs.org/\(encoded)/latest", timeoutSeconds: 5.0),
@@ -1036,7 +1208,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
                     installedVersion: ver,
                     latestVersion: latest ?? ver,
                     updateSource: .bunGlobal(package: pkg, bunExecutable: bunPath, binDir: binDir),
-                    status: hasUpdate ? .updateAvailable : .upToDate
+                    status: hasUpdate ? .updateAvailable : .upToDate,
+                    silentAutoUpdateEligible: EnvironmentUpdateAlgorithms.isCuratedAICLI(pkg)
                 )
                 collector.append(built)
             }
@@ -1050,27 +1223,40 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             executable: uvPath,
             arguments: ["tool", "list"],
             timeoutSeconds: 6.0,
-            extraEnvironment: ["PATH": pathEnv]
+            extraEnvironment: ["PATH": pathEnv],
+            cancellation: cancellation
         ) else {
             return []
         }
         let tools = EnvironmentUpdateAlgorithms.parseUvToolList(String(decoding: data, as: UTF8.self))
-        return tools.map { pkg, ver in
-            let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
-            let latest = BoundedHTTPSClient.fetchData(urlString: "https://pypi.org/pypi/\(encoded)/json", timeoutSeconds: 5.0)
-                .flatMap(EnvironmentUpdateAlgorithms.parsePyPILatestVersion)
-            let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
-            return EnvironmentSoftwareItem(
-                id: "uvtool-\(pkg)",
-                name: pkg,
-                kind: .cli,
-                sourceLabel: "uv",
-                installedVersion: ver,
-                latestVersion: latest ?? ver,
-                updateSource: .uvTool(package: pkg, uvExecutable: uvPath),
-                status: hasUpdate ? .updateAvailable : .upToDate
-            )
+        guard !tools.isEmpty else { return [] }
+
+        let collector = LockedItemsBox()
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 6
+
+        for (pkg, ver) in tools {
+            opQueue.addOperation {
+                guard self.cancellation?.isCancelled != true else { return }
+                let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
+                let latest = BoundedHTTPSClient.fetchData(urlString: "https://pypi.org/pypi/\(encoded)/json", timeoutSeconds: 5.0)
+                    .flatMap(EnvironmentUpdateAlgorithms.parsePyPILatestVersion)
+                let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+                collector.append(EnvironmentSoftwareItem(
+                    id: "uvtool-\(pkg)",
+                    name: pkg,
+                    kind: .cli,
+                    sourceLabel: "uv",
+                    installedVersion: ver,
+                    latestVersion: latest ?? ver,
+                    updateSource: .uvTool(package: pkg, uvExecutable: uvPath),
+                    status: hasUpdate ? .updateAvailable : .upToDate,
+                    silentAutoUpdateEligible: EnvironmentUpdateAlgorithms.isCuratedAICLI(pkg)
+                ))
+            }
         }
+        opQueue.waitUntilAllOperationsAreFinished()
+        return collector.snapshot()
     }
 
     private func scanPipxCLIs(pipxPath: String, pathEnv: String) -> [EnvironmentSoftwareItem] {
@@ -1078,33 +1264,46 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             executable: pipxPath,
             arguments: ["list", "--json"],
             timeoutSeconds: 6.0,
-            extraEnvironment: ["PATH": pathEnv]
+            extraEnvironment: ["PATH": pathEnv],
+            cancellation: cancellation
         ) else {
             return []
         }
         let tools = EnvironmentUpdateAlgorithms.parsePipxListJSON(data)
-        return tools.map { pkg, ver in
-            let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
-            let latest = BoundedHTTPSClient.fetchData(urlString: "https://pypi.org/pypi/\(encoded)/json", timeoutSeconds: 5.0)
-                .flatMap(EnvironmentUpdateAlgorithms.parsePyPILatestVersion)
-            let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
-            return EnvironmentSoftwareItem(
-                id: "pipx-\(pkg)",
-                name: pkg,
-                kind: .cli,
-                sourceLabel: "pipx",
-                installedVersion: ver,
-                latestVersion: latest ?? ver,
-                updateSource: .pipxTool(package: pkg, pipxExecutable: pipxPath),
-                status: hasUpdate ? .updateAvailable : .upToDate
-            )
+        guard !tools.isEmpty else { return [] }
+
+        let collector = LockedItemsBox()
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 6
+
+        for (pkg, ver) in tools {
+            opQueue.addOperation {
+                guard self.cancellation?.isCancelled != true else { return }
+                let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pkg
+                let latest = BoundedHTTPSClient.fetchData(urlString: "https://pypi.org/pypi/\(encoded)/json", timeoutSeconds: 5.0)
+                    .flatMap(EnvironmentUpdateAlgorithms.parsePyPILatestVersion)
+                let hasUpdate = latest.map { EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: ver, candidate: $0) } ?? false
+                collector.append(EnvironmentSoftwareItem(
+                    id: "pipx-\(pkg)",
+                    name: pkg,
+                    kind: .cli,
+                    sourceLabel: "pipx",
+                    installedVersion: ver,
+                    latestVersion: latest ?? ver,
+                    updateSource: .pipxTool(package: pkg, pipxExecutable: pipxPath),
+                    status: hasUpdate ? .updateAvailable : .upToDate,
+                    silentAutoUpdateEligible: EnvironmentUpdateAlgorithms.isCuratedAICLI(pkg)
+                ))
+            }
         }
+        opQueue.waitUntilAllOperationsAreFinished()
+        return collector.snapshot()
     }
 
     private func scanStandaloneSelfUpdatingCLIs(
         searchDirs: [String],
         pathEnv: String,
-        alreadyManagedByBrew: Set<String>
+        alreadyManagedByPackageManager: Set<String>
     ) -> [EnvironmentSoftwareItem] {
         struct StandaloneSpec {
             let name: String
@@ -1113,15 +1312,16 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             let upgradeArgs: [String]
             let githubRepo: String?
             let npmPackage: String?
+            let isAICLI: Bool
         }
 
         let specs: [StandaloneSpec] = [
-            StandaloneSpec(name: "opencode", binary: "opencode", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "anomalyco/opencode", npmPackage: nil),
-            StandaloneSpec(name: "uv", binary: "uv", versionArgs: ["--version"], upgradeArgs: ["self", "update"], githubRepo: "astral-sh/uv", npmPackage: nil),
-            StandaloneSpec(name: "claude", binary: "claude", versionArgs: ["--version"], upgradeArgs: ["update"], githubRepo: nil, npmPackage: "@anthropic-ai/claude-code"),
-            StandaloneSpec(name: "mole", binary: "mo", versionArgs: ["--version"], upgradeArgs: ["update"], githubRepo: "tw93/Mole", npmPackage: nil),
-            StandaloneSpec(name: "bun", binary: "bun", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "oven-sh/bun", npmPackage: nil),
-            StandaloneSpec(name: "deno", binary: "deno", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "denoland/deno", npmPackage: nil),
+            StandaloneSpec(name: "opencode", binary: "opencode", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "anomalyco/opencode", npmPackage: nil, isAICLI: true),
+            StandaloneSpec(name: "uv", binary: "uv", versionArgs: ["--version"], upgradeArgs: ["self", "update"], githubRepo: "astral-sh/uv", npmPackage: nil, isAICLI: true),
+            StandaloneSpec(name: "claude", binary: "claude", versionArgs: ["--version"], upgradeArgs: ["update"], githubRepo: nil, npmPackage: "@anthropic-ai/claude-code", isAICLI: true),
+            StandaloneSpec(name: "mole", binary: "mo", versionArgs: ["--version"], upgradeArgs: ["update"], githubRepo: "tw93/Mole", npmPackage: nil, isAICLI: true),
+            StandaloneSpec(name: "bun", binary: "bun", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "oven-sh/bun", npmPackage: nil, isAICLI: false),
+            StandaloneSpec(name: "deno", binary: "deno", versionArgs: ["--version"], upgradeArgs: ["upgrade"], githubRepo: "denoland/deno", npmPackage: nil, isAICLI: false),
         ]
 
         let collector = LockedItemsBox()
@@ -1129,18 +1329,29 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
         opQueue.maxConcurrentOperationCount = 6
 
         for spec in specs {
-            if alreadyManagedByBrew.contains(spec.name) { continue }
+            if alreadyManagedByPackageManager.contains(spec.name) || alreadyManagedByPackageManager.contains(spec.binary) {
+                continue
+            }
             guard let binPath = CLIPathResolver.findExecutable(spec.binary, in: searchDirs) else { continue }
-            // Skip Homebrew-symlinked or npm-linked binaries (already covered by Homebrew/npm)
+            // Skip package-manager-owned binaries (already covered by Homebrew/npm/pnpm/bun/uv/pipx)
             let resolvedPath = URL(fileURLWithPath: binPath).resolvingSymlinksInPath().path
-            if resolvedPath.contains("/Cellar/") || resolvedPath.contains("/node_modules/") { continue }
+            if resolvedPath.contains("/Cellar/")
+                || resolvedPath.contains("/node_modules/")
+                || resolvedPath.contains("/pnpm/")
+                || resolvedPath.contains("/.bun/install/global/")
+                || resolvedPath.contains("/uv/tools/")
+                || resolvedPath.contains("/pipx/venvs/") {
+                continue
+            }
 
             opQueue.addOperation {
+                guard self.cancellation?.isCancelled != true else { return }
                 guard let verRes = BoundedCommandRunner.runWithResult(
                     executable: binPath,
                     arguments: spec.versionArgs,
                     timeoutSeconds: 4.0,
-                    extraEnvironment: ["PATH": pathEnv]
+                    extraEnvironment: ["PATH": pathEnv],
+                    cancellation: self.cancellation
                 ), !verRes.timedOut,
                       let installedVer = EnvironmentUpdateAlgorithms.extractVersionToken(from: verRes.stdoutText) else {
                     return
@@ -1148,8 +1359,10 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
 
                 var latest: String?
                 if let repo = spec.githubRepo {
-                    latest = BoundedHTTPSClient.fetchData(urlString: "https://api.github.com/repos/\(repo)/releases/latest", timeoutSeconds: 6.0)
-                        .flatMap(EnvironmentUpdateAlgorithms.parseGitHubReleaseTag)
+                    // Prefer zero-rate-limit GitHub `/releases/latest` 302 Location header; fallback to REST API.
+                    latest = BoundedHTTPSClient.fetchGitHubLatestTagViaRedirect(repo: repo, timeoutSeconds: 6.0)
+                        ?? BoundedHTTPSClient.fetchData(urlString: "https://api.github.com/repos/\(repo)/releases/latest", timeoutSeconds: 6.0)
+                            .flatMap(EnvironmentUpdateAlgorithms.parseGitHubReleaseTag)
                 } else if let npmPkg = spec.npmPackage {
                     let enc = npmPkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? npmPkg
                     if let data = BoundedHTTPSClient.fetchData(urlString: "https://registry.npmjs.org/\(enc)/latest", timeoutSeconds: 5.0),
@@ -1173,7 +1386,8 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
                         upgradeArgs: spec.upgradeArgs,
                         extraPathDir: (binPath as NSString).deletingLastPathComponent
                     ),
-                    status: hasUpdate ? .updateAvailable : .upToDate
+                    status: hasUpdate ? .updateAvailable : .upToDate,
+                    silentAutoUpdateEligible: spec.isAICLI
                 )
                 collector.append(built)
             }
@@ -1199,13 +1413,43 @@ private final class LockedItemsBox: @unchecked Sendable {
 public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
     private let homeDirectory: URL
     private let runningAppsProvider: any RunningAppBundleProviding
+    private let cancellation: CommandCancellation?
 
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        runningAppsProvider: any RunningAppBundleProviding = ProcessBundleIdentifierProvider()
+        runningAppsProvider: any RunningAppBundleProviding = ProcessBundleIdentifierProvider(),
+        cancellation: CommandCancellation? = nil
     ) {
         self.homeDirectory = homeDirectory
         self.runningAppsProvider = runningAppsProvider
+        self.cancellation = cancellation
+    }
+
+    public func verifyInstalledVersion(for item: EnvironmentSoftwareItem) -> String? {
+        if item.kind == .aiApp, let installPath = item.installPath {
+            let infoURL = URL(fileURLWithPath: installPath).appendingPathComponent("Contents/Info.plist", isDirectory: false)
+            guard let data = try? Data(contentsOf: infoURL),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  let raw = (plist["CFBundleShortVersionString"] as? String) ?? (plist["CFBundleVersion"] as? String) else {
+                return nil
+            }
+            let ver = EnvironmentUpdateAlgorithms.normalizeVersion(raw)
+            return ver.isEmpty ? nil : ver
+        }
+        if case let .standaloneCLI(executablePath, _, extraPathDir) = item.updateSource {
+            let searchDirs = CLIPathResolver.enrichedSearchDirectories(homeDirectory: homeDirectory)
+            let pathEnv = extraPathDir.map { "\($0):\(searchDirs.joined(separator: ":"))" } ?? searchDirs.joined(separator: ":")
+            if let res = BoundedCommandRunner.runWithResult(
+                executable: executablePath,
+                arguments: ["--version"],
+                timeoutSeconds: 4.0,
+                extraEnvironment: ["PATH": pathEnv],
+                cancellation: cancellation
+            ), !res.timedOut {
+                return EnvironmentUpdateAlgorithms.extractVersionToken(from: res.stdoutText)
+            }
+        }
+        return nil
     }
 
     public func update(item: EnvironmentSoftwareItem, silent: Bool) -> AtomicAppBundleInstaller.InstallResult {
@@ -1226,7 +1470,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 expectedBundleID: bundleID,
                 appName: item.name,
                 silent: silent,
-                runningBundleIDsProvider: runningAppsProvider
+                runningBundleIDsProvider: runningAppsProvider,
+                cancellation: cancellation
             )
 
         case let .homebrewCask(token):
@@ -1249,7 +1494,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 executable: brewPath,
                 arguments: ["upgrade", "--cask", token],
                 timeoutSeconds: 180.0,
-                extraEnvironment: ["PATH": pathEnv, "HOMEBREW_AUTO_UPDATE_SECS": "300"]
+                extraEnvironment: ["PATH": pathEnv, "HOMEBREW_AUTO_UPDATE_SECS": "300"],
+                cancellation: cancellation
             ) != nil
             return ok ? .installed : .failed("brew upgrade --cask 失败")
 
@@ -1261,7 +1507,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 executable: brewPath,
                 arguments: ["upgrade", name],
                 timeoutSeconds: 180.0,
-                extraEnvironment: ["PATH": pathEnv, "HOMEBREW_AUTO_UPDATE_SECS": "300"]
+                extraEnvironment: ["PATH": pathEnv, "HOMEBREW_AUTO_UPDATE_SECS": "300"],
+                cancellation: cancellation
             ) != nil
             return ok ? .installed : .failed("brew upgrade 失败")
 
@@ -1271,7 +1518,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 executable: npmExecutable,
                 arguments: ["install", "-g", targetSpec],
                 timeoutSeconds: 120.0,
-                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"]
+                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"],
+                cancellation: cancellation
             ) != nil
             return ok ? .installed : .failed("npm 更新失败")
 
@@ -1281,7 +1529,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 executable: pnpmExecutable,
                 arguments: ["add", "-g", targetSpec],
                 timeoutSeconds: 120.0,
-                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"]
+                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"],
+                cancellation: cancellation
             ) != nil
             return ok ? .installed : .failed("pnpm 更新失败")
 
@@ -1291,7 +1540,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 executable: bunExecutable,
                 arguments: ["add", "-g", targetSpec],
                 timeoutSeconds: 120.0,
-                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"]
+                extraEnvironment: ["PATH": "\(binDir):\(pathEnv)"],
+                cancellation: cancellation
             ) != nil
             return ok ? .installed : .failed("bun 更新失败")
 
@@ -1300,7 +1550,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 executable: uvExecutable,
                 arguments: ["tool", "upgrade", package],
                 timeoutSeconds: 120.0,
-                extraEnvironment: ["PATH": pathEnv]
+                extraEnvironment: ["PATH": pathEnv],
+                cancellation: cancellation
             ) != nil
             return ok ? .installed : .failed("uv tool upgrade 失败")
 
@@ -1309,7 +1560,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 executable: pipxExecutable,
                 arguments: ["upgrade", package],
                 timeoutSeconds: 120.0,
-                extraEnvironment: ["PATH": pathEnv]
+                extraEnvironment: ["PATH": pathEnv],
+                cancellation: cancellation
             ) != nil
             return ok ? .installed : .failed("pipx upgrade 失败")
 
@@ -1319,7 +1571,8 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 executable: executablePath,
                 arguments: upgradeArgs,
                 timeoutSeconds: 120.0,
-                extraEnvironment: ["PATH": combinedPath]
+                extraEnvironment: ["PATH": combinedPath],
+                cancellation: cancellation
             ) != nil
             return ok ? .installed : .failed("\(item.name) 自更新失败")
 
@@ -1377,6 +1630,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.aibro.plugin.ai-env.updates", qos: .utility)
 
+    private let cancellation: CommandCancellation
     private let scanner: any EnvironmentScanning
     private let itemUpdater: any EnvironmentItemUpdating
     private let minStepDurationSeconds: TimeInterval
@@ -1388,12 +1642,14 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
     private var isCancelled = false
 
     public init(
-        scanner: any EnvironmentScanning = LiveEnvironmentScanner(),
-        itemUpdater: any EnvironmentItemUpdating = LiveEnvironmentItemUpdater(),
+        scanner: (any EnvironmentScanning)? = nil,
+        itemUpdater: (any EnvironmentItemUpdating)? = nil,
         minStepDurationSeconds: TimeInterval = 0.16
     ) {
-        self.scanner = scanner
-        self.itemUpdater = itemUpdater
+        let cancelToken = CommandCancellation()
+        self.cancellation = cancelToken
+        self.scanner = scanner ?? LiveEnvironmentScanner(cancellation: cancelToken)
+        self.itemUpdater = itemUpdater ?? LiveEnvironmentItemUpdater(cancellation: cancelToken)
         self.minStepDurationSeconds = max(0, minStepDurationSeconds)
     }
 
@@ -1448,6 +1704,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
 
     public func cancel() {
         lock.withLock { isCancelled = true }
+        cancellation.cancel()
     }
 
     @discardableResult
@@ -1462,6 +1719,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
             case .checking, .updating: return false
             default:
                 isCancelled = false
+                cancellation.reset()
                 phase = .checking(progressFraction: 0.12, detail: "正在检查 AI 软件与 CLI 版本…")
                 return true
             }
@@ -1500,8 +1758,10 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
             onStateChange(self.currentState(now: checkedAt))
 
             if silentAutoUpdateAfterCheck {
+                // Safety guardrail: unattended background silent updates ONLY run on AI apps & curated AI CLIs
+                // (never general system Homebrew/npm/uv/pipx infrastructure or breaking major SemVer jumps).
                 let silentTargets = self.lock.withLock {
-                    self.items.filter { $0.canOneClickUpdate }
+                    self.items.filter { $0.canSilentAutoUpdate }
                 }
                 if !silentTargets.isEmpty {
                     self.runUpdateBatch(
@@ -1527,9 +1787,10 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
             switch phase {
             case .checking, .updating: return []
             default:
-                let list = items.filter { $0.canOneClickUpdate }
+                let list = items.filter { silent ? $0.canSilentAutoUpdate : $0.canOneClickUpdate }
                 guard !list.isEmpty else { return [] }
                 isCancelled = false
+                cancellation.reset()
                 phase = .updating(
                     stepIndex: 1,
                     totalSteps: list.count,
@@ -1569,6 +1830,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
                     return false
                 }
                 isCancelled = false
+                cancellation.reset()
                 phase = .updating(
                     stepIndex: 1,
                     totalSteps: 1,
@@ -1631,12 +1893,17 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
             onStateChange(currentState(now: .now))
 
             let result = itemUpdater.update(item: item, silent: silent)
+            let verifiedVersion: String? = result == .installed
+                ? itemUpdater.verifyInstalledVersion(for: item)
+                : nil
 
             lock.withLock {
                 if let idx = items.firstIndex(where: { $0.id == itemID }) {
                     switch result {
                     case .installed:
-                        if let latest = items[idx].latestVersion, !latest.isEmpty {
+                        if let verified = verifiedVersion, !verified.isEmpty {
+                            items[idx].installedVersion = verified
+                        } else if let latest = items[idx].latestVersion, !latest.isEmpty {
                             items[idx].installedVersion = latest
                         }
                         items[idx].status = .updated

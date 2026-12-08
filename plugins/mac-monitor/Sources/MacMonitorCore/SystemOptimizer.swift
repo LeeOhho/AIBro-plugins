@@ -325,9 +325,15 @@ public enum SafeDirectorySweeper {
         "Library/Caches/Vivaldi",
     ]
 
-    /// Regenerable developer tool cache directories (children deleted, root preserved).
-    public static let regenerableDevCacheRelativePaths: [String] = [
+    /// Pure downloaded package/installer archives (safe to reclaim after 60s write grace).
+    public static let regenerableDownloadCacheRelativePaths: [String] = [
         "Library/Caches/Homebrew",
+        "Library/Caches/com.apple.dt.Xcode/Downloads",
+    ]
+
+    /// Incremental build & package-manager caches (only stale entries >= 7 days old are reclaimed
+    /// so developers' active Go/Swift/Python/Node builds stay warm).
+    public static let regenerableBuildCacheRelativePaths: [String] = [
         "Library/Caches/pip",
         "Library/Caches/uv",
         "Library/Caches/go-build",
@@ -338,8 +344,12 @@ public enum SafeDirectorySweeper {
         "Library/Caches/org.swift.swiftpm",
         "Library/Caches/typescript",
         "Library/Caches/node-gyp",
-        "Library/Caches/com.apple.dt.Xcode/Downloads",
     ]
+
+    /// Combined developer tool cache paths (preserved for API compatibility).
+    public static var regenerableDevCacheRelativePaths: [String] {
+        regenerableDownloadCacheRelativePaths + regenerableBuildCacheRelativePaths
+    }
 
     // MARK: 1. Browser & Electron Stateless Render/HTTP Cache Planner
 
@@ -444,17 +454,29 @@ public enum SafeDirectorySweeper {
     public static func planDeveloperToolCacheCleanup(
         homeDirectory: URL,
         now: Date = .now,
-        derivedDataMinAgeDays: Int = 14
+        derivedDataMinAgeDays: Int = 14,
+        buildCacheMinAgeDays: Int = 7
     ) -> Plan {
         var targets: [Target] = []
         var seenCanonicalLeafs: Set<String> = []
         let minGraceCutoff = now.addingTimeInterval(-activeWriteGraceSeconds)
+        let buildCacheCutoff = now.addingTimeInterval(-Double(max(1, buildCacheMinAgeDays)) * 86_400.0)
 
-        for relPath in regenerableDevCacheRelativePaths {
+        for relPath in regenerableDownloadCacheRelativePaths {
             let leaf = homeDirectory.appendingPathComponent(relPath, isDirectory: true)
             appendLeafChildren(
                 leafDirectory: leaf,
                 cutoff: minGraceCutoff,
+                seenLeafs: &seenCanonicalLeafs,
+                into: &targets
+            )
+        }
+
+        for relPath in regenerableBuildCacheRelativePaths {
+            let leaf = homeDirectory.appendingPathComponent(relPath, isDirectory: true)
+            appendLeafChildren(
+                leafDirectory: leaf,
+                cutoff: buildCacheCutoff,
                 seenLeafs: &seenCanonicalLeafs,
                 into: &targets
             )

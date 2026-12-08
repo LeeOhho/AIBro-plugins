@@ -68,6 +68,9 @@ public struct EnvironmentSoftwareItem: Codable, Sendable, Equatable, Identifiabl
     public var status: EnvironmentItemStatus
     public var updatedAt: Date?
     public var isRunning: Bool
+    /// Whether this item is safe for unattended background silent auto-update (AI apps & curated AI CLIs only;
+    /// general system infrastructure CLIs like `node`/`postgresql` require explicit user click).
+    public var silentAutoUpdateEligible: Bool
 
     public init(
         id: String,
@@ -81,7 +84,8 @@ public struct EnvironmentSoftwareItem: Codable, Sendable, Equatable, Identifiabl
         updateSource: EnvironmentUpdateSource = .checkOnly,
         status: EnvironmentItemStatus = .upToDate,
         updatedAt: Date? = nil,
-        isRunning: Bool = false
+        isRunning: Bool = false,
+        silentAutoUpdateEligible: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -95,11 +99,21 @@ public struct EnvironmentSoftwareItem: Codable, Sendable, Equatable, Identifiabl
         self.status = status
         self.updatedAt = updatedAt
         self.isRunning = isRunning
+        self.silentAutoUpdateEligible = silentAutoUpdateEligible
     }
 
     public var canOneClickUpdate: Bool {
         guard status.isPendingUpdate else { return false }
         if case .checkOnly = updateSource { return false }
+        return true
+    }
+
+    public var canSilentAutoUpdate: Bool {
+        guard canOneClickUpdate, silentAutoUpdateEligible else { return false }
+        if kind == .cli, let latest = latestVersion,
+           EnvironmentUpdateAlgorithms.isBreakingMajorSemVerUpgrade(installed: installedVersion, candidate: latest) {
+            return false
+        }
         return true
     }
 
@@ -259,6 +273,50 @@ public struct EnvironmentUpdateUIState: Sendable, Equatable {
 public enum EnvironmentUpdateAlgorithms {
     private static let prereleaseMarkers = ["alpha", "beta", "rc", "canary", "nightly", "dev", "preview", "pre", "next"]
 
+    /// Curated AI & agent CLI tools eligible for optional unattended silent background updates.
+    /// General system infrastructure formulae (`node`, `python`, `postgresql`, `go`, `ffmpeg`, etc.)
+    /// are intentionally excluded so background auto-updates never break a local dev runtime.
+    public static let curatedAICLIPackageNames: Set<String> = [
+        "claude", "claude-code", "@anthropic-ai/claude-code",
+        "codex", "@openai/codex",
+        "opencode", "opencode-ai",
+        "gemini", "gemini-cli", "@google/gemini-cli",
+        "aider", "aider-chat",
+        "ollama", "llm", "goose", "cline",
+        "qwen-code", "@qwen-code/qwen-code",
+        "amp", "@sourcegraph/amp",
+        "kiro", "cursor-agent",
+        "openclaw", "claw",
+        "mole", "mo", "uv",
+    ]
+
+    public static func isCuratedAICLI(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if curatedAICLIPackageNames.contains(lower) {
+            return true
+        }
+        return curatedAICLIPackageNames.contains(canonicalCLIName(fromPackage: lower))
+    }
+
+    /// Maps scoped/aliased package names (e.g. `@anthropic-ai/claude-code`, `opencode-ai`) to canonical binary names
+    /// for cross-manager deduplication.
+    public static func canonicalCLIName(fromPackage name: String) -> String {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "@anthropic-ai/claude-code", "claude-code": return "claude"
+        case "@openai/codex": return "codex"
+        case "opencode-ai": return "opencode"
+        case "@google/gemini-cli", "gemini-cli": return "gemini"
+        case "aider-chat": return "aider"
+        case "mo": return "mole"
+        default:
+            if let slash = lower.lastIndex(of: "/") {
+                return String(lower[lower.index(after: slash)...])
+            }
+            return lower
+        }
+    }
+
     /// Strips leading `v`/`V`, Homebrew `,build` suffix, and whitespace for clean display & comparison.
     public static func normalizeVersion(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -280,6 +338,16 @@ public enum EnvironmentUpdateAlgorithms {
         return prereleaseMarkers.contains { marker in
             lower.contains("-\(marker)") || lower.contains("_\(marker)") || lower.contains(".\(marker)")
         }
+    }
+
+    /// Returns `true` if `candidate` jumps across a SemVer major version (`>= 1` -> higher major)
+    /// while ignoring CalVer (`>= 20` like `26.1123` or `2026.12`) and `0.x` pre-1.0 tools.
+    public static func isBreakingMajorSemVerUpgrade(installed rawInstalled: String, candidate rawCandidate: String) -> Bool {
+        let lhs = numericComponents(normalizeVersion(rawInstalled))
+        let rhs = numericComponents(normalizeVersion(rawCandidate))
+        guard let lMajor = lhs.first, let rMajor = rhs.first else { return false }
+        guard lMajor >= 1, lMajor < 20, rMajor < 20 else { return false }
+        return rMajor > lMajor
     }
 
     /// Compares two version strings (`SemVer`, `CalVer` like `26.1201.41126`, or dashed prereleases).
@@ -343,6 +411,76 @@ public enum EnvironmentUpdateAlgorithms {
         }
     }
 
+    /// Extracts Apple Developer `TeamIdentifier` from `codesign -dv --verbose=2` stderr output.
+    /// Returns `nil` when absent or `"not set"` (ad-hoc signed).
+    public static func parseCodesignTeamIdentifier(_ text: String) -> String? {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("TeamIdentifier=") else { continue }
+            let value = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.isEmpty || value.lowercased() == "not set" {
+                return nil
+            }
+            return value
+        }
+        return nil
+    }
+
+    /// Localizes internal updater failure messages cleanly in both `zh-Hans` and `en`.
+    public static func localizedFailureReason(_ raw: String, locale: MonitorLocale) -> String {
+        guard locale.isEnglish else { return raw }
+        if raw.hasPrefix("请先退出 ") && raw.hasSuffix(" 后重试") {
+            let app = raw.dropFirst("请先退出 ".count).dropLast(" 后重试".count)
+            return "Quit \(app) and retry"
+        }
+        if raw.hasSuffix(" 自更新失败") {
+            let name = raw.dropLast(" 自更新失败".count)
+            return "\(name) self-update failed"
+        }
+        switch raw {
+        case "目标应用路径不存在": return "Target app not found"
+        case "应用目录无写入权限": return "No write permission to app folder"
+        case "安装包 Bundle ID 不匹配，已中止替换": return "Bundle ID mismatch; aborted"
+        case "代码签名校验失败，已中止替换": return "Code signature verification failed"
+        case "开发者签名主体不匹配，已中止替换": return "Signing Team ID mismatch; aborted"
+        case "无法备份现有应用，已取消替换": return "Could not back up existing app"
+        case "无法准备临时应用副本，已取消替换": return "Could not stage new app bundle"
+        case "写入新版本失败，已自动回滚": return "Install failed; rolled back"
+        case "无法创建临时更新目录": return "Could not create temp update folder"
+        case "该安装包为 .pkg，请在应用内更新": return ".pkg installer — update in-app"
+        case "下载安装包失败": return "Download failed"
+        case "SHA-256 校验失败，已中止安装": return "SHA-256 mismatch; aborted"
+        case "SHA-512 校验失败，已中止安装": return "SHA-512 mismatch; aborted"
+        case "挂载 DMG 映像失败": return "Failed to mount DMG"
+        case "DMG 内未找到有效应用包": return "No app bundle found in DMG"
+        case "解压 ZIP 更新包失败": return "Failed to unzip update"
+        case "更新包内未找到有效应用包": return "No app bundle found in archive"
+        case "缺少应用路径或 Bundle ID": return "Missing app path or Bundle ID"
+        case "未找到 Homebrew": return "Homebrew not found"
+        case "brew upgrade --cask 失败": return "brew upgrade --cask failed"
+        case "brew upgrade 失败": return "brew upgrade failed"
+        case "npm 更新失败": return "npm update failed"
+        case "pnpm 更新失败": return "pnpm update failed"
+        case "bun 更新失败": return "bun update failed"
+        case "uv tool upgrade 失败": return "uv tool upgrade failed"
+        case "pipx upgrade 失败": return "pipx upgrade failed"
+        case "暂不支持自动覆盖，请在应用内更新": return "Update inside the app"
+        default: return raw
+        }
+    }
+
+    public static func localizedCheckDetail(_ raw: String, locale: MonitorLocale) -> String {
+        guard locale.isEnglish else { return raw }
+        switch raw {
+        case "正在检查 AI 软件与 CLI 版本…": return "Checking AI apps & CLI versions…"
+        case "扫描已安装 AI 应用…": return "Scanning installed AI apps…"
+        case "扫描 Homebrew 与 npm CLI…": return "Scanning Homebrew & npm CLIs…"
+        case "扫描 uv / pipx 与独立 CLI…": return "Scanning uv / pipx & standalone CLIs…"
+        case "整理版本状态…": return "Organizing version status…"
+        default: return raw
+        }
+    }
+
     // MARK: Official Feed Parsers
 
     public struct CaskFeedRelease: Sendable, Equatable {
@@ -351,8 +489,26 @@ public enum EnvironmentUpdateAlgorithms {
         public let sha256: String?
     }
 
+    /// Chronological rank for Homebrew Cask `arm64_<codename>` variation keys so newer macOS releases
+    /// always beat older ones (avoiding alphabetical sort where `"arm64_ventura"` > `"arm64_sequoia"`).
+    private static func arm64VariationRank(_ key: String) -> Int {
+        let lower = key.lowercased()
+        let codename = lower.hasPrefix("arm64_") ? String(lower.dropFirst("arm64_".count)) : lower
+        switch codename {
+        case "big_sur": return 11
+        case "monterey": return 12
+        case "ventura": return 13
+        case "sonoma": return 14
+        case "sequoia": return 15
+        case "tahoe": return 26
+        default:
+            // Any newer unreleased/future macOS codename ranks above Tahoe.
+            return 30
+        }
+    }
+
     /// Parses Homebrew Cask JSON API (`https://formulae.brew.sh/api/cask/<token>.json`),
-    /// honoring Apple Silicon (`arm64`) variations when present.
+    /// honoring Apple Silicon (`arm64`) variations in real macOS release chronological order.
     public static func parseHomebrewCaskJSON(_ data: Data, preferArm64: Bool = true) -> CaskFeedRelease? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
@@ -365,7 +521,12 @@ public enum EnvironmentUpdateAlgorithms {
         if preferArm64, let variations = root["variations"] as? [String: Any] {
             let armKeys = variations.keys
                 .filter { $0.lowercased().contains("arm64") }
-                .sorted(by: >)
+                .sorted { lhs, rhs in
+                    let lr = arm64VariationRank(lhs)
+                    let rr = arm64VariationRank(rhs)
+                    if lr != rr { return lr > rr }
+                    return lhs > rhs
+                }
             for key in armKeys {
                 if let variant = variations[key] as? [String: Any] {
                     if let v = variant["version"] as? String, !v.isEmpty { versionRaw = v }
@@ -489,10 +650,7 @@ public enum EnvironmentUpdateAlgorithms {
         }
         guard let urlStr,
               let parsed = URL(string: urlStr),
-              parsed.scheme?.lowercased() == "https",
-              let host = parsed.host?.lowercased(),
-              host != "localhost",
-              host != "127.0.0.1" else {
+              BoundedHTTPSClient.isSafeExternalHTTPSURL(parsed) else {
             return nil
         }
         let base = urlStr.hasSuffix("/") ? urlStr : urlStr + "/"
@@ -677,6 +835,16 @@ public enum EnvironmentUpdateAlgorithms {
         return normalizeVersion(tag)
     }
 
+    /// Extracts release tag from a GitHub `/releases/latest` redirect Location URL (`.../releases/tag/v1.2.3`).
+    public static func parseGitHubRedirectLocationTag(_ location: String) -> String? {
+        guard let range = location.range(of: "/releases/tag/") else { return nil }
+        let rawTag = String(location[range.upperBound...])
+            .split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+        let decoded = rawTag.removingPercentEncoding ?? rawTag
+        let normalized = normalizeVersion(decoded)
+        return normalized.isEmpty ? nil : normalized
+    }
+
     /// Extracts first version-like token from CLI `--version` output (e.g. `uv 0.13.10 (...)` -> `0.13.10`).
     public static func extractVersionToken(from text: String) -> String? {
         guard let token = firstRegexMatch(in: text, pattern: #"v?(\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?)"#) else {
@@ -702,15 +870,16 @@ public enum EnvironmentUpdateAlgorithms {
 
     private static func resolveHTTPSURL(_ candidate: String, baseURL: String) -> String? {
         if candidate.lowercased().hasPrefix("https://") {
+            guard let u = URL(string: candidate), BoundedHTTPSClient.isSafeExternalHTTPSURL(u) else { return nil }
             return candidate
         }
         guard let base = URL(string: baseURL),
-              base.scheme?.lowercased() == "https" else {
+              BoundedHTTPSClient.isSafeExternalHTTPSURL(base) else {
             return nil
         }
         let encoded = candidate.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? candidate
         let resolved = base.deletingLastPathComponent().appendingPathComponent(encoded)
-        return resolved.absoluteString.lowercased().hasPrefix("https://") ? resolved.absoluteString : nil
+        return BoundedHTTPSClient.isSafeExternalHTTPSURL(resolved) ? resolved.absoluteString : nil
     }
 
     private static func firstRegexMatch(in text: String, pattern: String) -> String? {

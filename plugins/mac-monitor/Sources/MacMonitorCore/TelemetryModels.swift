@@ -19,8 +19,8 @@ public enum ThermalPressureLevel: String, Sendable, Equatable {
 
     public var tone: String {
         switch self {
-        case .nominal: "success"
-        case .fair: "accent"
+        case .nominal: "neutral"
+        case .fair: "neutral"
         case .serious: "warning"
         case .critical: "critical"
         }
@@ -414,6 +414,18 @@ public struct PowerSnapshot: Sendable, Equatable {
         self.adapterWatts = adapterWatts
         self.systemPowerWatts = systemPowerWatts
         self.batteryPowerWatts = batteryPowerWatts
+    }
+
+    public var isServiceRecommended: Bool {
+        guard let raw = condition?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        return raw == "建议维修"
+            || raw == "service"
+            || raw == "service recommended"
+            || raw == "poor"
+            || raw == "replace now"
+            || raw == "check battery"
     }
 
     public var batteryStateLabel: String {

@@ -148,6 +148,15 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         lock.withLock { hasMeasuredLiveDelta }
     }
 
+    /// Forces background refresh of slow-tier metadata caches (Bluetooth, SMART, power health) on explicit `forceRefresh`.
+    public func triggerSlowCacheRefresh() {
+        let disks = collectDisksFast()
+        triggerPmsetRefreshIfNeeded(force: true)
+        triggerSPBluetoothRefreshIfNeeded(force: true)
+        triggerDiskMetaRefreshIfNeeded(mounts: disks.map(\.mountPath), force: true)
+        triggerPowerInfoRefreshIfNeeded(force: true)
+    }
+
     public func collect(mode: TelemetryCollectionMode, processSort: String) -> MacSystemSnapshot {
         let now = Date.now
 
@@ -849,7 +858,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     // MARK: 7. Mac Power / Battery / Desktop SMC Watts (IOKit — 0 subprocesses)
 
     private func collectPower(smcDesktopWatts: Double?) -> PowerSnapshot {
-        let (sysCond, sysMaxCap) = lock.withLock { (cachedBatteryCondition, cachedBatteryMaxCapPercent) }
+        let (sysCond, sysMaxCap, sysCycles) = lock.withLock { (cachedBatteryCondition, cachedBatteryMaxCapPercent, cachedBatteryCycles) }
 
         guard let batteryDict = readFirstIOServiceProperties(className: "AppleSmartBattery") else {
             return PowerSnapshot(
@@ -886,7 +895,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             packTempCelsius: packTemp,
             smcDesktopWatts: installed ? nil : smcDesktopWatts,
             systemCondition: sysCond,
-            systemMaxCapacityPercent: sysMaxCap
+            systemMaxCapacityPercent: sysMaxCap,
+            systemCycleCount: sysCycles
         )
     }
 

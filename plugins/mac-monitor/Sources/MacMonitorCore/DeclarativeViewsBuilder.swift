@@ -9,7 +9,7 @@ public struct MonitorOptions: Sendable, Equatable {
     public var runawayProcessAlert: Bool = true
     public var lowBatteryAlert: Bool = true
     public var lowDiskAlert: Bool = true
-    public var silentAutoUpdate: Bool = true
+    public var silentAutoUpdate: Bool = false
     public var updateCheckHours: Double = 6.0
 
     public init() {}
@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.0.1"
+    public static let pluginVersion = "2.1.0"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
@@ -432,7 +432,7 @@ public enum MacMonitorPresenter {
                 "id": blockID,
                 "title": locale.text("检查 AI 环境更新", "Checking AI Environment"),
                 "value": "\(pct)%",
-                "subtitle": locale.isEnglish ? "Scanning installed AI apps & local CLIs…" : detail,
+                "subtitle": EnvironmentUpdateAlgorithms.localizedCheckDetail(detail, locale: locale),
                 "progress": min(0.95, max(0.08, progressFraction)),
                 "tone": "accent",
             ]
@@ -471,7 +471,7 @@ public enum MacMonitorPresenter {
             }
             var subParts: [String] = []
             if !summary.updatedNames.isEmpty {
-                let preview = summary.updatedNames.prefix(3).joined(separator: "、")
+                let preview = summary.updatedNames.prefix(3).joined(separator: locale.text("、", ", "))
                 let suffix = summary.updatedNames.count > 3 ? locale.text(" 等", "…") : ""
                 subParts.append("\(preview)\(suffix)")
             }
@@ -533,7 +533,7 @@ public enum MacMonitorPresenter {
 
         // Case 1: Collapsed + actionable updates -> single compact callout (~52pt tall) so ALL telemetry stays visible!
         if hasActionable && !expanded {
-            let previewNames = actionable.prefix(4).map(\.name).joined(separator: "、")
+            let previewNames = actionable.prefix(4).map(\.name).joined(separator: locale.text("、", ", "))
             let more = actionable.count > 4 ? locale.text(" 等", "…") : ""
             let callout: [String: Any] = [
                 "type": "callout",
@@ -634,7 +634,8 @@ public enum MacMonitorPresenter {
                 }
 
             case let .failed(reason):
-                row["subtitle"] = "\(sourceText) · \(reason)"
+                let localizedReason = EnvironmentUpdateAlgorithms.localizedFailureReason(reason, locale: locale)
+                row["subtitle"] = "\(sourceText) · \(localizedReason)"
                 row["secondaryValue"] = item.installedVersion
                 row["value"] = item.latestVersion.map { "→ \($0)" } ?? item.installedVersion
                 row["badge"] = locale.text("失败", "Failed")
@@ -830,7 +831,7 @@ public enum MacMonitorPresenter {
                     "standardText": locale.text("更新 \(stepIndex)/\(totalSteps)", "Upd \(stepIndex)/\(totalSteps)"),
                     "detailedText": locale.text("正在更新 \(currentName)", "Updating \(currentName)"),
                     "gaugeFraction": min(0.96, max(0.06, progressFraction)),
-                    "tone": "accent",
+                    "tone": "healthy",
                     "tooltip": "\(localizedPluginName(locale))\n\(locale.text("正在更新", "Updating")) \(currentName) (\(stepIndex)/\(totalSteps))",
                     "needsAttention": false,
                 ]
@@ -871,7 +872,7 @@ public enum MacMonitorPresenter {
                         "Opt \(stepIndex)/\(totalSteps)\(freedPart)"
                     ),
                     "gaugeFraction": min(0.96, max(0.06, progressFraction)),
-                    "tone": "accent",
+                    "tone": "healthy",
                     "tooltip": "\(localizedPluginName(locale))\n\(currentStep.localizedTitle(locale)) (\(pct)%)",
                     "needsAttention": false,
                 ]
@@ -921,7 +922,7 @@ public enum MacMonitorPresenter {
         var detailedText = ""
         var gaugeFraction: Double?
         var secondaryFraction: Double?
-        var tone = "healthy"
+        var tone = "neutral"
         var needsAttention = primaryAlert?.tone == "critical"
 
         switch options.menuBarMetric {
@@ -932,7 +933,7 @@ public enum MacMonitorPresenter {
             detailedText = locale.text("CPU \(cpuInt)% · 内存 \(memInt)%", "CPU \(cpuInt)% · RAM \(memInt)%")
             gaugeFraction = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
             secondaryFraction = snapshot.memory.usedFraction
-            tone = cpuInt >= 85 ? "critical" : (cpuInt >= 65 ? "warning" : "healthy")
+            tone = cpuInt >= 85 ? "critical" : (cpuInt >= 65 ? "warning" : "neutral")
             needsAttention = needsAttention || cpuInt >= 85
 
         case "cpu_gpu":
@@ -947,7 +948,7 @@ public enum MacMonitorPresenter {
             let peak = max(snapshot.cpu.usagePercent, snapshot.gpu.deviceUtilization ?? 0)
             gaugeFraction = min(1, max(0, peak / 100.0))
             secondaryFraction = snapshot.gpu.deviceUtilization.map { min(1, max(0, $0 / 100.0)) }
-            tone = peak >= 85 ? "critical" : (peak >= 65 ? "warning" : "healthy")
+            tone = peak >= 85 ? "critical" : (peak >= 65 ? "warning" : "neutral")
             needsAttention = needsAttention || peak >= 85
 
         case "disk":
@@ -963,7 +964,7 @@ public enum MacMonitorPresenter {
                 )
                 gaugeFraction = disk.freeFraction
                 tone = disk.isCriticalLowSpace || disk.smartStatus == .failing ? "critical"
-                    : (disk.isWarningLowSpace ? "warning" : "healthy")
+                    : (disk.isWarningLowSpace ? "warning" : "neutral")
                 needsAttention = needsAttention || disk.isCriticalLowSpace || disk.smartStatus == .failing
             } else {
                 compactText = "—"
@@ -992,7 +993,7 @@ public enum MacMonitorPresenter {
                 detailedText = detailParts.joined(separator: " · ")
                 gaugeFraction = Double(pct) / 100.0
                 tone = pct <= 15 && !snapshot.power.isCharging ? "critical"
-                    : (pct <= 25 && !snapshot.power.isCharging ? "warning" : "healthy")
+                    : (pct <= 25 && !snapshot.power.isCharging ? "warning" : "neutral")
                 needsAttention = needsAttention || (pct <= 15 && !snapshot.power.isCharging)
             } else if let watts = snapshot.power.systemPowerWatts {
                 symbol = "bolt.fill"
@@ -1005,7 +1006,7 @@ public enum MacMonitorPresenter {
                 )
                 gaugeFraction = min(1, max(0, watts / 100.0))
                 tone = snapshot.cpu.thermalState == .critical ? "critical"
-                    : (snapshot.cpu.thermalState == .serious ? "warning" : "healthy")
+                    : (snapshot.cpu.thermalState == .serious ? "warning" : "neutral")
             } else {
                 symbol = "bolt"
                 compactText = "AC"
@@ -1022,10 +1023,10 @@ public enum MacMonitorPresenter {
                 standardText = "\(bt.name) \(pct)%"
                 detailedText = "\(bt.name) \(pct)% (\(btType))"
                 gaugeFraction = Double(pct) / 100.0
-                tone = pct <= 15 ? "critical" : (pct <= 25 ? "warning" : "healthy")
+                tone = pct <= 15 ? "critical" : (pct <= 25 ? "warning" : "neutral")
                 needsAttention = needsAttention || pct <= 20
             } else {
-                compactText = locale.text("无外设", "None")
+                compactText = "—"
                 standardText = locale.text("蓝牙无电量", "No BT")
                 detailedText = locale.text("未检测到带电量的已连接蓝牙设备", "No Bluetooth battery devices connected")
                 tone = "neutral"
@@ -1037,7 +1038,7 @@ public enum MacMonitorPresenter {
             standardText = "↓\(rxShort) ↑\(txShort)"
             detailedText = "↓\(rxShort) ↑\(txShort) · CPU \(cpuInt)%"
             gaugeFraction = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
-            tone = cpuInt >= 85 ? "warning" : "healthy"
+            tone = cpuInt >= 85 ? "warning" : "neutral"
         }
 
         let proxyBit = snapshot.network.proxy.enabled ? " · \(localizedProxyShort(snapshot.network.proxy, locale))" : ""
@@ -1174,7 +1175,7 @@ public enum MacMonitorPresenter {
                 ],
             ])
         } else if updates.pendingUpdateCount > 0 {
-            let names = updates.pendingItems.prefix(3).map(\.name).joined(separator: "、")
+            let names = updates.pendingItems.prefix(3).map(\.name).joined(separator: locale.text("、", ", "))
             let more = updates.pendingUpdateCount > 3 ? locale.text(" 等", "…") : ""
             blocks.append([
                 "type": "callout",
@@ -1218,18 +1219,19 @@ public enum MacMonitorPresenter {
             "label": "CPU",
             "value": "\(cpuInt)%",
             "detail": String(format: "%@ · %@ %.2f", coresStr, loadPrefix, snapshot.cpu.load1),
-            "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
             "tone": loadTone(percent: snapshot.cpu.usagePercent),
         ]
         if let cpuTemp = snapshot.sensors.cpuTempCelsius {
             popCPUCard["badge"] = formatTemp(cpuTemp)
             popCPUCard["badgeTone"] = tempTone(cpuTemp)
         }
+        // Emit strictly the single highest-priority visual channel (`miniBars > sparkline > progress`)
         if !snapshot.cpu.perCoreUsage.isEmpty {
             popCPUCard["miniBars"] = snapshot.cpu.perCoreUsage.prefix(24).map { min(1.0, max(0.0, $0 / 100.0)) }
-        }
-        if snapshot.history.cpu.count >= 2 {
+        } else if snapshot.history.cpu.count >= 2 {
             popCPUCard["sparkline"] = snapshot.history.cpu
+        } else {
+            popCPUCard["progress"] = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
         }
 
         let gpuVramStr = snapshot.gpu.inUseMemoryBytes.map { locale.text("显存 \(formatBytes($0))", "VRAM \(formatBytes($0))") }
@@ -1240,15 +1242,14 @@ public enum MacMonitorPresenter {
             "detail": gpuVramStr ?? snapshot.gpu.modelName,
             "tone": snapshot.gpu.deviceUtilization.map { loadTone(percent: $0) } ?? "neutral",
         ]
-        if let gpuUtil = snapshot.gpu.deviceUtilization {
-            popGPUCard["progress"] = min(1, max(0, gpuUtil / 100.0))
-        }
         if let gpuTemp = snapshot.sensors.gpuTempCelsius {
             popGPUCard["badge"] = formatTemp(gpuTemp)
             popGPUCard["badgeTone"] = tempTone(gpuTemp)
         }
         if snapshot.history.gpu.count >= 2 {
             popGPUCard["sparkline"] = snapshot.history.gpu
+        } else if let gpuUtil = snapshot.gpu.deviceUtilization {
+            popGPUCard["progress"] = min(1, max(0, gpuUtil / 100.0))
         }
 
         let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "neutral")
@@ -1429,11 +1430,10 @@ public enum MacMonitorPresenter {
 
         var blocks: [[String: Any]] = []
 
-        // Live Update & Optimization LED progress / completion hero panels
+        // Live Update or Optimization LED progress / completion hero panel (strictly <= 1 `hero` per page)
         if let updBanner = updateBannerBlock(state: updates, now: now, compact: false, locale: locale) {
             blocks.append(updBanner)
-        }
-        if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: false, locale: locale) {
+        } else if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: false, locale: locale) {
             blocks.append(optBanner)
         }
         if displayPower.externalDisplaySessionDisabled {
@@ -1499,15 +1499,6 @@ public enum MacMonitorPresenter {
                 "style": "secondary",
             ])
         }
-
-        quickControls.append([
-            "id": "toggle-sort",
-            "title": options.processSort == "memory"
-                ? locale.text("按 CPU", "By CPU")
-                : locale.text("按内存", "By Memory"),
-            "systemImage": "arrow.up.arrow.down",
-            "style": "quiet",
-        ])
 
         blocks.append([
             "type": "actions",
@@ -1605,19 +1596,20 @@ public enum MacMonitorPresenter {
             "label": locale.text("CPU", "CPU"),
             "value": "\(cpuInt)%",
             "detail": coreDetail,
-            "progress": min(1, max(0, snapshot.cpu.usagePercent / 100.0)),
             "tone": loadTone(percent: snapshot.cpu.usagePercent),
         ]
         if let cpuTemp = snapshot.sensors.cpuTempCelsius {
             cpuCard["badge"] = formatTemp(cpuTemp)
             cpuCard["badgeTone"] = tempTone(cpuTemp)
         }
-        // Only draw inline miniBars when the dedicated full-width per-core `bars` block is unavailable.
+        // Emit strictly the single highest-priority visual channel (`miniBars > sparkline > progress`),
+        // and omit inline miniBars when the dedicated full-width per-core `bars` block is shown.
         if !supportsBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
             cpuCard["miniBars"] = snapshot.cpu.perCoreUsage.prefix(24).map { min(1.0, max(0.0, $0 / 100.0)) }
-        }
-        if snapshot.history.cpu.count >= 2 {
+        } else if snapshot.history.cpu.count >= 2 {
             cpuCard["sparkline"] = snapshot.history.cpu
+        } else {
+            cpuCard["progress"] = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
         }
 
         var gpuCard: [String: Any] = [
@@ -1627,15 +1619,14 @@ public enum MacMonitorPresenter {
             "detail": gpuDetailParts.isEmpty ? snapshot.gpu.modelName : gpuDetailParts.joined(separator: " · "),
             "tone": snapshot.gpu.deviceUtilization.map { loadTone(percent: $0) } ?? "neutral",
         ]
-        if let gpuUtil = snapshot.gpu.deviceUtilization {
-            gpuCard["progress"] = min(1, max(0, gpuUtil / 100.0))
-        }
         if let gpuTemp = snapshot.sensors.gpuTempCelsius {
             gpuCard["badge"] = formatTemp(gpuTemp)
             gpuCard["badgeTone"] = tempTone(gpuTemp)
         }
         if snapshot.history.gpu.count >= 2 {
             gpuCard["sparkline"] = snapshot.history.gpu
+        } else if let gpuUtil = snapshot.gpu.deviceUtilization {
+            gpuCard["progress"] = min(1, max(0, gpuUtil / 100.0))
         }
 
         let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "neutral")
@@ -1813,7 +1804,7 @@ public enum MacMonitorPresenter {
             "badge": portName,
             "badgeTone": "neutral",
             "value": proxyValue,
-            "tone": snapshot.network.proxy.enabled ? "accent" : "neutral",
+            "tone": "neutral",
         ]
         if !proxyDetails.isEmpty {
             proxyCard["detail"] = proxyDetails.joined(separator: " · ")
@@ -1955,6 +1946,18 @@ public enum MacMonitorPresenter {
             "layout": "compact",
             "rows": procRows,
         ])
+        blocks.append([
+            "type": "actions",
+            "id": "page-processes-controls",
+            "items": [[
+                "id": "toggle-sort",
+                "title": options.processSort == "memory"
+                    ? locale.text("切换按 CPU 排序", "Sort by CPU")
+                    : locale.text("切换按内存排序", "Sort by Memory"),
+                "systemImage": "arrow.up.arrow.down",
+                "style": "quiet",
+            ]],
+        ])
 
         if !updatesSection.aboveFold && !updatesSection.blocks.isEmpty {
             blocks.append(contentsOf: updatesSection.blocks)
@@ -2012,7 +2015,7 @@ public enum MacMonitorPresenter {
                 "title": updates.isBusy
                     ? locale.text("检查中…", "Checking…")
                     : locale.text("检查更新", "Check Updates"),
-                "systemImage": "arrow.clockwise",
+                "systemImage": updates.isBusy ? "arrow.triangle.2.circlepath" : "arrow.down.circle",
                 "style": "secondary",
             ])
         }
@@ -2070,7 +2073,7 @@ public enum MacMonitorPresenter {
                 "label": locale.text("电池健康", "Battery Health"),
                 "value": p.healthPercent.map { "\($0)%" } ?? (condLabel ?? thermalStr),
                 "detail": details.isEmpty ? locale.text("温控\(thermalStr)", "Thermal \(thermalStr)") : details.joined(separator: " · "),
-                "tone": p.condition == "建议维修" ? "critical" : (snapshot.cpu.thermalState == .nominal ? "neutral" : snapshot.cpu.thermalState.tone),
+                "tone": p.isServiceRecommended ? "critical" : (snapshot.cpu.thermalState == .nominal ? "neutral" : snapshot.cpu.thermalState.tone),
             ]
             if snapshot.cpu.thermalState != .nominal {
                 card["badge"] = locale.text("温控\(thermalStr)", thermalStr)
@@ -2132,10 +2135,10 @@ public enum MacMonitorPresenter {
                 "id": "m-power",
                 "label": locale.text("电池", "Battery"),
                 "badge": batState,
-                "badgeTone": p.isCharging ? "accent" : batteryTone(percent: pct),
+                "badgeTone": p.isCharging ? "success" : batteryTone(percent: pct),
                 "value": "\(pct)%",
                 "progress": Double(pct) / 100.0,
-                "tone": p.isCharging ? "accent" : batteryTone(percent: pct),
+                "tone": batteryTone(percent: pct),
             ]
             if !details.isEmpty {
                 card["detail"] = details.joined(separator: " · ")

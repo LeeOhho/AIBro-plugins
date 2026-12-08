@@ -10,7 +10,7 @@ AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 |---|---|---|---|
 | `com.aibro.plugin.ai-subscriptions` | AI 订阅 | Go 常驻陪伴插件（含 macOS Security 签名校验） | 合并监控官方 ChatGPT / Codex 双周期额度与自定义 API 服务，提供独立原生声明式页面、菜单栏弹层与盯盘；单 URL 支持用户命名、录入多把基座 AES-GCM 加密 Key、模型目录与调用诊断（需 AI Bro v1.2.2+） |
 | `com.aibro.plugin.local-usage` | AI用量 | Swift 常驻陪伴插件 | 增量统计 30 个本机 AI 工具的 24 小时与历史 Token 用量、缓存命中率、工具模型层级分布与真实生成速度（需 AI Bro v1.2.4+） |
-| `com.aibro.plugin.mac-monitor` | Mac 状态监控 | Swift 常驻陪伴插件 | 纯只读实时监控网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/SMC 功耗、蓝牙外设电量与失控进程（需 AI Bro v1.1.0+，曲线与柱阵需 v1.2.2+） |
+| `com.aibro.plugin.mac-monitor` | AI 环境 | Swift 常驻陪伴插件 | 纯只读实时监控网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/SMC 功耗、蓝牙外设电量与高占用应用；支持 AI 软件与本机 CLI 检查/一键更新（含签名主体校验与可选静默更新）、屏幕常亮、外接显示器开关及免密深度清理（需 AI Bro v1.1.0+，曲线与柱阵需 v1.2.2+） |
 | `com.aibro.plugin.ai-tasks` | AI任务 | Swift 常驻陪伴插件 | 只读显示正在运行的 AI 代理进程、已运行时长与工作目录名。进程退出即消失，不保留历史，不读取正文或项目文件（需 AI Bro v1.2.2+） |
 | `com.aibro.plugin.attendance` | 考勤助手 | Swift 常驻陪伴插件 | 一键打卡（多次点击最早记上班、最晚记下班）、工作日一键按亮屏首尾补齐空白考勤（跳过周末与安装前日期，支持撤销）、手动修改每日上下班时间、自动计算每日工时与每月平均工时，并统计有效亮屏时长（排除锁屏与屏保）、首末亮屏时间及零权限匿名每日键盘敲击次数（需 AI Bro v1.2.4+） |
 | `com.aibro.plugin.wifi-schedule` | 定时断网 | Swift 常驻陪伴插件 | 按自定义工作日、自定义时间与限定 Wi-Fi 名单自动关闭/开启本机 Wi-Fi（支持当前 Wi-Fi 一键加入名单、从本机已保存 Wi-Fi 快速添加，非名单 Wi-Fi 定时不生效），支持跨夜次日恢复、多时段自动合并、断网前 1 分钟预警、延后 30 分钟、跳过今日、休眠唤醒补开与手动接管防回弹保护（需 AI Bro v1.2.4+，自动识别当前 Wi-Fi 名称需宿主开放 `host.wifi` 并主动授予定位服务） |

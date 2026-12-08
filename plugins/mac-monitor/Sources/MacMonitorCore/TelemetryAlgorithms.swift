@@ -282,7 +282,8 @@ public enum TelemetryAlgorithms {
         packTempCelsius: Double? = nil,
         smcDesktopWatts: Double? = nil,
         systemCondition: String? = nil,
-        systemMaxCapacityPercent: Int? = nil
+        systemMaxCapacityPercent: Int? = nil,
+        systemCycleCount: Int? = nil
     ) -> PowerSnapshot {
         let installed = (dict["BatteryInstalled"] as? Bool)
             ?? ((dict["BatteryInstalled"] as? NSNumber)?.boolValue ?? false)
@@ -310,7 +311,12 @@ public enum TelemetryAlgorithms {
         }
 
         let rawCycle = (dict["CycleCount"] as? NSNumber)?.intValue
-        let cycleCount: Int? = (installed && (rawCycle ?? 0) > 0) ? rawCycle : nil
+        let cycleCount: Int? = {
+            guard installed else { return nil }
+            if let c = rawCycle, c > 0 { return c }
+            if let sc = systemCycleCount, sc > 0 { return sc }
+            return nil
+        }()
 
         // Health percent: prefer Apple's SPPowerDataType Maximum Capacity when available;
         // otherwise compute AppleRawMaxCapacity / DesignCapacity (never MaxCapacity, which is 100 on Apple Silicon).

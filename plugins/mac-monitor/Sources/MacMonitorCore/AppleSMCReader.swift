@@ -2,8 +2,9 @@ import Foundation
 import IOKit
 
 /// Read-only IOKit client for AppleSMC (zero root, zero subprocesses, strictly read-only).
-/// Discovers CPU/GPU temperature keys and fan count once at initialization, then reads live
-/// temperatures, fan RPMs, and desktop system wattage in < 1 ms per tick.
+/// Keeps a reusable IOKit connection and caches SMC key metadata (`dataType`, `dataSize`) so
+/// per-tick temperature, fan RPM, and desktop wattage reads issue a single kernel trap per key
+/// without blocking cold startup on full key-table enumeration.
 public final class AppleSMCClient: @unchecked Sendable {
     private static let smcParamSize = 80
     private static let cmdReadBytes: UInt8 = 5
@@ -18,7 +19,10 @@ public final class AppleSMCClient: @unchecked Sendable {
     private static let typeUI32: UInt32 = 0x75693332  // "ui32"
 
     private let lock = NSLock()
+    private var connection: io_connect_t = 0
+    private var keyInfoCache: [String: (dataType: UInt32, dataSize: UInt32)] = [:]
     private var discovered = false
+    private var isDiscovering = false
     private var hasTCMb = false
     private var cpuTempKeys: [String] = []
     private var gpuTempKeys: [String] = []
@@ -26,21 +30,30 @@ public final class AppleSMCClient: @unchecked Sendable {
 
     public init() {}
 
-    public func readTelemetry() -> (sensors: SensorThermalSnapshot, desktopWatts: Double?) {
-        withConnection { conn in
-            ensureDiscovered(conn: conn)
+    deinit {
+        lock.withLock {
+            if connection != 0 {
+                IOServiceClose(connection)
+                connection = 0
+            }
+        }
+    }
 
-            let (useTCMb, cpuKeys, gpuKeys, fansNum) = lock.withLock {
-                (hasTCMb, cpuTempKeys, gpuTempKeys, fanCount)
+    public func readTelemetry() -> (sensors: SensorThermalSnapshot, desktopWatts: Double?) {
+        scheduleAsyncDiscoveryIfNeeded()
+
+        return lock.withLock { () -> (SensorThermalSnapshot, Double?) in
+            guard let conn = ensureConnectionLocked() else {
+                return (.empty, nil)
             }
 
-            // CPU temperature: prefer Apple Silicon package sensor TCMb when valid, else average of Tp/Te/TC0* sensors.
+            // CPU temperature: prefer Apple Silicon package sensor TCMb when valid, else average of discovered sensors.
             var cpuTemp: Double?
-            if useTCMb, let v = Self.readDoubleKey(conn: conn, key: "TCMb"), (15.0...115.0).contains(v) {
+            if hasTCMb || !discovered, let v = readDoubleKeyLocked(conn: conn, key: "TCMb"), (15.0...115.0).contains(v) {
                 cpuTemp = v
             }
-            if cpuTemp == nil, !cpuKeys.isEmpty {
-                let vals = cpuKeys.compactMap { Self.readDoubleKey(conn: conn, key: $0) }
+            if cpuTemp == nil, !cpuTempKeys.isEmpty {
+                let vals = cpuTempKeys.compactMap { readDoubleKeyLocked(conn: conn, key: $0) }
                     .filter { (15.0...115.0).contains($0) }
                 if !vals.isEmpty {
                     cpuTemp = vals.reduce(0, +) / Double(vals.count)
@@ -49,8 +62,8 @@ public final class AppleSMCClient: @unchecked Sendable {
 
             // GPU temperature: average of Tg* die sensors (Apple Silicon) or TG0* (Intel).
             var gpuTemp: Double?
-            if !gpuKeys.isEmpty {
-                let vals = gpuKeys.compactMap { Self.readDoubleKey(conn: conn, key: $0) }
+            if !gpuTempKeys.isEmpty {
+                let vals = gpuTempKeys.compactMap { readDoubleKeyLocked(conn: conn, key: $0) }
                     .filter { (15.0...115.0).contains($0) }
                 if !vals.isEmpty {
                     gpuTemp = vals.reduce(0, +) / Double(vals.count)
@@ -58,40 +71,75 @@ public final class AppleSMCClient: @unchecked Sendable {
             }
 
             // Fans: F0Ac (actual RPM), F0Mn (min), F0Mx (max)
+            let effectiveFanCount = discovered ? fanCount : max(0, min(4, Int((readDoubleKeyLocked(conn: conn, key: "FNum") ?? 0).rounded())))
             var fans: [FanSnapshot] = []
-            if fansNum > 0 {
-                for idx in 0..<min(4, fansNum) {
-                    if let actual = Self.readDoubleKey(conn: conn, key: "F\(idx)Ac"), actual >= 0 {
-                        let minRPM = Self.readDoubleKey(conn: conn, key: "F\(idx)Mn") ?? 0
-                        let maxRPM = Self.readDoubleKey(conn: conn, key: "F\(idx)Mx") ?? 0
+            if effectiveFanCount > 0 {
+                for idx in 0..<min(4, effectiveFanCount) {
+                    if let actual = readDoubleKeyLocked(conn: conn, key: "F\(idx)Ac"), actual >= 0 {
+                        let minRPM = readDoubleKeyLocked(conn: conn, key: "F\(idx)Mn") ?? 0
+                        let maxRPM = readDoubleKeyLocked(conn: conn, key: "F\(idx)Mx") ?? 0
                         fans.append(FanSnapshot(index: idx, actualRPM: actual, minRPM: minRPM, maxRPM: maxRPM))
                     }
                 }
             }
 
             let watts = AppleSMCReader.resolveDesktopWatts { key in
-                Self.readDoubleKey(conn: conn, key: key)
+                readDoubleKeyLocked(conn: conn, key: key)
             }
 
             return (
                 SensorThermalSnapshot(cpuTempCelsius: cpuTemp, gpuTempCelsius: gpuTemp, fans: fans),
                 watts
             )
-        } ?? (.empty, nil)
+        }
     }
 
-    private func ensureDiscovered(conn: io_connect_t) {
-        let already = lock.withLock { discovered }
-        guard !already else { return }
+    private func scheduleAsyncDiscoveryIfNeeded() {
+        let shouldStart = lock.withLock { () -> Bool in
+            if discovered || isDiscovering { return false }
+            isDiscovering = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let result = Self.discoverSensorKeysWithTemporaryConnection()
+            self.lock.withLock {
+                self.hasTCMb = result.hasTCMb
+                self.cpuTempKeys = result.cpuKeys
+                self.gpuTempKeys = result.gpuKeys
+                self.fanCount = result.fanCount
+                self.discovered = true
+                self.isDiscovering = false
+            }
+        }
+    }
+
+    private static func discoverSensorKeysWithTemporaryConnection() -> (hasTCMb: Bool, cpuKeys: [String], gpuKeys: [String], fanCount: Int) {
+        guard let matching = IOServiceMatching("AppleSMC") else {
+            return (false, [], [], 0)
+        }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return (false, [], [], 0) }
+        defer { IOObjectRelease(service) }
+
+        var conn: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS else {
+            return (false, [], [], 0)
+        }
+        defer { IOServiceClose(conn) }
 
         var foundTCMb = false
         var foundCPU: [String] = []
         var foundGPU: [String] = []
-        let detectedFans = Int((Self.readDoubleKey(conn: conn, key: "FNum") ?? 0).rounded())
+        var localCache: [String: (dataType: UInt32, dataSize: UInt32)] = [:]
+        let detectedFans = Int((readDoubleKey(conn: conn, key: "FNum", infoCache: &localCache) ?? 0).rounded())
 
-        if let totalKeysRaw = Self.readUInt32Key(conn: conn, key: "#KEY"), totalKeysRaw > 0, totalKeysRaw <= 8192 {
+        if let totalKeysRaw = readUInt32Key(conn: conn, key: "#KEY", infoCache: &localCache),
+           totalKeysRaw > 0, totalKeysRaw <= 8192 {
             for idx in 0..<totalKeysRaw {
-                guard let ks = Self.readKeyName(conn: conn, index: idx) else { continue }
+                guard let ks = readKeyName(conn: conn, index: idx) else { continue }
                 if ks == "TCMb" {
                     foundTCMb = true
                 } else if ks.hasPrefix("Tp") || ks.hasPrefix("Te") || ks == "TC0P" || ks == "TC0E" || ks == "TC0F" {
@@ -101,17 +149,13 @@ public final class AppleSMCClient: @unchecked Sendable {
                 }
             }
         }
-
-        lock.withLock {
-            discovered = true
-            hasTCMb = foundTCMb
-            cpuTempKeys = foundCPU
-            gpuTempKeys = foundGPU
-            fanCount = max(0, min(4, detectedFans))
-        }
+        return (foundTCMb, foundCPU, foundGPU, max(0, min(4, detectedFans)))
     }
 
-    private func withConnection<T>(_ body: (io_connect_t) -> T) -> T? {
+    private func ensureConnectionLocked() -> io_connect_t? {
+        if connection != 0 {
+            return connection
+        }
         guard let matching = IOServiceMatching("AppleSMC") else { return nil }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
         guard service != 0 else { return nil }
@@ -121,8 +165,12 @@ public final class AppleSMCClient: @unchecked Sendable {
         guard IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS else {
             return nil
         }
-        defer { IOServiceClose(conn) }
-        return body(conn)
+        connection = conn
+        return conn
+    }
+
+    private func readDoubleKeyLocked(conn: io_connect_t, key: String) -> Double? {
+        Self.readDoubleKey(conn: conn, key: key, infoCache: &keyInfoCache)
     }
 
     fileprivate static func readKeyName(conn: io_connect_t, index: UInt32) -> String? {
@@ -134,8 +182,12 @@ public final class AppleSMCClient: @unchecked Sendable {
         return decodeFourCC(fourCC)
     }
 
-    fileprivate static func readUInt32Key(conn: io_connect_t, key: String) -> UInt32? {
-        guard let (dataType, dataSize, bytes) = readRawKey(conn: conn, key: key),
+    fileprivate static func readUInt32Key(
+        conn: io_connect_t,
+        key: String,
+        infoCache: inout [String: (dataType: UInt32, dataSize: UInt32)]
+    ) -> UInt32? {
+        guard let (dataType, dataSize, bytes) = readRawKey(conn: conn, key: key, infoCache: &infoCache),
               dataType == typeUI32, dataSize == 4 else {
             return nil
         }
@@ -145,8 +197,12 @@ public final class AppleSMCClient: @unchecked Sendable {
             | UInt32(bytes[3])
     }
 
-    fileprivate static func readDoubleKey(conn: io_connect_t, key: String) -> Double? {
-        guard let (dataType, dataSize, bytes) = readRawKey(conn: conn, key: key) else { return nil }
+    fileprivate static func readDoubleKey(
+        conn: io_connect_t,
+        key: String,
+        infoCache: inout [String: (dataType: UInt32, dataSize: UInt32)]
+    ) -> Double? {
+        guard let (dataType, dataSize, bytes) = readRawKey(conn: conn, key: key, infoCache: &infoCache) else { return nil }
         switch dataType {
         case typeFloat where dataSize == 4:
             let bits = readUInt32LE(bytes, offset: 0)
@@ -168,16 +224,30 @@ public final class AppleSMCClient: @unchecked Sendable {
         }
     }
 
-    private static func readRawKey(conn: io_connect_t, key: String) -> (UInt32, UInt32, [UInt8])? {
+    private static func readRawKey(
+        conn: io_connect_t,
+        key: String,
+        infoCache: inout [String: (dataType: UInt32, dataSize: UInt32)]
+    ) -> (UInt32, UInt32, [UInt8])? {
         guard let fourCC = encodeFourCC(key) else { return nil }
         var input = [UInt8](repeating: 0, count: smcParamSize)
         writeUInt32LE(fourCC, to: &input, offset: 0)
-        input[42] = cmdReadKeyInfo
 
-        guard let infoOut = callSMC(conn: conn, input: input), infoOut[40] == 0 else { return nil }
-        let dataSize = readUInt32LE(infoOut, offset: 28)
-        let dataType = readUInt32LE(infoOut, offset: 32)
-        guard dataSize > 0, dataSize <= 32 else { return nil }
+        let dataSize: UInt32
+        let dataType: UInt32
+        if let cached = infoCache[key] {
+            dataType = cached.dataType
+            dataSize = cached.dataSize
+        } else {
+            input[42] = cmdReadKeyInfo
+            guard let infoOut = callSMC(conn: conn, input: input), infoOut[40] == 0 else { return nil }
+            let sz = readUInt32LE(infoOut, offset: 28)
+            let ty = readUInt32LE(infoOut, offset: 32)
+            guard sz > 0, sz <= 32 else { return nil }
+            dataSize = sz
+            dataType = ty
+            infoCache[key] = (ty, sz)
+        }
 
         writeUInt32LE(dataSize, to: &input, offset: 28)
         input[42] = cmdReadBytes

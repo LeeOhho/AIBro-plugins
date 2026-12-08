@@ -73,8 +73,10 @@ public struct DisplayPowerState: Sendable, Equatable {
         return false
     }
 
+    /// True whenever one or more physical external displays are currently disabled for this session
+    /// and can be re-enabled by the user.
     public var externalDisplaySessionDisabled: Bool {
-        disabledExternalDisplayCount > 0 && (hasBuiltinDisplay ? activeExternalDisplayCount == 0 : true)
+        disabledExternalDisplayCount > 0
     }
 
     public func formattedAwakeDuration(now: Date, locale: MonitorLocale) -> String? {
@@ -179,9 +181,249 @@ public enum DisplayPowerControllerLogic {
     }
 }
 
+// MARK: - Display Hardware Backend Abstraction (Allows Deterministic Tests of Real State Machine)
+
+public struct DisplayTopologySnapshot: Sendable, Equatable {
+    public let allOnlineIDs: [CGDirectDisplayID]
+    public let hasBuiltinActive: Bool
+    public let activeExternalIDs: [CGDirectDisplayID]
+    public let inactiveExternalIDs: [CGDirectDisplayID]
+    public let externalNames: [String]
+    public let mainDisplayID: CGDirectDisplayID?
+
+    public init(
+        allOnlineIDs: [CGDirectDisplayID],
+        hasBuiltinActive: Bool,
+        activeExternalIDs: [CGDirectDisplayID],
+        inactiveExternalIDs: [CGDirectDisplayID],
+        externalNames: [String],
+        mainDisplayID: CGDirectDisplayID? = nil
+    ) {
+        self.allOnlineIDs = allOnlineIDs
+        self.hasBuiltinActive = hasBuiltinActive
+        self.activeExternalIDs = activeExternalIDs
+        self.inactiveExternalIDs = inactiveExternalIDs
+        self.externalNames = externalNames
+        self.mainDisplayID = mainDisplayID
+    }
+}
+
+public protocol DisplayHardwareBackend: Sendable {
+    func inspectTopology(trackedDisabledIDs: Set<CGDirectDisplayID>) -> DisplayTopologySnapshot
+    /// Attempts to enable or disable `displayIDs`, returning the subset of IDs that succeeded.
+    func setDisplaysEnabled(_ displayIDs: [CGDirectDisplayID], enabled: Bool) -> [CGDirectDisplayID]
+    func sleepDisplaysNow() -> Bool
+    func currentBootTimeSeconds() -> Int64
+}
+
+public struct LiveDisplayHardwareBackend: DisplayHardwareBackend {
+    private typealias CGSConfigureDisplayEnabledFn = @convention(c) (CGDisplayConfigRef?, CGDirectDisplayID, Bool) -> CGError
+    private typealias CGSGetDisplayListFn = @convention(c) (UInt32, UnsafeMutablePointer<CGDirectDisplayID>?, UnsafeMutablePointer<UInt32>?) -> CGError
+
+    public init() {}
+
+    public func currentBootTimeSeconds() -> Int64 {
+        var boottime = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &boottime, &size, nil, 0) == 0, boottime.tv_sec > 0 else {
+            return 0
+        }
+        return Int64(boottime.tv_sec)
+    }
+
+    public func sleepDisplaysNow() -> Bool {
+        BoundedCommandRunner.run(
+            executable: "/usr/bin/pmset",
+            arguments: ["displaysleepnow"],
+            timeoutSeconds: 4.0
+        ) != nil
+    }
+
+    public func inspectTopology(trackedDisabledIDs: Set<CGDirectDisplayID>) -> DisplayTopologySnapshot {
+        var online: [CGDirectDisplayID] = Array(repeating: 0, count: 16)
+        var count: UInt32 = 0
+        let onlineIDs: [CGDirectDisplayID]
+        if CGGetOnlineDisplayList(UInt32(online.count), &online, &count) == .success, count > 0 {
+            onlineIDs = Array(online.prefix(Int(count)))
+        } else {
+            onlineIDs = []
+        }
+
+        // Also inspect CGSGetDisplayList ONLY for previously tracked disabled IDs (never raw unpopulated display slots).
+        var candidateIDs = onlineIDs
+        if !trackedDisabledIDs.isEmpty, let getAll = Self.cgsGetDisplayListSymbol {
+            var allBuf: [CGDirectDisplayID] = Array(repeating: 0, count: 32)
+            var allCount: UInt32 = 0
+            if getAll(UInt32(allBuf.count), &allBuf, &allCount) == .success, allCount > 0 {
+                let onlineSet = Set(onlineIDs)
+                for id in allBuf.prefix(Int(allCount)) where trackedDisabledIDs.contains(id) && !onlineSet.contains(id) {
+                    candidateIDs.append(id)
+                }
+            }
+        }
+
+        let hwQuery = queryAppleSiliconPhysicalExternalDisplays()
+        var hasBuiltinActive = false
+        var activeExternal: [CGDirectDisplayID] = []
+        var inactiveExternal: [CGDirectDisplayID] = []
+        var names: [String] = []
+        var mainID: CGDirectDisplayID?
+
+        for id in candidateIDs {
+            let isBuiltin = CGDisplayIsBuiltin(id) != 0
+            let isActive = CGDisplayIsActive(id) != 0
+            if isActive && CGDisplayIsMain(id) != 0 {
+                mainID = id
+            }
+            if isBuiltin {
+                if isActive { hasBuiltinActive = true }
+                continue
+            }
+
+            let isTrackedDisabled = trackedDisabledIDs.contains(id)
+            let vendor = CGDisplayVendorNumber(id)
+            let model = CGDisplayModelNumber(id)
+            let physicalSize = CGDisplayScreenSize(id)
+            let isMirrorSlave = CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay
+
+            let isPhysical = isTrackedDisabled || DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
+                isBuiltin: false,
+                isMirrorSlave: isMirrorSlave,
+                vendorID: vendor,
+                modelID: model,
+                physicalWidthMM: Double(physicalSize.width),
+                physicalHeightMM: Double(physicalSize.height),
+                hardwareSignaturesAvailable: hwQuery.available,
+                hardwareSignatures: hwQuery.signatures
+            )
+            guard isPhysical else { continue }
+
+            if let match = hwQuery.signatures.first(where: { $0.vendorID == vendor && $0.productID == model }),
+               !match.productName.isEmpty,
+               !names.contains(match.productName) {
+                names.append(match.productName)
+            }
+
+            if isActive {
+                activeExternal.append(id)
+            } else {
+                inactiveExternal.append(id)
+            }
+        }
+
+        return DisplayTopologySnapshot(
+            allOnlineIDs: onlineIDs,
+            hasBuiltinActive: hasBuiltinActive,
+            activeExternalIDs: activeExternal,
+            inactiveExternalIDs: inactiveExternal,
+            externalNames: names,
+            mainDisplayID: mainID
+        )
+    }
+
+    public func setDisplaysEnabled(_ displayIDs: [CGDirectDisplayID], enabled: Bool) -> [CGDirectDisplayID] {
+        guard !displayIDs.isEmpty, let fn = Self.configureDisplayEnabledSymbol else { return [] }
+
+        // First try atomic batch transaction
+        if applySingleTransaction(fn: fn, displayIDs: displayIDs, enabled: enabled) {
+            return displayIDs
+        }
+
+        // If a multi-display batch failed (e.g. one monitor was physically unplugged while disabled),
+        // retry each display individually so healthy monitors still recover cleanly.
+        guard displayIDs.count > 1 else { return [] }
+        var succeeded: [CGDirectDisplayID] = []
+        for id in displayIDs {
+            if applySingleTransaction(fn: fn, displayIDs: [id], enabled: enabled) {
+                succeeded.append(id)
+            }
+        }
+        return succeeded
+    }
+
+    private func applySingleTransaction(
+        fn: CGSConfigureDisplayEnabledFn,
+        displayIDs: [CGDirectDisplayID],
+        enabled: Bool
+    ) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+            return false
+        }
+        for id in displayIDs {
+            let err = fn(config, id, enabled)
+            if err != .success {
+                CGCancelDisplayConfiguration(config)
+                return false
+            }
+        }
+        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+    }
+
+    private func queryAppleSiliconPhysicalExternalDisplays() -> (available: Bool, signatures: [PhysicalExternalDisplaySignature]) {
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebuffer"), &iter) == KERN_SUCCESS else {
+            return (false, [])
+        }
+        defer { IOObjectRelease(iter) }
+
+        var sawAnyFramebuffer = false
+        var signatures: [PhysicalExternalDisplaySignature] = []
+        while true {
+            let svc = IOIteratorNext(iter)
+            if svc == 0 { break }
+            defer { IOObjectRelease(svc) }
+            sawAnyFramebuffer = true
+
+            var propsRef: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(svc, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let props = propsRef?.takeRetainedValue() as? [String: Any] else {
+                continue
+            }
+            guard let transport = props["Transport"] as? [String: Any] else { continue }
+            let upstream = transport["Upstream"] as? String ?? ""
+            let downstream = transport["Downstream"] as? String ?? ""
+            guard DisplayPowerControllerLogic.isPhysicalExternalTransport(upstream: upstream, downstream: downstream) else {
+                continue
+            }
+            guard let attrs = props["DisplayAttributes"] as? [String: Any],
+                  let prod = attrs["ProductAttributes"] as? [String: Any],
+                  let vendor = (prod["LegacyManufacturerID"] as? NSNumber)?.uint32Value,
+                  let product = (prod["ProductID"] as? NSNumber)?.uint32Value else {
+                continue
+            }
+            let name = (prod["ProductName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            signatures.append(PhysicalExternalDisplaySignature(
+                vendorID: vendor,
+                productID: product,
+                productName: name,
+                transport: downstream.isEmpty ? upstream : downstream
+            ))
+        }
+        return (sawAnyFramebuffer, signatures)
+    }
+
+    private static let configureDisplayEnabledSymbol: CGSConfigureDisplayEnabledFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY),
+              let sym = dlsym(handle, "CGSConfigureDisplayEnabled") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGSConfigureDisplayEnabledFn.self)
+    }()
+
+    private static let cgsGetDisplayListSymbol: CGSGetDisplayListFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY),
+              let sym = dlsym(handle, "CGSGetDisplayList") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGSGetDisplayListFn.self)
+    }()
+}
+
 // MARK: - Protocol for Clean Testing (Unit Tests Never Sleep Real Displays)
 
 public protocol DisplayPowerControlling: AnyObject, Sendable {
+    func configureDataDirectory(_ path: String?)
     func currentState(now: Date) -> DisplayPowerState
     func toggleKeepAwake(now: Date) -> DisplayPowerActionResult
     func evaluateSafetyGuards(power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date)
@@ -189,12 +431,26 @@ public protocol DisplayPowerControlling: AnyObject, Sendable {
     func shutdown()
 }
 
+public extension DisplayPowerControlling {
+    func configureDataDirectory(_ path: String?) {}
+}
+
+// MARK: - Boot-Scoped Persistence Record for Session-Disabled External Displays
+
+private struct PersistedDisabledDisplayRecord: Codable, Sendable {
+    let bootTimeSeconds: Int64
+    let displayIDs: [UInt32]
+    let displayNames: [String]
+    let disabledAt: Date?
+}
+
 // MARK: - Native IOKit & CoreGraphics Implementation (Zero Subprocess Keep-Awake, Zero Root)
 
 public final class LiveDisplayPowerController: DisplayPowerControlling, @unchecked Sendable {
-    private typealias CGSConfigureDisplayEnabledFn = @convention(c) (CGDisplayConfigRef?, CGDirectDisplayID, Bool) -> CGError
-
     private let lock = NSLock()
+    private let backend: any DisplayHardwareBackend
+    private let disableGraceSeconds: TimeInterval
+
     private var keepAwakeEnabled = false
     private var assertionID: IOPMAssertionID = 0
     private var hasAssertion = false
@@ -202,36 +458,115 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     private var pauseReason: KeepAwakePauseReason?
     private var sessionDisabledExternalIDs: [CGDirectDisplayID] = []
     private var sessionDisabledNames: [String] = []
+    private var lastDisabledAt: Date?
+    private var persistenceFileURL: URL?
 
-    public init() {}
+    public init(
+        backend: any DisplayHardwareBackend = LiveDisplayHardwareBackend(),
+        disableGraceSeconds: TimeInterval = 2.5
+    ) {
+        self.backend = backend
+        self.disableGraceSeconds = max(0, disableGraceSeconds)
+    }
 
     deinit {
         shutdown()
     }
 
-    public func currentState(now: Date = .now) -> DisplayPowerState {
-        let topology = inspectDisplayTopology()
-        return lock.withLock {
-            let onlineSet = Set(topology.allOnlineIDs)
-            sessionDisabledExternalIDs.removeAll { id in
-                !onlineSet.contains(id) || topology.activeExternalIDs.contains(id)
+    public func configureDataDirectory(_ path: String?) {
+        guard let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return
+        }
+        let target = URL(fileURLWithPath: trimmed, isDirectory: true)
+            .appendingPathComponent("display-power-state.json", isDirectory: false)
+        let currentBoot = backend.currentBootTimeSeconds()
+
+        var loadedRecord: PersistedDisabledDisplayRecord?
+        if let data = try? Data(contentsOf: target) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            loadedRecord = try? decoder.decode(PersistedDisabledDisplayRecord.self, from: data)
+        }
+
+        let shouldPurgeStale: Bool = lock.withLock {
+            persistenceFileURL = target
+            guard let rec = loadedRecord, !rec.displayIDs.isEmpty else {
+                return false
+            }
+            // `.forSession` display disable only survives within the same macOS boot.
+            if currentBoot > 0 && rec.bootTimeSeconds > 0 && abs(currentBoot - rec.bootTimeSeconds) > 5 {
+                return true
             }
             if sessionDisabledExternalIDs.isEmpty {
-                sessionDisabledNames.removeAll()
+                sessionDisabledExternalIDs = rec.displayIDs
+                sessionDisabledNames = rec.displayNames
+                lastDisabledAt = rec.disabledAt
             }
-            let disabledCount = max(sessionDisabledExternalIDs.count, topology.inactiveExternalIDs.count)
-            let names = topology.externalNames.isEmpty ? sessionDisabledNames : topology.externalNames
+            return false
+        }
+
+        if shouldPurgeStale {
+            try? FileManager.default.removeItem(at: target)
+        }
+    }
+
+    public func currentState(now: Date = .now) -> DisplayPowerState {
+        let trackedSnapshot = lock.withLock { Set(sessionDisabledExternalIDs) }
+        let topology = backend.inspectTopology(trackedDisabledIDs: trackedSnapshot)
+
+        var shouldPersistChange = false
+        let state: DisplayPowerState = lock.withLock {
+            let withinGrace: Bool = {
+                guard let disabledAt = lastDisabledAt else { return false }
+                let delta = now.timeIntervalSince(disabledAt)
+                return delta >= -1.0 && delta < disableGraceSeconds
+            }()
+
+            // IMPORTANT:
+            // 1. NEVER drop a tracked ID just because it left `CGGetOnlineDisplayList` — on Apple Silicon,
+            //    `CGSConfigureDisplayEnabled(..., false)` marks the display offline (`online=0, active=0`).
+            // 2. During the short post-disable grace window, ignore transient `active=1` reports while
+            //    WindowServer/DCP finishes tearing down the video link asynchronously.
+            if !withinGrace && !sessionDisabledExternalIDs.isEmpty {
+                let activeSet = Set(topology.activeExternalIDs)
+                let beforeCount = sessionDisabledExternalIDs.count
+                sessionDisabledExternalIDs.removeAll { activeSet.contains($0) }
+                if sessionDisabledExternalIDs.count != beforeCount {
+                    shouldPersistChange = true
+                    if sessionDisabledExternalIDs.isEmpty {
+                        sessionDisabledNames.removeAll()
+                        lastDisabledAt = nil
+                    }
+                }
+            }
+
+            let trackedSet = Set(sessionDisabledExternalIDs)
+            let effectiveActiveExternal: [CGDirectDisplayID] = withinGrace
+                ? topology.activeExternalIDs.filter { !trackedSet.contains($0) }
+                : topology.activeExternalIDs
+            let disabledUnion = trackedSet.union(topology.inactiveExternalIDs)
+
+            var mergedNames = topology.externalNames
+            for name in sessionDisabledNames where !name.isEmpty && !mergedNames.contains(name) {
+                mergedNames.append(name)
+            }
+
             return DisplayPowerState(
                 keepAwakeEnabled: keepAwakeEnabled,
                 keepAwakeAssertionActive: hasAssertion,
                 keepAwakeStartedAt: startedAt,
                 keepAwakePauseReason: pauseReason,
                 hasBuiltinDisplay: topology.hasBuiltinActive,
-                activeExternalDisplayCount: topology.activeExternalIDs.count,
-                disabledExternalDisplayCount: disabledCount,
-                externalDisplayNames: names
+                activeExternalDisplayCount: effectiveActiveExternal.count,
+                disabledExternalDisplayCount: disabledUnion.count,
+                externalDisplayNames: mergedNames
             )
         }
+
+        if shouldPersistChange {
+            persistDisabledState()
+        }
+        return state
     }
 
     public func toggleKeepAwake(now: Date = .now) -> DisplayPowerActionResult {
@@ -308,26 +643,46 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func toggleOrSleepExternalDisplay(now: Date = .now) -> DisplayPowerActionResult {
-        let topology = inspectDisplayTopology()
+        let trackedSnapshot = lock.withLock { Set(sessionDisabledExternalIDs) }
+        let topology = backend.inspectTopology(trackedDisabledIDs: trackedSnapshot)
 
-        // Step 1: Restore any session-disabled physical external display(s) first
-        let toRestore: [CGDirectDisplayID] = lock.withLock {
-            let tracked = sessionDisabledExternalIDs.filter { topology.allOnlineIDs.contains($0) }
-            if !tracked.isEmpty { return tracked }
-            return topology.inactiveExternalIDs
+        // Step 1: Restore any session-disabled physical external display(s) first.
+        // Do NOT filter tracked IDs by `allOnlineIDs` because disabled displays often drop out of CGGetOnlineDisplayList.
+        let (toRestore, hadTrackedIDs): ([CGDirectDisplayID], Bool) = lock.withLock {
+            var combined: [CGDirectDisplayID] = []
+            for id in sessionDisabledExternalIDs where !combined.contains(id) {
+                combined.append(id)
+            }
+            for id in topology.inactiveExternalIDs where !combined.contains(id) {
+                combined.append(id)
+            }
+            return (combined, !sessionDisabledExternalIDs.isEmpty)
         }
-        let hasAnotherActiveScreen = topology.hasBuiltinActive || !topology.activeExternalIDs.isEmpty
-        if hasAnotherActiveScreen && !toRestore.isEmpty {
-            if configureDisplaysEnabled(displayIDs: toRestore, enabled: true) {
-                lock.withLock {
-                    sessionDisabledExternalIDs.removeAll()
-                    sessionDisabledNames.removeAll()
-                }
+
+        if !toRestore.isEmpty {
+            let restored = backend.setDisplaysEnabled(toRestore, enabled: true)
+            lock.withLock {
+                sessionDisabledExternalIDs.removeAll()
+                sessionDisabledNames.removeAll()
+                lastDisabledAt = nil
+            }
+            persistDisabledState()
+
+            if !restored.isEmpty {
                 return DisplayPowerActionResult(
                     success: true,
                     mode: "external_enabled",
                     messageZh: "已恢复外接显示器视频输出",
                     messageEn: "External display video output restored"
+                )
+            }
+
+            if hadTrackedIDs {
+                return DisplayPowerActionResult(
+                    success: false,
+                    mode: "restore_failed",
+                    messageZh: "未能恢复外接显示器（可能已断开连接，请尝试重新拔插线缆）",
+                    messageEn: "Could not restore external display (it may be disconnected; try re-plugging)"
                 )
             }
         }
@@ -349,18 +704,21 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             }
             if topology.activeExternalIDs.count >= 2 {
                 // Keep main display active; disable only secondary external display(s)
-                let nonMain = topology.activeExternalIDs.filter { CGDisplayIsMain($0) == 0 }
+                let nonMain = topology.activeExternalIDs.filter { $0 != topology.mainDisplayID }
                 return nonMain.isEmpty ? Array(topology.activeExternalIDs.dropFirst()) : nonMain
             }
             return []
         }()
 
         if !sessionDisableTargets.isEmpty {
-            if configureDisplaysEnabled(displayIDs: sessionDisableTargets, enabled: false) {
+            let disabled = backend.setDisplaysEnabled(sessionDisableTargets, enabled: false)
+            if !disabled.isEmpty {
                 lock.withLock {
-                    sessionDisabledExternalIDs = sessionDisableTargets
+                    sessionDisabledExternalIDs = disabled
                     sessionDisabledNames = topology.externalNames
+                    lastDisabledAt = now
                 }
+                persistDisabledState()
                 return DisplayPowerActionResult(
                     success: true,
                     mode: "external_disabled",
@@ -372,12 +730,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
 
         // Step 4: Desktop Mac with a single physical external display (e.g. Mac mini + Mi Monitor) — or fallback.
         // Immediately sleep the display cleanly without disabling the sole display permanently (wakes on mouse/key).
-        let slept = BoundedCommandRunner.run(
-            executable: "/usr/bin/pmset",
-            arguments: ["displaysleepnow"],
-            timeoutSeconds: 4.0
-        ) != nil
-        if slept {
+        if backend.sleepDisplaysNow() {
             let targetName = topology.externalNames.first
             return DisplayPowerActionResult(
                 success: true,
@@ -404,9 +757,38 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             startedAt = nil
             releaseAssertionLocked()
         }
+        // Intentionally preserve persisted `display-power-state.json` on disk so restarting the plugin
+        // within the same macOS session still presents the "Enable External Display" recovery control.
     }
 
-    // MARK: Private IOKit & CoreGraphics Helpers
+    // MARK: Private Persistence & IOKit Helpers
+
+    private func persistDisabledState() {
+        let (url, ids, names, disabledAt) = lock.withLock {
+            (persistenceFileURL, sessionDisabledExternalIDs, sessionDisabledNames, lastDisabledAt)
+        }
+        guard let url else { return }
+        if ids.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let record = PersistedDisabledDisplayRecord(
+            bootTimeSeconds: backend.currentBootTimeSeconds(),
+            displayIDs: ids,
+            displayNames: names,
+            disabledAt: disabledAt
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(record) {
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? data.write(to: url, options: .atomic)
+        }
+    }
 
     private func acquireAssertionLocked() -> Bool {
         if hasAssertion { return true }
@@ -429,149 +811,5 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         _ = IOPMAssertionRelease(assertionID)
         assertionID = 0
         hasAssertion = false
-    }
-
-    private struct DisplayTopology {
-        let allOnlineIDs: [CGDirectDisplayID]
-        let hasBuiltinActive: Bool
-        let activeExternalIDs: [CGDirectDisplayID]
-        let inactiveExternalIDs: [CGDirectDisplayID]
-        let externalNames: [String]
-    }
-
-    private func queryAppleSiliconPhysicalExternalDisplays() -> (available: Bool, signatures: [PhysicalExternalDisplaySignature]) {
-        var iter: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebuffer"), &iter) == KERN_SUCCESS else {
-            return (false, [])
-        }
-        defer { IOObjectRelease(iter) }
-
-        var sawAnyFramebuffer = false
-        var signatures: [PhysicalExternalDisplaySignature] = []
-        while true {
-            let svc = IOIteratorNext(iter)
-            if svc == 0 { break }
-            defer { IOObjectRelease(svc) }
-            sawAnyFramebuffer = true
-
-            var propsRef: Unmanaged<CFMutableDictionary>?
-            guard IORegistryEntryCreateCFProperties(svc, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-                  let props = propsRef?.takeRetainedValue() as? [String: Any] else {
-                continue
-            }
-            guard let transport = props["Transport"] as? [String: Any] else { continue }
-            let upstream = transport["Upstream"] as? String ?? ""
-            let downstream = transport["Downstream"] as? String ?? ""
-            guard DisplayPowerControllerLogic.isPhysicalExternalTransport(upstream: upstream, downstream: downstream) else {
-                continue
-            }
-            guard let attrs = props["DisplayAttributes"] as? [String: Any],
-                  let prod = attrs["ProductAttributes"] as? [String: Any],
-                  let vendor = (prod["LegacyManufacturerID"] as? NSNumber)?.uint32Value,
-                  let product = (prod["ProductID"] as? NSNumber)?.uint32Value else {
-                continue
-            }
-            let name = (prod["ProductName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            signatures.append(PhysicalExternalDisplaySignature(
-                vendorID: vendor,
-                productID: product,
-                productName: name,
-                transport: downstream.isEmpty ? upstream : downstream
-            ))
-        }
-        return (sawAnyFramebuffer, signatures)
-    }
-
-    private func inspectDisplayTopology() -> DisplayTopology {
-        var online: [CGDirectDisplayID] = Array(repeating: 0, count: 16)
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(UInt32(online.count), &online, &count) == .success, count > 0 else {
-            return DisplayTopology(allOnlineIDs: [], hasBuiltinActive: false, activeExternalIDs: [], inactiveExternalIDs: [], externalNames: [])
-        }
-        let ids = Array(online.prefix(Int(count)))
-        let hwQuery = queryAppleSiliconPhysicalExternalDisplays()
-        let trackedDisabled = lock.withLock { Set(sessionDisabledExternalIDs) }
-
-        var hasBuiltinActive = false
-        var activeExternal: [CGDirectDisplayID] = []
-        var inactiveExternal: [CGDirectDisplayID] = []
-        var names: [String] = []
-
-        for id in ids {
-            let isBuiltin = CGDisplayIsBuiltin(id) != 0
-            let isActive = CGDisplayIsActive(id) != 0
-            if isBuiltin {
-                if isActive { hasBuiltinActive = true }
-                continue
-            }
-
-            let isTrackedDisabled = trackedDisabled.contains(id)
-            let vendor = CGDisplayVendorNumber(id)
-            let model = CGDisplayModelNumber(id)
-            let physicalSize = CGDisplayScreenSize(id)
-            let isMirrorSlave = CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay
-
-            let isPhysical = isTrackedDisabled || DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
-                isBuiltin: false,
-                isMirrorSlave: isMirrorSlave,
-                vendorID: vendor,
-                modelID: model,
-                physicalWidthMM: Double(physicalSize.width),
-                physicalHeightMM: Double(physicalSize.height),
-                hardwareSignaturesAvailable: hwQuery.available,
-                hardwareSignatures: hwQuery.signatures
-            )
-            guard isPhysical else { continue }
-
-            if let match = hwQuery.signatures.first(where: { $0.vendorID == vendor && $0.productID == model }),
-               !match.productName.isEmpty,
-               !names.contains(match.productName) {
-                names.append(match.productName)
-            }
-
-            if isActive {
-                activeExternal.append(id)
-            } else {
-                inactiveExternal.append(id)
-            }
-        }
-        return DisplayTopology(
-            allOnlineIDs: ids,
-            hasBuiltinActive: hasBuiltinActive,
-            activeExternalIDs: activeExternal,
-            inactiveExternalIDs: inactiveExternal,
-            externalNames: names
-        )
-    }
-
-    private func configureDisplaysEnabled(displayIDs: [CGDirectDisplayID], enabled: Bool) -> Bool {
-        guard !displayIDs.isEmpty else { return false }
-        guard let fn = Self.resolveConfigureDisplayEnabled() else { return false }
-
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
-            return false
-        }
-        for id in displayIDs {
-            let err = fn(config, id, enabled)
-            if err != .success {
-                CGCancelDisplayConfiguration(config)
-                return false
-            }
-        }
-        let commitErr = CGCompleteDisplayConfiguration(config, .forSession)
-        return commitErr == .success
-    }
-
-    private static let configureDisplayEnabledSymbol: CGSConfigureDisplayEnabledFn? = {
-        guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY),
-              let sym = dlsym(handle, "CGSConfigureDisplayEnabled") else {
-            return nil
-        }
-        return unsafeBitCast(sym, to: CGSConfigureDisplayEnabledFn.self)
-    }()
-
-    private static func resolveConfigureDisplayEnabled() -> CGSConfigureDisplayEnabledFn? {
-        configureDisplayEnabledSymbol
     }
 }
