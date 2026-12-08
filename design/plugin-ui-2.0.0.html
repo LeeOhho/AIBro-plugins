@@ -1252,7 +1252,8 @@ table.spec code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-siz
     </div>
   </div>
 
-  <div class="sub">380pt 弹层 · 改版后（一屏直读）</div>
+  <div class="sub">380pt 弹层 · 改版后（一屏直读，v2.2.3 已交付）</div>
+  <div class="note" style="margin:-4px 0 10px">实际交付的块顺序：<code>hero</code> → <code>metrics</code>(4 卡) → <code>list</code>(3 行进程) → <code>actions</code>。蓝牙从"一行列表"升格为表盘卡，进程行从 4 收到 3 给 hero 让高度。</div>
   <div style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap">
     <div class="popover">
       <div class="popover-inner">
@@ -1294,9 +1295,11 @@ table.spec code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-siz
             </div>
           </div>
           <div class="card" style="min-height:68px">
-            <div class="card-head"><span class="card-label">功耗</span><span class="card-badge">SMC</span></div>
-            <div class="card-value num"><span data-roll="12">12</span><small>W</small></div>
-            <div class="card-detail">电池 87% · 外接电源</div>
+            <div class="card-head"><span class="card-label">蓝牙</span><span class="card-badge">Mi DMMS2</span></div>
+            <div class="card-value num"><span data-roll="81">81</span><small>%</small></div>
+            <div class="rings" style="justify-content:center;margin-top:1px">
+              <div class="ring suc" id="ringBt2" style="width:34px"></div>
+            </div>
           </div>
         </div>
 
@@ -1390,15 +1393,16 @@ table.spec code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-siz
     </div>
   </div>
 
-  <div class="sub">落到 Swift 的改动清单（2.2.2）</div>
+  <div class="sub">落到 Swift 的改动清单（已在 v2.2.3 交付）</div>
   <table class="spec">
     <tr><th style="width:200px">项目</th><th style="width:150px">文件</th><th>改法</th></tr>
     <tr><td>非法 tone <code>healthy</code></td><td><code>DeclarativeViewsBuilder.swift</code></td><td>改 <code>success</code> / <code>neutral</code>；补测试断言 5 值白名单</td></tr>
     <tr><td>百分比卡片无形态</td><td>同上</td><td>磁盘与额度类声明 <code>visual: {form:"segments", segments:16}</code>；单值达成用 <code>ring</code>；只需读数用 <code>readout</code></td></tr>
     <tr><td>无 <code>unit</code></td><td>同上</td><td><code>%</code> / <code>GB</code> / <code>MB/s</code> / <code>W</code> 显式声明，走光学值单位拆分</td></tr>
     <tr><td>单卡色阶可能超 2</td><td>同上</td><td>CPU 温度徽章并入 detail；蓝牙卡只保留一个 warning</td></tr>
-    <tr><td>交互分镜</td><td>同上</td><td>清理三态复用同一 <code>block.id</code>，只改 value/badge/tone；<code>action.id</code> 稳定</td></tr>
-    <tr><td>弹层一屏</td><td>同上</td><td>4 张 2×2 + 蓝牙 1 行 + Top 2 行 + 单一 primary</td></tr>
+    <tr><td>交互分镜</td><td>同上</td><td>✅ 已交付：顶部 <code>hero</code>（id <code>pop-hero</code>）三态原地变形——网速 → 百分比+16 段扫描 → 释放量+全绿，只改 value/unit/progress/visual/tone</td></tr>
+    <tr><td>弹层一屏</td><td>同上</td><td>✅ 已交付：hero + 4 张 2×2 卡（CPU/内存/磁盘/蓝牙）+ 3 行进程 + 单一 primary</td></tr>
+    <tr><td>卡内图标</td><td>同上</td><td>✅ 已交付：六张遥测卡与弹层四卡全部补 <code>symbol</code>（cpu / memorychip / internaldrive / dot.radiowaves...）</td></tr>
   </table>
 </section>
 
