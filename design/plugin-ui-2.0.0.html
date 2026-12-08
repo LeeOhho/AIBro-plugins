@@ -1393,7 +1393,8 @@ table.spec code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-siz
     </div>
   </div>
 
-  <div class="sub">落到 Swift 的改动清单（已在 v2.2.3 交付）</div>
+  <div class="sub">落到 Swift 的改动清单（v2.2.3 交付，v2.2.4 按真机观感回修）</div>
+  <div class="note" style="margin:-4px 0 10px">v2.2.4 的真机回修：① 卡片砍到三段（标签行 / 大号读数 / 一条比例图形），detail 留在主页面；② 磁盘轨道改为「已用」，与内存同向；③ 蓝牙环形改同族细轨，不再留半张空白；④ 示波线改对数刻度，闲时不再是贴轴直线；⑤ 优化按钮占用唯一 primary（常亮开启时自动降级）。</div>
   <table class="spec">
     <tr><th style="width:200px">项目</th><th style="width:150px">文件</th><th>改法</th></tr>
     <tr><td>非法 tone <code>healthy</code></td><td><code>DeclarativeViewsBuilder.swift</code></td><td>改 <code>success</code> / <code>neutral</code>；补测试断言 5 值白名单</td></tr>

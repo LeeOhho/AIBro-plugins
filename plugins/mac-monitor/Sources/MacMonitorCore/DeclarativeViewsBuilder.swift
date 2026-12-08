@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.2.3"
+    public static let pluginVersion = "2.2.4"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
@@ -298,6 +298,17 @@ public enum MacMonitorPresenter {
         if percent >= 85 { return "critical" }
         if percent >= 65 { return "warning" }
         return "neutral"
+    }
+
+    /// 网络吞吐天生跨 3 个数量级（KB/s ↔ MB/s）。宿主的示波线是按传入值线性归一化的，
+    /// 直接把字节速率丢进去，闲时几十 KB 的抖动会被 MB 级尖峰压成一条贴轴直线，
+    /// 整个读数区看起来像一个空块。这里做 log1p 压缩：始终保留可见基线与尖峰的对比。
+    public static func logScaledSparkline(_ values: [Double], window: Int = 40) -> [Double] {
+        let recent = values.suffix(window).map { max(0, $0) }
+        guard recent.count >= 2 else { return [] }
+        let compressed = recent.map { log1p($0) }
+        guard let peak = compressed.max(), peak > 0 else { return Array(repeating: 0, count: recent.count) }
+        return compressed.map { $0 / peak }
     }
 
     public static func batteryTone(percent: Int) -> String {
@@ -1492,71 +1503,63 @@ public enum MacMonitorPresenter {
                 : locale.text("检查完成 · 无需清理", "Checked · nothing to clean")
             popHero["tone"] = summary.succeededSteps == summary.totalSteps ? "success" : "warning"
         default:
-            if snapshot.history.netRx.count >= 2 {
-                popHero["sparkline"] = snapshot.history.netRx
-                if snapshot.history.netTx.count >= 2 {
-                    popHero["sparklineSecondary"] = snapshot.history.netTx
-                }
+            let rxTrace = logScaledSparkline(snapshot.history.netRx)
+            if rxTrace.count >= 2 {
+                popHero["sparkline"] = rxTrace
+                let txTrace = logScaledSparkline(snapshot.history.netTx)
+                if txTrace.count >= 2 { popHero["sparklineSecondary"] = txTrace }
             }
         }
         blocks.append(popHero)
 
-        let coresStr = locale.text("\(snapshot.cpu.logicalCores) 核", "\(snapshot.cpu.logicalCores) cores")
-        let loadPrefix = locale.text("负载", "Load")
+        // 弹层卡统一压到三行：图标+标签+徽标 / 大号读数 / 一条比例图形。
+        // 细节文本（核数、负载、Swap）留在主页面，弹层不再为它多花一行高度。
         var popCPUCard: [String: Any] = [
             "id": "pm-cpu",
             "label": "CPU",
             "symbol": "cpu",
             "value": "\(cpuInt)%",
             "unit": "%",
-            "detail": String(format: "%@ · %@ %.2f", coresStr, loadPrefix, snapshot.cpu.load1),
             "tone": loadTone(percent: snapshot.cpu.usagePercent),
         ]
         if let cpuTemp = snapshot.sensors.cpuTempCelsius {
             popCPUCard["badge"] = formatTemp(cpuTemp)
             popCPUCard["badgeTone"] = tempTone(cpuTemp)
         }
-        // Emit strictly the single highest-priority visual channel (`miniBars > sparkline > progress`)
-        if !snapshot.cpu.perCoreUsage.isEmpty {
-            popCPUCard["miniBars"] = snapshot.cpu.perCoreUsage.prefix(24).map { min(1.0, max(0.0, $0 / 100.0)) }
-        } else if snapshot.history.cpu.count >= 2 {
-            popCPUCard["sparkline"] = snapshot.history.cpu
-        } else {
-            popCPUCard["progress"] = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
-        }
+        // 十二核微柱在弹层尺寸下几乎等高，读起来是刻度装饰而不是数据，已移除；
+        // 主页面保留它（那里有足够宽度分辨各核）。弹层改用一条细轨表达总量。
+        popCPUCard["progress"] = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
 
-        let memTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "neutral")
+        // 一张卡最多两种有色语义：常规压力只让徽标变色，数字与轨道保持中性；
+        // 到 critical 才让整卡变红。之前「84% + 橙条 + 橙徽标」三处同时告警，满页皆橙。
+        let memBadgeTone = snapshot.memory.pressureLevel >= 4 ? "critical"
+            : (snapshot.memory.pressureLevel >= 2 ? "warning" : "neutral")
         let pressureStr = localizedPressure(snapshot.memory.pressureLevel, locale)
-        let memDetail = snapshot.memory.swapUsedBytes > 0
-            ? "\(formatBytes(snapshot.memory.usedBytes)) · Swap \(formatBytes(snapshot.memory.swapUsedBytes))"
-            : "\(formatBytes(snapshot.memory.usedBytes)) / \(formatBytes(snapshot.memory.totalBytes))"
         var popMemCard: [String: Any] = [
             "id": "pm-mem",
             "label": locale.text("内存", "Memory"),
             "symbol": "memorychip",
             "value": "\(memInt)%",
             "unit": "%",
-            "detail": memDetail,
             "progress": snapshot.memory.usedFraction,
-            "tone": memTone,
+            "tone": snapshot.memory.pressureLevel >= 4 ? "critical" : "neutral",
         ]
         if snapshot.memory.pressureLevel >= 2 {
             popMemCard["badge"] = locale.text("压力\(pressureStr)", pressureStr)
-            popMemCard["badgeTone"] = memTone
+            popMemCard["badgeTone"] = memBadgeTone
         }
 
         // 磁盘是弹层里唯一有「格」含义的配额：16 段电平比连续细轨更符合"刻度"语义。
+        // 轨道方向必须与内存卡一致（都表示"已用"）——之前磁盘按可用量填充，
+        // 同一页两条进度条一个读"用了多少"一个读"还剩多少"，没有任何标注能区分。
         var popDiskCard: [String: Any] = [
             "id": "pm-disk",
-            "label": locale.text("磁盘", "Disk"),
+            "label": locale.text("可用空间", "Free space"),
             "symbol": "internaldrive",
-            "badge": snapshot.disks.first.map { "\("\(Int(($0.usedFraction * 100).rounded()))% \(locale.text("已用", "used"))")" } ?? "",
+            "badge": snapshot.disks.first.map { "\(Int(($0.usedFraction * 100).rounded()))% \(locale.text("已用", "used"))" } ?? "",
             "badgeTone": "neutral",
             "value": snapshot.disks.first.map { formatDiskBytes($0.availableBytes) } ?? "—",
-            "detail": snapshot.disks.first.map {
-                locale.text("可用 / 共 \(formatDiskBytes($0.totalBytes))", "\(formatDiskBytes($0.totalBytes)) total")
-            } ?? "",
-            "progress": snapshot.disks.first?.freeFraction ?? 0,
+            "progress": snapshot.disks.first?.usedFraction ?? 0,
             "visual": ["form": "segments", "segments": 16],
             "tone": snapshot.disks.first.map { diskTone($0) } ?? "neutral",
         ]
@@ -1571,22 +1574,25 @@ public enum MacMonitorPresenter {
             "symbol": "dot.radiowaves.left.and.right",
         ]
         if let dev = lowestBattery, let pct = dev.batteryPercent {
-            popBTCard["badge"] = dev.name
             popBTCard["badgeTone"] = batteryTone(percent: pct)
             popBTCard["value"] = "\(pct)%"
             popBTCard["unit"] = "%"
-            popBTCard["detail"] = batteryDevices.count > 1
-                ? locale.text("\(batteryDevices.count) 台设备 · 最低电量", "\(batteryDevices.count) devices · lowest")
-                : locale.text("已连接", "Connected")
+            // 「最低电量」的语义并进徽标（设备名在前、电量在读数上），不再单占一行。
+            // 1/2 栅格卡右上的徽标很窄：设备名过长会被硬截断，先自己收到 10 个字再加计数。
+            let shortName = dev.name.count > 10 ? "\(dev.name.prefix(10))…" : dev.name
+            popBTCard["badge"] = batteryDevices.count > 1
+                ? "\(shortName) +\(batteryDevices.count - 1)"
+                : shortName
             popBTCard["progress"] = Double(pct) / 100.0
-            popBTCard["visual"] = ["form": "ring"]
-            popBTCard["tone"] = batteryTone(percent: pct)
+            // 环形在 1/2 栅格卡里只能占左半边，右侧留白看起来像没做完；改用同族细轨，
+            // 与内存在视觉上归为一类「比例仪表」。
+            popBTCard["visual"] = ["form": "track"]
+            popBTCard["tone"] = "neutral"
+            popBTCard["badgeTone"] = batteryTone(percent: pct)
         } else {
             popBTCard["badge"] = nil
             popBTCard["value"] = "\(snapshot.bluetoothDevices.count)"
-            popBTCard["detail"] = snapshot.bluetoothDevices.isEmpty
-                ? locale.text("无设备", "None")
-                : locale.text("已连接设备", "Connected")
+            popBTCard["unit"] = locale.text("台", "dev")
             popBTCard["tone"] = "neutral"
             popBTCard["visual"] = ["form": "readout"]
         }
@@ -1602,7 +1608,7 @@ public enum MacMonitorPresenter {
 
         // Block 3: Top 4 App-Grouped Processes (compact single-line rows, zero duplicate secondary/badge echo)
         let runawayPIDs = Set(snapshot.processAlerts.map(\.pid))
-        let procRows: [[String: Any]] = snapshot.topProcesses.prefix(3).map { proc in
+        let procRows: [[String: Any]] = snapshot.topProcesses.prefix(2).map { proc in
             let cpuStr = String(format: "%.1f%%", proc.cpuPercent)
             let memStr = formatBytes(proc.rssBytes)
             let isRunaway = runawayPIDs.contains(proc.pid)
@@ -1683,7 +1689,8 @@ public enum MacMonitorPresenter {
                 ? locale.text("优化中…", "Working…")
                 : locale.text("一键优化", "Optimize"),
             "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
-            "style": "secondary",
+            // 常亮已处于开启态时会占用 primary 位，此时优化降级，保证全页恰好一个主按钮。
+            "style": awakeStyle == "primary" ? "secondary" : "primary",
         ])
 
         blocks.append([
@@ -1887,10 +1894,12 @@ public enum MacMonitorPresenter {
             "detail": netDetailParts.joined(separator: " · "),
             "tone": "accent",
         ]
-        if snapshot.history.netRx.count >= 2 {
-            netCard["sparkline"] = snapshot.history.netRx
-            if snapshot.history.netTx.count >= 2 {
-                netCard["sparklineSecondary"] = snapshot.history.netTx
+        let pageRxTrace = logScaledSparkline(snapshot.history.netRx)
+        if pageRxTrace.count >= 2 {
+            netCard["sparkline"] = pageRxTrace
+            let pageTxTrace = logScaledSparkline(snapshot.history.netTx)
+            if pageTxTrace.count >= 2 {
+                netCard["sparklineSecondary"] = pageTxTrace
             }
         }
 

@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.3")
+    #expect(obj["version"] as? String == "2.2.4")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -699,12 +699,14 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(popMetricItems.count == 4)
     #expect(popMetricItems.compactMap { $0["id"] as? String } == ["pm-cpu", "pm-mem", "pm-disk", "pm-bt"])
     let popCPU = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-cpu" })
-    #expect((popCPU["miniBars"] as? [Double])?.count == 12)
+    // 弹层不再发 12 核微柱（弹层宽度下几乎等高，读不出数据），改用一条比例细轨。
+    #expect(popCPU["miniBars"] == nil)
+    #expect(popCPU["progress"] as? Double != nil)
     #expect(popCPU["symbol"] as? String == "cpu")
     let popDisk = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-disk" })
     #expect((popDisk["visual"] as? [String: Any])?["form"] as? String == "segments")
     let popBT = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-bt" })
-    #expect((popBT["visual"] as? [String: Any])?["form"] as? String == "ring")
+    #expect((popBT["visual"] as? [String: Any])?["form"] as? String == "track")
     #expect(popBlocks.first { ($0["id"] as? String) == "pop-bt" } == nil, "bluetooth is a card now, not a list")
     let popProcs = try #require(popBlocks.first { ($0["id"] as? String) == "pop-procs" })
     #expect(popProcs["layout"] as? String == "compact")
@@ -3590,4 +3592,52 @@ func tier2AIStorageGovernanceScanTrashRevealAndServerFlow() throws {
     let fields = try #require(form["fields"] as? [[String: Any]])
     let deleteField = try #require(fields.first { ($0["key"] as? String) == "deleteMode" })
     #expect(deleteField["defaultValue"] as? String == "trash")
+
+}
+
+@Test("Popover honours the one-screen rules: three-row cards, one primary action, proportional bars read in the same direction")
+func popoverOneScreenRules() throws {
+    let t0 = Date(timeIntervalSince1970: 9_000_000)
+    let snapshot = makeFixtureSnapshot(now: t0)
+    let popover = MacMonitorPresenter.popoverDocument(
+        snapshot: snapshot, options: MonitorOptions(), locale: .zhHans,
+        optimization: .idle, updates: .empty, displayPower: .initial, now: t0
+    )
+    let blocks = try #require(popover["blocks"] as? [[String: Any]])
+    let metrics = try #require(blocks.first { ($0["id"] as? String) == "pop-metrics" })
+    let items = try #require(metrics["items"] as? [[String: Any]])
+
+    // 每张卡只允许「标签行 / 大号读数 / 一条比例图形」三段；细节文本留在主页面。
+    for item in items {
+        #expect(item["detail"] == nil, "\(item["id"] as? String ?? "?") 又多出一行 detail，弹层会重新长高")
+    }
+
+    // 两条比例轨道必须同向：都表示"已用"。之前磁盘按可用量填充，
+    // 同一页一个读"用了多少"一个读"还剩多少"，没有任何标注能区分。
+    let mem = try #require(items.first { ($0["id"] as? String) == "pm-mem" })
+    let disk = try #require(items.first { ($0["id"] as? String) == "pm-disk" })
+    #expect(mem["progress"] as? Double == snapshot.memory.usedFraction)
+    #expect(disk["progress"] as? Double == snapshot.disks.first?.usedFraction)
+
+    // 全页恰好一个 primary（常亮开启时由常亮占用，优化降级）。
+    let actions = try #require(blocks.first { ($0["id"] as? String) == "pop-actions" })
+    let actionItems = try #require(actions["items"] as? [[String: Any]])
+    #expect(actionItems.filter { ($0["style"] as? String) == "primary" }.count == 1)
+
+    let awakeOn = DisplayPowerState(keepAwakeEnabled: true, keepAwakeAssertionActive: true)
+    let awakePopover = MacMonitorPresenter.popoverDocument(
+        snapshot: snapshot, options: MonitorOptions(), locale: .zhHans,
+        optimization: .idle, updates: .empty, displayPower: awakeOn, now: t0
+    )
+    let awakeActions = try #require((awakePopover["blocks"] as? [[String: Any]])?
+        .first { ($0["id"] as? String) == "pop-actions" }?["items"] as? [[String: Any]])
+    #expect(awakeActions.filter { ($0["style"] as? String) == "primary" }.count == 1,
+            "常亮已占用 primary 时优化必须降级，否则一页出现两个主按钮")
+
+    // 示波线必须归一化到 0...1：宿主按传入值线性归一，直接喂字节速率会把闲时压成贴轴直线。
+    let hero = try #require(blocks.first { $0["id"] as? String == "pop-hero" })
+    if let trace = hero["sparkline"] as? [Double] {
+        #expect(trace.allSatisfy { $0 >= 0 && $0 <= 1 })
+        #expect((trace.max() ?? 0) == 1.0)
+    }
 }
