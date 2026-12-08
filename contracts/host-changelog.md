@@ -18,17 +18,40 @@
 | 宿主受控只读 Wi-Fi SSID 读取 | `host.wifi`（`host.wifi.status` / `requestAuthorization`） | `v1.3.4`（`v1.3.5` 补齐授权 entitlement） | 需检测 `hostCapabilities.contains("host.wifi")` |
 | 零超时原生访达文件选择器 | `ui.filePicker`（`action.filePicker` / 表单 `file` 字段） | `v1.3.7` | 缺 `ui.filePicker` 时可降级保留手动路径输入 |
 | 多插件菜单栏串联与实时工作台 | `MenuBarLayoutConfiguration` 多段串联 | `v1.3.7` | 插件保持 `compactText` 简短不加冗余前缀 |
-| 纯微内核收口（移除宿主旧业务页与 Protobuf） | 宿主仅保留「插件中心 + 设置」 | `v1.4.0` | 插件完全自治，无破坏性协议变更（v1 兼容） |
+| 纯微内核收口（移除宿主旧业务页与 Protobuf） | 宿主仅保留「插件中心 + 设置」 | `v1.4.0` |
+| 宿主定时原语（幂等时间槽 + 唤醒合并） | `host.schedule`（`set` / `cancel` / `list`）+ `plugin.scheduleFired` | `v2.0.0` | 需检测 `hostCapabilities.contains("host.schedule")`，缺省保留自建定时 | 插件完全自治，无破坏性协议变更（v1 兼容） |
 
 ---
+
+## v2.0.0（2026-12-08）
+
+- **产品版本换代，协议 v1 逐字冻结（插件零改动）**：
+  - 宿主版本升至 `2.0.0`，但 `PluginProtocol.version` 仍为 `1`、能力/方法/权限集合对 v1 只增不减；握手、帧上限与错误码语义保持不变，已发布插件无需重新构建即可运行。
+  - 基座侧新增冻结回归测试，逐条钉住 v1 的 17 项能力、27 个方法、3 个权限与帧上限；删除或改名会先在基座测试里失败。
+- **新增宿主定时原语 `host.schedule`（协议仍为 v1，完全向后兼容）**：
+  - `hostCapabilities` 新增 `"host.schedule"`；新增 `host.schedule.set` / `host.schedule.cancel` / `host.schedule.list` 与宿主推送通知 `plugin.scheduleFired`。
+  - 宿主拥有时钟与幂等时间槽：每个槽最多触发一次；休眠唤醒或宿主重启后错过的多个槽合并为一次推送，并以 `lateBySeconds` 告知迟延，插件自行决定补做或跳过。插件未运行 / 未启用 / 熔断时不触发也不排队。
+  - 支持 `interval`（`60…604800` 秒）、`daily`（`hour`/`minute` + 可选 ISO `weekdays`）、`once`（将来的 `at`）；每插件上限 `16` 条，落盘 `plugins/data/<id>/schedules.json`。
+- **明确网络边界：基座不提供 HTTP 代理原语（无新增能力，仅合同澄清）**：
+  - `plugin-protocol.md` 新增 §2.4：插件网络请求自理，宿主不路由、不缓存、不转发；对外通信必须 HTTPS，凭据不得出现在 URL 与明文日志中，插件不得把请求指向本机或宿主监听的地址。
+  - 理由：代理原语不带来插件做不到的能力，却会把 SSRF 面与凭据过境责任集中到基座。若未来多个插件提出相同跨域需求，再以「白名单域名 + 无凭据 + 限速」的受限公网抓取形式新增。
+- **插件适配建议**：
+（定时断网、自定义触发、考勤补齐、行情轮询等）应改为检测 `hostCapabilities.contains("host.schedule")` 后使用宿主定时，而不是自建 `Timer`：这样休眠唤醒、宿主重启与多实例的宽限行为才一致。
+  - 旧宿主不会广播 `host.schedule`，请保留既有自建定时作为降级路径。
 
 ## v1.4.0（2026-12-08）
 
 - **纯插件基座收口（协议仍为 v1，完全向后兼容 `v1.3.8`）**：
   - 宿主彻底移除遗留的内建服务、模型、用量与便利贴页面及其适配器，以及旧 `AIBroGatewayProtocol` / Protobuf 探测层；宿主侧栏仅常驻「插件中心」与「设置」，所有业务页面与指标完全由已启用插件以声明式 UI 提供。
   - 基座仓库（`AIBro`）与官方插件仓库（`AIBro-plugins`）完成彻底物理拆分；合同 schema 2 仅导出基座事实（版本、协议、帧上限、能力、方法、权限与合同文档 SHA-256），插件私有模型与 Protobuf 生成代码完全由各插件自行拥有。
+- **基座定位三层化与新能力 `ui.visual`（协议仍为 v1，完全向后兼容）**：
+  - 设计合同从「基座是唯一设计权威、字段到造型一一映射」改为**内核 / 设计基础 / 呈现词汇表**三层：内核与设计基础由基座拥有，呈现形态交由插件在宿主词汇表内选择。基座不再为某类数据指定唯一造型，也不再静默丢弃插件显式给出的可视化。
 - **插件适配建议**：
   - 无需调整 `protocolVersion`（保持 `1`）；如插件仍依赖宿主旧内建兼容回退页，应确保已迁移至完整 `ui.page` / `ui.popover` / `menubar.render` 声明式输出。
+  - `item.progress` 只表达比例，不再隐含造型：缺省渲染为**连续比例细轨**（历史版本为 16 段分段条）。需要分段造型的插件请在 `metrics` 项上显式声明 `"visual": { "form": "segments", "segments": 4...24 }`；需要只显示读数不画图形时用 `"form": "readout"`；`"ring"` 提供单值表盘。
+  - 卡片内 `progress` 与 `rings` / `miniBars` / `sparkline` 同时存在时，显式 `visual.form` 优先；未声明时维持 `rings > miniBars > sparkline > progress` 的缺省顺序。
+  - 新增可选 `unit`（≤12 字符）声明单位，避免宿主词表猜测；`visual.showsValue` 可覆盖「有 `rings` 且值为纯百分比时隐藏顶部大字」的缺省判断。
+  - 未知 `form` 与错误 JSON 类型一律降级为「未声明」，不会导致整块被丢弃；`list` 行仅 `track` / `readout` 有效，`hero` 同样支持 `visual` / `unit`，旧宿主会忽略这些未知键，无需等待基座升级即可开始发送。
 
 ## v1.3.8（2026-12-08）
 

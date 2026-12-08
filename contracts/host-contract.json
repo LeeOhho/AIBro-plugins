@@ -5,7 +5,7 @@
     "Host/Sources/AIBroDomain/PluginModels.swift",
     "Host/Resources/Info.plist"
   ],
-  "hostVersion": "1.4.0",
+  "hostVersion": "2.0.0",
   "pluginProtocol": {
     "version": 1,
     "maximumFrameBytes": 4194304,
@@ -19,10 +19,12 @@
       "ui.compactList",
       "ui.form",
       "ui.filePicker",
+      "ui.visual",
       "host.secrets",
       "host.storage",
       "host.legacyProviders",
       "host.wifi",
+      "host.schedule",
       "host.locale",
       "manifest.replaces"
     ],
@@ -49,7 +51,11 @@
       "hostUIInvalidate": "host.ui.invalidate",
       "hostBadge": "host.badge",
       "hostNotify": "host.notify",
-      "hostLog": "host.log"
+      "hostLog": "host.log",
+      "hostScheduleSet": "host.schedule.set",
+      "hostScheduleCancel": "host.schedule.cancel",
+      "hostScheduleList": "host.schedule.list",
+      "scheduleFired": "plugin.scheduleFired"
     },
     "permissions": {
       "hostSecrets": "secrets.pluginVault",
@@ -58,8 +64,8 @@
     }
   },
   "documents": {
-    "plugin-protocol.md": "d01280c2219ff8042108994711f13779f2279a38fed9d0f32df406fd33f0da02",
-    "plugin-visual-spec.md": "a82b3bd85de492dcd5ef01054f61b8d4663239e076338beb4e1af9c81b8668d2",
-    "host-changelog.md": "3672d148f97b08882819a2529412a77661e580c4e7f2508571b4dca8eb62656c"
+    "plugin-protocol.md": "ad55ab603943de837cfc8da00af71e85ca0cecad0fac9205f6f4f049ddbe6b42",
+    "plugin-visual-spec.md": "5518074ae32cf9fd3d904aaeac713e22eb496ec1feb6d9bae475cb7ce3b6cf3d",
+    "host-changelog.md": "d973e163d24433fd17d0bf6023b7c995503547aed24d67fab89fb474d4c733c7"
   }
 }

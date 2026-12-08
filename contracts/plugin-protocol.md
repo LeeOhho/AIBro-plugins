@@ -71,6 +71,9 @@
 | `popover.render` | Request | 返回菜单栏弹层 `PluginPopoverDocument` |
 | `page.action` | Request | 响应按钮点击或表单提交（`PluginUIAction.form`） |
 | `menubar.render` | Request | 返回顶部状态栏 `PluginMenuBarPayload` |
+| `plugin.scheduleFired` | Notification | 宿主定时原语到点推送 `{"id", "scheduledFor", "lateBySeconds"}`（需宿主广播 `host.schedule`） |
+
+> **时间槽语义（`host.schedule`）**：宿主拥有时钟与幂等簿记，插件只声明「什么时候想被叫醒」。每个时间槽最多触发一次；休眠唤醒或宿主重启后错过的多个槽**合并为一次** `plugin.scheduleFired`，并通过 `lateBySeconds` 告知迟了多久，插件自行决定补做还是跳过（例如定时断网可设宽限、行情轮询可直接跳过）。宿主不会积压补发，也不会在插件未运行时排队。
 
 ### 2.3 插件 → 宿主原语
 
@@ -80,6 +83,20 @@
 - `host.legacyProviders.export`（空参数 `{}`；双门控只读一次性继承旧版 `aibro.sqlite3` + `credentials.v1.aibro` API 服务与加密 Key，仅当已启用插件同时声明权限 `"migration.legacyApiProviders"` 且 `replaces` 包含 `"com.aibro.plugin.api-quota"` 时放行，绝不删除宿主旧库数据）
 - `host.wifi.status` / `host.wifi.requestAuthorization`（受 `system.wifiSSID` 权限门控；由宿主签名 `.app` 包按需通过 CoreLocation + CoreWLAN 只读返回当前 Wi-Fi 名称 `ssid`、定位授权态 `authorizationStatus` 与本机已保存 Wi-Fi 列表 `savedSSIDs`；冷启动绝不主动申请定位权限，仅在用户显式点击触发 `requestAuthorization` 时弹出系统授权或跳转定位设置）
 - `host.context.read`（只读共享无密钥摘要，需声明 `contextReads`）
+- `host.schedule.set` / `host.schedule.cancel` / `host.schedule.list`（宿主定时原语，需宿主广播 `host.schedule`）：
+  - `set` 参数 `{"id": "...", "kind": "interval" | "daily" | "once", ...}`；`interval` 需 `everySeconds`（`60…604800`），`daily` 需 `hour`（`0…23`）与 `minute`（`0…59`）及可选 `weekdays`（ISO `1`=周一…`7`=周日，缺省每天），`once` 需将来的 `at`（ISO8601）。返回 `{"id", "nextFireAt"}`。
+  - `cancel` 参数 `{"id"}`；`list` 返回 `{"items": [{"id", "kind", "nextFireAt"}]}`。
+  - 每个插件最多 `16` 个定时，落盘于 `plugins/data/<id>/schedules.json`（`0600`）。同一 `id` 再次 `set` 会重置该定时（含已触发簿记）。
+  - 到点由宿主推送 `plugin.scheduleFired`；插件未运行、已停用或熔断时不触发也不排队。
+
+### 2.4 网络边界（插件自理，无宿主 HTTP 原语）
+
+基座**不提供** `host.http.*` 类代理原语；网络请求由插件进程在自己的沙箱内自行发出，宿主不介入路由、不缓存、不转发任何请求内容。
+
+- **仅允许 HTTPS**：插件对外通信必须使用 TLS；不得在未加密信道上传输任何用户数据或凭据片段。
+- **凭据不出插件边界**：API Key 与密钥只通过 `host.secrets.*` 存取，严禁出现在请求 URL、HTTP Header 明文日志或传递给宿主的任何字段中。
+- **不代理宿主内部接口**：插件不得将请求目标指向 `localhost`、`127.0.0.1`、`::1` 或宿主进程监听的任何地址；宿主不创建对外 TCP/HTTP listener，也不提供内网代理出口。
+- 未来如有多个插件提出相同跨域网络需求，可在新协议版本中引入受限的匿名公网抓取原语（白名单域名 + 无凭据 + 限速）；在此之前，插件自行管理网络出口。
 
 ---
 
@@ -103,14 +120,32 @@
 | `id` / `label` / `value` | `String` | 是 | 标识、简短标签、主数值 |
 | `symbol` | `String?` | 否 | SF Symbol 头部图标（显示在 `label` 左侧） |
 | `badge` / `badgeTone` | `String?` / `PluginUITone?` | 否 | 卡片首行右上角 `3.5pt` 倒角丝印 LED 徽章（默认 `neutral` 哑光灰） |
-| `rings` | `[PluginUIRingItem]?` | 否 | 卡片内 1–4 个横向并排 12 刻度精密环形表盘（适配 `5H`/`日`/`周`/`月` 多周期额度；单项 `{ id, label, value, fraction, tone, detail? }`，悬浮显示 `detail`；有 `rings` 时不渲染 `progress`，且当 `item.value` 为纯百分比时不重复打印顶部大字百分比，仅含金额/积分余额时保留上方余额） |
+| `rings` | `[PluginUIRingItem]?` | 否 | 卡片内 1–4 个横向并排 12 刻度精密环形表盘（适配 `5H`/`日`/`周`/`月` 多周期额度；单项 `{ id, label, value, fraction, tone, detail? }`，悬浮显示 `detail`；未声明 `visual.form` 时以 `rings` 优先、不渲染 `progress`，且当 `item.value` 为纯百分比时不重复打印顶部大字百分比，仅含金额/积分余额时保留上方余额） |
 | `miniBars` | `[Double]?` | 否 | 内置多核 `1.5pt` 切削矩形 VU 微柱图（每项 clamp 至 `0...1`，最多前 24 项，高负载自动切换 warning/critical 色） |
 | `sparkline` / `sparklineSecondary` | `[Double]?` | 否 | 单/双示波趋势曲线（clamp 至 `0...1`，最多最近 60 点） |
-| `progress` | `Double?` | 否 | 16 格分段 LED 电平条（clamp 至 `0...1`） |
+| `progress` | `Double?` | 否 | 单标量比例（clamp 至 `0...1`）。**只表达「按比例展示」，不隐含造型**：形态由 `visual.form` 决定，未声明时渲染为连续比例细轨 |
+| `visual` | `PluginUIVisual?` | 否 | 单标量测度的形态选择与边界参数（见 3.1.1），需宿主广播 `ui.visual` |
+| `unit` | `String?` | 否 | 显式单位（≤12 字符）。命中 `value` 后缀时按光学值/单位基线拆分；未声明或未命中时沿用宿主内置单位词表 |
 | `detail` | `String?` | 否 | 底部单行简短元信息 |
 | `tone` | `PluginUITone` | 否 | 语义色：`neutral` / `accent` / `success` / `warning` / `critical` |
 
-> 中间可视化区域渲染优先级固定为：**`rings`（1–4 项） > `miniBars`（≥2 项） > `sparkline`（≥2 项） > `progress`**。
+> 中间可视化区先看 `visual.form`：显式声明时按声明渲染，并压过 `rings` / `miniBars` / `sparkline`。未声明 `visual` 时沿用缺省顺序 **`rings`（1–4 项） > `miniBars`（≥2 项） > `sparkline`（≥2 项） > `progress`（连续细轨）**。形态由插件选择，宿主不再为某个字段指定唯一造型，也不会静默丢弃插件显式给出的可视化。
+
+#### 3.1.1 `visual`：单标量测度形态词汇表（`ui.visual`）
+
+`progress` 只表达比例，不表达造型。插件用 `visual` 在宿主提供的形态中选择，宿主仍拥有全部像素与语义色：
+
+| `visual.form` | 宿主渲染 | 适用 |
+|---|---|---|
+| 缺省 / 未知值 | **连续比例细轨**（凹槽底轨 + 单色填充，`3–5pt`） | 连续量：CPU / 内存 / 磁盘 / 缓存命中率 |
+| `"segments"` | 分段 LED 电平条，段数由 `visual.segments` 决定 | 有「格」含义的额度与配额 |
+| `"ring"` | 单值 12 刻度精密环形表盘 | 单周期额度、单值达成率 |
+| `"readout"` | 不画图形，仅保留读数 | 只需数值即可判断的指标 |
+
+- `segments`：整数，解码自动 clamp 至 `4...24`，缺省 `16`。
+- `showsValue`：`Bool?`。覆盖宿主「有 `rings` 且值为纯百分比时隐藏顶部大字」的缺省判断；未声明时维持缺省行为。
+- **兜底**：未知 `form`、错误 JSON 类型一律降级为「未声明」，**不会**导致该块解码失败；`visual` 与 `unit` 均为可选，缺省组合的渲染结果与历史版本一致，旧宿主会忽略这些未知键。
+- **行与 hero**：`list` 行只有 `track` / `readout` 两种有效形态，其余取值按细轨降级（行高不足，分段与环形不可读）；`hero` 额外支持 `visual` / `unit` 两个可选键，`progress` 缺省渲染为细轨。
 
 ### 3.2 `type: "list"`（支持单行紧凑列表）
 
@@ -121,12 +156,12 @@
 | `layout` | `String?` | 否 | `"standard"`（默认）或 `"compact"`（单行紧凑行高约 28–32pt） |
 | `rows` | `[PluginUIRowItem]` | 是 | 最多 100 项 |
 
-**`PluginUIRowItem` 字段**：`id`、`title`、可选 `symbol`（16pt 固定宽度左对齐 SF Symbol）、`subtitle`、`secondaryValue`（右对齐等宽次级数值列，排在 `value` 左侧）、`value`、`badge`、`badgeTone`、`progress`、`action`、`indentLevel`（可选整数 `0...2`，解码自动 clamp；`nil` 或 `0` 为普通行/父分组行，`>= 1` 为缩进子行，向后兼容不升 `protocolVersion`）。
+**`PluginUIRowItem` 字段**：`id`、`title`、可选 `symbol`（16pt 固定宽度左对齐 SF Symbol）、`subtitle`、`secondaryValue`（右对齐等宽次级数值列，排在 `value` 左侧）、`value`、`badge`、`badgeTone`、`progress`、`visual`（可选，仅 `track` / `readout` 有效）、`action`、`indentLevel`（可选整数 `0...2`，解码自动 clamp；`nil` 或 `0` 为普通行/父分组行，`>= 1` 为缩进子行，向后兼容不升 `protocolVersion`）。
 > 兼容性去重与树形层级：`layout == "compact"` 且 `secondaryValue != nil` 时，若 `badge == secondaryValue` 宿主自动跳过重复胶囊，仅保留差异状态胶囊（如 `"持续高载"`）。当同一 `list` 中存在 `indentLevel > 0` 的行时，宿主自动切换为树形分组渲染：仅在 `indentLevel == 0` 的行上方绘制跨组分割线，子行按 `level * 24pt` 物理左缩进并附 `6pt` 前导圆点（显式 `symbol` 优先），副标题与 `2pt` 进度细轨与子行标题左对齐。
 
 ### 3.3 其他内置声明式块
 
-- `type: "hero"`：核心摘要大卡片，支持可选 `sparkline` / `sparklineSecondary` / `progress` 与头部 `actions`。
+- `type: "hero"`：核心摘要大卡片，支持可选 `sparkline` / `sparklineSecondary` / `progress` / `visual` / `unit` 与头部 `actions`；`progress` 缺省渲染为连续细轨，`visual.form` 可取 `track` / `segments` / `ring` / `readout`。
 - `type: "bars"`：独立多核心竖向 `1.5pt` 切削矩形 VU 柱阵（最多 32 项，带底部等宽核心标签与悬浮读数）。
 - `type: "callout"` / `"actions"` / `"empty"`：语义提醒条、操作按钮栏与标准空态。
 - `PluginUIAction.form`：原生弹窗表单（支持 `text` / `secret`（原生 `SecureField`）/ `multiline` / `toggle` / `choice` / `file`（含原生 `NSOpenPanel` 文件浏览按钮，需宿主广播 `ui.filePicker`），最多 12 字段）。
