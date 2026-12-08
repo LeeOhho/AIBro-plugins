@@ -2,7 +2,10 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.0.1"
+    public static let pluginVersion = "1.1.0"
+
+    /// Maximum triggers per declarative `list` block (`33 × 3 = 99 <= 100` protocol row cap).
+    public static let maxScriptsPerListBlock = 33
 
     // MARK: - Menu Bar Payload
 
@@ -27,39 +30,44 @@ public enum TriggerPresenter {
         if let firstRunning = runningList.first {
             symbol = "bolt.fill"
             let count = runningList.count
-            let shortName = truncateLabel(firstRunning.scriptName, maxChars: 12)
+            let shortName = truncateLabel(firstRunning.scriptName, maxChars: 10)
             let elapsed = TriggerTimeHelper.formatDuration(max(0, now.timeIntervalSince(firstRunning.startedAt)))
             if count == 1 {
-                compact = locale.t("运行中", "Running")
-                standard = locale.t("运行中 · \(shortName)", "Run · \(shortName)")
+                compact = locale.t("运行中", "Run 1")
+                standard = locale.t("运行 · \(shortName)", "Run · \(shortName)")
                 detailed = locale.t("运行中：\(shortName)（\(elapsed)）", "Running: \(shortName) (\(elapsed))")
             } else {
                 compact = locale.t("运行 \(count)", "Run \(count)")
-                standard = locale.t("运行中 \(count) 个", "\(count) Running")
-                detailed = locale.t("\(count) 个脚本运行中 · \(shortName)", "\(count) running · \(shortName)")
+                standard = locale.t("运行 \(count) 项", "\(count) Running")
+                detailed = locale.t("\(count) 项运行中 · \(shortName)", "\(count) running · \(shortName)")
             }
             tone = "healthy"
             needsAttention = false
         } else if let recentFailure = latestRecentFailure(in: config.logs, now: now) {
             symbol = "bolt"
             let shortName = truncateLabel(recentFailure.scriptName, maxChars: 10)
+            let status = recentFailure.outcome.shortStatus(
+                exitCode: recentFailure.exitCode,
+                durationSeconds: recentFailure.durationSeconds,
+                locale: locale
+            )
             compact = locale.t("失败", "Failed")
-            standard = locale.t("触发失败", "Run Failed")
-            detailed = locale.t("\(shortName) · \(recentFailure.outcome.shortStatus(exitCode: recentFailure.exitCode, durationSeconds: recentFailure.durationSeconds, locale: locale))", "\(shortName) · \(recentFailure.outcome.shortStatus(exitCode: recentFailure.exitCode, durationSeconds: recentFailure.durationSeconds, locale: locale))")
+            standard = locale.t("触发失败", "Failed")
+            detailed = "\(shortName) · \(status)"
             tone = "warning"
             needsAttention = true
         } else if config.scripts.isEmpty {
             symbol = "bolt"
             compact = "—"
-            standard = locale.t("未收录", "Empty")
-            detailed = locale.t("自定义触发 · 未收录脚本", "Custom Triggers · Empty")
+            standard = locale.t("未添加", "Empty")
+            detailed = locale.t("自定义触发 · 未添加项", "Custom Triggers · Empty")
             tone = "neutral"
             needsAttention = false
         } else if config.globalPaused && snapshot.armedScheduleCount > 0 {
             symbol = "bolt"
             compact = locale.t("暂停", "Paused")
-            standard = locale.t("定时暂停", "Paused")
-            detailed = locale.t("已收录 \(config.scripts.count) 个 · 定时已暂停", "\(config.scripts.count) scripts · Schedules paused")
+            standard = locale.t("自动暂停", "Paused")
+            detailed = locale.t("\(config.scripts.count) 项 · 自动触发已暂停", "\(config.scripts.count) triggers · Auto paused")
             tone = "neutral"
             needsAttention = false
         } else if let next = snapshot.nextEvent {
@@ -73,8 +81,8 @@ public enum TriggerPresenter {
                 detailed = locale.t("下次 \(clock) · \(shortName)", "Next \(clock) · \(shortName)")
             } else {
                 let rel = TriggerTimeHelper.relativeDayLabel(for: next.scheduledAt, now: now, locale: locale, calendar: calendar)
-                compact = locale.t("\(config.scripts.count) 个", "\(config.scripts.count)")
-                standard = locale.t("\(rel) \(clock)", "\(rel) \(clock)")
+                compact = locale.t("\(config.scripts.count) 项", "\(config.scripts.count)")
+                standard = "\(rel) \(clock)"
                 detailed = locale.t("下次 \(rel) \(clock) · \(shortName)", "Next \(rel) \(clock) · \(shortName)")
             }
             tone = "neutral"
@@ -82,9 +90,11 @@ public enum TriggerPresenter {
         } else {
             symbol = "bolt"
             let count = config.scripts.count
-            compact = locale.t("\(count) 个", "\(count)")
-            standard = locale.t("\(count) 个脚本", "\(count) Scripts")
-            detailed = locale.t("已收录 \(count) 个脚本 · 一键触发", "\(count) scripts ready")
+            compact = locale.t("\(count) 项", "\(count)")
+            standard = locale.t("\(count) 项就绪", "\(count) Ready")
+            detailed = snapshot.eventArmedCount > 0
+                ? locale.t("\(count) 项 · \(snapshot.eventArmedCount) 项事件监听", "\(count) triggers · \(snapshot.eventArmedCount) event listeners")
+                : locale.t("\(count) 项 · 一键触发", "\(count) triggers ready")
             tone = "neutral"
             needsAttention = false
         }
@@ -121,19 +131,22 @@ public enum TriggerPresenter {
     ) -> String {
         var lines: [String] = []
         lines.append(locale.t(
-            "自定义触发：已收录 \(config.scripts.count) 个脚本（定时 \(snapshot.armedScheduleCount) 个）",
-            "Custom Triggers: \(config.scripts.count) scripts (\(snapshot.armedScheduleCount) scheduled)"
+            "自定义触发：\(config.scripts.count) 项（自动 \(snapshot.armedScheduleCount) 项）",
+            "Custom Triggers: \(config.scripts.count) items (\(snapshot.armedScheduleCount) auto)"
         ))
         if !activeRuns.isEmpty {
-            let names = activeRuns.values.map(\.scriptName).sorted().joined(separator: "、")
+            let sep = locale.t("、", ", ")
+            let names = activeRuns.values.map(\.scriptName).sorted().joined(separator: sep)
             lines.append(locale.t("正在运行：\(names)", "Running: \(names)"))
         }
         if config.globalPaused && snapshot.armedScheduleCount > 0 {
-            lines.append(locale.t("定时调度：已暂停（手动触发仍可用）", "Schedules: Paused (manual runs available)"))
+            lines.append(locale.t("自动触发：已暂停（手动仍可用）", "Automation: Paused (manual available)"))
         } else if let next = snapshot.nextEvent {
             let rel = TriggerTimeHelper.relativeDayLabel(for: next.scheduledAt, now: now, locale: locale, calendar: calendar)
             let clock = TriggerTimeHelper.formatClockDate(next.scheduledAt, calendar: calendar)
             lines.append(locale.t("下次定时：\(rel) \(clock)（\(next.scriptName)）", "Next Scheduled: \(rel) \(clock) (\(next.scriptName))"))
+        } else if snapshot.eventArmedCount > 0 {
+            lines.append(locale.t("事件监听：\(snapshot.eventArmedCount) 项生效中", "Event Listeners: \(snapshot.eventArmedCount) active"))
         }
         if let latest = config.logs.first {
             let clock = TriggerTimeHelper.formatMonthDayClock(latest.timestamp, calendar: calendar)
@@ -157,16 +170,15 @@ public enum TriggerPresenter {
     ) -> [String: Any] {
         var blocks: [[String: Any]] = []
 
-        // Empty state: single empty block, zero dead "—" Bento cards.
         if config.scripts.isEmpty {
             var emptyBlock: [String: Any] = [
                 "type": "empty",
                 "id": "custom-triggers-popover-empty",
                 "systemImage": "bolt",
-                "title": locale.t("尚未收录脚本", "No Scripts Yet"),
+                "title": locale.t("尚未添加触发项", "No Triggers Yet"),
                 "message": locale.t(
-                    "打开访达直接选中脚本并点「打开」，即可在菜单栏一键触发或定时执行。",
-                    "Open Finder, pick a script, and click Open to trigger it in 1 click or on a schedule."
+                    "在访达挑选脚本或 .app 应用，或在主窗口新建命令、网址与快捷指令。",
+                    "Pick scripts or .app apps in Finder, or add commands, URLs, and Shortcuts in the main window."
                 ),
             ]
             if hostSupportsFilePicker {
@@ -179,22 +191,28 @@ public enum TriggerPresenter {
             ]
         }
 
-        // Module 1: 2-column Bento summary (Scripts / Next Scheduled)
+        // Module 1: 2-column Bento summary (zero duplicate label/badge wording)
         let runningCount = activeRuns.count
-        var kpi1: [String: Any] = [
-            "id": "popover-kpi-scripts",
-            "label": runningCount > 0 ? locale.t("运行中", "Running") : locale.t("已收录", "Scripts"),
-            "value": runningCount > 0
-                ? locale.t("\(runningCount) 个", "\(runningCount)")
-                : locale.t("\(config.scripts.count) 个", "\(config.scripts.count)"),
-            "tone": runningCount > 0 ? "accent" : "neutral",
-            "detail": snapshot.armedScheduleCount > 0
-                ? locale.t("定时 \(snapshot.armedScheduleCount) 个 · 今日 \(snapshot.todayRunCount) 次", "\(snapshot.armedScheduleCount) scheduled · \(snapshot.todayRunCount) today")
-                : locale.t("全部手动 · 今日 \(snapshot.todayRunCount) 次", "All manual · \(snapshot.todayRunCount) today"),
-        ]
-        if runningCount > 0 {
-            kpi1["badge"] = locale.t("进行中", "Running")
-            kpi1["badgeTone"] = "accent"
+        let kpi1: [String: Any]
+        if let firstRun = activeRuns.values.sorted(by: { $0.startedAt < $1.startedAt }).first {
+            let elapsed = TriggerTimeHelper.formatDuration(max(0, now.timeIntervalSince(firstRun.startedAt)))
+            kpi1 = [
+                "id": "popover-kpi-scripts",
+                "label": locale.t("运行中", "Running"),
+                "value": locale.t("\(runningCount) 项", "\(runningCount)"),
+                "tone": "accent",
+                "detail": "\(truncateLabel(firstRun.scriptName, maxChars: 12)) · \(elapsed)",
+            ]
+        } else {
+            kpi1 = [
+                "id": "popover-kpi-scripts",
+                "label": locale.t("触发项", "Triggers"),
+                "value": locale.t("\(config.scripts.count) 项", "\(config.scripts.count)"),
+                "tone": "neutral",
+                "detail": snapshot.armedScheduleCount > 0
+                    ? locale.t("自动 \(snapshot.armedScheduleCount) · 今日 \(snapshot.todayRunCount) 次", "\(snapshot.armedScheduleCount) auto · \(snapshot.todayRunCount) today")
+                    : locale.t("手动 · 今日 \(snapshot.todayRunCount) 次", "Manual · \(snapshot.todayRunCount) today"),
+            ]
         }
 
         let kpi2 = nextScheduleMetricCard(
@@ -213,7 +231,7 @@ public enum TriggerPresenter {
             "items": [kpi1, kpi2],
         ])
 
-        // Module 2: One-click trigger list (pinned scripts first; fallback to all if none pinned)
+        // Module 2: One-click trigger list (pinned first; fallback to all if none pinned)
         let pinnedScripts = config.scripts.filter(\.showInMenuBar)
         let displayPool = pinnedScripts.isEmpty ? config.scripts : pinnedScripts
         let maxPopoverRows = 8
@@ -235,6 +253,7 @@ public enum TriggerPresenter {
                     script,
                     activeRun: activeRuns[script.id],
                     globalPaused: config.globalPaused,
+                    hostSupportsFilePicker: hostSupportsFilePicker,
                     homeDirectory: homeDirectory,
                     locale: locale,
                     now: now,
@@ -252,8 +271,8 @@ public enum TriggerPresenter {
             footerActions.append([
                 "id": "toggle-pause",
                 "title": config.globalPaused
-                    ? locale.t("恢复定时", "Resume")
-                    : locale.t("暂停定时", "Pause"),
+                    ? locale.t("恢复自动", "Resume")
+                    : locale.t("暂停自动", "Pause"),
                 "systemImage": config.globalPaused ? "play.fill" : "pause.fill",
                 "style": "quiet",
             ])
@@ -303,13 +322,18 @@ public enum TriggerPresenter {
             calendar: calendar
         )
 
+        // Header actions: strictly <= 2 buttons, <= 1 primary across the entire page.
         var headerActions: [[String: Any]] = []
         if hasScripts {
             if hostSupportsFilePicker {
                 headerActions.append(importFilesAction(locale: locale, style: "primary"))
+                headerActions.append(newTriggerAction(hostSupportsFilePicker: true, locale: locale, style: "secondary"))
             } else {
-                headerActions.append(manualAddScriptAction(hostSupportsFilePicker: false, locale: locale, style: "primary"))
+                headerActions.append(newTriggerAction(hostSupportsFilePicker: false, locale: locale, style: "primary"))
             }
+        } else if hostSupportsFilePicker {
+            // Empty state: primary action sits in the empty block (Finder picker); secondary opens form for Commands/URLs/Shortcuts.
+            headerActions.append(newTriggerAction(hostSupportsFilePicker: true, locale: locale, style: "secondary"))
         }
 
         var blocks: [[String: Any]] = []
@@ -324,7 +348,7 @@ public enum TriggerPresenter {
             ]
             callout["action"] = [
                 "id": banner.actionID ?? "dismiss-banner",
-                "title": banner.actionTitle ?? locale.t("知道了", "Dismiss"),
+                "title": banner.actionTitle ?? locale.t("关闭", "Dismiss"),
                 "style": "quiet",
             ]
             blocks.append(callout)
@@ -333,15 +357,15 @@ public enum TriggerPresenter {
         if !hasScripts {
             let emptyAction = hostSupportsFilePicker
                 ? importFilesAction(locale: locale, style: "primary")
-                : manualAddScriptAction(hostSupportsFilePicker: false, locale: locale, style: "primary")
+                : newTriggerAction(hostSupportsFilePicker: false, locale: locale, style: "primary")
             blocks.append([
                 "type": "empty",
                 "id": "custom-triggers-page-empty",
                 "systemImage": "bolt",
-                "title": locale.t("尚未收录任何脚本", "No Custom Scripts Enrolled"),
+                "title": locale.t("尚未添加触发项", "No Custom Triggers"),
                 "message": locale.t(
-                    "点击下方按钮打开访达，直接选中散落在文稿、桌面或任意目录的脚本文件并点「打开」，即可收录并在菜单栏一键触发或定时执行。",
-                    "Click below to open Finder, select scripts in Documents, Desktop, or any folder, and click Open to trigger them in 1 click or on custom schedules."
+                    "支持本地脚本、.app 应用、文件/文件夹、Shell 命令、网址与快捷指令，按定时、唤醒或文件变更自动执行。",
+                    "Trigger local scripts, .app apps, files, shell commands, URLs, or Shortcuts in 1 click or on schedules, wake, and file changes."
                 ),
                 "action": emptyAction,
             ])
@@ -350,10 +374,10 @@ public enum TriggerPresenter {
             let pinnedCount = config.scripts.filter(\.showInMenuBar).count
             let enrolledCard: [String: Any] = [
                 "id": "page-kpi-enrolled",
-                "label": locale.t("已收录脚本", "Enrolled Scripts"),
-                "value": locale.t("\(config.scripts.count) 个", "\(config.scripts.count)"),
+                "label": locale.t("触发项", "Triggers"),
+                "value": locale.t("\(config.scripts.count) 项", "\(config.scripts.count)"),
                 "tone": "neutral",
-                "detail": locale.t("菜单栏显示 \(pinnedCount) 个 · 不移动原文件", "\(pinnedCount) in menu bar · files stay in place"),
+                "detail": locale.t("菜单栏显示 \(pinnedCount) 项 · 原文件不动", "\(pinnedCount) in menu bar · files untouched"),
             ]
             let scheduleCard = nextScheduleMetricCard(
                 config: config,
@@ -378,14 +402,14 @@ public enum TriggerPresenter {
                 "items": [enrolledCard, scheduleCard, activityCard],
             ])
 
-            // 2. Global toolbar (only shown when relevant)
+            // 2. Global toolbar (only shown when relevant, <= 3 items)
             var toolbarItems: [[String: Any]] = []
             if snapshot.armedScheduleCount > 0 {
                 toolbarItems.append([
                     "id": "toggle-pause",
                     "title": config.globalPaused
-                        ? locale.t("恢复全部定时", "Resume Schedules")
-                        : locale.t("暂停全部定时", "Pause Schedules"),
+                        ? locale.t("恢复自动触发", "Resume Automation")
+                        : locale.t("暂停自动触发", "Pause Automation"),
                     "systemImage": config.globalPaused ? "play.circle" : "pause.circle",
                     "style": "secondary",
                 ])
@@ -393,42 +417,65 @@ public enum TriggerPresenter {
             if !activeRuns.isEmpty {
                 toolbarItems.append([
                     "id": "stop-all",
-                    "title": locale.t("停止全部运行", "Stop All Running"),
+                    "title": locale.t("停止全部", "Stop All"),
                     "systemImage": "stop.circle",
                     "style": "destructive",
+                ])
+            }
+            if !config.logs.isEmpty {
+                toolbarItems.append([
+                    "id": "clear-logs",
+                    "title": locale.t("清空记录", "Clear Logs"),
+                    "systemImage": "trash",
+                    "style": "quiet",
                 ])
             }
             if !toolbarItems.isEmpty {
                 blocks.append([
                     "type": "actions",
                     "id": "custom-triggers-page-toolbar",
-                    "items": toolbarItems,
+                    "items": Array(toolbarItems.prefix(3)),
                 ])
             }
 
-            // 3. Enrolled scripts hierarchical tree list
-            var scriptRows: [[String: Any]] = []
-            for script in config.scripts {
-                scriptRows.append(contentsOf: pageScriptGroupRows(
-                    script,
-                    activeRun: activeRuns[script.id],
-                    nextDate: snapshot.nextByScriptID[script.id],
-                    globalPaused: config.globalPaused,
-                    hostSupportsFilePicker: hostSupportsFilePicker,
-                    homeDirectory: homeDirectory,
-                    locale: locale,
-                    now: now,
-                    calendar: calendar
-                ))
+            // 3. Enrolled triggers hierarchical tree list (chunked so every list strictly satisfies <= 100 rows)
+            let chunkSize = maxScriptsPerListBlock
+            let totalChunks = (config.scripts.count + chunkSize - 1) / chunkSize
+            for chunkIndex in 0..<totalChunks {
+                let start = chunkIndex * chunkSize
+                let end = min(config.scripts.count, start + chunkSize)
+                let slice = config.scripts[start..<end]
+                var rows: [[String: Any]] = []
+                for script in slice {
+                    rows.append(contentsOf: pageScriptGroupRows(
+                        script,
+                        activeRun: activeRuns[script.id],
+                        nextDate: snapshot.nextByScriptID[script.id],
+                        globalPaused: config.globalPaused,
+                        hostSupportsFilePicker: hostSupportsFilePicker,
+                        homeDirectory: homeDirectory,
+                        locale: locale,
+                        now: now,
+                        calendar: calendar
+                    ))
+                }
+                let listID = chunkIndex == 0
+                    ? "custom-triggers-scripts-list"
+                    : "custom-triggers-scripts-list-\(chunkIndex + 1)"
+                let listTitle: String = {
+                    if totalChunks == 1 {
+                        return locale.t("触发列表（\(config.scripts.count)）", "Triggers (\(config.scripts.count))")
+                    }
+                    return locale.t("触发列表 \(chunkIndex + 1)/\(totalChunks)", "Triggers \(chunkIndex + 1)/\(totalChunks)")
+                }()
+                blocks.append([
+                    "type": "list",
+                    "id": listID,
+                    "title": listTitle,
+                    "layout": "compact",
+                    "rows": rows,
+                ])
             }
-
-            blocks.append([
-                "type": "list",
-                "id": "custom-triggers-scripts-list",
-                "title": locale.t("脚本列表（\(config.scripts.count)）", "Scripts (\(config.scripts.count))"),
-                "layout": "compact",
-                "rows": scriptRows,
-            ])
         }
 
         // 4. Recent execution activity log
@@ -464,20 +511,23 @@ public enum TriggerPresenter {
         calendar: Calendar
     ) -> String {
         if config.scripts.isEmpty {
-            return locale.t("统一管理散落在电脑各处的本地脚本，菜单栏一键触发或定时执行", "Organize local scripts from anywhere for 1-click or scheduled runs")
+            return locale.t("一键或自动触发脚本、应用、命令、网址与快捷指令", "1-click or automated triggers for scripts, apps, commands, URLs, and Shortcuts")
         }
         if !activeRuns.isEmpty {
-            return locale.t("\(activeRuns.count) 个脚本正在运行 · 共收录 \(config.scripts.count) 个", "\(activeRuns.count) running · \(config.scripts.count) enrolled")
+            return locale.t("\(activeRuns.count) 项运行中 · 共 \(config.scripts.count) 项", "\(activeRuns.count) running · \(config.scripts.count) total")
         }
         if config.globalPaused && snapshot.armedScheduleCount > 0 {
-            return locale.t("定时触发已暂停 · 共收录 \(config.scripts.count) 个脚本", "Schedules paused · \(config.scripts.count) scripts enrolled")
+            return locale.t("自动触发已暂停 · 共 \(config.scripts.count) 项", "Automation paused · \(config.scripts.count) total")
         }
         if let next = snapshot.nextEvent {
             let rel = TriggerTimeHelper.relativeDayLabel(for: next.scheduledAt, now: now, locale: locale, calendar: calendar)
             let clock = TriggerTimeHelper.formatClockDate(next.scheduledAt, calendar: calendar)
-            return locale.t("下次定时：\(rel) \(clock)（\(next.scriptName)）", "Next scheduled: \(rel) \(clock) (\(next.scriptName))")
+            return locale.t("下次定时：\(rel) \(clock)（\(next.scriptName)）", "Next run: \(rel) \(clock) (\(next.scriptName))")
         }
-        return locale.t("已收录 \(config.scripts.count) 个脚本 · 可在菜单栏一键触发", "\(config.scripts.count) scripts ready in menu bar")
+        if snapshot.eventArmedCount > 0 {
+            return locale.t("\(snapshot.eventArmedCount) 项事件监听生效中 · 共 \(config.scripts.count) 项", "\(snapshot.eventArmedCount) event listeners active · \(config.scripts.count) total")
+        }
+        return locale.t("共 \(config.scripts.count) 项 · 可在菜单栏一键触发", "\(config.scripts.count) triggers ready in menu bar")
     }
 
     private static func nextScheduleMetricCard(
@@ -490,26 +540,25 @@ public enum TriggerPresenter {
     ) -> [String: Any] {
         var card: [String: Any] = [
             "id": id,
-            "label": locale.t("下次定时", "Next Scheduled"),
+            "label": locale.t("自动触发", "Automation"),
         ]
         if snapshot.armedScheduleCount == 0 {
             card["value"] = "—"
             card["tone"] = "neutral"
-            card["detail"] = locale.t("未设置定时 · 点击脚本可配置", "No schedules · configure per script")
+            card["detail"] = locale.t("全部手动 · 点「条件」可配置", "Manual only · set per trigger")
             return card
         }
         if config.globalPaused {
             card["value"] = locale.t("已暂停", "Paused")
             card["tone"] = "neutral"
-            card["badge"] = locale.t("暂停", "Paused")
-            card["badgeTone"] = "neutral"
-            card["detail"] = locale.t("\(snapshot.armedScheduleCount) 个定时任务已暂停", "\(snapshot.armedScheduleCount) schedules paused")
+            card["detail"] = locale.t("\(snapshot.armedScheduleCount) 项自动规则已暂停", "\(snapshot.armedScheduleCount) rules paused")
             return card
         }
         if let next = snapshot.nextEvent {
             let clock = TriggerTimeHelper.formatClockDate(next.scheduledAt, calendar: calendar)
             let rel = TriggerTimeHelper.relativeDayLabel(for: next.scheduledAt, now: now, locale: locale, calendar: calendar)
             let cd = TriggerTimeHelper.formatCountdown(seconds: next.scheduledAt.timeIntervalSince(now), locale: locale)
+            card["label"] = locale.t("下次定时", "Next Run")
             card["value"] = clock
             card["tone"] = "neutral"
             card["badge"] = rel
@@ -517,10 +566,34 @@ public enum TriggerPresenter {
             card["detail"] = "\(truncateLabel(next.scriptName, maxChars: 14)) · \(cd)"
             return card
         }
+        if snapshot.eventArmedCount > 0 {
+            let eventLabels = activeEventKindSummary(in: config.scripts, locale: locale)
+            card["label"] = locale.t("事件监听", "Event Watch")
+            card["value"] = locale.t("\(snapshot.eventArmedCount) 项", "\(snapshot.eventArmedCount) Active")
+            card["tone"] = "neutral"
+            card["detail"] = eventLabels
+            return card
+        }
         card["value"] = "—"
         card["tone"] = "neutral"
-        card["detail"] = locale.t("\(snapshot.armedScheduleCount) 个定时任务", "\(snapshot.armedScheduleCount) scheduled")
+        card["detail"] = locale.t("\(snapshot.armedScheduleCount) 项规则", "\(snapshot.armedScheduleCount) rules")
         return card
+    }
+
+    private static func activeEventKindSummary(in scripts: [CustomScriptTrigger], locale: TriggerLocale) -> String {
+        var labels: [String] = []
+        let armed = scripts.filter { $0.schedule.isArmed }
+        if armed.contains(where: { $0.schedule.kind == .onWake }) {
+            labels.append(locale.t("唤醒", "Wake"))
+        }
+        if armed.contains(where: { $0.schedule.kind == .onLaunch }) {
+            labels.append(locale.t("启动", "Launch"))
+        }
+        if armed.contains(where: { $0.schedule.kind == .fileWatch }) {
+            labels.append(locale.t("文件变更", "File Watch"))
+        }
+        let sep = locale.t(" / ", " / ")
+        return labels.isEmpty ? locale.t("就绪", "Ready") : labels.joined(separator: sep)
     }
 
     private static func activityMetricCard(
@@ -536,24 +609,21 @@ public enum TriggerPresenter {
         ]
         if let running = activeRuns.values.sorted(by: { $0.startedAt < $1.startedAt }).first {
             let elapsed = TriggerTimeHelper.formatDuration(max(0, now.timeIntervalSince(running.startedAt)))
-            card["value"] = locale.t("\(activeRuns.count) 运行中", "\(activeRuns.count) Active")
+            card["value"] = locale.t("\(activeRuns.count) 项运行中", "\(activeRuns.count) Running")
             card["tone"] = "accent"
-            card["badge"] = locale.t("进行中", "Running")
-            card["badgeTone"] = "accent"
             card["detail"] = "\(truncateLabel(running.scriptName, maxChars: 14)) · \(elapsed)"
             return card
         }
         card["value"] = locale.t("今日 \(snapshot.todayRunCount) 次", "\(snapshot.todayRunCount) Today")
+        card["tone"] = "neutral"
         if let latest = config.logs.first {
             let status = latest.outcome.shortStatus(exitCode: latest.exitCode, durationSeconds: latest.durationSeconds, locale: locale)
-            card["tone"] = latest.outcome.isError ? "warning" : "neutral"
             if latest.outcome.isError {
                 card["badge"] = locale.t("最近失败", "Failed")
                 card["badgeTone"] = "critical"
             }
             card["detail"] = "\(truncateLabel(latest.scriptName, maxChars: 12)) · \(status)"
         } else {
-            card["tone"] = "neutral"
             card["detail"] = locale.t("点击「触发」立即执行", "Click Run to trigger")
         }
         return card
@@ -565,12 +635,12 @@ public enum TriggerPresenter {
         _ script: CustomScriptTrigger,
         activeRun: ActiveScriptRunInfo?,
         globalPaused: Bool,
+        hostSupportsFilePicker: Bool,
         homeDirectory: String,
         locale: TriggerLocale,
         now: Date,
         calendar: Calendar
     ) -> [String: Any] {
-        let isRunning = activeRun != nil
         var row: [String: Any] = [
             "id": "popover-script-\(script.id)",
             "symbol": script.symbolName,
@@ -579,7 +649,7 @@ public enum TriggerPresenter {
 
         if let activeRun {
             let elapsed = TriggerTimeHelper.formatDuration(max(0, now.timeIntervalSince(activeRun.startedAt)))
-            row["subtitle"] = locale.t("\(activeRun.source.label(locale: locale))触发 · 已运行 \(elapsed)", "\(activeRun.source.label(locale: locale)) · \(elapsed)")
+            row["subtitle"] = locale.t("\(activeRun.source.label(locale: locale)) · \(elapsed)", "\(activeRun.source.label(locale: locale)) · \(elapsed)")
             row["badge"] = locale.t("进行中", "Running")
             row["badgeTone"] = "accent"
             row["action"] = [
@@ -592,37 +662,54 @@ public enum TriggerPresenter {
         } else {
             var parts: [String] = []
             if script.schedule.isArmed {
-                parts.append(globalPaused ? locale.t("定时暂停", "Paused") : script.schedule.summary(locale: locale))
-            } else {
+                parts.append(globalPaused
+                    ? locale.t("自动暂停", "Paused")
+                    : script.schedule.summary(locale: locale, homeDirectory: homeDirectory, calendar: calendar))
+            } else if script.targetKind.isFileBased {
                 parts.append(TriggerPathHelper.parentFolderLabel(
                     for: script.scriptPath,
                     homeDirectory: homeDirectory,
                     locale: locale
                 ))
+            } else {
+                parts.append(script.targetKind.shortLabel(locale: locale))
             }
-            if let lastAt = script.lastRunAt, let outcome = script.lastOutcome {
-                let clock = TriggerTimeHelper.formatClockDate(lastAt, calendar: calendar)
-                parts.append("\(clock) \(outcome.shortStatus(exitCode: script.lastExitCode, durationSeconds: script.lastDurationSeconds, locale: locale))")
+            if let outcome = script.lastOutcome, outcome.isError {
+                switch outcome {
+                case .missingFile:
+                    row["badge"] = locale.t("缺失", "Missing")
+                    row["badgeTone"] = "critical"
+                case .timedOut:
+                    row["badge"] = locale.t("超时", "Timeout")
+                    row["badgeTone"] = "warning"
+                case .failed, .launchError:
+                    row["badge"] = locale.t("失败", "Failed")
+                    row["badgeTone"] = "critical"
+                default:
+                    row["badgeTone"] = "neutral"
+                }
+                if let lastAt = script.lastRunAt, outcome == .failed, let exitCode = script.lastExitCode {
+                    let clock = TriggerTimeHelper.formatClockDate(lastAt, calendar: calendar)
+                    parts.append("\(clock) \(outcome.shortStatus(exitCode: exitCode, durationSeconds: nil, locale: locale))")
+                } else if let lastAt = script.lastRunAt {
+                    parts.append(TriggerTimeHelper.formatClockDate(lastAt, calendar: calendar))
+                }
+            } else {
+                if let lastAt = script.lastRunAt, let outcome = script.lastOutcome {
+                    let clock = TriggerTimeHelper.formatClockDate(lastAt, calendar: calendar)
+                    parts.append("\(clock) \(outcome.shortStatus(exitCode: script.lastExitCode, durationSeconds: script.lastDurationSeconds, locale: locale))")
+                }
+                row["badgeTone"] = "neutral"
             }
             row["subtitle"] = parts.joined(separator: " · ")
 
-            if let outcome = script.lastOutcome, outcome.isError {
-                row["badge"] = outcome == .missingFile ? locale.t("缺失", "Missing") : locale.t("失败", "Failed")
-                row["badgeTone"] = "critical"
+            if hostSupportsFilePicker && script.targetKind.isFileBased && script.lastOutcome == .missingFile {
+                row["action"] = relinkFileAction(script, locale: locale)
             } else {
-                row["badgeTone"] = "neutral"
+                row["action"] = runTriggerAction(script, homeDirectory: homeDirectory, locale: locale, compact: true)
             }
-
-            row["action"] = [
-                "id": "run-\(script.id)",
-                "title": locale.t("触发", "Run"),
-                "systemImage": "play.fill",
-                "style": "secondary",
-                "payload": ["scriptId": script.id],
-            ]
         }
 
-        _ = isRunning
         return row
     }
 
@@ -637,15 +724,13 @@ public enum TriggerPresenter {
         now: Date,
         calendar: Calendar
     ) -> [[String: Any]] {
-        let shortPath = TriggerPathHelper.abbreviateHome(script.scriptPath, homeDirectory: homeDirectory)
-
-        // Parent row (indentLevel: 0): Identity + Path + 1-Click Trigger / Stop
+        // Parent row (indentLevel: 0): Identity + Target + 1-Click Trigger / Stop
         var parentRow: [String: Any] = [
             "id": "script-parent-\(script.id)",
             "indentLevel": 0,
             "symbol": script.symbolName,
             "title": script.displayName,
-            "subtitle": shortPath,
+            "subtitle": script.targetDescription(homeDirectory: homeDirectory),
         ]
 
         if let activeRun {
@@ -662,12 +747,24 @@ public enum TriggerPresenter {
             ]
         } else {
             if let lastAt = script.lastRunAt, let outcome = script.lastOutcome {
+                let statusText = outcome.shortStatus(
+                    exitCode: script.lastExitCode,
+                    durationSeconds: script.lastDurationSeconds,
+                    locale: locale
+                )
                 parentRow["secondaryValue"] = TriggerTimeHelper.formatMonthDayClock(lastAt, calendar: calendar)
-                parentRow["value"] = outcome.shortStatus(exitCode: script.lastExitCode, durationSeconds: script.lastDurationSeconds, locale: locale)
-                if outcome.isError {
-                    parentRow["badge"] = outcome == .missingFile ? locale.t("缺失", "Missing") : locale.t("失败", "Failed")
+                parentRow["value"] = statusText
+                switch outcome {
+                case .failed:
                     parentRow["badgeTone"] = "critical"
-                } else {
+                    if script.lastExitCode != nil {
+                        parentRow["badge"] = locale.t("失败", "Failed")
+                    }
+                case .timedOut:
+                    parentRow["badgeTone"] = "warning"
+                case .missingFile, .launchError:
+                    parentRow["badgeTone"] = "critical"
+                case .succeeded, .stopped, .missedDuringSleep, .skippedOverlap:
                     parentRow["badgeTone"] = "neutral"
                 }
             } else {
@@ -675,22 +772,16 @@ public enum TriggerPresenter {
                 parentRow["badgeTone"] = "neutral"
             }
 
-            if hostSupportsFilePicker && script.lastOutcome == .missingFile {
+            if hostSupportsFilePicker && script.targetKind.isFileBased && script.lastOutcome == .missingFile {
                 parentRow["action"] = relinkFileAction(script, locale: locale)
             } else {
-                parentRow["action"] = [
-                    "id": "run-\(script.id)",
-                    "title": locale.t("触发", "Run"),
-                    "systemImage": "play.fill",
-                    "style": "secondary",
-                    "payload": ["scriptId": script.id],
-                ]
+                parentRow["action"] = runTriggerAction(script, homeDirectory: homeDirectory, locale: locale, compact: false)
             }
         }
 
-        // Child row 1 (indentLevel: 1): Schedule configuration + next execution time
+        // Child row 1 (indentLevel: 1): Trigger condition / schedule + next execution time
         let scheduleTitle: String = {
-            let base = script.schedule.summary(locale: locale)
+            let base = script.schedule.summary(locale: locale, homeDirectory: homeDirectory, calendar: calendar)
             if script.schedule.isArmed {
                 if globalPaused {
                     return locale.t("\(base) · 全局已暂停", "\(base) · Paused")
@@ -704,26 +795,78 @@ public enum TriggerPresenter {
             return base
         }()
 
+        let scheduleSymbol: String = switch script.schedule.kind {
+        case .onWake: "sun.horizon"
+        case .onLaunch: "power"
+        case .fileWatch: "eye"
+        default: "clock"
+        }
+
         var scheduleRow: [String: Any] = [
             "id": "script-schedule-\(script.id)",
             "indentLevel": 1,
-            "symbol": "clock",
+            "symbol": scheduleSymbol,
             "title": scheduleTitle,
             "badgeTone": script.schedule.isArmed && !globalPaused ? "accent" : "neutral",
-            "action": editScheduleAction(script, locale: locale),
+            "action": editScheduleAction(script, locale: locale, calendar: calendar),
         ]
         if let output = script.lastOutputSummary, !output.isEmpty {
             scheduleRow["subtitle"] = locale.t("最近输出：\(output)", "Last output: \(output)")
         }
 
-        // Child row 2 (indentLevel: 1): Execution details + Edit script / re-pick file / remove
-        var metaParts: [String] = [
-            script.runMode.shortLabel(locale: locale),
-            script.showInMenuBar ? locale.t("菜单栏显示", "In menu bar") : locale.t("仅主窗口", "Main window only"),
-        ]
-        if !script.arguments.isEmpty {
+        // Child row 2 (indentLevel: 1): Execution metadata + Edit / Pin / Remove
+        var metaParts: [String] = [script.targetKind.shortLabel(locale: locale)]
+        switch script.targetKind {
+        case .script:
+            metaParts.append(script.runMode.shortLabel(locale: locale))
+            if (script.runMode == .terminal || script.runMode == .systemOpen), !script.openWithApp.isEmpty {
+                metaParts.append(shortAppLabel(script.openWithApp))
+            }
+            if !script.customWorkingDirectory.isEmpty {
+                metaParts.append(locale.t("指定目录", "Custom dir"))
+            }
+            if !script.customEnvironment.isEmpty {
+                metaParts.append(locale.t("环境变量", "Env"))
+            }
+            if script.runMode != .terminal && script.runMode != .systemOpen && script.timeoutSeconds != CustomScriptTrigger.defaultTimeoutSeconds {
+                metaParts.append(locale.t("超时 \(TriggerTimeHelper.formatTimeout(seconds: script.timeoutSeconds, locale: locale))", "Timeout \(TriggerTimeHelper.formatTimeout(seconds: script.timeoutSeconds, locale: locale))"))
+            }
+        case .application:
+            metaParts.append(script.appLaunchMode.shortLabel(locale: locale))
+        case .shellCommand:
+            metaParts.append(script.runMode == .auto ? "Zsh" : script.runMode.shortLabel(locale: locale))
+            if script.runMode == .terminal, !script.openWithApp.isEmpty {
+                metaParts.append(shortAppLabel(script.openWithApp))
+            }
+            if !script.customWorkingDirectory.isEmpty {
+                metaParts.append(locale.t("指定目录", "Custom dir"))
+            }
+            if !script.customEnvironment.isEmpty {
+                metaParts.append(locale.t("环境变量", "Env"))
+            }
+            if script.runMode != .terminal && script.timeoutSeconds != CustomScriptTrigger.defaultTimeoutSeconds {
+                metaParts.append(locale.t("超时 \(TriggerTimeHelper.formatTimeout(seconds: script.timeoutSeconds, locale: locale))", "Timeout \(TriggerTimeHelper.formatTimeout(seconds: script.timeoutSeconds, locale: locale))"))
+            }
+        case .openItem:
+            metaParts.append(script.openItemMode.shortLabel(locale: locale))
+            if script.openItemMode == .openDefault, !script.openWithApp.isEmpty {
+                metaParts.append(shortAppLabel(script.openWithApp))
+            }
+        case .url:
+            if !script.openWithApp.isEmpty {
+                metaParts.append(shortAppLabel(script.openWithApp))
+            }
+        case .shortcut:
+            break
+        }
+        if script.confirmBeforeRun {
+            metaParts.append(locale.t("需确认", "Confirm"))
+        }
+        metaParts.append(script.showInMenuBar ? locale.t("菜单栏", "Menu bar") : locale.t("仅主窗口", "Main only"))
+        if !script.arguments.isEmpty && (script.targetKind == .script || script.targetKind == .application) {
             metaParts.append(locale.t("参数：\(truncateLabel(script.arguments, maxChars: 24))", "Args: \(truncateLabel(script.arguments, maxChars: 24))"))
         }
+
         let detailsRow: [String: Any] = [
             "id": "script-edit-\(script.id)",
             "indentLevel": 1,
@@ -748,14 +891,18 @@ public enum TriggerPresenter {
         case .succeeded:
             symbol = "checkmark.circle"
             tone = "neutral"
-        case .failed, .missingFile, .launchError:
+        case .failed:
             symbol = "xmark.circle"
             tone = "critical"
-            badge = locale.t("失败", "Failed")
+            if entry.exitCode != nil {
+                badge = locale.t("失败", "Failed")
+            }
+        case .missingFile, .launchError:
+            symbol = "xmark.circle"
+            tone = "critical"
         case .timedOut:
             symbol = "clock.badge.exclamationmark"
             tone = "warning"
-            badge = locale.t("超时", "Timeout")
         case .stopped:
             symbol = "stop.circle"
             tone = "neutral"
@@ -778,7 +925,80 @@ public enum TriggerPresenter {
         if let output = entry.outputSummary, !output.isEmpty {
             row["subtitle"] = output
         }
+        if let detail = entry.outputDetail, !detail.isEmpty, (detail.contains("\n") || detail != entry.outputSummary || entry.outcome.isError) {
+            row["action"] = [
+                "id": "inspect-log-\(entry.id)",
+                "title": locale.t("输出", "Output"),
+                "style": "quiet",
+                "payload": ["logId": entry.id],
+            ]
+        }
         return row
+    }
+
+    private static func runTriggerAction(
+        _ script: CustomScriptTrigger,
+        homeDirectory: String,
+        locale: TriggerLocale,
+        compact: Bool
+    ) -> [String: Any] {
+        var action: [String: Any] = [
+            "id": "run-\(script.id)",
+            "title": actionTitleForRun(script, locale: locale, compact: compact),
+            "systemImage": "play.fill",
+            "style": "secondary",
+            "payload": ["scriptId": script.id],
+        ]
+        if script.confirmBeforeRun {
+            action["form"] = [
+                "title": locale.t("确认执行 · \(script.displayName)", "Confirm Run · \(script.displayName)"),
+                "subtitle": script.targetDescription(homeDirectory: homeDirectory),
+                "submitTitle": actionTitleForRun(script, locale: locale, compact: true),
+                "fields": [
+                    [
+                        "key": "confirmed",
+                        "label": locale.t("确认立即执行此触发项", "Confirm running this trigger now"),
+                        "kind": "toggle",
+                        "defaultValue": true,
+                    ],
+                ],
+            ]
+        }
+        return action
+    }
+
+    private static func actionTitleForRun(_ script: CustomScriptTrigger, locale: TriggerLocale, compact: Bool) -> String {
+        switch script.targetKind {
+        case .application:
+            return locale.t("启动", "Launch")
+        case .openItem:
+            return script.openItemMode == .revealInFinder ? locale.t("显示", "Reveal") : locale.t("打开", "Open")
+        case .url:
+            return locale.t("打开", "Open")
+        case .script:
+            if script.runMode == .systemOpen {
+                return locale.t("打开", "Open")
+            }
+            if script.runMode == .terminal && !compact {
+                return locale.t("终端运行", "Terminal")
+            }
+            return locale.t("触发", "Run")
+        case .shellCommand:
+            if script.runMode == .terminal && !compact {
+                return locale.t("终端运行", "Terminal")
+            }
+            return locale.t("触发", "Run")
+        case .shortcut:
+            return locale.t("触发", "Run")
+        }
+    }
+
+    private static func shortAppLabel(_ app: String) -> String {
+        let last = URL(fileURLWithPath: app).lastPathComponent
+        if last.lowercased().hasSuffix(".app") && last.count > 4 {
+            return String(last.dropLast(4))
+        }
+        return last.isEmpty ? app : last
     }
 
     // MARK: - Declarative Actions & Forms
@@ -791,12 +1011,12 @@ public enum TriggerPresenter {
         [
             "id": "import-files",
             "title": shortTitle
-                ? locale.t("添加脚本", "Add")
-                : locale.t("打开访达选择脚本", "Choose in Finder…"),
+                ? locale.t("添加", "Add")
+                : locale.t("选择文件 / 应用", "Pick Files / Apps…"),
             "systemImage": "folder.badge.plus",
             "style": style,
             "filePicker": [
-                "title": locale.t("选择脚本文件（可多选）", "Choose Script Files"),
+                "title": locale.t("选择脚本、.app 应用或任意文件（可多选）", "Choose Scripts, .app Apps, or Files"),
                 "prompt": locale.t("打开", "Open"),
                 "allowsMultipleSelection": true,
                 "canChooseDirectories": false,
@@ -815,27 +1035,25 @@ public enum TriggerPresenter {
             "style": "secondary",
             "payload": ["scriptId": script.id],
             "filePicker": [
-                "title": locale.t("重新定位脚本文件 · \(script.displayName)", "Relink Script · \(script.displayName)"),
+                "title": locale.t("重新定位 · \(script.displayName)", "Relink · \(script.displayName)"),
                 "prompt": locale.t("打开", "Open"),
                 "allowsMultipleSelection": false,
-                "canChooseDirectories": false,
+                "canChooseDirectories": script.targetKind == .openItem,
             ],
         ]
     }
 
-    private static func manualAddScriptAction(
+    private static func newTriggerAction(
         hostSupportsFilePicker: Bool,
         locale: TriggerLocale,
         style: String
     ) -> [String: Any] {
         [
             "id": "add-script",
-            "title": hostSupportsFilePicker
-                ? locale.t("手动录入", "New…")
-                : locale.t("收录脚本", "Add Script"),
+            "title": locale.t("新建触发", "New Trigger"),
             "systemImage": "plus",
             "style": style,
-            "form": scriptFormSpec(existing: nil, hostSupportsFilePicker: hostSupportsFilePicker, locale: locale),
+            "form": newTriggerFormSpec(hostSupportsFilePicker: hostSupportsFilePicker, locale: locale),
         ]
     }
 
@@ -849,13 +1067,14 @@ public enum TriggerPresenter {
             "title": locale.t("编辑", "Edit"),
             "style": "quiet",
             "payload": ["scriptId": script.id],
-            "form": scriptFormSpec(existing: script, hostSupportsFilePicker: hostSupportsFilePicker, locale: locale),
+            "form": editTriggerFormSpec(existing: script, hostSupportsFilePicker: hostSupportsFilePicker, locale: locale),
         ]
     }
 
     private static func editScheduleAction(
         _ script: CustomScriptTrigger,
-        locale: TriggerLocale
+        locale: TriggerLocale,
+        calendar: Calendar
     ) -> [String: Any] {
         let kindChoices: [[String: Any]] = TriggerScheduleKind.allCases.map { kind in
             [
@@ -863,47 +1082,66 @@ public enum TriggerPresenter {
                 "label": kind.title(locale: locale),
             ]
         }
-        let defaultTime = script.schedule.timeMinutes.map(TriggerTimeHelper.formatClockMinutes) ?? "09:00"
-        let defaultInterval = script.schedule.intervalMinutes.map { "\($0)m" } ?? "60m"
-        let defaultWeekdays = script.schedule.weekdays.isEmpty
-            ? "1,3,5"
-            : script.schedule.weekdays.map(String.init).joined(separator: ",")
+
+        let defaultTime: String = {
+            if script.schedule.kind == .once, let onceAt = script.schedule.onceAt {
+                return TriggerTimeHelper.formatFullDateTime(onceAt, calendar: calendar)
+            }
+            return script.schedule.timeMinutes.map(TriggerTimeHelper.formatClockMinutes) ?? "09:00"
+        }()
+
+        let defaultRule: String = {
+            switch script.schedule.kind {
+            case .interval:
+                return script.schedule.intervalMinutes.map { "\($0)m" } ?? "30m"
+            case .weekly:
+                return script.schedule.weekdays.isEmpty
+                    ? "1,3,5"
+                    : script.schedule.weekdays.map(String.init).joined(separator: ",")
+            case .monthly:
+                return TriggerMonthDays.formatInput(script.schedule.monthDays, locale: locale)
+            case .cron:
+                return script.schedule.cronExpression ?? "0 9 * * 1-5"
+            default:
+                return ""
+            }
+        }()
 
         let fields: [[String: Any]] = [
             [
                 "key": "scheduleKind",
-                "label": locale.t("定时模式", "Schedule Mode"),
+                "label": locale.t("触发条件", "Trigger Condition"),
                 "kind": "choice",
                 "defaultValue": script.schedule.kind.rawValue,
                 "choices": kindChoices,
             ],
             [
                 "key": "scheduleTime",
-                "label": locale.t("触发时刻（每天 / 工作日 / 每周生效）", "Time of Day (Daily / Weekdays / Weekly)"),
+                "label": locale.t("触发时刻（每天 / 工作日 / 每周 / 每月 / 一次性）", "Time (Daily / Weekdays / Weekly / Monthly / One-Time)"),
                 "kind": "text",
-                "placeholder": "09:00",
+                "placeholder": locale.t("09:00 或 2026-12-09 18:30", "09:00 or 2026-12-09 18:30"),
                 "defaultValue": defaultTime,
                 "required": false,
             ],
             [
-                "key": "scheduleInterval",
-                "label": locale.t("触发间隔（固定间隔生效，如 30m 或 2h）", "Interval (Every Interval mode, e.g. 30m or 2h)"),
+                "key": "scheduleRule",
+                "label": locale.t("周期规则（间隔 / 星期 / 每月日期 / Cron）", "Rule (Interval / Weekdays / Month Days / Cron)"),
                 "kind": "text",
-                "placeholder": locale.t("例如：30m 或 2h", "e.g. 30m or 2h"),
-                "defaultValue": defaultInterval,
+                "placeholder": locale.t("30m、1,3,5、1,15,月末 或 */15 9-18 * * 1-5", "30m, 1,3,5, 1,15,last, or */15 9-18 * * 1-5"),
+                "defaultValue": defaultRule,
                 "required": false,
             ],
             [
-                "key": "scheduleWeekdays",
-                "label": locale.t("指定星期（每周模式生效）", "Weekdays (Selected Weekdays mode)"),
+                "key": "watchPath",
+                "label": locale.t("监听路径（仅文件/目录变更生效）", "Watch Path (File / Folder Change only)"),
                 "kind": "text",
-                "placeholder": locale.t("例如：1,3,5 或 周一、三、五", "e.g. 1,3,5 or Mon,Wed,Fri"),
-                "defaultValue": defaultWeekdays,
+                "placeholder": "~/Downloads",
+                "defaultValue": script.schedule.watchPath ?? "",
                 "required": false,
             ],
             [
                 "key": "scheduleEnabled",
-                "label": locale.t("启用定时触发", "Enable Schedule"),
+                "label": locale.t("启用自动触发", "Enable Automation"),
                 "kind": "toggle",
                 "defaultValue": script.schedule.enabled,
             ],
@@ -911,112 +1149,411 @@ public enum TriggerPresenter {
 
         return [
             "id": "edit-schedule-\(script.id)",
-            "title": locale.t("定时", "Schedule"),
+            "title": locale.t("条件", "Rule"),
             "style": "quiet",
             "payload": ["scriptId": script.id],
             "form": [
-                "title": locale.t("定时设置 · \(script.displayName)", "Schedule · \(script.displayName)"),
-                "subtitle": locale.t(
-                    "选择定时模式并填写对应时间或间隔；设为「仅手动触发」可关闭自动调度。",
-                    "Pick a schedule mode and matching time or interval. Choose Manual Only to disable automatic runs."
-                ),
-                "submitTitle": locale.t("保存定时", "Save Schedule"),
+                "title": locale.t("触发条件 · \(script.displayName)", "Condition · \(script.displayName)"),
+                "subtitle": locale.t("按定时、Cron、唤醒、启动或文件变更自动执行。", "Automate by schedule, cron, wake, launch, or file changes."),
+                "submitTitle": locale.t("保存", "Save"),
                 "fields": fields,
             ],
         ]
     }
 
-    private static func scriptFormSpec(
-        existing: CustomScriptTrigger?,
+    private static func newTriggerFormSpec(
         hostSupportsFilePicker: Bool,
         locale: TriggerLocale
     ) -> [String: Any] {
+        let kindChoices: [[String: Any]] = TriggerTargetKind.allCases.map { kind in
+            ["value": kind.rawValue, "label": kind.title(locale: locale)]
+        }
         let runModeChoices: [[String: Any]] = ScriptRunMode.allCases.map { mode in
             ["value": mode.rawValue, "label": mode.title(locale: locale)]
         }
-        let cwdChoices: [[String: Any]] = WorkingDirectoryMode.allCases.map { mode in
-            ["value": mode.rawValue, "label": mode.title(locale: locale)]
-        }
 
-        var fields: [[String: Any]] = [
+        let defaultKind = hostSupportsFilePicker ? TriggerTargetKind.shellCommand.rawValue : TriggerTargetKind.script.rawValue
+
+        let fields: [[String: Any]] = [
             [
-                "key": "scriptPath",
-                "label": hostSupportsFilePicker
-                    ? locale.t("脚本文件", "Script File")
-                    : locale.t("脚本文件路径", "Script File Path"),
-                "kind": hostSupportsFilePicker ? "file" : "text",
-                "placeholder": hostSupportsFilePicker
-                    ? locale.t("点击在访达中挑选脚本文件", "Choose a script file in Finder")
-                    : locale.t("~/Documents/backup.sh 或 ~/Desktop/sync.py", "~/Documents/backup.sh or ~/Desktop/sync.py"),
-                "defaultValue": existing?.scriptPath ?? "",
-                "required": true,
+                "key": "targetKind",
+                "label": locale.t("触发类型", "Trigger Type"),
+                "kind": "choice",
+                "defaultValue": defaultKind,
+                "choices": kindChoices,
             ],
             [
                 "key": "name",
-                "label": locale.t("显示名称（留空则使用文件名）", "Display Name (optional)"),
+                "label": locale.t("显示名称（留空自动生成）", "Display Name (optional)"),
                 "kind": "text",
-                "placeholder": locale.t("例如：同步文稿、清理桌面", "e.g. Sync Docs, Clean Desktop"),
-                "defaultValue": existing?.name ?? "",
+                "placeholder": locale.t("例如：启动 Notion、同步代码", "e.g. Launch Notion, Sync Notes"),
+                "defaultValue": "",
+                "required": false,
+            ],
+            [
+                "key": "commandOrURL",
+                "label": locale.t("命令 / 网址 / 快捷指令名", "Command / URL / Shortcut Name"),
+                "kind": "multiline",
+                "placeholder": locale.t("Shell 命令、https://...、obsidian://... 或快捷指令名", "Shell command, https://..., obsidian://..., or Shortcut name"),
+                "defaultValue": "",
+                "required": false,
+            ],
+            [
+                "key": "scriptPath",
+                "label": locale.t("本地路径（脚本 / .app / 文件或文件夹）", "Local Path (Script / .app / File or Folder)"),
+                "kind": hostSupportsFilePicker ? "file" : "text",
+                "placeholder": locale.t("/Applications/App.app 或 ~/Documents/run.sh", "/Applications/App.app or ~/Documents/run.sh"),
+                "defaultValue": "",
                 "required": false,
             ],
             [
                 "key": "runMode",
-                "label": locale.t("执行方式", "Execution Mode"),
+                "label": locale.t("执行方式（脚本 / Shell 命令生效）", "Execution Mode (Script / Shell Command)"),
                 "kind": "choice",
-                "defaultValue": (existing?.runMode ?? .auto).rawValue,
+                "defaultValue": ScriptRunMode.auto.rawValue,
                 "choices": runModeChoices,
             ],
             [
                 "key": "arguments",
-                "label": locale.t("启动参数（选填）", "Arguments (optional)"),
+                "label": locale.t("启动参数（选填，脚本 / .app 生效）", "Arguments (optional, Script / .app)"),
                 "kind": "text",
-                "placeholder": locale.t("例如：--dry-run \"my folder\"", "e.g. --dry-run \"my folder\""),
-                "defaultValue": existing?.arguments ?? "",
+                "placeholder": "--dry-run",
+                "defaultValue": "",
                 "required": false,
             ],
             [
-                "key": "workingDirectoryMode",
-                "label": locale.t("工作目录", "Working Directory"),
-                "kind": "choice",
-                "defaultValue": (existing?.workingDirectoryMode ?? .scriptDir).rawValue,
-                "choices": cwdChoices,
+                "key": "timeoutSeconds",
+                "label": locale.t("超时时间（0 不限时，默认 300s）", "Timeout (0 = no limit, default 300s)"),
+                "kind": "text",
+                "placeholder": "300",
+                "defaultValue": "",
+                "required": false,
             ],
             [
                 "key": "showInMenuBar",
                 "label": locale.t("显示在菜单栏一键触发列表", "Show in Menu Bar Quick List"),
                 "kind": "toggle",
-                "defaultValue": existing?.showInMenuBar ?? true,
+                "defaultValue": true,
             ],
         ]
 
-        if existing != nil {
-            fields.append([
-                "key": "removeScript",
-                "label": locale.t("移出收录列表（不删除原文件）", "Remove from List (keeps file on disk)"),
-                "kind": "toggle",
-                "defaultValue": false,
-            ])
+        return [
+            "title": locale.t("新建触发项", "New Trigger"),
+            "subtitle": locale.t(
+                "支持 .app 应用、本地脚本、文件/文件夹、Shell 命令、网址与 Apple 快捷指令。",
+                "Supports .app bundles, scripts, files/folders, shell commands, URLs, and Apple Shortcuts."
+            ),
+            "submitTitle": locale.t("创建", "Create"),
+            "fields": fields,
+        ]
+    }
+
+    private static func editTriggerFormSpec(
+        existing: CustomScriptTrigger,
+        hostSupportsFilePicker: Bool,
+        locale: TriggerLocale
+    ) -> [String: Any] {
+        var fields: [[String: Any]] = []
+
+        switch existing.targetKind {
+        case .application:
+            let launchChoices: [[String: Any]] = AppLaunchMode.allCases.map {
+                ["value": $0.rawValue, "label": $0.title(locale: locale)]
+            }
+            fields = [
+                [
+                    "key": "scriptPath",
+                    "label": locale.t("应用包路径（.app）", "Application (.app)"),
+                    "kind": hostSupportsFilePicker ? "file" : "text",
+                    "placeholder": "/Applications/Notion.app",
+                    "defaultValue": existing.scriptPath,
+                    "required": true,
+                ],
+                [
+                    "key": "name",
+                    "label": locale.t("显示名称（留空用应用名）", "Display Name (optional)"),
+                    "kind": "text",
+                    "placeholder": existing.displayName,
+                    "defaultValue": existing.name,
+                    "required": false,
+                ],
+                [
+                    "key": "appLaunchMode",
+                    "label": locale.t("启动方式", "Launch Behavior"),
+                    "kind": "choice",
+                    "defaultValue": existing.appLaunchMode.rawValue,
+                    "choices": launchChoices,
+                ],
+                [
+                    "key": "arguments",
+                    "label": locale.t("启动参数（--args，选填）", "Arguments (--args, optional)"),
+                    "kind": "text",
+                    "placeholder": "",
+                    "defaultValue": existing.arguments,
+                    "required": false,
+                ],
+            ]
+
+        case .openItem:
+            let openModeChoices: [[String: Any]] = OpenItemMode.allCases.map {
+                ["value": $0.rawValue, "label": $0.title(locale: locale)]
+            }
+            fields = [
+                [
+                    "key": "scriptPath",
+                    "label": locale.t("文件或文件夹路径", "File or Folder Path"),
+                    "kind": "text",
+                    "placeholder": "~/Documents",
+                    "defaultValue": existing.scriptPath,
+                    "required": true,
+                ],
+                [
+                    "key": "name",
+                    "label": locale.t("显示名称", "Display Name (optional)"),
+                    "kind": "text",
+                    "placeholder": existing.displayName,
+                    "defaultValue": existing.name,
+                    "required": false,
+                ],
+                [
+                    "key": "openItemMode",
+                    "label": locale.t("打开方式", "Open Action"),
+                    "kind": "choice",
+                    "defaultValue": existing.openItemMode.rawValue,
+                    "choices": openModeChoices,
+                ],
+                [
+                    "key": "openWithApp",
+                    "label": locale.t("指定打开应用（选填，留空用系统默认）", "Open With App (optional, blank = default)"),
+                    "kind": "text",
+                    "placeholder": locale.t("如 Cursor、Visual Studio Code、Typora", "e.g. Cursor, Visual Studio Code, Typora"),
+                    "defaultValue": existing.openWithApp,
+                    "required": false,
+                ],
+            ]
+
+        case .url:
+            fields = [
+                [
+                    "key": "commandOrURL",
+                    "label": locale.t("网址 / URL Scheme", "URL / Scheme"),
+                    "kind": "text",
+                    "placeholder": "https://example.com",
+                    "defaultValue": existing.commandOrURL,
+                    "required": true,
+                ],
+                [
+                    "key": "name",
+                    "label": locale.t("显示名称", "Display Name (optional)"),
+                    "kind": "text",
+                    "placeholder": existing.displayName,
+                    "defaultValue": existing.name,
+                    "required": false,
+                ],
+                [
+                    "key": "openWithApp",
+                    "label": locale.t("指定浏览器 / 应用（选填）", "Open With Browser / App (optional)"),
+                    "kind": "text",
+                    "placeholder": locale.t("如 Google Chrome、Safari、Arc", "e.g. Google Chrome, Safari, Arc"),
+                    "defaultValue": existing.openWithApp,
+                    "required": false,
+                ],
+            ]
+
+        case .shortcut:
+            fields = [
+                [
+                    "key": "commandOrURL",
+                    "label": locale.t("Apple 快捷指令名称", "Apple Shortcut Name"),
+                    "kind": "text",
+                    "placeholder": locale.t("填写快捷指令精确名称", "Exact shortcut name"),
+                    "defaultValue": existing.commandOrURL,
+                    "required": true,
+                ],
+                [
+                    "key": "name",
+                    "label": locale.t("显示名称（选填）", "Display Name (optional)"),
+                    "kind": "text",
+                    "placeholder": existing.displayName,
+                    "defaultValue": existing.name,
+                    "required": false,
+                ],
+                [
+                    "key": "timeoutSeconds",
+                    "label": locale.t("超时时间（0 不限时）", "Timeout (0 = no limit)"),
+                    "kind": "text",
+                    "placeholder": "300",
+                    "defaultValue": "\(existing.timeoutSeconds)",
+                    "required": false,
+                ],
+            ]
+
+        case .shellCommand:
+            let shellChoices: [[String: Any]] = ScriptRunMode.shellCommandChoices.map {
+                ["value": $0.rawValue, "label": $0.title(locale: locale)]
+            }
+            fields = [
+                [
+                    "key": "commandOrURL",
+                    "label": locale.t("命令内容", "Command"),
+                    "kind": "multiline",
+                    "placeholder": "echo 'hello'",
+                    "defaultValue": existing.commandOrURL,
+                    "required": true,
+                ],
+                [
+                    "key": "name",
+                    "label": locale.t("显示名称", "Display Name (optional)"),
+                    "kind": "text",
+                    "placeholder": existing.displayName,
+                    "defaultValue": existing.name,
+                    "required": false,
+                ],
+                [
+                    "key": "runMode",
+                    "label": locale.t("执行方式", "Execution Mode"),
+                    "kind": "choice",
+                    "defaultValue": existing.runMode.rawValue,
+                    "choices": shellChoices,
+                ],
+                [
+                    "key": "customWorkingDirectory",
+                    "label": locale.t("工作目录（留空为主目录 ~）", "Working Directory (blank = ~)"),
+                    "kind": "text",
+                    "placeholder": "~/Desktop/work",
+                    "defaultValue": existing.customWorkingDirectory,
+                    "required": false,
+                ],
+                [
+                    "key": "customEnvironment",
+                    "label": locale.t("附加环境变量（每行 KEY=VALUE，勿存密钥）", "Extra Env Vars (KEY=VALUE per line, non-secret)"),
+                    "kind": "multiline",
+                    "placeholder": "NODE_ENV=production",
+                    "defaultValue": existing.customEnvironment,
+                    "required": false,
+                ],
+                [
+                    "key": "openWithApp",
+                    "label": locale.t("指定终端应用（仅终端模式生效，留空用 Terminal）", "Terminal App (Terminal mode only, blank = Terminal)"),
+                    "kind": "text",
+                    "placeholder": "iTerm",
+                    "defaultValue": existing.openWithApp,
+                    "required": false,
+                ],
+                [
+                    "key": "timeoutSeconds",
+                    "label": locale.t("超时时间（0 不限时）", "Timeout (0 = no limit)"),
+                    "kind": "text",
+                    "placeholder": "300",
+                    "defaultValue": "\(existing.timeoutSeconds)",
+                    "required": false,
+                ],
+            ]
+
+        case .script:
+            let runModeChoices: [[String: Any]] = ScriptRunMode.allCases.map {
+                ["value": $0.rawValue, "label": $0.title(locale: locale)]
+            }
+            let effectiveCwd = existing.customWorkingDirectory.isEmpty
+                ? (existing.workingDirectoryMode == .home ? "~" : "")
+                : existing.customWorkingDirectory
+            fields = [
+                [
+                    "key": "scriptPath",
+                    "label": locale.t("脚本文件", "Script File"),
+                    "kind": hostSupportsFilePicker ? "file" : "text",
+                    "placeholder": "~/Documents/backup.sh",
+                    "defaultValue": existing.scriptPath,
+                    "required": true,
+                ],
+                [
+                    "key": "name",
+                    "label": locale.t("显示名称（留空用文件名）", "Display Name (optional)"),
+                    "kind": "text",
+                    "placeholder": existing.displayName,
+                    "defaultValue": existing.name,
+                    "required": false,
+                ],
+                [
+                    "key": "runMode",
+                    "label": locale.t("执行方式", "Execution Mode"),
+                    "kind": "choice",
+                    "defaultValue": existing.runMode.rawValue,
+                    "choices": runModeChoices,
+                ],
+                [
+                    "key": "arguments",
+                    "label": locale.t("启动参数（选填）", "Arguments (optional)"),
+                    "kind": "text",
+                    "placeholder": "--dry-run",
+                    "defaultValue": existing.arguments,
+                    "required": false,
+                ],
+                [
+                    "key": "customWorkingDirectory",
+                    "label": locale.t("工作目录（留空用脚本目录，支持 ~ 或路径）", "Working Directory (blank = script folder, ~ or path)"),
+                    "kind": "text",
+                    "placeholder": "~/Desktop/work",
+                    "defaultValue": effectiveCwd,
+                    "required": false,
+                ],
+                [
+                    "key": "customEnvironment",
+                    "label": locale.t("附加环境变量（每行 KEY=VALUE，勿存密钥）", "Extra Env Vars (KEY=VALUE per line, non-secret)"),
+                    "kind": "multiline",
+                    "placeholder": "NODE_ENV=production",
+                    "defaultValue": existing.customEnvironment,
+                    "required": false,
+                ],
+                [
+                    "key": "openWithApp",
+                    "label": locale.t("指定终端 / 应用（终端或打开模式生效，选填）", "Terminal / App (Terminal or Open mode, optional)"),
+                    "kind": "text",
+                    "placeholder": "iTerm",
+                    "defaultValue": existing.openWithApp,
+                    "required": false,
+                ],
+                [
+                    "key": "timeoutSeconds",
+                    "label": locale.t("超时时间（0 不限时）", "Timeout (0 = no limit)"),
+                    "kind": "text",
+                    "placeholder": "300",
+                    "defaultValue": "\(existing.timeoutSeconds)",
+                    "required": false,
+                ],
+            ]
         }
 
-        let subtitle: String = {
-            if hostSupportsFilePicker {
-                return locale.t(
-                    "支持从文稿、桌面或任意目录选取脚本；原文件留在原位置，仅在此统一触发管理。",
-                    "Pick scripts from Documents, Desktop, or anywhere. Original files stay untouched in place."
-                )
-            }
-            return locale.t(
-                "粘贴脚本绝对路径（支持 ~ 简写）；升级 AI Bro 基座后支持直接打开访达选择文件。",
-                "Paste the script path (~ supported). Update AI Bro Host to enable the native Finder picker."
-            )
-        }()
+        // Common tail toggles (Confirm Before Run, Menu Bar pin, Move to Top, Safe Remove)
+        fields.append([
+            "key": "confirmBeforeRun",
+            "label": locale.t("手动触发前二次确认（防误触）", "Confirm Before Manual Run"),
+            "kind": "toggle",
+            "defaultValue": existing.confirmBeforeRun,
+        ])
+        fields.append([
+            "key": "showInMenuBar",
+            "label": locale.t("显示在菜单栏一键触发列表", "Show in Menu Bar Quick List"),
+            "kind": "toggle",
+            "defaultValue": existing.showInMenuBar,
+        ])
+        fields.append([
+            "key": "moveToTop",
+            "label": locale.t("置顶到列表首位", "Move to Top of List"),
+            "kind": "toggle",
+            "defaultValue": false,
+        ])
+        fields.append([
+            "key": "removeScript",
+            "label": locale.t("移出触发列表（不删除原文件）", "Remove from List (keeps disk file)"),
+            "kind": "toggle",
+            "defaultValue": false,
+        ])
 
         return [
-            "title": existing == nil
-                ? locale.t("收录本地脚本", "Enroll Local Script")
-                : locale.t("编辑脚本 · \(existing!.displayName)", "Edit · \(existing!.displayName)"),
-            "subtitle": subtitle,
-            "submitTitle": existing == nil ? locale.t("收录", "Enroll") : locale.t("保存", "Save"),
+            "title": locale.t("编辑 · \(existing.displayName)", "Edit · \(existing.displayName)"),
+            "subtitle": locale.t("修改配置或移出列表，原文件保留在磁盘。", "Update settings or remove; original files remain on disk."),
+            "submitTitle": locale.t("保存", "Save"),
             "fields": fields,
         ]
     }

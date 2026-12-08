@@ -5,20 +5,33 @@ import Foundation
 ///
 /// Design guarantees:
 /// - Cold start NEVER scans `~/Documents`, `~/Desktop`, or `~/Downloads` and NEVER launches Terminal/PTY.
-/// - Scripts execute asynchronously in isolated process groups so `page.action` returns immediately (< 5ms)
-///   and Stop / Shutdown tear down child trees cleanly with zero orphan processes.
-/// - Wall-clock `DispatchSourceTimer` (`wallDeadline`) drives scheduled triggers cleanly across sleep/wake.
+/// - Runs scripts, `.app` apps, open-file/folder items, URLs, Apple Shortcuts, and inline shell commands
+///   asynchronously in isolated process groups so `page.action` returns immediately (< 5ms).
+/// - Synchronous process-group teardown on `plugin.shutdown`, stdin EOF, `SIGTERM`, and `SIGINT`
+///   ensures zero orphaned child processes.
+/// - Wall-clock `DispatchSourceTimer`, IOKit system wake monitor, and user-opted FSEvents file watcher
+///   drive timed and event-driven triggers cleanly across sleep/wake.
 public final class TriggerServer: @unchecked Sendable {
     public typealias LineWriter = @Sendable ([String: Any]) -> Void
 
+    private static let workQueueKey = DispatchSpecificKey<UInt8>()
+    private static let failureBannerWindowSeconds: Int = 602
+    private static let wakeCooldownSeconds: TimeInterval = 60
+    private static let launchCooldownSeconds: TimeInterval = 60
+    private static let fileWatchCooldownSeconds: TimeInterval = 10
+
     private let writeLock = NSLock()
     private let stateLock = NSLock()
-    private let workQueue = DispatchQueue(label: "com.aibro.plugin.custom-triggers.work", qos: .utility)
+    private let workQueue: DispatchQueue
+    private let signalQueue = DispatchQueue(label: "com.aibro.plugin.custom-triggers.signals", qos: .utility)
 
     private let store: TriggerStore
     private let runner: any ScriptRunning
     private let customWriter: LineWriter?
     private let enableTimers: Bool
+
+    private let wakeMonitor = SystemWakeMonitor()
+    private let fileMonitor = FileChangeMonitor()
 
     private var locale: TriggerLocale = .zhHans
     private var notifyMode: TriggerNotifyMode = .failuresOnly
@@ -26,8 +39,11 @@ public final class TriggerServer: @unchecked Sendable {
     private var banner: TriggerStatusBanner?
     private var activeRuns: [String: ActiveScriptRunInfo] = [:]
     private var activeHandles: [String: any ScriptRunHandle] = [:]
+    private var lastEventFireByScriptID: [String: Date] = [:]
     private var scheduleTimer: (any DispatchSourceTimer)?
     private var runningPulseTimer: (any DispatchSourceTimer)?
+    private var failureClearTimer: (any DispatchSourceTimer)?
+    private var signalSources: [any DispatchSourceSignal] = []
     private var lastMenuBarSignature: String?
     private var isShuttingDown = false
 
@@ -39,6 +55,9 @@ public final class TriggerServer: @unchecked Sendable {
         writer: LineWriter? = nil,
         enableTimers: Bool = true
     ) {
+        let queue = DispatchQueue(label: "com.aibro.plugin.custom-triggers.work", qos: .utility)
+        queue.setSpecific(key: Self.workQueueKey, value: 1)
+        self.workQueue = queue
         self.store = TriggerStore(calendar: calendar, homeDirectory: homeDirectory, initialConfig: initialConfig)
         self.runner = runner ?? ProcessGroupScriptRunner(homeDirectory: homeDirectory)
         self.customWriter = writer
@@ -46,6 +65,7 @@ public final class TriggerServer: @unchecked Sendable {
     }
 
     public func run() {
+        installSignalHandlers()
         while let line = readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty,
@@ -75,6 +95,26 @@ public final class TriggerServer: @unchecked Sendable {
         evaluateSchedule(now: now, pushIfUnchanged: false)
     }
 
+    /// Synchronous system wake event entrypoint for unit tests.
+    public func handleSystemWakeSync(now: Date = .now) {
+        handleWakeEvent(now: now)
+    }
+
+    /// Synchronous plugin launch trigger entrypoint for unit tests.
+    public func handleLaunchSync(now: Date = .now) {
+        handleLaunchTriggers(now: now)
+    }
+
+    /// Synchronous file change event entrypoint for unit tests.
+    public func handleFileChangeSync(changedPaths: [String], now: Date = .now) {
+        handleFileChangeEvent(changedPaths: changedPaths, now: now)
+    }
+
+    /// Synchronous clean shutdown entrypoint (also testable).
+    public func shutdownSync() {
+        beginShutdown()
+    }
+
     /// Current config snapshot for unit tests.
     public func currentConfigSnapshot() -> CustomTriggersConfig {
         stateLock.withLock { store.config }
@@ -85,18 +125,49 @@ public final class TriggerServer: @unchecked Sendable {
         stateLock.withLock { activeRuns }
     }
 
+    private func installSignalHandlers() {
+        guard enableTimers else { return }
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
+            src.setEventHandler { [weak self] in
+                self?.beginShutdown()
+                Darwin._exit(0)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
+    }
+
     private func beginShutdown() {
-        stopTimers()
-        let handles: [any ScriptRunHandle] = stateLock.withLock {
+        let shouldProceed: Bool = stateLock.withLock {
+            if isShuttingDown { return false }
             isShuttingDown = true
+            return true
+        }
+        guard shouldProceed else { return }
+
+        // Drain any already-queued work item and cancel timers cleanly on workQueue to avoid races.
+        if DispatchQueue.getSpecific(key: Self.workQueueKey) == nil {
+            workQueue.sync {
+                self.stopTimers()
+            }
+        } else {
+            stopTimers()
+        }
+        wakeMonitor.stop()
+        fileMonitor.stop()
+
+        let handles: [any ScriptRunHandle] = stateLock.withLock {
             let all = Array(activeHandles.values)
             activeHandles.removeAll()
             activeRuns.removeAll()
             store.flushIfDirty(force: true)
             return all
         }
+        // Synchronously terminate every child process group before process exit so zero orphans survive.
         for handle in handles {
-            handle.stop()
+            handle.stopSync()
         }
     }
 
@@ -121,7 +192,7 @@ public final class TriggerServer: @unchecked Sendable {
                 locale = incomingLocale
                 notifyMode = incomingNotify
                 hostSupportsFilePicker = supportsPicker
-                let warning = store.configure(dataDirectory: dataDirectory, now: now)
+                let warning = store.configure(dataDirectory: dataDirectory, now: now, locale: incomingLocale)
                 return (warning, store.config.scripts.count)
             }
 
@@ -138,12 +209,14 @@ public final class TriggerServer: @unchecked Sendable {
             sendLog(
                 level: "info",
                 message: incomingLocale.t(
-                    "自定义触发 v\(TriggerPresenter.pluginVersion) 已就绪（已收录 \(count) 个脚本）",
-                    "Custom Triggers v\(TriggerPresenter.pluginVersion) ready (\(count) scripts enrolled)"
+                    "自定义触发 v\(TriggerPresenter.pluginVersion) 已就绪（共 \(count) 项）",
+                    "Custom Triggers v\(TriggerPresenter.pluginVersion) ready (\(count) triggers)"
                 )
             )
 
             evaluateSchedule(now: now, pushIfUnchanged: true)
+            syncEventMonitors()
+            scheduleLaunchTriggersIfNeeded()
 
         case "plugin.localeChanged":
             let incomingLocale = TriggerLocale(raw: params["locale"] as? String)
@@ -194,7 +267,7 @@ public final class TriggerServer: @unchecked Sendable {
             handleImportFiles(payload: payload, requestID: requestID, now: now)
 
         case "add-script":
-            handleAddScript(payload: payload, requestID: requestID, now: now)
+            handleAddTrigger(payload: payload, requestID: requestID, now: now)
 
         case "toggle-pause":
             let (paused, loc) = stateLock.withLock { () -> (Bool, TriggerLocale) in
@@ -205,8 +278,8 @@ public final class TriggerServer: @unchecked Sendable {
             sendLog(
                 level: "info",
                 message: paused
-                    ? loc.t("已暂停全部脚本定时触发", "Paused all scheduled script triggers")
-                    : loc.t("已恢复脚本定时触发", "Resumed scheduled script triggers")
+                    ? loc.t("已暂停全部自动触发", "Paused all automatic triggers")
+                    : loc.t("已恢复自动触发", "Resumed automatic triggers")
             )
             rearmAndRespond(now: now, requestID: requestID)
 
@@ -220,8 +293,16 @@ public final class TriggerServer: @unchecked Sendable {
                 handle.stop()
             }
             if !handles.isEmpty {
-                sendLog(level: "info", message: loc.t("已请求停止 \(handles.count) 个运行中的脚本", "Requested stop for \(handles.count) running script(s)"))
+                sendLog(level: "info", message: loc.t("已请求停止 \(handles.count) 个运行中的任务", "Requested stop for \(handles.count) running task(s)"))
             }
+            rearmAndRespond(now: now, requestID: requestID)
+
+        case "clear-logs":
+            stateLock.withLock {
+                store.clearLogs()
+                banner = nil
+            }
+            cancelFailureClearTimer()
             rearmAndRespond(now: now, requestID: requestID)
 
         case "dismiss-banner":
@@ -231,19 +312,22 @@ public final class TriggerServer: @unchecked Sendable {
         default:
             if actionID.hasPrefix("run-") {
                 let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("run-".count))
-                handleManualRun(scriptID: scriptID, requestID: requestID, now: now)
+                handleManualRun(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
             } else if actionID.hasPrefix("stop-") {
                 let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("stop-".count))
                 handleStopScript(scriptID: scriptID, requestID: requestID, now: now)
             } else if actionID.hasPrefix("edit-script-") {
                 let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("edit-script-".count))
-                handleEditScript(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
+                handleEditTrigger(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
             } else if actionID.hasPrefix("edit-schedule-") {
                 let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("edit-schedule-".count))
                 handleEditSchedule(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
             } else if actionID.hasPrefix("relink-") {
                 let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("relink-".count))
                 handleRelinkScript(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
+            } else if actionID.hasPrefix("inspect-log-") {
+                let logID = (payload["logId"] as? String) ?? String(actionID.dropFirst("inspect-log-".count))
+                handleInspectLog(logID: logID, requestID: requestID, now: now)
             } else {
                 sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
             }
@@ -256,28 +340,25 @@ public final class TriggerServer: @unchecked Sendable {
             let res = store.enrollPaths(paths, now: now, locale: locale)
             if !res.added.isEmpty {
                 let names = res.added.prefix(3).map(\.displayName).joined(separator: locale.t("、", ", "))
-                let more = res.added.count > 3 ? locale.t(" 等 \(res.added.count) 个", " +\(res.added.count - 3)") : ""
+                let more = res.added.count > 3 ? locale.t(" 等 \(res.added.count) 项", " +\(res.added.count - 3)") : ""
                 let dupSuffix = res.skippedDuplicateNames.isEmpty
                     ? ""
-                    : locale.t("（已跳过 \(res.skippedDuplicateNames.count) 个重复项）", " (skipped \(res.skippedDuplicateNames.count) duplicate)")
+                    : locale.t("（跳过 \(res.skippedDuplicateNames.count) 个重复）", " (\(res.skippedDuplicateNames.count) duplicate skipped)")
                 banner = TriggerStatusBanner(
-                    title: locale.t("已收录 \(res.added.count) 个脚本", "Enrolled \(res.added.count) Script(s)"),
-                    message: locale.t(
-                        "「\(names)\(more)」已加入触发列表\(dupSuffix)，现在可在菜单栏一键触发或点击「定时」配置周期执行。",
-                        "Added \(names)\(more)\(dupSuffix). Trigger in 1 click from the menu bar or configure a schedule."
-                    ),
+                    title: locale.t("已添加 \(res.added.count) 项触发", "Added \(res.added.count) Trigger(s)"),
+                    message: locale.t("「\(names)\(more)」已就绪\(dupSuffix)。", "Ready: \(names)\(more)\(dupSuffix)."),
                     tone: "success"
                 )
             } else if !res.skippedDuplicateNames.isEmpty {
                 let names = res.skippedDuplicateNames.prefix(2).joined(separator: locale.t("、", ", "))
                 banner = TriggerStatusBanner(
-                    title: locale.t("所选脚本已在列表中", "Script Already Enrolled"),
-                    message: locale.t("「\(names)」已收录，无需重复添加。", "\"\(names)\" is already in your list."),
+                    title: locale.t("已在列表中", "Already Added"),
+                    message: locale.t("「\(names)」已存在，无需重复添加。", "\"\(names)\" is already in your list."),
                     tone: "neutral"
                 )
             } else if let firstFail = res.failures.first {
                 banner = TriggerStatusBanner(
-                    title: locale.t("无法收录所选文件", "Could Not Enroll File"),
+                    title: locale.t("无法添加所选文件", "Could Not Add File"),
                     message: firstFail,
                     tone: "warning"
                 )
@@ -287,43 +368,58 @@ public final class TriggerServer: @unchecked Sendable {
 
         if !outcome.added.isEmpty {
             let names = outcome.added.map(\.displayName).joined(separator: ", ")
-            sendLog(level: "info", message: loc.t("已收录脚本：\(names)", "Enrolled scripts: \(names)"))
+            sendLog(level: "info", message: loc.t("已添加触发项：\(names)", "Added triggers: \(names)"))
         }
         rearmAndRespond(now: now, requestID: requestID)
     }
 
-    private func handleAddScript(payload: [String: Any], requestID: Any?, now: Date) {
+    private func handleAddTrigger(payload: [String: Any], requestID: Any?, now: Date) {
         let values = (payload["values"] as? [String: Any]) ?? payload
+        let targetKindRaw = (values["targetKind"] as? String) ?? TriggerTargetKind.script.rawValue
         let nameRaw = (values["name"] as? String) ?? ""
         let pathRaw = (values["scriptPath"] as? String) ?? ""
+        let commandOrURLRaw = (values["commandOrURL"] as? String) ?? ""
         let runModeRaw = (values["runMode"] as? String) ?? ScriptRunMode.auto.rawValue
+        let appLaunchModeRaw = (values["appLaunchMode"] as? String) ?? AppLaunchMode.normal.rawValue
+        let openItemModeRaw = (values["openItemMode"] as? String) ?? OpenItemMode.openDefault.rawValue
+        let openWithAppRaw = (values["openWithApp"] as? String) ?? ""
         let argsRaw = (values["arguments"] as? String) ?? ""
         let cwdRaw = (values["workingDirectoryMode"] as? String) ?? WorkingDirectoryMode.scriptDir.rawValue
+        let customCwdRaw = (values["customWorkingDirectory"] as? String) ?? ""
+        let customEnvRaw = (values["customEnvironment"] as? String) ?? ""
+        let confirmBeforeRun = boolValue(values["confirmBeforeRun"])
+        let timeoutRaw = (values["timeoutSeconds"] as? String) ?? ""
         let showInMenuBar = values["showInMenuBar"] == nil ? true : boolValue(values["showInMenuBar"])
 
         let (result, loc) = stateLock.withLock { () -> (Result<CustomScriptTrigger, TriggerValidationError>, TriggerLocale) in
-            let res = store.addScript(
+            let res = store.addTrigger(
+                targetKindRaw: targetKindRaw,
                 nameRaw: nameRaw,
                 pathRaw: pathRaw,
+                commandOrURLRaw: commandOrURLRaw,
                 runModeRaw: runModeRaw,
+                appLaunchModeRaw: appLaunchModeRaw,
+                openItemModeRaw: openItemModeRaw,
+                openWithAppRaw: openWithAppRaw,
                 argumentsRaw: argsRaw,
                 workingDirectoryModeRaw: cwdRaw,
+                customWorkingDirectoryRaw: customCwdRaw,
+                customEnvironmentRaw: customEnvRaw,
+                confirmBeforeRun: confirmBeforeRun,
+                timeoutRaw: timeoutRaw,
                 showInMenuBar: showInMenuBar,
                 now: now
             )
             switch res {
             case let .success(created):
                 banner = TriggerStatusBanner(
-                    title: locale.t("已收录脚本", "Script Enrolled"),
-                    message: locale.t(
-                        "「\(created.displayName)」已加入自定义触发，可在菜单栏一键执行或设置定时。",
-                        "\"\(created.displayName)\" is ready to trigger from the menu bar or on schedule."
-                    ),
+                    title: locale.t("已创建触发项", "Trigger Created"),
+                    message: locale.t("「\(created.displayName)」已加入列表。", "\"\(created.displayName)\" added."),
                     tone: "success"
                 )
             case let .failure(err):
                 banner = TriggerStatusBanner(
-                    title: locale.t("无法收录脚本", "Could Not Enroll Script"),
+                    title: locale.t("无法创建触发项", "Could Not Create Trigger"),
                     message: err.localizedMessage(locale: locale),
                     tone: "warning"
                 )
@@ -332,31 +428,54 @@ public final class TriggerServer: @unchecked Sendable {
         }
 
         if case let .success(created) = result {
-            sendLog(level: "info", message: loc.t("已收录脚本：\(created.displayName)", "Enrolled script: \(created.displayName)"))
+            sendLog(level: "info", message: loc.t("已创建触发项：\(created.displayName)", "Created trigger: \(created.displayName)"))
         }
         rearmAndRespond(now: now, requestID: requestID)
     }
 
-    private func handleEditScript(scriptID: String, payload: [String: Any], requestID: Any?, now: Date) {
+    private func handleEditTrigger(scriptID: String, payload: [String: Any], requestID: Any?, now: Date) {
         let values = (payload["values"] as? [String: Any]) ?? payload
+        let targetKindRaw = values["targetKind"] as? String
         let nameRaw = (values["name"] as? String) ?? ""
         let pathRaw = (values["scriptPath"] as? String) ?? ""
-        let runModeRaw = (values["runMode"] as? String) ?? ScriptRunMode.auto.rawValue
-        let argsRaw = (values["arguments"] as? String) ?? ""
-        let cwdRaw = (values["workingDirectoryMode"] as? String) ?? WorkingDirectoryMode.scriptDir.rawValue
+        let commandOrURLRaw = (values["commandOrURL"] as? String) ?? ""
+        let runModeRaw = values["runMode"] as? String
+        let appLaunchModeRaw = values["appLaunchMode"] as? String
+        let openItemModeRaw = values["openItemMode"] as? String
+        let openWithAppRaw = values["openWithApp"] as? String
+        let argsRaw = values["arguments"] as? String
+        let cwdRaw = values["workingDirectoryMode"] as? String
+        let customCwdRaw = values["customWorkingDirectory"] as? String
+        let customEnvRaw = values["customEnvironment"] as? String
+        let confirmBeforeRun: Bool? = values["confirmBeforeRun"] == nil ? nil : boolValue(values["confirmBeforeRun"])
+        let timeoutRaw = values["timeoutSeconds"] as? String
         let showInMenuBar = values["showInMenuBar"] == nil ? true : boolValue(values["showInMenuBar"])
+        let moveToTop = boolValue(values["moveToTop"])
         let removeScript = boolValue(values["removeScript"])
 
         let (result, stoppedHandle, loc) = stateLock.withLock { () -> (Result<CustomScriptTrigger?, TriggerValidationError>, (any ScriptRunHandle)?, TriggerLocale) in
-            let existingName = store.script(id: scriptID)?.displayName ?? scriptID
-            let res = store.updateScript(
+            let existing = store.script(id: scriptID)
+            let existingName = existing?.displayName ?? scriptID
+            let effectivePath = values["scriptPath"] == nil ? (existing?.scriptPath ?? "") : pathRaw
+            let effectiveCmd = values["commandOrURL"] == nil ? (existing?.commandOrURL ?? "") : commandOrURLRaw
+            let res = store.updateTrigger(
                 id: scriptID,
+                targetKindRaw: targetKindRaw,
                 nameRaw: nameRaw,
-                pathRaw: pathRaw,
+                pathRaw: effectivePath,
+                commandOrURLRaw: effectiveCmd,
                 runModeRaw: runModeRaw,
+                appLaunchModeRaw: appLaunchModeRaw,
+                openItemModeRaw: openItemModeRaw,
+                openWithAppRaw: openWithAppRaw,
                 argumentsRaw: argsRaw,
                 workingDirectoryModeRaw: cwdRaw,
+                customWorkingDirectoryRaw: customCwdRaw,
+                customEnvironmentRaw: customEnvRaw,
+                confirmBeforeRun: confirmBeforeRun,
+                timeoutRaw: timeoutRaw,
                 showInMenuBar: showInMenuBar,
+                moveToTop: moveToTop,
                 removeScript: removeScript,
                 now: now
             )
@@ -365,19 +484,17 @@ public final class TriggerServer: @unchecked Sendable {
             case .success(nil):
                 handleToStop = activeHandles.removeValue(forKey: scriptID)
                 activeRuns.removeValue(forKey: scriptID)
+                lastEventFireByScriptID.removeValue(forKey: scriptID)
                 banner = TriggerStatusBanner(
-                    title: locale.t("已移出收录列表", "Removed from List"),
-                    message: locale.t(
-                        "「\(existingName)」已从触发列表移除（原脚本文件保留在原目录未被删除）。",
-                        "\"\(existingName)\" was removed from your list (the original file on disk is untouched)."
-                    ),
+                    title: locale.t("已移出列表", "Removed from List"),
+                    message: locale.t("「\(existingName)」已移出，磁盘原文件未改动。", "\"\(existingName)\" removed; original file untouched."),
                     tone: "neutral"
                 )
             case .success(.some):
                 banner = nil
             case let .failure(err):
                 banner = TriggerStatusBanner(
-                    title: locale.t("无法更新脚本", "Could Not Update Script"),
+                    title: locale.t("无法更新配置", "Could Not Update Trigger"),
                     message: err.localizedMessage(locale: locale),
                     tone: "warning"
                 )
@@ -388,9 +505,9 @@ public final class TriggerServer: @unchecked Sendable {
         stoppedHandle?.stop()
         if case let .success(updated) = result {
             if let updated {
-                sendLog(level: "info", message: loc.t("已更新脚本配置：\(updated.displayName)", "Updated script: \(updated.displayName)"))
+                sendLog(level: "info", message: loc.t("已更新触发项：\(updated.displayName)", "Updated trigger: \(updated.displayName)"))
             } else {
-                sendLog(level: "info", message: loc.t("已移出脚本：\(scriptID)", "Removed script: \(scriptID)"))
+                sendLog(level: "info", message: loc.t("已移出触发项：\(scriptID)", "Removed trigger: \(scriptID)"))
             }
         }
         rearmAndRespond(now: now, requestID: requestID)
@@ -407,17 +524,15 @@ public final class TriggerServer: @unchecked Sendable {
             let res = store.relinkScriptPath(id: scriptID, pathRaw: pickedPath, now: now)
             switch res {
             case let .success(updated):
+                let short = TriggerPathHelper.abbreviateHome(updated.scriptPath, homeDirectory: store.homeDirectory)
                 banner = TriggerStatusBanner(
-                    title: locale.t("已更新脚本文件位置", "Script File Relinked"),
-                    message: locale.t(
-                        "「\(updated.displayName)」已重新关联至 \(TriggerPathHelper.abbreviateHome(updated.scriptPath, homeDirectory: store.homeDirectory))。",
-                        "\"\(updated.displayName)\" now points to \(TriggerPathHelper.abbreviateHome(updated.scriptPath, homeDirectory: store.homeDirectory))."
-                    ),
+                    title: locale.t("已更新文件位置", "Path Relinked"),
+                    message: locale.t("「\(updated.displayName)」-> \(short)", "\"\(updated.displayName)\" -> \(short)"),
                     tone: "success"
                 )
             case let .failure(err):
                 banner = TriggerStatusBanner(
-                    title: locale.t("无法重新关联脚本", "Could Not Relink Script"),
+                    title: locale.t("无法重新关联", "Could Not Relink"),
                     message: err.localizedMessage(locale: locale),
                     tone: "warning"
                 )
@@ -426,7 +541,7 @@ public final class TriggerServer: @unchecked Sendable {
         }
 
         if case let .success(updated) = result {
-            sendLog(level: "info", message: loc.t("已重新定位脚本文件：\(updated.displayName)", "Relinked script file: \(updated.displayName)"))
+            sendLog(level: "info", message: loc.t("已重新定位：\(updated.displayName)", "Relinked: \(updated.displayName)"))
         }
         rearmAndRespond(now: now, requestID: requestID)
     }
@@ -435,8 +550,10 @@ public final class TriggerServer: @unchecked Sendable {
         let values = (payload["values"] as? [String: Any]) ?? payload
         let kindRaw = (values["scheduleKind"] as? String) ?? TriggerScheduleKind.manual.rawValue
         let timeRaw = (values["scheduleTime"] as? String) ?? ""
+        let ruleRaw = (values["scheduleRule"] as? String) ?? ""
         let intervalRaw = (values["scheduleInterval"] as? String) ?? ""
         let weekdaysRaw = (values["scheduleWeekdays"] as? String) ?? ""
+        let watchPathRaw = (values["watchPath"] as? String) ?? ""
         let enabled = values["scheduleEnabled"] == nil ? true : boolValue(values["scheduleEnabled"])
 
         let (result, loc) = stateLock.withLock { () -> (Result<CustomScriptTrigger, TriggerValidationError>, TriggerLocale) in
@@ -444,24 +561,24 @@ public final class TriggerServer: @unchecked Sendable {
                 scriptID: scriptID,
                 kindRaw: kindRaw,
                 timeRaw: timeRaw,
+                ruleRaw: ruleRaw,
                 intervalRaw: intervalRaw,
                 weekdaysRaw: weekdaysRaw,
+                watchPathRaw: watchPathRaw,
                 enabled: enabled,
                 now: now
             )
             switch res {
             case let .success(updated):
+                let summary = updated.schedule.summary(locale: locale, homeDirectory: store.homeDirectory, calendar: store.calendar)
                 banner = TriggerStatusBanner(
-                    title: locale.t("已保存定时配置", "Schedule Saved"),
-                    message: locale.t(
-                        "「\(updated.displayName)」：\(updated.schedule.summary(locale: locale))。",
-                        "\"\(updated.displayName)\": \(updated.schedule.summary(locale: locale))."
-                    ),
+                    title: locale.t("已保存触发条件", "Condition Saved"),
+                    message: locale.t("\(updated.displayName)：\(summary)", "\(updated.displayName): \(summary)"),
                     tone: "success"
                 )
             case let .failure(err):
                 banner = TriggerStatusBanner(
-                    title: locale.t("无法保存定时配置", "Invalid Schedule"),
+                    title: locale.t("触发条件无效", "Invalid Condition"),
                     message: err.localizedMessage(locale: locale),
                     tone: "warning"
                 )
@@ -470,19 +587,46 @@ public final class TriggerServer: @unchecked Sendable {
         }
 
         if case let .success(updated) = result {
-            sendLog(level: "info", message: loc.t("已更新定时：\(updated.displayName) -> \(updated.schedule.summary(locale: loc))", "Updated schedule: \(updated.displayName) -> \(updated.schedule.summary(locale: loc))"))
+            let summary = updated.schedule.summary(locale: loc, homeDirectory: store.homeDirectory, calendar: store.calendar)
+            sendLog(level: "info", message: loc.t("已更新条件：\(updated.displayName) -> \(summary)", "Updated condition: \(updated.displayName) -> \(summary)"))
         }
         rearmAndRespond(now: now, requestID: requestID)
     }
 
-    private func handleManualRun(scriptID: String, requestID: Any?, now: Date) {
-        let started = triggerScript(scriptID: scriptID, source: .manual, now: now)
+    private func handleInspectLog(logID: String, requestID: Any?, now: Date) {
+        stateLock.withLock {
+            guard let entry = store.logEntry(id: logID) else {
+                banner = nil
+                return
+            }
+            let clock = TriggerTimeHelper.formatMonthDayClock(entry.timestamp, calendar: store.calendar)
+            let status = entry.outcome.shortStatus(exitCode: entry.exitCode, durationSeconds: entry.durationSeconds, locale: locale)
+            let detail = entry.outputDetail ?? entry.outputSummary ?? locale.t("（无标准输出）", "(No stdout/stderr output)")
+            banner = TriggerStatusBanner(
+                title: locale.t(
+                    "\(entry.scriptName) · \(status)（\(clock)）",
+                    "\(entry.scriptName) · \(status) (\(clock))"
+                ),
+                message: detail,
+                tone: entry.outcome.isError ? "warning" : "neutral"
+            )
+        }
+        sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+    }
+
+    private func handleManualRun(scriptID: String, payload: [String: Any], requestID: Any?, now: Date) {
+        let values = (payload["values"] as? [String: Any]) ?? payload
+        if values["confirmed"] != nil && !boolValue(values["confirmed"]) {
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+            return
+        }
+        let started = triggerScript(scriptID: scriptID, context: ScriptExecutionContext(source: .manual), now: now)
         if !started {
             stateLock.withLock {
                 if store.script(id: scriptID) == nil {
                     banner = TriggerStatusBanner(
-                        title: locale.t("脚本不存在", "Script Not Found"),
-                        message: locale.t("未找到该脚本记录。", "Script entry no longer exists."),
+                        title: locale.t("触发项不存在", "Trigger Not Found"),
+                        message: locale.t("未找到该触发项记录。", "Trigger entry no longer exists."),
                         tone: "warning"
                     )
                 }
@@ -500,26 +644,141 @@ public final class TriggerServer: @unchecked Sendable {
         }
         handle?.stop()
         if let name {
-            sendLog(level: "info", message: loc.t("已停止脚本：\(name)", "Stopped script: \(name)"))
+            sendLog(level: "info", message: loc.t("已停止：\(name)", "Stopped: \(name)"))
         }
         rearmAndRespond(now: now, requestID: requestID)
+    }
+
+    // MARK: - Event-Driven Triggers (onLaunch, onWake, fileWatch)
+
+    private func syncEventMonitors() {
+        guard enableTimers else { return }
+        let (needsWake, watchPaths) = stateLock.withLock { () -> (Bool, [String]) in
+            guard !isShuttingDown, !store.config.globalPaused else {
+                return (false, [])
+            }
+            let wakeArmed = !store.armedTriggers(for: .onWake).isEmpty
+            let paths = store.armedTriggers(for: .fileWatch).compactMap(\.schedule.watchPath)
+            return (wakeArmed, paths)
+        }
+
+        if needsWake {
+            wakeMonitor.start(queue: workQueue) { [weak self] in
+                guard let self else { return }
+                self.workQueue.asyncAfter(deadline: .now() + .seconds(3)) { [weak self] in
+                    self?.handleWakeEvent(now: .now)
+                }
+            }
+        } else {
+            wakeMonitor.stop()
+        }
+
+        fileMonitor.updateWatchedPaths(watchPaths, queue: workQueue) { [weak self] changed in
+            self?.handleFileChangeEvent(changedPaths: changed, now: .now)
+        }
+    }
+
+    private func scheduleLaunchTriggersIfNeeded() {
+        guard enableTimers else { return }
+        let hasLaunch = stateLock.withLock { !store.armedTriggers(for: .onLaunch).isEmpty }
+        guard hasLaunch else { return }
+        workQueue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+            self?.handleLaunchTriggers(now: .now)
+        }
+    }
+
+    private func handleLaunchTriggers(now: Date) {
+        let candidates: [CustomScriptTrigger] = stateLock.withLock {
+            guard !isShuttingDown else { return [] }
+            return store.armedTriggers(for: .onLaunch).filter { script in
+                if let last = script.lastRunAt, now.timeIntervalSince(last) < Self.launchCooldownSeconds {
+                    return false
+                }
+                return true
+            }
+        }
+        var triggeredAny = false
+        for script in candidates {
+            if triggerScript(scriptID: script.id, context: ScriptExecutionContext(source: .onLaunch), now: now) {
+                triggeredAny = true
+            }
+        }
+        if triggeredAny {
+            pushUpdates(now: now, target: "all")
+        }
+    }
+
+    private func handleWakeEvent(now: Date) {
+        let candidates: [CustomScriptTrigger] = stateLock.withLock {
+            guard !isShuttingDown else { return [] }
+            return store.armedTriggers(for: .onWake).filter { script in
+                if let last = lastEventFireByScriptID[script.id], now.timeIntervalSince(last) < Self.wakeCooldownSeconds {
+                    return false
+                }
+                lastEventFireByScriptID[script.id] = now
+                return true
+            }
+        }
+        var triggeredAny = false
+        for script in candidates {
+            if triggerScript(scriptID: script.id, context: ScriptExecutionContext(source: .onWake), now: now) {
+                triggeredAny = true
+            }
+        }
+        if triggeredAny {
+            pushUpdates(now: now, target: "all")
+        }
+    }
+
+    private func handleFileChangeEvent(changedPaths: [String], now: Date) {
+        guard !changedPaths.isEmpty else { return }
+        let normalizedChanges = changedPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+
+        let matched: [(script: CustomScriptTrigger, changedPath: String)] = stateLock.withLock {
+            guard !isShuttingDown else { return [] }
+            var pairs: [(CustomScriptTrigger, String)] = []
+            for script in store.armedTriggers(for: .fileWatch) {
+                guard let watchPath = script.schedule.watchPath, !watchPath.isEmpty else { continue }
+                let watchPrefix = watchPath.hasSuffix("/") ? watchPath : watchPath + "/"
+                guard let hit = normalizedChanges.first(where: { $0 == watchPath || $0.hasPrefix(watchPrefix) }) else {
+                    continue
+                }
+                if let last = lastEventFireByScriptID[script.id], now.timeIntervalSince(last) < Self.fileWatchCooldownSeconds {
+                    continue
+                }
+                lastEventFireByScriptID[script.id] = now
+                pairs.append((script, hit))
+            }
+            return pairs
+        }
+
+        var triggeredAny = false
+        for pair in matched {
+            let ctx = ScriptExecutionContext(source: .fileWatch, changedPath: pair.changedPath)
+            if triggerScript(scriptID: pair.script.id, context: ctx, now: now) {
+                triggeredAny = true
+            }
+        }
+        if triggeredAny {
+            pushUpdates(now: now, target: "all")
+        }
     }
 
     // MARK: - Asynchronous Script Execution
 
     @discardableResult
-    private func triggerScript(scriptID: String, source: TriggerRunSource, now: Date) -> Bool {
+    private func triggerScript(scriptID: String, context: ScriptExecutionContext, now: Date) -> Bool {
         let prep: (script: CustomScriptTrigger, runID: String, loc: TriggerLocale)? = stateLock.withLock {
             guard !isShuttingDown, let script = store.script(id: scriptID) else {
                 return nil
             }
             if activeRuns[scriptID] != nil {
-                if source == .scheduled {
+                if context.source != .manual {
                     store.appendLog(TriggerExecutionLogEntry(
                         timestamp: now,
                         scriptID: script.id,
                         scriptName: script.displayName,
-                        source: .scheduled,
+                        source: context.source,
                         outcome: .skippedOverlap,
                         outputSummary: locale.t("上次运行尚未结束", "Previous run still active")
                     ))
@@ -531,10 +790,10 @@ public final class TriggerServer: @unchecked Sendable {
                 runID: runID,
                 scriptID: script.id,
                 scriptName: script.displayName,
-                source: source,
+                source: context.source,
                 startedAt: now
             )
-            if source == .manual {
+            if context.source == .manual {
                 banner = nil
             }
             return (script, runID, locale)
@@ -545,19 +804,19 @@ public final class TriggerServer: @unchecked Sendable {
         sendLog(
             level: "info",
             message: prep.loc.t(
-                "开始\(source.label(locale: prep.loc))执行：\(prep.script.displayName)",
-                "Starting \(source.label(locale: prep.loc).lowercased()) run: \(prep.script.displayName)"
+                "开始\(context.source.label(locale: prep.loc))执行：\(prep.script.displayName)",
+                "Starting \(context.source.label(locale: prep.loc).lowercased()) run: \(prep.script.displayName)"
             )
         )
 
-        let handle = runner.start(script: prep.script, locale: prep.loc) { [weak self] result in
+        let handle = runner.start(script: prep.script, context: context, locale: prep.loc) { [weak self] result in
             guard let self else { return }
             self.workQueue.async {
                 self.handleScriptFinished(
                     scriptID: prep.script.id,
                     runID: prep.runID,
                     scriptName: prep.script.displayName,
-                    source: source,
+                    source: context.source,
                     result: result,
                     finishedAt: .now
                 )
@@ -583,6 +842,12 @@ public final class TriggerServer: @unchecked Sendable {
     ) {
         let (shouldProcess, loc, mode, hasRemainingRuns) = stateLock.withLock { () -> (Bool, TriggerLocale, TriggerNotifyMode, Bool) in
             guard !isShuttingDown else { return (false, locale, notifyMode, false) }
+            // If trigger was removed while running, drop completion cleanly without writing a ghost log.
+            guard store.script(id: scriptID) != nil else {
+                activeRuns.removeValue(forKey: scriptID)
+                activeHandles.removeValue(forKey: scriptID)
+                return (false, locale, notifyMode, !activeRuns.isEmpty)
+            }
             if activeRuns[scriptID]?.runID == runID {
                 activeRuns.removeValue(forKey: scriptID)
                 activeHandles.removeValue(forKey: scriptID)
@@ -600,6 +865,12 @@ public final class TriggerServer: @unchecked Sendable {
 
         if !hasRemainingRuns {
             stopRunningPulseTimer()
+        }
+
+        if result.outcome.isError {
+            armFailureClearTimer()
+        } else {
+            cancelFailureClearTimer()
         }
 
         let statusText = result.outcome.shortStatus(
@@ -631,8 +902,8 @@ public final class TriggerServer: @unchecked Sendable {
             }()
             sendNotification(
                 title: result.outcome.isError
-                    ? loc.t("脚本执行失败：\(scriptName)", "Script Failed: \(scriptName)")
-                    : loc.t("脚本执行完成：\(scriptName)", "Script Finished: \(scriptName)"),
+                    ? loc.t("触发失败：\(scriptName)", "Trigger Failed: \(scriptName)")
+                    : loc.t("触发完成：\(scriptName)", "Trigger Finished: \(scriptName)"),
                 body: body,
                 tone: result.outcome.isError ? "critical" : "success",
                 dedupeKey: "run-\(scriptID)-\(result.outcome.rawValue)",
@@ -648,12 +919,13 @@ public final class TriggerServer: @unchecked Sendable {
     private func evaluateSchedule(now: Date, pushIfUnchanged: Bool) {
         let (outcome, loc) = stateLock.withLock { () -> (TriggerTickOutcome, TriggerLocale) in
             guard !isShuttingDown else {
-                return (TriggerTickOutcome(eventsToRun: [], missedEvents: [], slotKeysToMarkFired: [], intervalScriptIDsTriggered: [], nextWakeupSeconds: nil), locale)
+                return (TriggerTickOutcome(eventsToRun: [], missedEvents: [], slotKeysToMarkFired: [], intervalScriptIDsTriggered: [], onceScriptIDsToDisable: [], nextWakeupSeconds: nil), locale)
             }
             let eval = TriggerScheduleEngine.evaluateTick(config: store.config, now: now, calendar: store.calendar)
             store.applyTickState(
                 slotKeys: eval.slotKeysToMarkFired,
                 intervalScriptIDs: eval.intervalScriptIDsTriggered,
+                onceScriptIDsToDisable: eval.onceScriptIDsToDisable,
                 missedEvents: eval.missedEvents,
                 now: now
             )
@@ -673,13 +945,13 @@ public final class TriggerServer: @unchecked Sendable {
 
         var triggeredAny = false
         for event in outcome.eventsToRun {
-            if triggerScript(scriptID: event.scriptID, source: .scheduled, now: now) {
+            if triggerScript(scriptID: event.scriptID, context: ScriptExecutionContext(source: .scheduled), now: now) {
                 triggeredAny = true
             }
         }
 
         armScheduleTimer(delaySeconds: outcome.nextWakeupSeconds)
-        if pushIfUnchanged || triggeredAny || !outcome.missedEvents.isEmpty {
+        if pushIfUnchanged || triggeredAny || !outcome.missedEvents.isEmpty || !outcome.onceScriptIDsToDisable.isEmpty {
             pushUpdates(now: now, target: "all")
         } else {
             pushMenuBarIfChanged(now: now)
@@ -688,10 +960,10 @@ public final class TriggerServer: @unchecked Sendable {
 
     private func rearmAndRespond(now: Date, requestID: Any?) {
         let nextWakeup: TimeInterval? = stateLock.withLock {
-            let eval = TriggerScheduleEngine.evaluateTick(config: store.config, now: now, calendar: store.calendar)
-            return eval.nextWakeupSeconds
+            TriggerScheduleEngine.nextWakeupSeconds(config: store.config, now: now, calendar: store.calendar)
         }
         armScheduleTimer(delaySeconds: nextWakeup)
+        syncEventMonitors()
         let pageDoc = buildCurrentPageDocument(now: now)
         sendResponse(id: requestID, result: pageDoc)
         pushUpdates(now: now, target: "all")
@@ -735,10 +1007,29 @@ public final class TriggerServer: @unchecked Sendable {
         runningPulseTimer = nil
     }
 
+    private func armFailureClearTimer() {
+        guard enableTimers else { return }
+        failureClearTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: workQueue)
+        timer.schedule(wallDeadline: .now() + .seconds(Self.failureBannerWindowSeconds), leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            self?.pushMenuBarIfChanged(now: .now)
+            self?.cancelFailureClearTimer()
+        }
+        failureClearTimer = timer
+        timer.resume()
+    }
+
+    private func cancelFailureClearTimer() {
+        failureClearTimer?.cancel()
+        failureClearTimer = nil
+    }
+
     private func stopTimers() {
         scheduleTimer?.cancel()
         scheduleTimer = nil
         stopRunningPulseTimer()
+        cancelFailureClearTimer()
     }
 
     // MARK: - View Builders & Push Events

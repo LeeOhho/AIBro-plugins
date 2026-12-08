@@ -7,7 +7,8 @@ public struct BatchEnrollOutcome: Equatable, Sendable {
 }
 
 public final class TriggerStore: @unchecked Sendable {
-    public static let maxScripts = 60
+    /// Capped at 32 triggers so 3 rows/trigger = 96 rows, strictly within the host protocol 100-row list limit.
+    public static let maxScripts = 32
     public static let maxPersistedLogs = 30
     public static let firedSlotRetentionSeconds: TimeInterval = 14 * 86_400
 
@@ -28,7 +29,7 @@ public final class TriggerStore: @unchecked Sendable {
     }
 
     @discardableResult
-    public func configure(dataDirectory: String?, now: Date = .now) -> String? {
+    public func configure(dataDirectory: String?, now: Date = .now, locale: TriggerLocale = .zhHans) -> String? {
         guard let raw = dataDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             fileURL = nil
             return nil
@@ -42,7 +43,10 @@ public final class TriggerStore: @unchecked Sendable {
                 attributes: [.posixPermissions: 0o700]
             )
         } catch {
-            return "无法创建插件数据目录：\(error.localizedDescription)"
+            return locale.t(
+                "无法创建插件数据目录：\(error.localizedDescription)",
+                "Failed to create plugin data directory: \(error.localizedDescription)"
+            )
         }
 
         let target = dirURL.appendingPathComponent("triggers.json")
@@ -61,7 +65,10 @@ public final class TriggerStore: @unchecked Sendable {
             return nil
         } catch {
             config = CustomTriggersConfig()
-            return "本地自定义触发配置损坏，已重置为默认空配置：\(error.localizedDescription)"
+            return locale.t(
+                "本地自定义触发配置损坏，已重置为默认空配置：\(error.localizedDescription)",
+                "Local Custom Triggers config was corrupted and reset to empty: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -84,6 +91,15 @@ public final class TriggerStore: @unchecked Sendable {
         config.scripts.first { $0.id == id }
     }
 
+    public func armedTriggers(for kind: TriggerScheduleKind) -> [CustomScriptTrigger] {
+        guard !config.globalPaused else { return [] }
+        return config.scripts.filter { $0.schedule.isArmed && $0.schedule.kind == kind }
+    }
+
+    public func logEntry(id: String) -> TriggerExecutionLogEntry? {
+        config.logs.first { $0.id == id }
+    }
+
     // MARK: - Enrollment & CRUD
 
     public func enrollPaths(
@@ -97,19 +113,39 @@ public final class TriggerStore: @unchecked Sendable {
         var failures: [String] = []
 
         for raw in rawPaths {
-            switch addScript(
+            let normalized: String
+            switch TriggerPathHelper.normalizePath(raw, homeDirectory: homeDirectory) {
+            case let .success(p): normalized = p
+            case let .failure(err):
+                failures.append(err.localizedMessage(locale: locale))
+                continue
+            }
+
+            let inferred = TriggerPathHelper.inferFinderEnrollment(for: normalized)
+            let defaultTimeout = inferred.kind == .script ? CustomScriptTrigger.defaultTimeoutSeconds : 30
+
+            switch addTrigger(
+                targetKindRaw: inferred.kind.rawValue,
                 nameRaw: "",
-                pathRaw: raw,
-                runModeRaw: ScriptRunMode.auto.rawValue,
+                pathRaw: normalized,
+                commandOrURLRaw: "",
+                runModeRaw: inferred.runMode.rawValue,
+                appLaunchModeRaw: AppLaunchMode.normal.rawValue,
+                openItemModeRaw: OpenItemMode.openDefault.rawValue,
+                openWithAppRaw: "",
                 argumentsRaw: "",
                 workingDirectoryModeRaw: WorkingDirectoryMode.scriptDir.rawValue,
+                customWorkingDirectoryRaw: "",
+                customEnvironmentRaw: "",
+                confirmBeforeRun: false,
+                timeoutRaw: "\(defaultTimeout)",
                 showInMenuBar: true,
                 now: now,
-                verifyNotDirectory: verifyNotDirectory
+                verifyOnDisk: verifyNotDirectory
             ) {
             case let .success(created):
                 added.append(created)
-            case let .failure(.duplicatePath(existingName)):
+            case let .failure(.duplicateTarget(existingName)):
                 duplicates.append(existingName)
             case let .failure(err):
                 failures.append(err.localizedMessage(locale: locale))
@@ -118,57 +154,96 @@ public final class TriggerStore: @unchecked Sendable {
         return BatchEnrollOutcome(added: added, skippedDuplicateNames: duplicates, failures: failures)
     }
 
-    public func addScript(
+    public func addTrigger(
+        targetKindRaw: String,
         nameRaw: String,
         pathRaw: String,
+        commandOrURLRaw: String,
         runModeRaw: String,
+        appLaunchModeRaw: String = AppLaunchMode.normal.rawValue,
+        openItemModeRaw: String = OpenItemMode.openDefault.rawValue,
+        openWithAppRaw: String = "",
         argumentsRaw: String,
         workingDirectoryModeRaw: String,
+        customWorkingDirectoryRaw: String = "",
+        customEnvironmentRaw: String = "",
+        confirmBeforeRun: Bool = false,
+        timeoutRaw: String = "",
         showInMenuBar: Bool,
         now: Date = .now,
-        verifyNotDirectory: Bool = true
+        verifyOnDisk: Bool = true
     ) -> Result<CustomScriptTrigger, TriggerValidationError> {
         guard config.scripts.count < Self.maxScripts else {
             return .failure(.maxScriptsReached(Self.maxScripts))
         }
-        let normalizedPath: String
-        switch TriggerPathHelper.normalizePath(pathRaw, homeDirectory: homeDirectory) {
-        case let .success(p): normalizedPath = p
+
+        var kind = TriggerTargetKind(rawValue: targetKindRaw) ?? .script
+        let validatedTarget: (path: String, commandOrURL: String)
+        switch validateTargetFields(
+            kind: &kind,
+            pathRaw: pathRaw,
+            commandOrURLRaw: commandOrURLRaw,
+            excludingID: nil,
+            verifyOnDisk: verifyOnDisk
+        ) {
+        case let .success(pair): validatedTarget = pair
         case let .failure(err): return .failure(err)
         }
 
-        if verifyNotDirectory {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: normalizedPath, isDirectory: &isDir), isDir.boolValue {
-                return .failure(.directoryNotSupported(TriggerPathHelper.abbreviateHome(normalizedPath, homeDirectory: homeDirectory)))
+        let cleanedArgs = argumentsRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if kind == .script || kind == .application {
+            if case let .failure(err) = TriggerArgumentParser.tokenize(cleanedArgs) {
+                return .failure(err)
             }
         }
 
-        if let disallowedExt = TriggerPathHelper.nonScriptExtensionIfDisallowed(for: normalizedPath) {
-            return .failure(.unsupportedNonScriptFile(disallowedExt))
+        let cleanedCwd: String
+        switch normalizeOptionalWorkingDirectory(customWorkingDirectoryRaw) {
+        case let .success(dir): cleanedCwd = dir
+        case let .failure(err): return .failure(err)
         }
 
-        if let existing = config.scripts.first(where: { $0.scriptPath == normalizedPath }) {
-            return .failure(.duplicatePath(existing.displayName))
+        let cleanedEnv = customEnvironmentRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if kind == .script || kind == .shellCommand {
+            if case let .failure(err) = TriggerEnvironmentParser.parse(cleanedEnv) {
+                return .failure(err)
+            }
         }
 
-        let cleanedArgs = argumentsRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if case let .failure(err) = TriggerArgumentParser.tokenize(cleanedArgs) {
-            return .failure(err)
+        let cleanedOpenWith = normalizeOptionalOpenWithApp(openWithAppRaw)
+
+        let defaultTimeout = (kind == .application || kind == .openItem || kind == .url) ? 30 : CustomScriptTrigger.defaultTimeoutSeconds
+        let timeoutSeconds: Int
+        if timeoutRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            timeoutSeconds = defaultTimeout
+        } else if let parsedTimeout = TriggerTimeHelper.parseTimeoutSeconds(timeoutRaw) {
+            timeoutSeconds = parsedTimeout
+        } else {
+            return .failure(.invalidTimeout(timeoutRaw.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
 
         let runMode = ScriptRunMode(rawValue: runModeRaw) ?? .auto
-        let cwdMode = WorkingDirectoryMode(rawValue: workingDirectoryModeRaw) ?? .scriptDir
+        let appLaunchMode = AppLaunchMode(rawValue: appLaunchModeRaw) ?? .normal
+        let openItemMode = OpenItemMode(rawValue: openItemModeRaw) ?? .openDefault
+        let cwdMode = WorkingDirectoryMode(rawValue: workingDirectoryModeRaw) ?? (kind == .shellCommand ? .home : .scriptDir)
         let cleanedName = String(nameRaw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
 
         let trigger = CustomScriptTrigger(
             id: generateShortID(),
             name: cleanedName,
-            scriptPath: normalizedPath,
+            targetKind: kind,
+            scriptPath: validatedTarget.path,
+            commandOrURL: validatedTarget.commandOrURL,
             runMode: runMode,
-            arguments: cleanedArgs,
+            appLaunchMode: appLaunchMode,
+            openItemMode: openItemMode,
+            openWithApp: cleanedOpenWith,
+            arguments: (kind == .script || kind == .application) ? cleanedArgs : "",
             workingDirectoryMode: cwdMode,
-            timeoutSeconds: CustomScriptTrigger.defaultTimeoutSeconds,
+            customWorkingDirectory: (kind == .script || kind == .shellCommand) ? cleanedCwd : "",
+            customEnvironment: (kind == .script || kind == .shellCommand) ? cleanedEnv : "",
+            confirmBeforeRun: confirmBeforeRun,
+            timeoutSeconds: timeoutSeconds,
             schedule: TriggerSchedule(kind: .manual, enabled: true, updatedAt: now),
             showInMenuBar: showInMenuBar,
             createdAt: now,
@@ -180,64 +255,152 @@ public final class TriggerStore: @unchecked Sendable {
         return .success(trigger)
     }
 
-    public func updateScript(
-        id: String,
+    /// Convenience wrapper preserving legacy script-only enrollment calls.
+    public func addScript(
         nameRaw: String,
         pathRaw: String,
         runModeRaw: String,
         argumentsRaw: String,
         workingDirectoryModeRaw: String,
         showInMenuBar: Bool,
-        removeScript: Bool,
         now: Date = .now,
         verifyNotDirectory: Bool = true
+    ) -> Result<CustomScriptTrigger, TriggerValidationError> {
+        let inferred = TriggerPathHelper.isApplicationBundlePath(pathRaw) ? TriggerTargetKind.application : .script
+        return addTrigger(
+            targetKindRaw: inferred.rawValue,
+            nameRaw: nameRaw,
+            pathRaw: pathRaw,
+            commandOrURLRaw: "",
+            runModeRaw: runModeRaw,
+            argumentsRaw: argumentsRaw,
+            workingDirectoryModeRaw: workingDirectoryModeRaw,
+            timeoutRaw: "",
+            showInMenuBar: showInMenuBar,
+            now: now,
+            verifyOnDisk: verifyNotDirectory
+        )
+    }
+
+    public func updateTrigger(
+        id: String,
+        targetKindRaw: String? = nil,
+        nameRaw: String,
+        pathRaw: String,
+        commandOrURLRaw: String,
+        runModeRaw: String?,
+        appLaunchModeRaw: String?,
+        openItemModeRaw: String? = nil,
+        openWithAppRaw: String? = nil,
+        argumentsRaw: String?,
+        workingDirectoryModeRaw: String?,
+        customWorkingDirectoryRaw: String? = nil,
+        customEnvironmentRaw: String? = nil,
+        confirmBeforeRun: Bool? = nil,
+        timeoutRaw: String?,
+        showInMenuBar: Bool,
+        moveToTop: Bool = false,
+        removeScript: Bool,
+        now: Date = .now,
+        verifyOnDisk: Bool = true
     ) -> Result<CustomScriptTrigger?, TriggerValidationError> {
         guard let idx = config.scripts.firstIndex(where: { $0.id == id }) else {
             return .failure(.scriptNotFound)
         }
         if removeScript {
             config.scripts.remove(at: idx)
+            let prefix = "\(id)|"
+            config.firedSlots = config.firedSlots.filter { !$0.key.hasPrefix(prefix) }
             dirty = true
             flushIfDirty()
             return .success(nil)
         }
 
-        let normalizedPath: String
-        switch TriggerPathHelper.normalizePath(pathRaw, homeDirectory: homeDirectory) {
-        case let .success(p): normalizedPath = p
+        var updated = config.scripts[idx]
+        var kind = targetKindRaw.flatMap(TriggerTargetKind.init(rawValue:)) ?? updated.targetKind
+
+        let validatedTarget: (path: String, commandOrURL: String)
+        switch validateTargetFields(
+            kind: &kind,
+            pathRaw: pathRaw,
+            commandOrURLRaw: commandOrURLRaw,
+            excludingID: id,
+            verifyOnDisk: verifyOnDisk
+        ) {
+        case let .success(pair): validatedTarget = pair
         case let .failure(err): return .failure(err)
         }
 
-        if verifyNotDirectory {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: normalizedPath, isDirectory: &isDir), isDir.boolValue {
-                return .failure(.directoryNotSupported(TriggerPathHelper.abbreviateHome(normalizedPath, homeDirectory: homeDirectory)))
+        let cleanedArgs = (argumentsRaw ?? updated.arguments).trimmingCharacters(in: .whitespacesAndNewlines)
+        if kind == .script || kind == .application {
+            if case let .failure(err) = TriggerArgumentParser.tokenize(cleanedArgs) {
+                return .failure(err)
             }
         }
 
-        if let disallowedExt = TriggerPathHelper.nonScriptExtensionIfDisallowed(for: normalizedPath) {
-            return .failure(.unsupportedNonScriptFile(disallowedExt))
+        if let customWorkingDirectoryRaw {
+            switch normalizeOptionalWorkingDirectory(customWorkingDirectoryRaw) {
+            case let .success(dir):
+                updated.customWorkingDirectory = (kind == .script || kind == .shellCommand) ? dir : ""
+            case let .failure(err):
+                return .failure(err)
+            }
         }
 
-        if let duplicate = config.scripts.first(where: { $0.id != id && $0.scriptPath == normalizedPath }) {
-            return .failure(.duplicatePath(duplicate.displayName))
+        if let customEnvironmentRaw {
+            let trimmedEnv = customEnvironmentRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if kind == .script || kind == .shellCommand {
+                if case let .failure(err) = TriggerEnvironmentParser.parse(trimmedEnv) {
+                    return .failure(err)
+                }
+                updated.customEnvironment = trimmedEnv
+            } else {
+                updated.customEnvironment = ""
+            }
         }
 
-        let cleanedArgs = argumentsRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if case let .failure(err) = TriggerArgumentParser.tokenize(cleanedArgs) {
-            return .failure(err)
+        if let timeoutRaw {
+            let trimmed = timeoutRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                guard let parsed = TriggerTimeHelper.parseTimeoutSeconds(trimmed) else {
+                    return .failure(.invalidTimeout(trimmed))
+                }
+                updated.timeoutSeconds = parsed
+            }
         }
 
-        var updated = config.scripts[idx]
+        updated.targetKind = kind
         updated.name = String(nameRaw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
-        updated.scriptPath = normalizedPath
-        updated.runMode = ScriptRunMode(rawValue: runModeRaw) ?? updated.runMode
-        updated.arguments = cleanedArgs
-        updated.workingDirectoryMode = WorkingDirectoryMode(rawValue: workingDirectoryModeRaw) ?? updated.workingDirectoryMode
+        updated.scriptPath = validatedTarget.path
+        updated.commandOrURL = validatedTarget.commandOrURL
+        if let runModeRaw, let parsed = ScriptRunMode(rawValue: runModeRaw) {
+            updated.runMode = parsed
+        }
+        if let appLaunchModeRaw, let parsed = AppLaunchMode(rawValue: appLaunchModeRaw) {
+            updated.appLaunchMode = parsed
+        }
+        if let openItemModeRaw, let parsed = OpenItemMode(rawValue: openItemModeRaw) {
+            updated.openItemMode = parsed
+        }
+        if let openWithAppRaw {
+            updated.openWithApp = normalizeOptionalOpenWithApp(openWithAppRaw)
+        }
+        updated.arguments = (kind == .script || kind == .application) ? cleanedArgs : ""
+        if let workingDirectoryModeRaw, let parsed = WorkingDirectoryMode(rawValue: workingDirectoryModeRaw) {
+            updated.workingDirectoryMode = parsed
+        }
+        if let confirmBeforeRun {
+            updated.confirmBeforeRun = confirmBeforeRun
+        }
         updated.showInMenuBar = showInMenuBar
         updated.updatedAt = now
 
-        config.scripts[idx] = updated
+        if moveToTop && idx > 0 {
+            config.scripts.remove(at: idx)
+            config.scripts.insert(updated, at: 0)
+        } else {
+            config.scripts[idx] = updated
+        }
         dirty = true
         flushIfDirty()
         return .success(updated)
@@ -252,26 +415,25 @@ public final class TriggerStore: @unchecked Sendable {
         guard let idx = config.scripts.firstIndex(where: { $0.id == id }) else {
             return .failure(.scriptNotFound)
         }
-        let normalizedPath: String
-        switch TriggerPathHelper.normalizePath(pathRaw, homeDirectory: homeDirectory) {
-        case let .success(p): normalizedPath = p
+        var updated = config.scripts[idx]
+        var kind = updated.targetKind
+        if !kind.isFileBased {
+            kind = TriggerPathHelper.inferTargetKindForFinderPath(pathRaw)
+        }
+        let validatedTarget: (path: String, commandOrURL: String)
+        switch validateTargetFields(
+            kind: &kind,
+            pathRaw: pathRaw,
+            commandOrURLRaw: "",
+            excludingID: id,
+            verifyOnDisk: verifyNotDirectory
+        ) {
+        case let .success(pair): validatedTarget = pair
         case let .failure(err): return .failure(err)
         }
-        if verifyNotDirectory {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: normalizedPath, isDirectory: &isDir), isDir.boolValue {
-                return .failure(.directoryNotSupported(TriggerPathHelper.abbreviateHome(normalizedPath, homeDirectory: homeDirectory)))
-            }
-        }
-        if let disallowedExt = TriggerPathHelper.nonScriptExtensionIfDisallowed(for: normalizedPath) {
-            return .failure(.unsupportedNonScriptFile(disallowedExt))
-        }
 
-        if let duplicate = config.scripts.first(where: { $0.id != id && $0.scriptPath == normalizedPath }) {
-            return .failure(.duplicatePath(duplicate.displayName))
-        }
-        var updated = config.scripts[idx]
-        updated.scriptPath = normalizedPath
+        updated.targetKind = kind
+        updated.scriptPath = validatedTarget.path
         updated.updatedAt = now
         if updated.lastOutcome == .missingFile {
             updated.lastOutcome = nil
@@ -287,8 +449,10 @@ public final class TriggerStore: @unchecked Sendable {
         scriptID: String,
         kindRaw: String,
         timeRaw: String,
-        intervalRaw: String,
-        weekdaysRaw: String,
+        ruleRaw: String = "",
+        intervalRaw: String = "",
+        weekdaysRaw: String = "",
+        watchPathRaw: String = "",
         enabled: Bool,
         now: Date = .now
     ) -> Result<CustomScriptTrigger, TriggerValidationError> {
@@ -300,36 +464,75 @@ public final class TriggerStore: @unchecked Sendable {
         var timeMinutes: Int? = config.scripts[idx].schedule.timeMinutes
         var intervalMinutes: Int? = config.scripts[idx].schedule.intervalMinutes
         var weekdays: [Int] = config.scripts[idx].schedule.weekdays
+        var monthDays: [Int] = config.scripts[idx].schedule.monthDays
+        var onceAt: Date? = config.scripts[idx].schedule.onceAt
+        var cronExpression: String? = config.scripts[idx].schedule.cronExpression
+        var watchPath: String? = config.scripts[idx].schedule.watchPath
+
+        let trimmedRule = ruleRaw.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch kind {
-        case .manual:
+        case .manual, .onWake, .onLaunch:
             break
 
         case .interval:
-            let trimmed = intervalRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let mins = TriggerTimeHelper.parseIntervalMinutes(trimmed) else {
-                return .failure(.invalidScheduleInterval(trimmed.isEmpty ? "空" : trimmed))
+            let effective = !trimmedRule.isEmpty ? trimmedRule : intervalRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let mins = TriggerTimeHelper.parseIntervalMinutes(effective) else {
+                return .failure(.invalidScheduleInterval(effective.isEmpty ? nil : effective))
             }
             intervalMinutes = mins
 
         case .daily, .workdays:
             let trimmed = timeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let mins = TriggerTimeHelper.parseClockMinutes(trimmed) else {
-                return .failure(.invalidScheduleTime(trimmed.isEmpty ? "空" : trimmed))
+                return .failure(.invalidScheduleTime(trimmed.isEmpty ? nil : trimmed))
             }
             timeMinutes = mins
 
         case .weekly:
             let trimmedTime = timeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let mins = TriggerTimeHelper.parseClockMinutes(trimmedTime) else {
-                return .failure(.invalidScheduleTime(trimmedTime.isEmpty ? "空" : trimmedTime))
+                return .failure(.invalidScheduleTime(trimmedTime.isEmpty ? nil : trimmedTime))
             }
-            let trimmedDays = weekdaysRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let parsedDays = TriggerWeekdays.parse(trimmedDays), !parsedDays.isEmpty else {
-                return .failure(.invalidScheduleWeekdays(trimmedDays.isEmpty ? "空" : trimmedDays))
+            let effectiveDays = !trimmedRule.isEmpty ? trimmedRule : weekdaysRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let parsedDays = TriggerWeekdays.parse(effectiveDays), !parsedDays.isEmpty else {
+                return .failure(.invalidScheduleWeekdays(effectiveDays.isEmpty ? nil : effectiveDays))
             }
             timeMinutes = mins
             weekdays = parsedDays
+
+        case .monthly:
+            let trimmedTime = timeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let mins = TriggerTimeHelper.parseClockMinutes(trimmedTime) else {
+                return .failure(.invalidScheduleTime(trimmedTime.isEmpty ? nil : trimmedTime))
+            }
+            guard let parsedDays = TriggerMonthDays.parse(trimmedRule), !parsedDays.isEmpty else {
+                return .failure(.invalidScheduleMonthDays(trimmedRule.isEmpty ? nil : trimmedRule))
+            }
+            timeMinutes = mins
+            monthDays = parsedDays
+
+        case .once:
+            let trimmedTime = timeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let resolved = TriggerTimeHelper.parseOnceDate(trimmedTime, now: now, calendar: calendar) else {
+                return .failure(.invalidScheduleOnceDate(trimmedTime.isEmpty ? nil : trimmedTime))
+            }
+            onceAt = resolved
+
+        case .cron:
+            guard let parsedCron = TriggerCronExpression.parse(trimmedRule) else {
+                return .failure(.invalidCronExpression(trimmedRule.isEmpty ? nil : trimmedRule))
+            }
+            cronExpression = parsedCron.raw
+
+        case .fileWatch:
+            let trimmedPath = watchPathRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch TriggerPathHelper.normalizePath(trimmedPath, homeDirectory: homeDirectory) {
+            case let .success(normalized):
+                watchPath = normalized
+            case .failure:
+                return .failure(.invalidWatchPath(trimmedPath.isEmpty ? nil : trimmedPath))
+            }
         }
 
         var updated = config.scripts[idx]
@@ -339,6 +542,10 @@ public final class TriggerStore: @unchecked Sendable {
             timeMinutes: timeMinutes,
             intervalMinutes: intervalMinutes,
             weekdays: weekdays,
+            monthDays: monthDays,
+            onceAt: onceAt,
+            cronExpression: cronExpression,
+            watchPath: watchPath,
             updatedAt: now,
             lastScheduledAt: nil
         )
@@ -357,9 +564,22 @@ public final class TriggerStore: @unchecked Sendable {
     public func toggleGlobalPaused(now: Date = .now) -> Bool {
         config.globalPaused.toggle()
         config.lastTickAt = now
+        if !config.globalPaused {
+            // Re-anchor interval schedules when resuming so a long pause does not cause a burst.
+            for idx in config.scripts.indices where config.scripts[idx].schedule.kind == .interval {
+                config.scripts[idx].schedule.lastScheduledAt = now
+            }
+        }
         dirty = true
         flushIfDirty()
         return config.globalPaused
+    }
+
+    public func clearLogs() {
+        guard !config.logs.isEmpty else { return }
+        config.logs.removeAll()
+        dirty = true
+        flushIfDirty()
     }
 
     // MARK: - Execution & Tick Recording
@@ -367,6 +587,7 @@ public final class TriggerStore: @unchecked Sendable {
     public func applyTickState(
         slotKeys: [String],
         intervalScriptIDs: [String],
+        onceScriptIDsToDisable: [String] = [],
         missedEvents: [ScheduledScriptEvent],
         now: Date
     ) {
@@ -378,6 +599,13 @@ public final class TriggerStore: @unchecked Sendable {
         for scriptID in intervalScriptIDs {
             if let idx = config.scripts.firstIndex(where: { $0.id == scriptID }) {
                 config.scripts[idx].schedule.lastScheduledAt = now
+                changed = true
+            }
+        }
+        for scriptID in onceScriptIDsToDisable {
+            if let idx = config.scripts.firstIndex(where: { $0.id == scriptID }),
+               config.scripts[idx].schedule.kind == .once {
+                config.scripts[idx].schedule.enabled = false
                 changed = true
             }
         }
@@ -410,13 +638,16 @@ public final class TriggerStore: @unchecked Sendable {
         result: ScriptExecutionResult,
         finishedAt: Date
     ) {
-        if let idx = config.scripts.firstIndex(where: { $0.id == scriptID }) {
-            config.scripts[idx].lastRunAt = finishedAt
-            config.scripts[idx].lastOutcome = result.outcome
-            config.scripts[idx].lastExitCode = result.exitCode
-            config.scripts[idx].lastDurationSeconds = result.durationSeconds
-            config.scripts[idx].lastOutputSummary = result.outputSummary
+        guard let idx = config.scripts.firstIndex(where: { $0.id == scriptID }) else {
+            // Trigger was deleted while running: skip writing a ghost log entry.
+            return
         }
+        config.scripts[idx].lastRunAt = finishedAt
+        config.scripts[idx].lastOutcome = result.outcome
+        config.scripts[idx].lastExitCode = result.exitCode
+        config.scripts[idx].lastDurationSeconds = result.durationSeconds
+        config.scripts[idx].lastOutputSummary = result.outputSummary
+
         appendLog(
             TriggerExecutionLogEntry(
                 timestamp: finishedAt,
@@ -426,7 +657,8 @@ public final class TriggerStore: @unchecked Sendable {
                 outcome: result.outcome,
                 exitCode: result.exitCode,
                 durationSeconds: result.durationSeconds,
-                outputSummary: result.outputSummary
+                outputSummary: result.outputSummary,
+                outputDetail: result.outputDetail
             ),
             flush: true
         )
@@ -440,6 +672,113 @@ public final class TriggerStore: @unchecked Sendable {
         dirty = true
         if flush {
             flushIfDirty()
+        }
+    }
+
+    // MARK: - Private Validation Helpers
+
+    private func normalizeOptionalWorkingDirectory(_ raw: String) -> Result<String, TriggerValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .success("") }
+        switch TriggerPathHelper.normalizePath(trimmed, homeDirectory: homeDirectory) {
+        case let .success(path): return .success(path)
+        case .failure: return .failure(.invalidWorkingDirectory(trimmed))
+        }
+    }
+
+    private func normalizeOptionalOpenWithApp(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        if cleaned.hasPrefix("~/") || cleaned == "~" {
+            if case let .success(expanded) = TriggerPathHelper.normalizePath(cleaned, homeDirectory: homeDirectory) {
+                cleaned = expanded
+            }
+        }
+        return String(cleaned.prefix(160))
+    }
+
+    private func validateTargetFields(
+        kind: inout TriggerTargetKind,
+        pathRaw: String,
+        commandOrURLRaw: String,
+        excludingID: String?,
+        verifyOnDisk: Bool
+    ) -> Result<(path: String, commandOrURL: String), TriggerValidationError> {
+        switch kind {
+        case .script, .application, .openItem:
+            let normalizedPath: String
+            switch TriggerPathHelper.normalizePath(pathRaw, homeDirectory: homeDirectory) {
+            case let .success(p): normalizedPath = p
+            case let .failure(err): return .failure(err)
+            }
+
+            // Auto-promote .app selected under .script to .application so Finder & manual entry both feel effortless.
+            if kind == .script && TriggerPathHelper.isApplicationBundlePath(normalizedPath) {
+                kind = .application
+            }
+
+            switch kind {
+            case .application:
+                guard TriggerPathHelper.isApplicationBundlePath(normalizedPath) else {
+                    return .failure(.invalidApplicationBundle(TriggerPathHelper.abbreviateHome(normalizedPath, homeDirectory: homeDirectory)))
+                }
+            case .script:
+                if verifyOnDisk {
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: normalizedPath, isDirectory: &isDir), isDir.boolValue {
+                        if !TriggerPathHelper.isRunnableScriptBundlePath(normalizedPath) {
+                            return .failure(.directoryNotSupported(TriggerPathHelper.abbreviateHome(normalizedPath, homeDirectory: homeDirectory)))
+                        }
+                    }
+                }
+                if let disallowedExt = TriggerPathHelper.nonScriptExtensionIfDisallowed(for: normalizedPath) {
+                    return .failure(.unsupportedNonScriptFile(disallowedExt))
+                }
+            case .openItem:
+                // Any file or directory is valid for openItem.
+                break
+            default:
+                break
+            }
+
+            if let existing = config.scripts.first(where: {
+                $0.id != excludingID && $0.targetKind == kind && $0.scriptPath == normalizedPath
+            }) {
+                return .failure(.duplicateTarget(existing.displayName))
+            }
+            return .success((path: normalizedPath, commandOrURL: ""))
+
+        case .url:
+            let validatedURL: String
+            switch TriggerPathHelper.validateURL(commandOrURLRaw) {
+            case let .success(u): validatedURL = u
+            case let .failure(err): return .failure(err)
+            }
+            if let existing = config.scripts.first(where: {
+                $0.id != excludingID && $0.targetKind == .url && $0.commandOrURL == validatedURL
+            }) {
+                return .failure(.duplicateTarget(existing.displayName))
+            }
+            return .success((path: "", commandOrURL: validatedURL))
+
+        case .shortcut:
+            let trimmed = commandOrURLRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return .failure(.emptyCommandOrURL(.shortcut))
+            }
+            if let existing = config.scripts.first(where: {
+                $0.id != excludingID && $0.targetKind == .shortcut && $0.commandOrURL == trimmed
+            }) {
+                return .failure(.duplicateTarget(existing.displayName))
+            }
+            return .success((path: "", commandOrURL: trimmed))
+
+        case .shellCommand:
+            let trimmed = commandOrURLRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return .failure(.emptyCommandOrURL(.shellCommand))
+            }
+            return .success((path: "", commandOrURL: trimmed))
         }
     }
 

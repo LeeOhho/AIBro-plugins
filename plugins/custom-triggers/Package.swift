@@ -10,7 +10,12 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "CustomTriggersCore"
+            name: "CustomTriggersCore",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreServices"),
+                .linkedFramework("CoreFoundation"),
+            ]
         ),
         .executableTarget(
             name: "CustomTriggersPlugin",
