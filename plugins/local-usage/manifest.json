@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.local-usage",
   "name": "AI 用量",
   "nameEn": "AI Usage",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "minHostVersion": "1.2.4",
   "summary": "离线统计 30 个本机 AI 工具的 Token 用量、缓存命中率与实测解码速度，不读正文、不上传。",
   "summaryEn": "Offline token usage, cache hit rate, and measured decode speed across 30 local AI tools — zero prompt reading or uploads.",
@@ -40,25 +40,23 @@
   ],
   "optionsSchema": [
     {
-      "key": "defaultWindow",
-      "title": "默认统计周期",
-      "kind": "choice",
-      "defaultValue": "24h",
-      "choices": [
-        { "value": "24h", "label": "近 24 小时" },
-        { "value": "7d", "label": "近 7 天" },
-        { "value": "30d", "label": "近 30 天" }
-      ]
-    },
-    {
       "key": "menuBarMetric",
       "title": "菜单栏指标",
       "kind": "choice",
       "defaultValue": "total",
       "choices": [
-        { "value": "total", "label": "Token 总量" },
-        { "value": "cache_hit", "label": "缓存命中率" },
-        { "value": "top_model", "label": "最常用模型" }
+        {
+          "value": "total",
+          "label": "Token 总量"
+        },
+        {
+          "value": "cache_hit",
+          "label": "缓存命中率"
+        },
+        {
+          "value": "top_model",
+          "label": "最常用模型"
+        }
       ]
     }
   ]

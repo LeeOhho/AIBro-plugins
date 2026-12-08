@@ -29,7 +29,7 @@ public struct LocalUsageOptions: Equatable, Sendable {
 /// - Menu bar popover follows Tool-icon header -> indented nested Models hierarchy for instant 380pt scanability.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.1.7"
+    public static let pluginVersion = "1.1.8"
 
     /// Host v1.3.0+ renders native 24pt indented tree rows with a 6pt dot when `indentLevel >= 1`.
     public static func supportsHierarchicalListRows(hostVersion: String?) -> Bool {

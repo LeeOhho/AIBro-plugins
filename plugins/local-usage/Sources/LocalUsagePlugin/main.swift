@@ -128,6 +128,10 @@ private actor LocalUsageCoordinator {
     private var hostCapabilities: Set<String> = []
     private var options = LocalUsageOptions()
     private var activeWindow: UsageDashboardWindow = .hours24
+    /// Remembered in the plugin's own data directory: plugin-visual-spec §4.1.3
+    /// forbids exposing the period as an optionsSchema default, so the in-page
+    /// switcher has to persist the last choice itself.
+    private var preferencesURL: URL?
     private var isRefreshing = false
     private var lastCollectedAt: Date = .distantPast
     private var lastPushedRevision: Int64 = -1
@@ -146,6 +150,7 @@ private actor LocalUsageCoordinator {
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("aibro-local-usage", isDirectory: true).path
         let dirURL = URL(fileURLWithPath: rawDir, isDirectory: true).resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        preferencesURL = dirURL.appendingPathComponent("preferences.v1.json")
         let dbURL = dirURL.appendingPathComponent("usage.sqlite3")
         let created = try UsageMonitor(
             storageURL: dbURL,
@@ -158,6 +163,29 @@ private actor LocalUsageCoordinator {
 
     private func supportsBarsBlock() -> Bool {
         hostCapabilities.isEmpty || hostCapabilities.contains("ui.bars")
+    }
+
+    /// Persists the period the user last picked in the page switcher so it
+    /// survives restarts without an optionsSchema "default period" entry.
+    private func persistActiveWindow() {
+        guard let url = preferencesURL else { return }
+        let payload: [String: Any] = ["activeWindow": activeWindow.rawValue]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
+        try? data.write(to: url, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// Reads back the remembered period; anything unreadable falls back to the
+    /// caller's default instead of failing the handshake.
+    private func restoredActiveWindow(fallback: UsageDashboardWindow) -> UsageDashboardWindow {
+        guard let url = preferencesURL,
+              let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = root["activeWindow"] as? String,
+              let parsed = UsageDashboardWindow(rawValue: raw) else {
+            return fallback
+        }
+        return parsed
     }
 
     private func pushMenuBarAndInvalidate(target: String, summary: UsageDashboardSummary) {
@@ -282,10 +310,11 @@ private actor LocalUsageCoordinator {
                 }
                 if let rawOpts = params["options"] as? [String: Any] {
                     options.apply(raw: rawOpts)
-                    activeWindow = options.defaultWindow
                 }
                 let dataDir = params["dataDirectory"] as? String
                 let owner = try await ensureMonitor(dataDirectory: dataDir)
+                // The remembered in-page choice wins over the optionsSchema default.
+                activeWindow = restoredActiveWindow(fallback: options.defaultWindow)
                 writer.writeResponse(id: id, result: [
                     "protocolVersion": 1,
                     "pluginID": kPluginID,
@@ -434,10 +463,13 @@ private actor LocalUsageCoordinator {
         switch actionID {
         case "window.24h":
             activeWindow = .hours24
+            persistActiveWindow()
         case "window.7d":
             activeWindow = .days7
+            persistActiveWindow()
         case "window.30d":
             activeWindow = .days30
+            persistActiveWindow()
         case "refresh":
             isRefreshing = true
             defer { isRefreshing = false }
