@@ -146,16 +146,34 @@ final class UsageDatabase {
     }
 
     static func checkPath(_ url: URL, allowMissing: Bool = false) throws {
-        var part = url.standardizedFileURL
-        while part.path != "/" {
+        // Walk the literal path from the root and reject any symlinked component. Do not normalize
+        // with URL.standardizedFileURL first: for a path that exists it rewrites the real
+        // /private/var and /private/tmp prefixes to /var and /tmp, both of which are symlinks, so
+        // every legitimate file under them would be rejected as unsafe.
+        var prefix = ""
+        for component in lexicalComponents(url.path) {
+            prefix += "/" + component
             var info = stat()
-            if lstat(part.path, &info) != 0 {
-                if allowMissing && errno == ENOENT { part.deleteLastPathComponent(); continue }
+            if lstat(prefix, &info) != 0 {
+                // A missing component means every deeper component is missing too.
+                if allowMissing && errno == ENOENT { return }
                 throw UsageReadError.unsafePath
             }
             guard info.st_mode & S_IFMT != S_IFLNK else { throw UsageReadError.unsafePath }
-            part.deleteLastPathComponent()
         }
+    }
+
+    /// Splits an absolute path into components lexically, without consulting the filesystem.
+    private static func lexicalComponents(_ path: String) -> [String] {
+        var components: [String] = []
+        for piece in path.split(separator: "/", omittingEmptySubsequences: true) {
+            switch piece {
+            case ".": continue
+            case "..": if !components.isEmpty { components.removeLast() }
+            default: components.append(String(piece))
+            }
+        }
+        return components
     }
 
     func execute(_ sql: String, _ arguments: [String] = []) throws {

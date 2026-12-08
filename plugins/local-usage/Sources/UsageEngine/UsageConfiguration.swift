@@ -11,7 +11,7 @@ struct UsageStoredRoot: Codable, Sendable {
 
 extension UsageMonitor {
     func configuredRoots(_ source: UsageSource) throws -> [URL] {
-        var result = try UsageSourcePaths.roots(source, home: home)
+        var result = try UsageSourcePaths.roots(source, home: home, environment: environment)
         let saved = try database.read([UsageStoredRoot].self, table: "usage_settings", id: "roots") ?? []
         for entry in saved where entry.source == source {
             guard let key = configurationKey else { throw UsageReadError.storage }
@@ -19,12 +19,20 @@ extension UsageMonitor {
             guard let path = String(data: data, encoding: .utf8), path.hasPrefix("/") else { throw UsageReadError.storage }
             result.append(URL(fileURLWithPath: path))
         }
-        return Array(Set(result.map(\.standardizedFileURL))).sorted { $0.path < $1.path }
+        // Dedupe on the literal path. Never map these through standardizedFileURL: for a path that
+        // exists it rewrites the real /private/var and /private/tmp prefixes to the /var and /tmp
+        // symlinks, and checkPath then rejects the root as unsafe.
+        var seen = Set<String>()
+        return result
+            .filter { seen.insert($0.path).inserted }
+            .sorted { $0.path < $1.path }
     }
 
     public func addRoot(_ url: URL, source: UsageSource) throws -> UsageSnapshot {
         guard url.isFileURL, let key = configurationKey else { throw UsageReadError.storage }
-        let root = url.standardizedFileURL
+        // Keep the literal path for checkPath; standardizing a real /private/... path would rewrite it
+        // to the /var or /tmp symlink and be rejected as unsafe.
+        let root = URL(fileURLWithPath: url.path)
         try UsageDatabase.checkPath(root)
         guard try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
               root.path != "/", root != home.standardizedFileURL else { throw UsageReadError.unsafePath }
@@ -67,7 +75,7 @@ extension UsageMonitor {
             if statuses[index].enabled { rebuildSources.append(source) }
         }
         if !rebuildSources.isEmpty {
-            let rebuild = try UsageMonitor(rebuilding: database.url.appendingPathExtension("rebuild"), toolHome: home, configurationKey: configurationKey)
+            let rebuild = try UsageMonitor(rebuilding: database.url.appendingPathExtension("rebuild"), toolHome: home, environment: environment, configurationKey: configurationKey)
             try await rebuild.prepareHistoryRebuild(statuses: statuses,
                 roots: database.read([UsageStoredRoot].self, table: "usage_settings", id: "roots") ?? [])
             try database.save(rebuildSources, table: "usage_settings", id: "history-rebuild-sources")

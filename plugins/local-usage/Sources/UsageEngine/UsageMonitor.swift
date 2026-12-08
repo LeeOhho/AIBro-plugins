@@ -46,6 +46,9 @@ private struct LogFileWorkResult: Sendable {
 public actor UsageMonitor {
     let database: UsageDatabase
     let home: URL
+    /// Tool-relocation variables (FACTORY_HOME_OVERRIDE, OPENCODE_DB, ...) are injected rather than read
+    /// from the process so an isolated toolHome never picks up the caller's real tool directories.
+    let environment: [String: String]
     let configurationKey: SymmetricKey?
     var codexReplay: [URL: UsageReplayPlan] = [:]
     var replayIndexes: [URL: UsageReplayCache] = [:]
@@ -91,24 +94,26 @@ public actor UsageMonitor {
     public func query(_ query: UsageReadQuery, now: Date = Date()) throws -> UsageSnapshot {
         try database.snapshot(now: now, query: query)
     }
-    public init(storageURL: URL, toolHome: URL, configurationKey: SymmetricKey? = nil, clock: @escaping @Sendable () -> Date = { .now }) throws {
+    public init(storageURL: URL, toolHome: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+                configurationKey: SymmetricKey? = nil, clock: @escaping @Sendable () -> Date = { .now }) throws {
         database = try UsageDatabase(url: storageURL, clock: clock)
         home = toolHome
+        self.environment = environment
         self.configurationKey = configurationKey
         historySources = try database.read([UsageSource].self, table: "usage_settings", id: "history-rebuild-sources") ?? []
         if !historySources.isEmpty {
             let stage = storageURL.appendingPathExtension("rebuild")
             if FileManager.default.fileExists(atPath: stage.path) {
-                historyRebuild = try UsageMonitor(rebuilding: stage, toolHome: toolHome, configurationKey: configurationKey)
+                historyRebuild = try UsageMonitor(rebuilding: stage, toolHome: toolHome, environment: environment, configurationKey: configurationKey)
             } else {
                 try database.cancelHistoryRebuild(sources: historySources, notice: "历史核对暂存记录缺失，保留原汇总；可重新索引")
                 historySources = []
             }
         }
     }
-    init(rebuilding storageURL: URL, toolHome: URL, configurationKey: SymmetricKey?) throws {
+    init(rebuilding storageURL: URL, toolHome: URL, environment: [String: String], configurationKey: SymmetricKey?) throws {
         database = try UsageDatabase(url: storageURL, isRebuilding: true)
-        home = toolHome; self.configurationKey = configurationKey
+        home = toolHome; self.environment = environment; self.configurationKey = configurationKey
     }
     public func snapshot() throws -> UsageSnapshot {
         var result = try demandDrivenQueries ? database.statusSnapshot() : database.snapshot()

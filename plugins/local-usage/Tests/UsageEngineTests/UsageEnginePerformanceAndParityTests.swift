@@ -6,12 +6,21 @@ import XCTest
 
 final class UsageEnginePerformanceAndParityTests: XCTestCase {
     private func makeTempRoot(_ name: String) throws -> URL {
-        let packageRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let dir = packageRoot
-            .appendingPathComponent(".build/test-scratch/\(name)-\(UUID().uuidString)", isDirectory: true)
+        // test-plugin.sh points AIBRO_TEST_SCRATCH_ROOT at the isolated build cache so the plugin
+        // sources collect no artifacts; a bare `swift test` falls back to the ignored .build/.
+        let configured = ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: URL
+        if let configured, !configured.isEmpty {
+            base = URL(fileURLWithPath: configured, isDirectory: true)
+        } else {
+            base = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent(".build/test-scratch", isDirectory: true)
+        }
+        let dir = base.appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -148,7 +157,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         try writeAntiGravityDB(db1, prefix: "conv1", count: 250, output: 20, ownTimestamp: true)
         try writeAntiGravityDB(db2, prefix: "conv2", count: 10, output: 20, ownTimestamp: false) // forces lazy steps fallback
 
-        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .antigravity { _ = try await monitor.setEnabled(false, source: src) }
 
         let first = try await monitor.collect()
@@ -186,7 +195,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             INSERT INTO sessions VALUES('s1', \(now), 'claude-sonnet', 100, 50, 20, 10);
             """, nil, nil, nil), SQLITE_OK)
 
-        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .hermes { _ = try await monitor.setEnabled(false, source: src) }
         let snap = try await monitor.collect()
         let status = try XCTUnwrap(snap.sources.first { $0.source == .hermes })
@@ -215,7 +224,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             """ + "\n"
         try Data(recentContent.utf8).write(to: recentFile)
 
-        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .pi { _ = try await monitor.setEnabled(false, source: src) }
         let snap = try await monitor.collect()
         let piStatus = try XCTUnwrap(snap.sources.first { $0.source == .pi })
@@ -256,7 +265,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         }
 
         let dbURL = root.appendingPathComponent("usage.sqlite3")
-        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home)
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .codex { _ = try await monitor.setEnabled(false, source: src) }
 
         let t0 = DispatchTime.now().uptimeNanoseconds
@@ -268,7 +277,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         await monitor.stopDiscovery()
 
         // Verify persisted replay headers + cursors make restart near-instant!
-        let restarted = try UsageMonitor(storageURL: dbURL, toolHome: home)
+        let restarted = try UsageMonitor(storageURL: dbURL, toolHome: home, environment: [:])
         let t1 = DispatchTime.now().uptimeNanoseconds
         let snap2 = try await restarted.collect()
         let restartMs = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000.0
@@ -336,7 +345,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         try Data(s2Meta.utf8).write(to: s2Settings)
 
         let dbURL = root.appendingPathComponent("usage.sqlite3")
-        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home)
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .droid { _ = try await monitor.setEnabled(false, source: src) }
 
         let snap = try await monitor.collect()
@@ -437,7 +446,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             """.utf8 + Data([10])).write(to: codexDir.appendingPathComponent("rollout-cx1.jsonl"))
 
         let dbURL = root.appendingPathComponent("usage.sqlite3")
-        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home)
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .droid && src != .codex {
             _ = try await monitor.setEnabled(false, source: src)
         }
@@ -604,7 +613,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         // Insiders shares the same `resp-shared` ID, must stay distinct!
         try writeDB(insidersDB, modelF19: "gemini-4-neon", modelF21: "Gemini 4 Neon (XHigh)", includeStepsOnly: false)
 
-        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .antigravity { _ = try await monitor.setEnabled(false, source: src) }
         let snap = try await monitor.collect()
         let status = try XCTUnwrap(snap.sources.first { $0.source == .antigravity })
@@ -656,7 +665,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             """
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
 
-        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .opencode { _ = try await monitor.setEnabled(false, source: src) }
         let snap = try await monitor.collect()
         let status = try XCTUnwrap(snap.sources.first { $0.source == .opencode })
@@ -710,7 +719,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             INSERT INTO local_runtime_token_usage VALUES(1, 'ms1', 'MiniMax-M2', \(nowMs), 300, 100, 0, 200, 0);
             """, nil, nil, nil), SQLITE_OK)
 
-        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .zcode && src != .mcode { _ = try await monitor.setEnabled(false, source: src) }
         let snap = try await monitor.collect()
 
@@ -773,7 +782,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             {"type":"compaction","id":"pc1","timestamp":"\(recentTime)","usage":{"input":300,"output":50,"cacheRead":0,"cacheWrite":0}}
             """.utf8 + Data([10])).write(to: piDir.appendingPathComponent("pi-s1.jsonl"))
 
-        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home)
+        let monitor = try UsageMonitor(storageURL: root.appendingPathComponent("usage.sqlite3"), toolHome: home, environment: [:])
         for src in UsageSource.allCases where src != .droid && src != .pi { _ = try await monitor.setEnabled(false, source: src) }
         let snap = try await monitor.collect()
         XCTAssertEqual(snap.sources.first { $0.source == .droid }?.incomplete, false)

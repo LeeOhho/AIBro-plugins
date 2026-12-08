@@ -107,7 +107,7 @@ extension UsageMonitor {
                         let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
                         if values.isDirectory == true { full = true; continue }
                         if values.isSymbolicLink == true { full = true; continue }
-                        if values.isRegularFile == true, source == .antigravity ? file.pathExtension == "db" : UsageSourcePaths.accepts(file, source: source) {
+                        if values.isRegularFile == true, source == .antigravity ? file.pathExtension == "db" : UsageSourcePaths.accepts(file, source: source, environment: environment) {
                             files.insert(file); cached.latest = file
                             cached.fileStamps[file] = Self.fileStamp(for: file, size: values.fileSize, modified: values.contentModificationDate, source: source)
                             remainingFiles[source]?.insert(file)
@@ -169,13 +169,13 @@ extension UsageMonitor {
                 if values.isSymbolicLink == true {
                     pass.iterator?.skipDescendants()
                     // Ignore symlinks inside flat roots whose name isn't an accepted usage file
-                    if !flatRoot || (antiGravity ? (file.pathExtension == "db" || file.pathExtension == "pb") : UsageSourcePaths.accepts(file, source: source)) {
+                    if !flatRoot || (antiGravity ? (file.pathExtension == "db" || file.pathExtension == "pb") : UsageSourcePaths.accepts(file, source: source, environment: environment)) {
                         pass.incomplete = true
                     }
                     continue
                 }
                 if antiGravity, file.pathExtension == "pb" { pass.incomplete = true; continue }
-                if values.isRegularFile == true, antiGravity ? file.pathExtension == "db" : UsageSourcePaths.accepts(file, source: source) {
+                if values.isRegularFile == true, antiGravity ? file.pathExtension == "db" : UsageSourcePaths.accepts(file, source: source, environment: environment) {
                     pass.files.insert(file)
                     let modified = values.contentModificationDate ?? .distantPast
                     pass.fileStamps[file] = Self.fileStamp(for: file, size: values.fileSize, modified: modified, source: source)

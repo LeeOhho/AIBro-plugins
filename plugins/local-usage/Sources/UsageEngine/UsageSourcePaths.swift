@@ -2,7 +2,7 @@ import AIBroDomain
 import Foundation
 
 enum UsageSourcePaths {
-    static func roots(_ source: UsageSource, home: URL) throws -> [URL] {
+    static func roots(_ source: UsageSource, home: URL, environment env: [String: String]) throws -> [URL] {
         let paths: [String]
         switch source {
         case .codex: paths = [".codex/sessions", ".codex/archived_sessions"]
@@ -49,7 +49,6 @@ enum UsageSourcePaths {
         }
         if source == .antigravity {
             // Magpie `calls_agy.go`: discover T3 Code Antigravity ACP conversation stores if present.
-            let env = ProcessInfo.processInfo.environment
             let t3Base: URL = {
                 if let custom = env["T3CODE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
                     return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
@@ -69,14 +68,13 @@ enum UsageSourcePaths {
             }
         }
         if source == .droid {
-            if let override = ProcessInfo.processInfo.environment["FACTORY_HOME_OVERRIDE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let override = env["FACTORY_HOME_OVERRIDE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !override.isEmpty {
                 let expanded = (override as NSString).expandingTildeInPath
                 roots.append(URL(fileURLWithPath: expanded).appendingPathComponent(".factory/sessions"))
             }
         }
         if source == .opencode {
-            let env = ProcessInfo.processInfo.environment
             if let xdg = env["XDG_DATA_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !xdg.isEmpty {
                 roots.append(URL(fileURLWithPath: (xdg as NSString).expandingTildeInPath).appendingPathComponent("opencode"))
             }
@@ -89,7 +87,7 @@ enum UsageSourcePaths {
             }
         }
         if source == .kimi {
-            if let kimiHome = ProcessInfo.processInfo.environment["KIMI_CODE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let kimiHome = env["KIMI_CODE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !kimiHome.isEmpty {
                 roots.append(URL(fileURLWithPath: (kimiHome as NSString).expandingTildeInPath).appendingPathComponent("sessions"))
             }
@@ -98,9 +96,8 @@ enum UsageSourcePaths {
             // MiniMax 新版 CLI 可重定位家目录（MINIMAX_DATA_DIR/MAVIS_DATA_DIR/MCODE_HOME），
             // 也可能生成 ~/.minimax-<profile> 分配置；各家的 v2/sqlite 一并扫描，
             // 逐字节或逐行一致的副本账本由 rowid + session 事件身份自然去重，不重复计数。
-            let environment = ProcessInfo.processInfo.environment
             for key in ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MCODE_HOME"] {
-                if let base = environment[key], !base.isEmpty {
+                if let base = env[key], !base.isEmpty {
                     roots.append(URL(fileURLWithPath: base).appendingPathComponent("v2/sqlite"))
                 }
             }
@@ -136,7 +133,7 @@ enum UsageSourcePaths {
         return filtered
     }
 
-    static func accepts(_ file: URL, source: UsageSource) -> Bool {
+    static func accepts(_ file: URL, source: UsageSource, environment env: [String: String]) -> Bool {
         let name = file.lastPathComponent, parts = file.pathComponents, ext = file.pathExtension
         switch source {
         case .codex, .pi, .omp, .claudeCode, .workbuddy: return ext == "jsonl"
@@ -153,7 +150,7 @@ enum UsageSourcePaths {
         case .amp: return name.hasPrefix("T-") && ext == "json"
         case .opencode:
             if name == "opencode.db" || (ext == "json" && parts.contains("message")) { return true }
-            if let custom = ProcessInfo.processInfo.environment["OPENCODE_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let custom = env["OPENCODE_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !custom.isEmpty, custom != ":memory:",
                name == URL(fileURLWithPath: custom).lastPathComponent {
                 return true
