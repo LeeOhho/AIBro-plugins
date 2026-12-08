@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.wifi-schedule",
   "name": "定时断网",
   "nameEn": "Wi-Fi Schedule",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "minHostVersion": "1.2.4",
   "summary": "按自定义工作日、自定义时间与限定 Wi-Fi 名单自动关闭和开启本机 Wi-Fi（支持当前 Wi-Fi 一键加入名单，非名单内 Wi-Fi 定时不生效），支持跨夜恢复、延后 30 分钟、跳过今日及手动接管保护。",
   "summaryEn": "Automatically turn local Wi-Fi off and on by custom workdays, schedules, and allowed Wi-Fi SSIDs (1-click add current Wi-Fi; inactive outside listed Wi-Fi), with overnight recovery, 30-min snooze, skip-today, and manual-override protection.",
@@ -34,10 +34,6 @@
   },
   "permissions": [
     {
-      "kind": "storage.pluginKV",
-      "reason": "在插件专属隔离目录本地保存自定义工作日、定时规则、限定 Wi-Fi 名单与最近执行记录，不上传网络。"
-    },
-    {
       "kind": "system.networkControl",
       "reason": "读取本机 Wi-Fi 开关状态，并仅在命中的定时计划或手动操作时自动关闭/开启本机 Wi-Fi，不触碰有线网络、不修改代理或密码。"
     },
@@ -57,9 +53,18 @@
       "kind": "choice",
       "defaultValue": "warnAndNotify",
       "choices": [
-        { "value": "warnAndNotify", "label": "断网前 1 分钟预警并通知（推荐）" },
-        { "value": "notifyOnly", "label": "仅切换后通知" },
-        { "value": "silent", "label": "静音" }
+        {
+          "value": "warnAndNotify",
+          "label": "断网前 1 分钟预警并通知（推荐）"
+        },
+        {
+          "value": "notifyOnly",
+          "label": "仅切换后通知"
+        },
+        {
+          "value": "silent",
+          "label": "静音"
+        }
       ]
     }
   ]

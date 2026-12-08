@@ -2,7 +2,7 @@ import Foundation
 
 public enum WifiSchedulePresenter {
     public static let pluginID = "com.aibro.plugin.wifi-schedule"
-    public static let pluginVersion = "1.1.1"
+    public static let pluginVersion = "1.1.2"
 
     // MARK: - Menu Bar Payload
 
