@@ -1,0 +1,1592 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="warm-white">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Bro · 插件 UI 视觉与动效设计稿 v2.0.0</title>
+<style>
+/* ==========================================================================
+   00 · 基础
+   ========================================================================== */
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --f-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif;
+
+  /* 几何倒角：4pt 键帽 / 5pt 侧栏选轨 / 6pt 卡片 / 8pt 独立模块 / 10pt 弹层机身 */
+  --r4:4px; --r5:5px; --r6:6px; --r8:8px; --r10:10px;
+
+  /* 动效令牌 */
+  --d-press:120ms;   /* 按压反馈 */
+  --d-slide:260ms;   /* 滑块 / 选轨 / 图表形变 */
+  --d-enter:210ms;   /* 内容入场 */
+  --d-pop:240ms;     /* 弹层高度锚定顶边 */
+  --d-breathe:2400ms;/* 活跃态呼吸 */
+  --e-press:cubic-bezier(.23,1,.32,1);
+  --e-slide:cubic-bezier(.22,1,.36,1);
+  --e-enter:cubic-bezier(.22,1,.36,1);
+
+  /* 字阶：24 / 22 / 18 / 14 / 13 / 12 / 11 / 10 */
+  --t24:24px; --t22:22px; --t18:18px; --t14:14px; --t13:13px; --t12:12px; --t11:11px; --t10:10px;
+}
+
+/* ==========================================================================
+   01 · 16 套主题（8 浅 / 8 深）—— 插件只声明语义 tone，色值全部由宿主给出
+   ========================================================================== */
+[data-theme="warm-white"]{--canvas:#ECEAE3;--surface:#F6F4EE;--sunken:#E2DFD5;--line:#D9D5CA;--line-strong:#C2BDB0;--ink:#1A1A17;--ink-dim:#5D5A52;--ink-faint:#8E8A80;--accent:#D24514;--success:#3F6B4F;--warning:#B4761B;--critical:#A62B21}
+[data-theme="pure-white"]{--canvas:#FFFFFF;--surface:#FAFAFA;--sunken:#F0F0F0;--line:#E2E2E2;--line-strong:#C9C9C9;--ink:#141414;--ink-dim:#585858;--ink-faint:#8C8C8C;--accent:#D24514;--success:#3F6B4F;--warning:#B4761B;--critical:#A62B21}
+[data-theme="ivory"]{--canvas:#F4F0E4;--surface:#FBF8EF;--sunken:#EAE4D4;--line:#DCD5C1;--line-strong:#C5BCA4;--ink:#22201A;--ink-dim:#5F5A4C;--ink-faint:#8F8876;--accent:#C2410C;--success:#456B45;--warning:#A96C15;--critical:#9E2A1E}
+[data-theme="sand"]{--canvas:#E8E2D6;--surface:#F3EEE4;--sunken:#DCD4C5;--line:#D2C9B7;--line-strong:#BAB09C;--ink:#1E1B16;--ink-dim:#5B5448;--ink-faint:#8A8273;--accent:#C64A16;--success:#43654A;--warning:#AE7018;--critical:#A22C20}
+[data-theme="mist"]{--canvas:#E4E8EA;--surface:#F1F5F6;--sunken:#D7DEE1;--line:#C9D2D6;--line-strong:#AFBDC3;--ink:#16201F;--ink-dim:#4F5C5E;--ink-faint:#7E8B8D;--accent:#C84413;--success:#38664F;--warning:#A97218;--critical:#9E2C25}
+[data-theme="sage"]{--canvas:#E6E9E0;--surface:#F2F5EC;--sunken:#D9DFD0;--line:#CBD2C2;--line-strong:#B2BCA6;--ink:#1B201A;--ink-dim:#525A4C;--ink-faint:#818A79;--accent:#C24A15;--success:#3C6A4A;--warning:#A97419;--critical:#9F2B1F}
+[data-theme="clay"]{--canvas:#E9E1DC;--surface:#F5EFEA;--sunken:#DED3CC;--line:#D5C8C0;--line-strong:#BCAAA0;--ink:#221A16;--ink-dim:#5E5049;--ink-faint:#8D7C74;--accent:#C03E12;--success:#41684C;--warning:#AC6E16;--critical:#A0281D}
+[data-theme="porcelain"]{--canvas:#EAEDF1;--surface:#F6F8FA;--sunken:#DDE2E8;--line:#CFD6DE;--line-strong:#B4BFC9;--ink:#171B20;--ink-dim:#4E5765;--ink-faint:#7D8794;--accent:#C84614;--success:#3A6653;--warning:#A6751A;--critical:#9F2C26}
+
+[data-theme="warm-charcoal"]{--canvas:#161614;--surface:#1E1E1B;--sunken:#121211;--line:#33322D;--line-strong:#4A4841;--ink:#EDEAE0;--ink-dim:#A5A199;--ink-faint:#767268;--accent:#FF6B35;--success:#6FBF87;--warning:#E0A33A;--critical:#E5645B}
+[data-theme="oled"]{--canvas:#000000;--surface:#0D0D0D;--sunken:#000000;--line:#242424;--line-strong:#3A3A3A;--ink:#F2F2F2;--ink-dim:#A8A8A8;--ink-faint:#6E6E6E;--accent:#FF6B35;--success:#5FC98A;--warning:#F0AC3C;--critical:#FF6B62}
+[data-theme="slate"]{--canvas:#15181B;--surface:#1D2125;--sunken:#121518;--line:#313840;--line-strong:#465059;--ink:#E6EBF0;--ink-dim:#9AA6B2;--ink-faint:#6C7885;--accent:#FF7040;--success:#67C08C;--warning:#DFA63E;--critical:#E8685F}
+[data-theme="olive"]{--canvas:#16190F;--surface:#1E2216;--sunken:#111308;--line:#333A26;--line-strong:#4A5338;--ink:#E8EBDD;--ink-dim:#A4AA94;--ink-faint:#767C68;--accent:#FF7135;--success:#7EBE72;--warning:#DDA93C;--critical:#E36959}
+[data-theme="navy"]{--canvas:#0F1620;--surface:#16202C;--sunken:#0B1119;--line:#263547;--line-strong:#3A4C61;--ink:#DCE6F2;--ink-dim:#94A4B8;--ink-faint:#66788D;--accent:#FF7A3D;--success:#5FC79A;--warning:#E2AC43;--critical:#EE6D62}
+[data-theme="umber"]{--canvas:#1A1410;--surface:#231B15;--sunken:#120D0A;--line:#3A2C22;--line-strong:#52402F;--ink:#F0E4D8;--ink-dim:#AE9C8B;--ink-faint:#7D6D5F;--accent:#FF7B3A;--success:#7EBE85;--warning:#E4A93F;--critical:#EA6B57}
+[data-theme="graphite"]{--canvas:#191A1A;--surface:#212222;--sunken:#131414;--line:#363838;--line-strong:#4C4E4E;--ink:#E9E9E6;--ink-dim:#A2A3A3;--ink-faint:#727474;--accent:#FF6F3B;--success:#6FC08D;--warning:#E3A83E;--critical:#E9655C}
+[data-theme="moss"]{--canvas:#0E1512;--surface:#151E1A;--sunken:#0A0F0D;--line:#24332C;--line-strong:#35493F;--ink:#DDEAE4;--ink-dim:#96AC9F;--ink-faint:#688074;--accent:#FF7340;--success:#5FC79A;--warning:#DCA93F;--critical:#E4685C}
+
+/* ==========================================================================
+   02 · 排版与画布
+   ========================================================================== */
+html{scroll-behavior:smooth}
+body{
+  background:var(--canvas);color:var(--ink);
+  font-family:var(--f-sans);font-size:var(--t14);line-height:1.5;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  font-variant-numeric:tabular-nums;
+  transition:background 180ms var(--e-slide),color 180ms var(--e-slide);
+}
+.num{font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1;letter-spacing:-.01em}
+
+/* ==========================================================================
+   03 · 顶栏 / 导航
+   ========================================================================== */
+.topbar{
+  position:sticky;top:0;z-index:60;
+  display:flex;align-items:center;gap:18px;flex-wrap:wrap;
+  padding:10px 22px;background:var(--canvas);
+  border-bottom:1px solid var(--line);
+}
+.brand{display:flex;align-items:center;gap:9px}
+.brand .mark{width:18px;height:18px;border:1.5px solid var(--ink);border-radius:3px;position:relative}
+.brand .mark::after{content:"";position:absolute;inset:4px 4px auto 4px;height:1.5px;background:var(--accent)}
+.brand b{font-size:var(--t13);font-weight:600;letter-spacing:.01em}
+.brand span{font-size:var(--t10);color:var(--ink-faint);letter-spacing:.1em;text-transform:uppercase}
+.spacer{flex:1}
+.ctl{display:flex;align-items:center;gap:8px}
+.ctl>label{font-size:var(--t10);color:var(--ink-faint);letter-spacing:.08em;text-transform:uppercase}
+
+/* 主题色板 */
+.themes{display:grid;grid-template-columns:repeat(8,1fr);gap:4px}
+.themes button{
+  width:17px;height:17px;border-radius:3px;border:1px solid var(--line-strong);
+  cursor:pointer;position:relative;padding:0;transition:transform var(--d-press) var(--e-press);
+}
+.themes button:hover{transform:translateY(-1px)}
+.themes button:active{transform:scale(.94)}
+.themes button[aria-pressed="true"]{outline:1.5px solid var(--accent);outline-offset:1.5px}
+.themes button i{position:absolute;inset:0;border-radius:2px}
+
+/* 胶囊切换 */
+.pill{
+  display:inline-flex;align-items:center;gap:0;border:1px solid var(--line-strong);
+  border-radius:var(--r4);overflow:hidden;background:var(--surface);
+}
+.pill button{
+  border:0;background:transparent;color:var(--ink-dim);font-family:inherit;
+  font-size:var(--t11);padding:4px 10px;cursor:pointer;
+  transition:background var(--d-slide) var(--e-slide),color var(--d-slide) var(--e-slide);
+}
+.pill button[aria-pressed="true"]{background:var(--ink);color:var(--canvas)}
+
+.rail{
+  position:sticky;top:45px;z-index:55;display:flex;gap:6px;flex-wrap:wrap;
+  padding:8px 22px;background:var(--canvas);border-bottom:1px solid var(--line);
+}
+.rail a{
+  font-size:var(--t11);color:var(--ink-dim);text-decoration:none;
+  border:1px solid transparent;border-radius:var(--r4);padding:3px 8px;
+  transition:all var(--d-slide) var(--e-slide);
+}
+.rail a:hover{border-color:var(--line-strong);color:var(--ink)}
+.rail a b{color:var(--ink-faint);font-weight:500;margin-right:5px}
+
+main{max-width:1240px;margin:0 auto;padding:0 22px 120px}
+
+/* ==========================================================================
+   04 · 章节骨架
+   ========================================================================== */
+section{margin-top:52px;scroll-margin-top:96px}
+.sechead{display:flex;align-items:baseline;gap:12px;padding-bottom:9px;border-bottom:1px solid var(--line);margin-bottom:20px}
+.sechead .idx{font-size:var(--t10);color:var(--ink-faint);letter-spacing:.12em}
+.sechead h2{font-size:var(--t18);font-weight:600;letter-spacing:-.01em}
+.sechead p{font-size:var(--t11);color:var(--ink-faint);margin-left:auto;text-align:right;max-width:46%}
+.sub{font-size:var(--t10);color:var(--ink-faint);letter-spacing:.1em;text-transform:uppercase;margin:24px 0 10px;display:flex;align-items:center;gap:8px}
+.sub::after{content:"";flex:1;height:1px;background:var(--line)}
+.grid{display:grid;gap:10px}
+.g2{grid-template-columns:repeat(2,1fr)}
+.g3{grid-template-columns:repeat(3,1fr)}
+.g4{grid-template-columns:repeat(4,1fr)}
+.g5{grid-template-columns:repeat(5,1fr)}
+@media(max-width:900px){.g3,.g4,.g5{grid-template-columns:repeat(2,1fr)}.g2{grid-template-columns:1fr}}
+
+/* ==========================================================================
+   05 · 材质：模块 / 卡片 / 凹槽
+   ========================================================================== */
+.module{
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--r8);
+  padding:14px;
+}
+.card{
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--r6);
+  padding:11px 12px 12px;position:relative;min-height:84px;
+  display:flex;flex-direction:column;gap:2px;
+  transition:border-color var(--d-slide) var(--e-slide),transform var(--d-press) var(--e-press);
+}
+.card.pure{justify-content:center;align-items:center;text-align:center}
+.card-head{display:flex;align-items:center;gap:5px;min-height:14px}
+.card-head .sym{width:12px;height:12px;flex:none;color:var(--ink-faint)}
+.card-head .sym svg{width:100%;height:100%;display:block}
+.card-label{font-size:var(--t11);color:var(--ink-dim);letter-spacing:.02em}
+.card-badge{
+  margin-left:auto;font-size:var(--t10);letter-spacing:.03em;padding:1px 5px;border-radius:2px;
+  color:var(--ink-dim);background:color-mix(in srgb,var(--ink) 6%,transparent);
+}
+.card-badge.acc{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);box-shadow:inset 2px 0 0 var(--accent)}
+.card-badge.warn{color:var(--warning);background:color-mix(in srgb,var(--warning) 12%,transparent);box-shadow:inset 2px 0 0 var(--warning)}
+.card-badge.crit{color:var(--critical);background:color-mix(in srgb,var(--critical) 14%,transparent);box-shadow:inset 2px 0 0 var(--critical)}
+.card-value{font-size:var(--t22);font-weight:500;line-height:1.15;margin-top:2px}
+.card-value small{font-size:var(--t12);font-weight:400;color:var(--ink-dim);margin-left:3px}
+.card-detail{font-size:var(--t11);color:var(--ink-faint);margin-top:auto;padding-top:4px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tone-acc{color:var(--accent)} .tone-suc{color:var(--success)}
+.tone-warn{color:var(--warning)} .tone-crit{color:var(--critical)}
+.tone-neutral{color:var(--ink)}
+.well{background:var(--sunken);border-radius:var(--r4);border:1px solid transparent}
+
+/* ==========================================================================
+   06 · 单标量形态 visual.form
+   ========================================================================== */
+.track{height:3px;background:var(--sunken);border-radius:1px;overflow:hidden;margin-top:6px}
+.track i{display:block;height:100%;background:var(--ink-dim);border-radius:1px;
+  transition:width var(--d-slide) var(--e-slide),background var(--d-slide) var(--e-slide)}
+.track i.acc{background:var(--accent)} .track i.suc{background:var(--success)}
+.track i.warn{background:var(--warning)} .track i.crit{background:var(--critical)}
+
+.segments{display:flex;gap:2px;margin-top:6px;height:9px;align-items:stretch}
+.segments span{flex:1;background:var(--sunken);border-radius:1px;
+  transition:background var(--d-slide) var(--e-slide)}
+.segments span.on{background:var(--accent)}
+
+.minibars{display:flex;align-items:flex-end;gap:1.5px;height:22px;margin-top:6px}
+.minibars span{flex:1;min-width:1.5px;background:var(--ink-faint);border-radius:.5px;
+  transition:height var(--d-slide) var(--e-slide),background var(--d-slide) var(--e-slide)}
+.minibars span.hot{background:var(--warning)} .minibars span.max{background:var(--accent)}
+
+.spark{display:block;width:100%;height:30px;margin-top:6px;overflow:visible}
+.spark path.line{fill:none;stroke:var(--accent);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
+.spark path.line.neutral{stroke:var(--ink-dim)}
+.spark path.line2{fill:none;stroke:var(--ink-faint);stroke-width:1;stroke-dasharray:3 2.5}
+
+/* 12 刻度精密表盘 */
+.rings{display:flex;gap:10px;justify-content:flex-start;margin-top:6px}
+.ring{position:relative;width:62px;text-align:center}
+.ring svg{width:62px;height:62px;display:block}
+.ring .tk{stroke:var(--line-strong);stroke-width:1;stroke-linecap:butt}
+.ring .trackc{fill:none;stroke:var(--sunken);stroke-width:3}
+.ring .arcc{fill:none;stroke:var(--ink-dim);stroke-width:3;stroke-linecap:butt;
+  transition:stroke-dashoffset var(--d-slide) var(--e-slide),stroke var(--d-slide) var(--e-slide)}
+.ring.acc .arcc{stroke:var(--accent)} .ring.suc .arcc{stroke:var(--success)}
+.ring.warn .arcc{stroke:var(--warning)} .ring.crit .arcc{stroke:var(--critical)}
+.ring .rv{font-size:15px;font-weight:500;fill:var(--ink);font-variant-numeric:tabular-nums}
+.ring .ru{font-size:8px;fill:var(--ink-faint)}
+.ring .rl{font-size:var(--t10);color:var(--ink-faint);margin-top:1px;letter-spacing:.03em}
+
+/* 竖向 VU 柱阵 bars block */
+.bars{display:flex;align-items:flex-end;gap:4px;height:76px;padding-bottom:14px;position:relative;margin-top:4px}
+.bars::after{content:"";position:absolute;left:0;right:0;bottom:12px;height:1px;background:var(--line-strong)}
+.bars .col{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:0;height:100%}
+.bars .col i{width:100%;max-width:13px;background:var(--ink-faint);border-radius:.5px;
+  transition:height var(--d-slide) var(--e-slide),background var(--d-slide) var(--e-slide)}
+.bars .col i.acc{background:var(--accent)} .bars .col i.warn{background:var(--warning)}
+.bars .col b{position:absolute;bottom:0;font-size:9px;font-weight:400;color:var(--ink-faint);letter-spacing:.02em}
+
+/* ==========================================================================
+   07 · 列表 / 树形
+   ========================================================================== */
+.rows{display:flex;flex-direction:column}
+.row{
+  display:flex;align-items:center;gap:8px;min-height:30px;padding:0 2px;
+  border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent);
+  transition:background var(--d-press) var(--e-press);
+}
+.row:last-child{border-bottom:0}
+.row.group{border-bottom:1px solid var(--line)}
+.row .rsym{width:16px;height:16px;flex:none;color:var(--ink-dim);display:flex;align-items:center;justify-content:center}
+.row .rsym svg{width:14px;height:14px}
+.row .rtitle{font-size:var(--t12);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .rsub{font-size:var(--t10);color:var(--ink-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .rspacer{flex:1}
+.row .rprog{width:46px;height:2px;background:var(--sunken);border-radius:1px;overflow:hidden;flex:none}
+.row .rprog i{display:block;height:100%;background:var(--ink-dim)}
+.row .rsec{font-size:var(--t11);color:var(--ink-dim);font-variant-numeric:tabular-nums;min-width:44px;text-align:right}
+.row .rval{font-size:var(--t12);font-weight:500;min-width:52px;text-align:right;font-variant-numeric:tabular-nums}
+.row.child1{padding-left:24px}
+.row.child2{padding-left:48px}
+.row.child1 .rtitle,.row.child2 .rtitle{font-size:var(--t11);color:var(--ink-dim)}
+.row .dot{width:6px;height:6px;border-radius:50%;background:var(--ink-faint);flex:none}
+.row .dot.acc{background:var(--accent)} .row .dot.warn{background:var(--warning)}
+.tree{position:relative}
+.tree::before{content:"";position:absolute;left:7px;top:14px;bottom:14px;width:1px;background:var(--line-strong)}
+
+/* ==========================================================================
+   08 · 操作件：键帽 / 分段拨片 / 开关 / 输入槽
+   ========================================================================== */
+.key{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  font-family:inherit;font-size:var(--t12);line-height:1;
+  padding:6px 12px;border-radius:var(--r4);cursor:pointer;
+  border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);
+  box-shadow:inset 0 -1px 0 var(--line-strong);
+  transition:transform var(--d-press) var(--e-press),background var(--d-press) var(--e-press),
+             border-color var(--d-press) var(--e-press),color var(--d-press) var(--e-press);
+  white-space:nowrap;
+}
+.key:hover{border-color:var(--ink-dim)}
+.key:active{transform:scale(.965);box-shadow:inset 0 1px 0 var(--line-strong)}
+.key svg{width:12px;height:12px}
+.key.primary{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:inset 0 -1px 0 rgba(0,0,0,.22)}
+.key.primary:hover{filter:brightness(1.06)}
+.key.primary:active{transform:scale(.965)}
+.key.quiet{background:transparent;border-color:transparent;color:var(--ink-dim);box-shadow:none}
+.key.quiet:hover{color:var(--ink);border-color:var(--line)}
+.key[disabled]{opacity:.42;pointer-events:none}
+
+/* 滑动选轨（如 24h / 7d / 30d） */
+.seg{
+  position:relative;display:inline-grid;grid-auto-flow:column;grid-auto-columns:1fr;
+  border:1px solid var(--line-strong);border-radius:var(--r4);background:var(--surface);
+  padding:2px;gap:2px;min-width:196px;
+}
+.seg .thumb{
+  position:absolute;top:2px;bottom:2px;left:2px;border-radius:3px;background:var(--ink);
+  transition:transform var(--d-slide) var(--e-slide),width var(--d-slide) var(--e-slide);
+  z-index:0;
+}
+.seg button{
+  position:relative;z-index:1;border:0;background:transparent;font-family:inherit;
+  font-size:var(--t11);padding:4px 10px;cursor:pointer;color:var(--ink-dim);
+  transition:color var(--d-slide) var(--e-slide);white-space:nowrap;
+}
+.seg button[aria-pressed="true"]{color:var(--canvas)}
+
+/* 机械滑块开关 34×19 */
+.sw{position:relative;width:34px;height:19px;border:1px solid var(--line-strong);border-radius:3px;
+  background:var(--sunken);cursor:pointer;flex:none;padding:0;
+  transition:background var(--d-slide) var(--e-slide),border-color var(--d-slide) var(--e-slide)}
+.sw i{position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:2px;background:var(--ink-faint);
+  transition:transform var(--d-slide) var(--e-slide),background var(--d-slide) var(--e-slide)}
+.sw[aria-pressed="true"]{background:var(--accent);border-color:var(--accent)}
+.sw[aria-pressed="true"] i{transform:translateX(15px);background:#fff}
+
+/* 输入槽 / 密钥槽 */
+.slot{
+  display:flex;align-items:center;gap:8px;background:var(--sunken);
+  border:1px solid var(--line);border-radius:var(--r4);padding:7px 10px;min-height:32px;
+  font-size:var(--t12);color:var(--ink-dim);
+}
+.slot .dots{letter-spacing:3px;color:var(--ink-faint)}
+.slot .caret{width:1px;height:13px;background:var(--accent);animation:caret 1.1s steps(1) infinite}
+@keyframes caret{0%,49%{opacity:1}50%,100%{opacity:0}}
+
+/* 提示条 / 空态 */
+.callout{display:flex;gap:9px;align-items:flex-start;border:1px solid var(--line);
+  border-left:2px solid var(--warning);border-radius:var(--r6);background:var(--surface);padding:10px 12px}
+.callout.crit{border-left-color:var(--critical)}
+.callout .ci{width:14px;height:14px;flex:none;margin-top:1px}
+.callout b{font-size:var(--t12);font-weight:600;display:block}
+.callout p{font-size:var(--t11);color:var(--ink-dim)}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+  gap:6px;padding:26px 18px;border:1px solid var(--line);border-radius:var(--r8);background:var(--surface)}
+.empty .esym{width:22px;height:22px;color:var(--ink-faint)}
+.empty b{font-size:var(--t13);font-weight:600}
+.empty p{font-size:var(--t11);color:var(--ink-faint);max-width:34em}
+
+/* hero */
+.hero{border:1px solid var(--line);border-radius:var(--r8);background:var(--surface);padding:14px 16px 12px}
+.hero .htop{display:flex;align-items:center;gap:8px}
+.hero .htitle{font-size:var(--t11);color:var(--ink-dim)}
+.hero .hval{font-size:var(--t24);font-weight:500;letter-spacing:-.02em;margin-top:6px;display:flex;align-items:baseline;gap:4px}
+.hero .hval small{font-size:var(--t13);color:var(--ink-dim);font-weight:400}
+.hero .hsub{font-size:var(--t10);color:var(--ink-faint);margin-top:2px}
+.hero .hactions{display:flex;gap:6px;margin-top:10px}
+
+/* ==========================================================================
+   09 · 菜单栏载荷
+   ========================================================================== */
+.menubar{
+  display:flex;align-items:center;gap:2px;background:var(--surface);
+  border:1px solid var(--line);border-radius:var(--r5);padding:4px;width:max-content;max-width:100%;
+}
+.mb-item{display:flex;align-items:center;gap:6px;padding:3px 8px;border-radius:3px;
+  font-size:var(--t11);color:var(--ink-dim);cursor:pointer;white-space:nowrap;
+  transition:background var(--d-slide) var(--e-slide),color var(--d-slide) var(--e-slide)}
+.mb-item .mbicon{width:13px;height:13px;display:flex;align-items:center;justify-content:center;color:var(--ink-dim)}
+.mb-item .mbicon svg{width:12px;height:12px}
+.mb-item.active{background:color-mix(in srgb,var(--accent) 13%,transparent);color:var(--ink);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent)}
+.mb-item.active .mbicon{color:var(--accent)}
+.mb-item .mbicon.warn{color:var(--warning)}
+.mb-item .mbicon.crit{color:var(--critical)}
+.mb-item .mbicon.acc{color:var(--accent)}
+.mb-item .mbval{font-variant-numeric:tabular-nums;font-size:var(--t11)}
+.mb-item .mbval.acc{color:var(--accent)}
+.mb-item .mbval.warn{color:var(--warning)}
+.mb-item .mbval.crit{color:var(--critical)}
+.mb-item .live{width:5px;height:5px;border-radius:50%;background:var(--accent);animation:breathe var(--d-breathe) ease-in-out infinite}
+@keyframes breathe{0%,100%{opacity:.35}50%{opacity:1}}
+.mb-overflow{font-size:var(--t11);color:var(--ink-faint);padding:3px 7px;border-radius:3px;
+  border:1px solid var(--line)}
+
+/* ==========================================================================
+   10 · 380pt 弹层（双环机身）
+   ========================================================================== */
+.popover{
+  width:380px;background:var(--surface);border-radius:var(--r10);
+  border:1px solid var(--line);padding:3px;
+  box-shadow:0 0 0 1px color-mix(in srgb,var(--line) 60%,transparent);
+}
+.popover-inner{border:1px solid var(--line);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px}
+.pop-head{display:flex;align-items:center;gap:7px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.pop-head .ptitle{font-size:var(--t12);font-weight:600}
+.pop-head .pbadge{font-size:var(--t10);color:var(--ink-faint);letter-spacing:.06em}
+.pop-grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+
+/* ==========================================================================
+   11 · 主页面（758pt 最小宽度）
+   ========================================================================== */
+.page{
+  width:758px;max-width:100%;background:var(--canvas);border:1px solid var(--line);
+  border-radius:var(--r10);padding:16px;display:flex;flex-direction:column;gap:10px;
+}
+.page-head{display:flex;align-items:center;gap:10px}
+.page-head h3{font-size:var(--t18);font-weight:600;letter-spacing:-.01em}
+.page-head .psub{font-size:var(--t11);color:var(--ink-faint)}
+.page-head .hactions{margin-left:auto;display:flex;gap:6px;flex-wrap:nowrap}
+
+/* ==========================================================================
+   12 · 动效台
+   ========================================================================== */
+.stage{
+  border:1px solid var(--line);border-radius:var(--r6);background:var(--surface);
+  padding:10px;display:flex;flex-direction:column;gap:8px;min-height:132px;
+}
+.stage-h{display:flex;align-items:baseline;gap:6px}
+.stage-h b{font-size:var(--t12);font-weight:600}
+.stage-h span{font-size:var(--t10);color:var(--ink-faint);margin-left:auto;font-variant-numeric:tabular-nums}
+.stage-body{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;position:relative;overflow:hidden}
+.dur-ladder{display:flex;flex-direction:column;gap:5px}
+.dur-ladder .dl{display:flex;align-items:center;gap:8px;font-size:var(--t10);color:var(--ink-dim)}
+.dur-ladder .dl em{font-style:normal;width:52px;color:var(--ink-faint)}
+.dur-ladder .dl .bar{height:6px;border-radius:1px;background:var(--ink-faint)}
+.dur-ladder .dl .bar.acc{background:var(--accent)}
+.dur-ladder .dl span{font-variant-numeric:tabular-nums;color:var(--ink-faint);width:42px;text-align:right}
+
+.enter-item{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:var(--r4);
+  padding:5px 8px;font-size:var(--t11);background:var(--surface);opacity:0;transform:translateY(4px)}
+.enter-item.in{opacity:1;transform:none;
+  transition:opacity var(--d-enter) var(--e-enter),transform var(--d-enter) var(--e-enter)}
+
+.popbox{border:1px solid var(--line-strong);border-radius:var(--r6);background:var(--surface);
+  overflow:hidden;transition:height var(--d-pop) var(--e-slide);width:150px;height:44px;
+  display:flex;flex-direction:column}
+.popbox .pbi{padding:8px 10px;font-size:var(--t10);color:var(--ink-dim);border-bottom:1px solid var(--line)}
+
+.curve{width:112px;height:70px;flex:none}
+.curve .axis{stroke:var(--line-strong);stroke-width:1}
+.curve .c1{fill:none;stroke:var(--accent);stroke-width:1.5}
+.curve .c2{fill:none;stroke:var(--ink-faint);stroke-width:1;stroke-dasharray:3 2}
+.curve .cl{fill:none;stroke:var(--line-strong);stroke-width:1;stroke-dasharray:2 3}
+
+/* 时间轴（host.schedule） */
+.timeline{position:relative;height:124px;border:1px solid var(--line);border-radius:var(--r6);
+  background:var(--surface);overflow:hidden}
+.tl-sleep{position:absolute;top:0;bottom:0;
+  background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--ink-faint) 13%,transparent) 0 5px,transparent 5px 10px)}
+.tl-sleep span{position:absolute;top:6px;left:6px;font-size:var(--t10);color:var(--ink-dim);white-space:nowrap}
+.tl-base{position:absolute;left:0;right:0;top:74px;height:1px;background:var(--line-strong)}
+.tl-slot{position:absolute;top:68px;width:1px;height:6px;background:var(--line-strong)}
+.tl-slot.missed{top:66px;height:8px;background:var(--ink-faint);opacity:.6}
+.tl-fired{position:absolute;top:74px;width:9px;height:9px;border-radius:50%;background:var(--accent);
+  transform:translate(-4.5px,-4.5px);box-shadow:0 0 0 3px var(--surface)}
+.tl-fired.dim{opacity:.35;box-shadow:none}
+.tl-fired::after{content:"";position:absolute;inset:-5px;border:1px solid var(--accent);border-radius:50%;opacity:.5;
+  animation:breathe var(--d-breathe) ease-in-out infinite}
+.tl-fired.dim::after{display:none}
+.tl-merged{position:absolute;top:71px;height:3px;background:var(--accent);opacity:.42}
+.tl-label{position:absolute;font-size:var(--t10);color:var(--ink-faint);white-space:nowrap}
+.tl-late{position:absolute;color:var(--accent);font-size:var(--t10);background:var(--surface);
+  border:1px solid var(--accent);border-radius:2px;padding:0 4px;white-space:nowrap}
+
+/* ==========================================================================
+   13 · 表格
+   ========================================================================== */
+table.spec{width:100%;border-collapse:collapse;font-size:var(--t11)}
+table.spec th{text-align:left;color:var(--ink-faint);font-weight:500;letter-spacing:.06em;
+  text-transform:uppercase;font-size:var(--t10);padding:0 10px 7px 0;border-bottom:1px solid var(--line)}
+table.spec td{padding:7px 10px 7px 0;border-bottom:1px solid color-mix(in srgb,var(--line) 50%,transparent);
+  color:var(--ink-dim);vertical-align:top}
+table.spec td:first-child{color:var(--ink);white-space:nowrap}
+table.spec code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;
+  background:color-mix(in srgb,var(--ink) 6%,transparent);padding:1px 4px;border-radius:2px;color:var(--ink)}
+
+.sw-row{display:flex;gap:8px;flex-wrap:wrap}
+.sw-cell{flex:1;min-width:110px}
+.sw-cell .chip{height:34px;border:1px solid var(--line);border-radius:var(--r4);margin-bottom:5px}
+.sw-cell .nm{font-size:var(--t10);color:var(--ink-dim)}
+.sw-cell .hx{font-size:9.5px;color:var(--ink-faint);font-family:ui-monospace,monospace}
+
+.note{font-size:var(--t11);color:var(--ink-faint);margin-top:8px;line-height:1.6}
+.note b{color:var(--ink-dim);font-weight:600}
+
+/* Reduce Motion：一切动效即时化 */
+.rm *, .rm *::before, .rm *::after{transition-duration:.001ms !important;animation-duration:.001ms !important;animation-iteration-count:1 !important}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{transition-duration:.001ms !important;animation-duration:.001ms !important}
+}
+</style>
+</head>
+<body>
+
+<!-- ═══════════════ 顶栏 ═══════════════ -->
+<div class="topbar">
+  <div class="brand">
+    <div class="mark"></div>
+    <b>AI Bro · Plugin UI</b>
+    <span>Design Spec · host 2.0.0</span>
+  </div>
+  <div class="spacer"></div>
+
+  <div class="ctl">
+    <label>Theme</label>
+    <div class="themes" id="themes"></div>
+    <span id="themeName" style="font-size:11px;color:var(--ink-dim);min-width:56px"></span>
+  </div>
+
+  <div class="ctl">
+    <label>Locale</label>
+    <div class="pill" id="locale">
+      <button data-loc="zh" aria-pressed="true">中</button>
+      <button data-loc="en" aria-pressed="false">EN</button>
+    </div>
+  </div>
+
+  <div class="ctl">
+    <label>Motion</label>
+    <div class="pill" id="motion">
+      <button data-mo="on" aria-pressed="true">Full</button>
+      <button data-mo="off" aria-pressed="false">Reduce</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ 章节导航 ═══════════════ -->
+<div class="rail">
+  <a href="#s01"><b>01</b>令牌</a>
+  <a href="#s02"><b>02</b>读数卡</a>
+  <a href="#s03"><b>03</b>可视化</a>
+  <a href="#s04"><b>04</b>列表</a>
+  <a href="#s05"><b>05</b>操作件</a>
+  <a href="#s06"><b>06</b>动效</a>
+  <a href="#s07"><b>07</b>菜单栏</a>
+  <a href="#s08"><b>08</b>弹层 380</a>
+  <a href="#s09"><b>09</b>主页面</a>
+  <a href="#s10"><b>10</b>宿主定时</a>
+  <a href="#s11"><b>11</b>字段映射</a>
+</div>
+
+<main>
+
+<!-- ═══════════════ 01 令牌 ═══════════════ -->
+<section id="s01">
+  <div class="sechead">
+    <span class="idx">01</span>
+    <h2 data-i="s1">材质与令牌</h2>
+    <p data-i="s1p">插件只能声明语义 tone；色值、像素与主题由宿主拥有。切换顶部 16 套主题可验证全部组件自动适配。</p>
+  </div>
+
+  <div class="sub">Surface · 五级材质</div>
+  <div class="sw-row">
+    <div class="sw-cell"><div class="chip" style="background:var(--canvas)"></div><div class="nm">canvas 画布</div><div class="hx" data-var="--canvas"></div></div>
+    <div class="sw-cell"><div class="chip" style="background:var(--surface)"></div><div class="nm">surface 卡面</div><div class="hx" data-var="--surface"></div></div>
+    <div class="sw-cell"><div class="chip" style="background:var(--sunken)"></div><div class="nm">sunken 凹槽</div><div class="hx" data-var="--sunken"></div></div>
+    <div class="sw-cell"><div class="chip" style="background:var(--line)"></div><div class="nm">line 1pt 轮廓</div><div class="hx" data-var="--line"></div></div>
+    <div class="sw-cell"><div class="chip" style="background:var(--line-strong)"></div><div class="nm">line-strong 键帽棱</div><div class="hx" data-var="--line-strong"></div></div>
+    <div class="sw-cell"><div class="chip" style="background:var(--ink)"></div><div class="nm">ink 机身墨</div><div class="hx" data-var="--ink"></div></div>
+  </div>
+
+  <div class="sub">Tone · 五语义色（单卡 ≤ 2 种有色语义）</div>
+  <div class="grid g5" style="gap:8px">
+    <div class="card"><div class="card-head"><span class="card-label">neutral 哑光墨</span></div>
+      <div class="card-value tone-neutral">稳态</div><div class="card-detail">默认数值 / 低负载 / 静态标定</div></div>
+    <div class="card"><div class="card-head"><span class="card-label">accent 国际信号橙</span></div>
+      <div class="card-value tone-acc">唯一焦点</div><div class="card-detail">主操作 / 实时遥测 / 排名 #1</div></div>
+    <div class="card"><div class="card-head"><span class="card-label">success 仪器绿</span></div>
+      <div class="card-value tone-suc">充裕</div><div class="card-detail">剩余 ≥ 40% / 优化完成</div></div>
+    <div class="card"><div class="card-head"><span class="card-label">warning 仪表琥珀</span></div>
+      <div class="card-value tone-warn">偏低</div><div class="card-detail">15–40% / 中高负载</div></div>
+    <div class="card"><div class="card-head"><span class="card-label">critical 氧化红</span></div>
+      <div class="card-value tone-crit">告急</div><div class="card-detail">&lt; 15% / 断连 / 校验失败</div></div>
+  </div>
+
+  <div class="sub">Type & Radius · 字阶与倒角</div>
+  <div class="grid g2" style="gap:10px">
+    <div class="module">
+      <div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
+        <span class="num" style="font-size:24px;font-weight:500">24</span>
+        <span class="num" style="font-size:22px;font-weight:500">22</span>
+        <span class="num" style="font-size:18px;font-weight:600">18</span>
+        <span class="num" style="font-size:14px">14</span>
+        <span class="num" style="font-size:13px">13</span>
+        <span class="num" style="font-size:12px">12</span>
+        <span class="num" style="font-size:11px">11</span>
+        <span class="num" style="font-size:10px;letter-spacing:.1em">10</span>
+      </div>
+      <div class="note">整数排版字阶，强制 <b>tabular-nums</b>；数值与单位在首基线光学拆分（<code>14.8</code> + <code>MB/s</code>）。</div>
+    </div>
+    <div class="module">
+      <div style="display:flex;align-items:flex-end;gap:12px">
+        <div style="text-align:center"><div style="width:34px;height:24px;border:1px solid var(--line-strong);border-radius:4px;background:var(--surface)"></div><div class="hx" style="margin-top:4px">4pt 键帽</div></div>
+        <div style="text-align:center"><div style="width:34px;height:24px;border:1px solid var(--line-strong);border-radius:5px;background:var(--surface)"></div><div class="hx" style="margin-top:4px">5pt 选轨</div></div>
+        <div style="text-align:center"><div style="width:34px;height:24px;border:1px solid var(--line-strong);border-radius:6px;background:var(--surface)"></div><div class="hx" style="margin-top:4px">6pt 卡片</div></div>
+        <div style="text-align:center"><div style="width:34px;height:24px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface)"></div><div class="hx" style="margin-top:4px">8pt 模块</div></div>
+        <div style="text-align:center"><div style="width:34px;height:24px;border:1px solid var(--line-strong);border-radius:10px;background:var(--surface)"></div><div class="hx" style="margin-top:4px">10pt 弹层</div></div>
+      </div>
+      <div class="note">零软投影、零顶边伪高光、零毛玻璃。闭合模块靠 <b>1pt 实体轮廓 + 微阶差卡面</b> 区分层级。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════ 02 读数卡 ═══════════════ -->
+<section id="s02">
+  <div class="sechead">
+    <span class="idx">02</span>
+    <h2 data-i="s2">Bento 读数卡与单标量形态</h2>
+    <p data-i="s2p">progress 只声明"有比例"，形态由 visual.form 决定：缺省细轨 / segments / ring / readout。纯读数卡由宿主自动双居中。</p>
+  </div>
+
+  <div class="sub">visual.form · 形态切换（点选即时形变，260ms）</div>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+    <div class="seg" id="formSeg" style="min-width:268px">
+      <div class="thumb"></div>
+      <button data-form="track" aria-pressed="true">缺省·细轨</button>
+      <button data-form="segments" aria-pressed="false">segments</button>
+      <button data-form="ring" aria-pressed="false">ring</button>
+      <button data-form="readout" aria-pressed="false">readout</button>
+    </div>
+    <span class="note" style="margin:0">同一份数据、四种宿主渲染；插件不输出任何像素。</span>
+  </div>
+
+  <div class="grid g4">
+    <div class="card" id="formCard">
+      <div class="card-head">
+        <span class="sym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 6h13"/></svg></span>
+        <span class="card-label">缓存命中率</span>
+        <span class="card-badge acc">缓存</span>
+      </div>
+      <div class="card-value tone-neutral"><span data-roll="91.4">91.4</span><small>%</small></div>
+      <div id="formSlot"></div>
+      <div class="card-detail">Claude Opus · 近 24 小时</div>
+    </div>
+
+    <div class="card pure">
+      <div class="card-label">今日 Token</div>
+      <div class="card-value" style="font-size:24px;margin-top:4px"><span data-roll="4.98">4.98</span><small>M</small></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span class="card-label">GPU 占用</span>
+        <span class="card-badge">72°C</span>
+      </div>
+      <div class="card-value tone-warn"><span data-roll="86">86</span><small>%</small></div>
+      <div class="minibars" id="miniDemo"></div>
+      <div class="card-detail">M6 Pro · 10 核</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="card-label">实时网速</span><span class="card-badge acc">live</span></div>
+      <div class="card-value tone-acc"><span data-roll="14.8">14.8</span><small>MB/s</small></div>
+      <svg class="spark" id="sparkDemo" viewBox="0 0 100 30" preserveAspectRatio="none"></svg>
+      <div class="card-detail">↓ 14.8 · ↑ 2.1 MB/s</div>
+    </div>
+  </div>
+
+  <div class="note">
+    <b>缺省优先级</b>：<code>visual.form</code> 显式声明 → <code>rings</code> → <code>miniBars</code> → <code>sparkline</code> → <code>progress</code> → 纯数值居中。显式形态永远压过缺省顺序，未知 form 降级为"未声明"而不会丢块。
+  </div>
+</section>
+
+<!-- ═══════════════ 03 可视化 ═══════════════ -->
+<section id="s03">
+  <div class="sechead">
+    <span class="idx">03</span>
+    <h2 data-i="s3">环表 · 微柱 · 示波 · 柱阵</h2>
+    <p data-i="s3p">12 刻度精密表盘带平头切角刻度槽；VU 微柱为 1.5pt 切削矩形；示波线零渐变零发光。</p>
+  </div>
+
+  <div class="grid g2" style="gap:10px">
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">rings · 单卡内 1–4 个多周期表盘（最多 4 个）</div>
+      <div class="card" style="min-height:auto">
+        <div class="card-head"><span class="card-label">Codex 额度</span><span class="card-badge acc">盯盘</span></div>
+        <div class="card-value" style="font-size:16px;color:var(--ink-dim);margin-top:2px">user@mail · 月付</div>
+        <div class="rings" id="ringsDemo"></div>
+        <div class="card-detail">12-10 15:26 重置</div>
+      </div>
+      <div class="note">纯百分比由宿主隐藏顶部大字，只留表盘；含余额时主值留在表盘上方。</div>
+    </div>
+
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">bars · 多核柱阵（≤ 32 项，带 1pt 基线）</div>
+      <div class="card" style="min-height:auto">
+        <div class="card-head"><span class="card-label">CPU 各核心</span><span class="card-badge">10 核</span></div>
+        <div class="bars" id="barsDemo"></div>
+      </div>
+      <div class="note">启用柱阵后不再在 CPU 卡内重复 <code>miniBars</code>，避免同指标两套造型。</div>
+    </div>
+  </div>
+
+  <div class="grid g3" style="margin-top:10px">
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">sparkline 双轨</div>
+      <svg class="spark" id="sparkDual" viewBox="0 0 100 30" preserveAspectRatio="none" style="height:44px"></svg>
+      <div class="note">实线主轨（accent）+ 虚线次轨（faint），≤ 60 点。</div>
+    </div>
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">miniBars 微柱</div>
+      <div class="minibars" id="miniDemo2" style="height:44px"></div>
+      <div class="note">高负载自动映射琥珀 / 信号橙，最多 24 项。</div>
+    </div>
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">segments 分段电平（4–24 段）</div>
+      <div class="segments" id="segDemo" style="height:22px;margin-top:10px"></div>
+      <div class="note">仅用于有"格"含义的配额，缺省 16 段。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════ 04 列表 ═══════════════ -->
+<section id="s04">
+  <div class="sechead">
+    <span class="idx">04</span>
+    <h2 data-i="s4">紧凑列表与树形层级</h2>
+    <p data-i="s4p">layout:"compact" 行高 28–32pt；indentLevel 1–2 自动切换树形：1pt 竖脊 + 6pt 前导圆点 + 24pt 级进缩进。</p>
+  </div>
+
+  <div class="grid g2" style="gap:10px">
+    <div class="module">
+      <div class="sub" style="margin:0 0 6px">compact · 高占用应用</div>
+      <div class="rows">
+        <div class="row"><span class="rsym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="5.5"/></svg></span><span class="rtitle">Xcode</span><span class="rspacer"></span><span class="rprog"><i style="width:72%"></i></span><span class="rsec">72%</span><span class="rval">4.2 GB</span></div>
+        <div class="row"><span class="rsym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/></svg></span><span class="rtitle">Cursor</span><span class="rspacer"></span><span class="rprog"><i style="width:41%"></i></span><span class="rsec">41%</span><span class="rval">2.1 GB</span></div>
+        <div class="row"><span class="rsym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3 12V6l5-3 5 3v6"/></svg></span><span class="rtitle">Docker</span><span class="rspacer"></span><span class="rprog"><i style="width:28%"></i></span><span class="rsec">28%</span><span class="rval">1.4 GB</span></div>
+      </div>
+      <div class="note">badge 与 secondaryValue 相同时宿主自动去重，只保留差异状态胶囊（如「持续高载」）。</div>
+    </div>
+
+    <div class="module">
+      <div class="sub" style="margin:0 0 6px">树形 · 工具 → 模型（indentLevel 0 / 1 / 2）</div>
+      <div class="rows tree">
+        <div class="row group"><span class="dot"></span><span class="rtitle" style="font-weight:600">Claude Code</span><span class="rspacer"></span><span class="rsec">2.84M</span></div>
+        <div class="row child1"><span class="dot acc"></span><span class="rtitle">claude-opus-4</span><span class="rspacer"></span><span class="rsec">1.92M</span></div>
+        <div class="row child2"><span class="dot"></span><span class="rtitle">缓存命中 94%</span><span class="rspacer"></span><span class="rsec">1.80M</span></div>
+        <div class="row child1"><span class="dot"></span><span class="rtitle">claude-sonnet-4</span><span class="rspacer"></span><span class="rsec">0.92M</span></div>
+        <div class="row group"><span class="dot"></span><span class="rtitle" style="font-weight:600">Codex</span><span class="rspacer"></span><span class="rsec">1.31M</span></div>
+        <div class="row child1"><span class="dot"></span><span class="rtitle">gpt-5-codex</span><span class="rspacer"></span><span class="rsec">1.31M</span></div>
+      </div>
+      <div class="note">父行有分割线、子行无；跨组才画全宽线。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════ 05 操作件 ═══════════════ -->
+<section id="s05">
+  <div class="sechead">
+    <span class="idx">05</span>
+    <h2 data-i="s5">操作件与表单</h2>
+    <p data-i="s5p">每页至多 1 个 primary；顶栏 headerActions ≤ 2 个且单行不折行；刷新永远交给宿主 [↻]。</p>
+  </div>
+
+  <div class="grid g3">
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">键帽 primary / secondary / quiet</div>
+      <div style="display:flex;gap:7px;flex-wrap:wrap">
+        <button class="key primary"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10"/></svg><span data-i="addApi">添加 API 服务</span></button>
+        <button class="key"><span data-i="manage">管理</span></button>
+        <button class="key quiet"><span data-i="dismiss">知道了</span></button>
+      </div>
+      <div class="note">按压 120ms · <code>cubic-bezier(.23,1,.32,1)</code> · scale .965 + 1pt 内棱翻转。</div>
+    </div>
+
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">滑动选轨（记住上次选择）</div>
+      <div class="seg" id="winSeg">
+        <div class="thumb"></div>
+        <button data-w="0" aria-pressed="true">24 小时</button>
+        <button data-w="1" aria-pressed="false">7 天</button>
+        <button data-w="2" aria-pressed="false">30 天</button>
+      </div>
+      <div class="note">滑块 260ms 阻尼缓出；该选择必须走 <code>host.storage</code> 记忆，<b>不得</b>再暴露成 optionsSchema 默认项。</div>
+    </div>
+
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">机械滑块 / 输入槽 / 密钥槽</div>
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+        <button class="sw" id="swDemo" aria-pressed="true"><i></i></button>
+        <span style="font-size:11px;color:var(--ink-dim)" data-i="silentUpd">静默自动更新</span>
+      </div>
+      <div class="slot" style="margin-bottom:6px"><span data-i="baseUrl">API 地址</span><span class="rspacer" style="flex:1"></span><span class="caret"></span></div>
+      <div class="slot"><span data-i="apiKey">API Key</span><span style="flex:1"></span><span class="dots">••••••••••••</span></div>
+      <div class="note">密钥字段必须是 <code>type:"secret"</code>（原生 SecureField），经 <code>host.secrets.*</code> 落宿主 AES-GCM 仓。</div>
+    </div>
+  </div>
+
+  <div class="grid g2" style="margin-top:10px">
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">callout · 语义提醒条</div>
+      <div class="callout" style="margin-bottom:8px">
+        <span class="ci"><svg viewBox="0 0 16 16" fill="none" stroke="var(--warning)" stroke-width="1.4"><path d="M8 2.5 14 13H2z"/><path d="M8 6.5v3"/></svg></span>
+        <div><b data-i="authT">定位授权未开启</b><p data-i="authP">当前无法读取 Wi-Fi 名称，限定名单暂不生效。</p></div>
+      </div>
+      <div class="callout crit">
+        <span class="ci"><svg viewBox="0 0 16 16" fill="none" stroke="var(--critical)" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.5M8 11h.01"/></svg></span>
+        <div><b data-i="keyT">凭据已失效</b><p data-i="keyP">该服务的 Key 被拒绝，额度读取已暂停。</p></div>
+      </div>
+    </div>
+
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">empty · 单块空态（不堆零值卡）</div>
+      <div class="empty">
+        <span class="esym"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M4 7h16M4 12h10M4 17h6"/></svg></span>
+        <b data-i="emptyT">尚未接入额度</b>
+        <p data-i="emptyP">本机已登录的 AI 工具将自动识别，也可添加自定义 API。</p>
+        <button class="key primary" style="margin-top:6px"><span data-i="addApi">添加 API 服务</span></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="sub">headerActions · 单行不折行（窄宽容器实测）</div>
+  <div class="module" style="display:flex;align-items:center;gap:10px">
+    <div style="flex:1;min-width:0">
+      <div class="page-head" style="margin:0">
+        <h3 style="font-size:18px">AI 环境</h3>
+        <span class="psub">Mac · M6 Pro</span>
+        <div class="hactions">
+          <button class="key primary" style="font-size:11px"><span data-i="clean">一键清理</span></button>
+          <button class="key" style="font-size:11px"><span data-i="keepAwake">屏幕常亮</span></button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════ 06 动效 ═══════════════ -->
+<section id="s06">
+  <div class="sechead">
+    <span class="idx">06</span>
+    <h2 data-i="s6">动效规范</h2>
+    <p data-i="s6p">全站只允许阻尼缓出，零果冻弹跳。开启 Reduce Motion 或系统无障碍开关后，全部动效即时化。</p>
+  </div>
+
+  <div class="grid g2" style="gap:10px;align-items:stretch">
+    <div class="module">
+      <div class="sub" style="margin:0 0 10px">时长阶梯</div>
+      <div class="dur-ladder" id="ladder"></div>
+      <div class="note">四档时长覆盖全部交互；新增动效必须复用其中之一，不引入新曲线。</div>
+    </div>
+    <div class="module">
+      <div class="sub" style="margin:0 0 6px">缓动曲线</div>
+      <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+        <div style="text-align:center">
+          <svg class="curve" viewBox="0 0 100 60">
+            <path class="cl" d="M0 0V60H100"/>
+            <path class="axis" d="M0 60H100"/>
+            <path class="c1" d="M0 60 C23 0 32 0 100 0"/>
+          </svg>
+          <div class="hx" style="margin-top:2px">press / enter<br>cubic-bezier(.23,1,.32,1)</div>
+        </div>
+        <div style="text-align:center">
+          <svg class="curve" viewBox="0 0 100 60">
+            <path class="cl" d="M0 0V60H100"/>
+            <path class="axis" d="M0 60H100"/>
+            <path class="c1" d="M0 60 C22 0 36 0 100 0"/>
+          </svg>
+          <div class="hx" style="margin-top:2px">slide / shape<br>cubic-bezier(.22,1,.36,1)</div>
+        </div>
+        <div style="text-align:center">
+          <svg class="curve" viewBox="0 0 100 60">
+            <path class="cl" d="M0 0V60H100"/>
+            <path class="axis" d="M0 60H100"/>
+            <path class="c2" d="M0 60 L100 0"/>
+          </svg>
+          <div class="hx" style="margin-top:2px">禁用<br>linear（仅进度填充）</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid g3" style="margin-top:10px">
+    <div class="stage">
+      <div class="stage-h"><b data-i="mPress">按压反馈</b><span>120ms</span></div>
+      <div class="stage-body"><button class="key primary" id="pressDemo"><span data-i="press">按住我</span></button></div>
+      <div class="note" style="margin:0">scale .965 + 内棱翻转，松手即回弹；不位移。</div>
+    </div>
+
+    <div class="stage">
+      <div class="stage-h"><b data-i="mSlide">滑块与选轨</b><span>260ms</span></div>
+      <div class="stage-body">
+        <div class="seg" id="segDemo2" style="min-width:170px">
+          <div class="thumb"></div>
+          <button data-s="0" aria-pressed="true">A</button>
+          <button data-s="1" aria-pressed="false">B</button>
+          <button data-s="2" aria-pressed="false">C</button>
+        </div>
+      </div>
+      <div class="note" style="margin:0">拇指块与文字反色同帧完成；宽度变化同时驱动。</div>
+    </div>
+
+    <div class="stage">
+      <div class="stage-h"><b data-i="mEnter">内容入场</b><span>210ms</span></div>
+      <div class="stage-body" style="flex-direction:column;align-items:stretch;gap:4px" id="enterStage">
+        <div class="enter-item">① 新数据到达</div>
+        <div class="enter-item">② 卡片微阶差</div>
+        <div class="enter-item">③ 数值滚动</div>
+      </div>
+      <div class="note" style="margin:0">透明度 + 上浮 4pt，逐项错开 24ms。</div>
+    </div>
+
+    <div class="stage">
+      <div class="stage-h"><b data-i="mNum">数值滚动 numericText</b><span>260ms</span></div>
+      <div class="stage-body">
+        <div style="text-align:center">
+          <div class="card-value num" style="font-size:22px" id="rollStage"><span data-roll="4.98">4.98</span><small>M</small></div>
+          <button class="key quiet" id="rollBtn" style="margin-top:4px;font-size:10px;padding:3px 8px"><span data-i="roll">刷新数值</span></button>
+        </div>
+      </div>
+      <div class="note" style="margin:0">逐位纵向滚动，位宽不跳变（等宽数字）。</div>
+    </div>
+
+    <div class="stage">
+      <div class="stage-h"><b data-i="mPop">弹层高度伸缩</b><span>240ms</span></div>
+      <div class="stage-body">
+        <div class="popbox" id="popBox">
+          <div class="pbi">① 顶部锚定</div>
+          <div class="pbi">② 内容展开</div>
+          <div class="pbi">③ 底边下探</div>
+        </div>
+      </div>
+      <div class="note" style="margin:0">底边伸缩、顶边不动，避免点击位移。</div>
+    </div>
+
+    <div class="stage">
+      <div class="stage-h"><b data-i="mBreath">活跃态呼吸</b><span>2.4s</span></div>
+      <div class="stage-body">
+        <span class="card-badge acc" style="font-size:11px;padding:3px 8px;display:inline-flex;align-items:center;gap:6px">
+          <span class="live"></span><span data-i="running">执行中</span>
+        </span>
+      </div>
+      <div class="note" style="margin:0">仅活跃/进行态呼吸；<b>禁止</b>用闪烁文案假装状态。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════ 07 菜单栏 ═══════════════ -->
+<section id="s07">
+  <div class="sechead">
+    <span class="idx">07</span>
+    <h2 data-i="s7">菜单栏载荷</h2>
+    <p data-i="s7p">多插件串联：当前项信号橙展开全名，其余收敛为单色图标键帽；≥10 个自动折叠为 +N ▾。compactText 不加任何前缀。</p>
+  </div>
+
+  <div class="sub">idle / 4 段串联</div>
+  <div class="menubar" id="mbIdle"></div>
+
+  <div class="sub">活跃 · 更新中（呼吸 + accent）</div>
+  <div class="menubar" id="mbActive"></div>
+
+  <div class="sub">告警 · 低电量 / 空间不足</div>
+  <div class="menubar" id="mbWarn"></div>
+
+  <div class="sub">10+ 溢出</div>
+  <div class="menubar" id="mbOverflow"></div>
+
+  <div class="note"><b>宽度预算</b>：超过 3 段或英文标题过宽时宿主提示刘海屏风险；插件侧唯一可做的是把 <code>compactText</code> 压到 6 字符内且不重复图标语义。</div>
+</section>
+
+<!-- ═══════════════ 08 弹层 ═══════════════ -->
+<section id="s08">
+  <div class="sechead">
+    <span class="idx">08</span>
+    <h2 data-i="s8">380pt 弹层</h2>
+    <p data-i="s8p">双环机身 + 8pt 缝隙；首屏核心读数控制在一屏内直读，空态只留单块 empty 与真实周期切换。</p>
+  </div>
+
+  <div class="popover">
+    <div class="popover-inner">
+      <div class="pop-head">
+        <span class="ptitle">AI 环境</span>
+        <span class="pbadge">M6 PRO · 12s</span>
+        <span style="flex:1"></span>
+        <button class="key quiet" style="padding:3px 6px;font-size:10px"><span data-i="open">打开</span></button>
+      </div>
+
+      <div class="hero" style="border:0;padding:0;background:transparent">
+        <div class="htop">
+          <span class="htitle" data-i="netSpeed">实时网速</span>
+          <span class="card-badge acc" style="margin-left:auto">live</span>
+        </div>
+        <div class="hval tone-acc num"><span data-roll="14.8">14.8</span><small>MB/s</small></div>
+        <div class="hsub">↓ 14.8 · ↑ 2.1 MB/s · Wi-Fi</div>
+        <svg class="spark" id="sparkPop" viewBox="0 0 100 30" preserveAspectRatio="none" style="height:26px"></svg>
+      </div>
+
+      <div class="pop-grid2">
+        <div class="card" style="min-height:70px">
+          <div class="card-head"><span class="card-label">CPU</span><span class="card-badge">10 核</span></div>
+          <div class="card-value tone-neutral num"><span data-roll="28">28</span><small>%</small></div>
+          <div class="track"><i style="width:28%"></i></div>
+        </div>
+        <div class="card" style="min-height:70px">
+          <div class="card-head"><span class="card-label">内存</span><span class="card-badge">压力正常</span></div>
+          <div class="card-value tone-neutral num"><span data-roll="62">62</span><small>%</small></div>
+          <div class="track"><i style="width:62%"></i></div>
+        </div>
+        <div class="card" style="min-height:70px">
+          <div class="card-head"><span class="card-label">磁盘</span></div>
+          <div class="card-value num"><span data-roll="184">184</span><small>GB</small></div>
+          <div class="track"><i class="warn" style="width:78%"></i></div>
+        </div>
+        <div class="card" style="min-height:70px">
+          <div class="card-head"><span class="card-label">蓝牙</span><span class="card-badge warn">低电量</span></div>
+          <div class="card-value tone-warn num"><span data-roll="18">18</span><small>%</small></div>
+          <div class="card-detail">AirPods Pro</div>
+        </div>
+      </div>
+
+      <div class="rows" style="border-top:1px solid var(--line);padding-top:4px">
+        <div class="row"><span class="rsym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="5.5"/></svg></span><span class="rtitle">Xcode</span><span class="rspacer"></span><span class="rsec">72%</span><span class="rval">4.2 GB</span></div>
+        <div class="row"><span class="rsym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/></svg></span><span class="rtitle">Cursor</span><span class="rspacer"></span><span class="rsec">41%</span><span class="rval">2.1 GB</span></div>
+      </div>
+
+      <div style="display:flex;gap:6px">
+        <button class="key primary" style="flex:1"><span data-i="clean">一键清理</span></button>
+        <button class="key" style="flex:1"><span data-i="keepAwake">屏幕常亮</span></button>
+      </div>
+    </div>
+  </div>
+  <div class="note">弹层内只允许 1 个 primary；此处 primary 为「一键清理」，切屏后自动让位给新页的真实主操作。</div>
+</section>
+
+<!-- ═══════════════ 09 主页面 ═══════════════ -->
+<section id="s09">
+  <div class="sechead">
+    <span class="idx">09</span>
+    <h2 data-i="s9">主页面（758pt 起）</h2>
+    <p data-i="s9p">顶部周期切换 → 3 列 KPI → 趋势柱阵 → 工具→模型树形。空态只留周期切换与单块 empty。</p>
+  </div>
+
+  <div class="page">
+    <div class="page-head">
+      <div style="display:flex;align-items:baseline;gap:8px">
+        <h3>AI 用量</h3>
+        <span class="psub">30 个本机工具 · 离线</span>
+      </div>
+      <div class="hactions">
+        <button class="key" style="font-size:11px"><span data-i="settings">偏好</span></button>
+      </div>
+    </div>
+
+    <div class="seg" id="winSeg2" style="width:210px">
+      <div class="thumb"></div>
+      <button data-w="0" aria-pressed="true">24 小时</button>
+      <button data-w="1" aria-pressed="false">7 天</button>
+      <button data-w="2" aria-pressed="false">30 天</button>
+    </div>
+
+    <div class="grid g3">
+      <div class="card">
+        <div class="card-head"><span class="card-label">Token 总量</span><span class="card-badge acc">近 24h</span></div>
+        <div class="card-value num"><span data-roll="4.15">4.15</span><small>M</small></div>
+        <div class="card-detail">较昨日 +18%</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-label">缓存命中率</span></div>
+        <div class="card-value tone-suc num"><span data-roll="91.4">91.4</span><small>%</small></div>
+        <div class="track"><i class="suc" style="width:91%"></i></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-label">解码速度</span></div>
+        <div class="card-value num"><span data-roll="58.2">58.2</span><small>tok/s</small></div>
+        <svg class="spark" id="sparkKpi" viewBox="0 0 100 20" preserveAspectRatio="none" style="height:20px"></svg>
+      </div>
+    </div>
+
+    <div class="module">
+      <div class="sub" style="margin:0 0 4px">趋势 · 24 段小时柱阵</div>
+      <div class="bars" id="barsTrend" style="height:64px"></div>
+    </div>
+
+    <div class="grid g2">
+      <div class="module">
+        <div class="sub" style="margin:0 0 6px">模型消耗</div>
+        <div class="rows">
+          <div class="row"><span class="rtitle">claude-opus-4</span><span class="rspacer"></span><span class="rprog"><i style="width:78%"></i></span><span class="rsec">1.92M</span></div>
+          <div class="row"><span class="rtitle">claude-sonnet-4</span><span class="rspacer"></span><span class="rprog"><i style="width:38%"></i></span><span class="rsec">0.92M</span></div>
+          <div class="row"><span class="rtitle">gpt-5-codex</span><span class="rspacer"></span><span class="rprog"><i style="width:53%"></i></span><span class="rsec">1.31M</span></div>
+        </div>
+      </div>
+      <div class="module">
+        <div class="sub" style="margin:0 0 6px">工具分布</div>
+        <div class="rows">
+          <div class="row"><span class="rsym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3 12V6l5-3 5 3v6"/></svg></span><span class="rtitle">Claude Code</span><span class="rspacer"></span><span class="rsec">57%</span></div>
+          <div class="row"><span class="rsym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/></svg></span><span class="rtitle">Codex</span><span class="rspacer"></span><span class="rsec">31%</span></div>
+          <div class="row"><span class="rsym"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="5.5"/></svg></span><span class="rtitle">Qoder</span><span class="rspacer"></span><span class="rsec">12%</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════ 10 宿主定时 ═══════════════ -->
+<section id="s10">
+  <div class="sechead">
+    <span class="idx">10</span>
+    <h2 data-i="s10">host.schedule · 时间槽与补发</h2>
+    <p data-i="s10p">2.0.0 新增。宿主拥有时钟与幂等簿记：每槽最多触发一次，睡眠/重启期间错过的多槽合并为一次推送并给出 lateBySeconds。</p>
+  </div>
+
+  <div class="grid g2" style="gap:10px">
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">interval 30m + 休眠合并</div>
+      <div class="timeline" id="tlInterval"></div>
+      <div class="note">7 个错过的槽合并为 1 次 <code>plugin.scheduleFired</code>，迟到 2h14m。插件自行决定补做或跳过（行情轮询直接跳过、定时断网按宽限判定）。</div>
+    </div>
+
+    <div class="module">
+      <div class="sub" style="margin:0 0 8px">daily 22:30 · 工作日断网</div>
+      <div class="timeline" id="tlDaily"></div>
+      <div class="note">宿主不积压补发。插件未运行 / 已停用 / 熔断时，槽位<b>不触发也不排队</b>——UI 必须显式告知「本次将在下次启动补判」而不是假装执行过。</div>
+    </div>
+  </div>
+
+  <table class="spec" style="margin-top:12px">
+    <tr><th style="width:150px">kind</th><th style="width:190px">参数</th><th>语义</th></tr>
+    <tr><td><code>interval</code></td><td><code>everySeconds</code> 60…604800</td><td>固定间隔；合并迟到槽，适合指标轮询</td></tr>
+    <tr><td><code>daily</code></td><td><code>hour</code>/<code>minute</code> + 可选 ISO <code>weekdays</code></td><td>每日定点（1=周一…7=周日）；休眠跨过则合并到唤醒后首推</td></tr>
+    <tr><td><code>once</code></td><td>将来的 ISO <code>at</code></td><td>一次性；用于「1 小时后提醒」类交互</td></tr>
+  </table>
+  <div class="note">每插件上限 16 条；同一 id 再次 set 会重置该定时（含已触发簿记）。缺 <code>host.schedule</code> 的旧宿主必须保留自建定时作为降级路径。</div>
+</section>
+
+<!-- ═══════════════ 11 字段映射 ═══════════════ -->
+<section id="s11">
+  <div class="sechead">
+    <span class="idx">11</span>
+    <h2 data-i="s11">字段映射与验收</h2>
+    <p data-i="s11p">声明式字段 → 宿主渲染形态；插件不产生像素。</p>
+  </div>
+
+  <table class="spec">
+    <tr><th style="width:210px">声明式字段</th><th style="width:170px">宿主形态</th><th>使用纪律</th></tr>
+    <tr><td><code>metrics style:"bento"</code></td><td>6pt 独立闭合模块网格</td><td>首屏核心读数首选；纯读数卡自动双居中，不填 <code>progress:0</code></td></tr>
+    <tr><td><code>rings</code> (1–4)</td><td>12 刻度精密表盘</td><td>多周期额度；纯百分比自动隐藏顶部大字</td></tr>
+    <tr><td><code>miniBars</code> (2–24)</td><td>1.5pt 切削 VU 微柱</td><td>多核/多节点并发；高负载自动琥珀</td></tr>
+    <tr><td><code>sparkline</code> (≤60)</td><td>实线主轨 + 虚线次轨</td><td>速率/吞吐/延迟趋势；零渐变零发光</td></tr>
+    <tr><td><code>progress</code> + <code>visual.form</code></td><td>细轨 / segments / ring / readout</td><td>只表达比例；形态由插件选、像素由宿主给；未知 form 降级不丢块</td></tr>
+    <tr><td><code>unit</code> (≤12)</td><td>光学值/单位基线拆分</td><td>显式声明单位，避免宿主词表猜测</td></tr>
+    <tr><td><code>list layout:"compact"</code></td><td>28–32pt 仪器数据行</td><td>明细/进程/服务首选；<code>secondaryValue</code> 与 <code>badge</code> 同值自动去重</td></tr>
+    <tr><td><code>indentLevel</code> 0–2</td><td>树形：1pt 竖脊 + 6pt 圆点 + 24pt 级进</td><td>「工具 → 模型」两级归属</td></tr>
+    <tr><td><code>type:"bars"</code> (≤32)</td><td>竖向 VU 柱阵 + 1pt 基线</td><td>需明确核心/通道标签的矩阵；启用后不在卡内重复 miniBars</td></tr>
+    <tr><td><code>type:"hero"</code></td><td>全宽核心遥测面板</td><td>每页至多 1 个，唯一绝对核心指标</td></tr>
+    <tr><td><code>headerActions</code></td><td>4pt 切削键帽，单行不折行</td><td>≤ 2 个高频动作；每页 ≤ 1 个 primary；禁止放刷新</td></tr>
+    <tr><td><code>actions</code> 唯一 primary + 切换项</td><td>信号橙滑块反色阻尼</td><td>周期/排序类切换</td></tr>
+    <tr><td><code>form</code></td><td>硬件弹窗（≤12 字段）</td><td>密钥必须 <code>type:"secret"</code>，经 <code>host.secrets.*</code></td></tr>
+    <tr><td><code>filePicker</code></td><td>原生 NSOpenPanel</td><td>需 <code>ui.filePicker</code>；缺失时降级手动路径，零 RPC 超时风险</td></tr>
+    <tr><td><code>optionsSchema</code></td><td>空数组则隐藏设置入口</td><td>≤ 2 项；禁止轮询秒数、禁止与页面切换重复的默认项</td></tr>
+    <tr><td><code>host.schedule</code></td><td>宿主时钟 + 幂等时间槽</td><td>≤16 条；合并迟到、不排队；缺能力保留自建定时</td></tr>
+  </table>
+
+  <div class="sub">发版门禁（本稿逐项自检通过）</div>
+  <div class="grid g2">
+    <div class="module">
+      <div class="note" style="margin:0;line-height:2">
+        ☑ 零硬编码色值 / 零 Emoji / 零 WebView / 零毛玻璃<br>
+        ☑ 单卡有色语义 ≤ 2，每页 primary ≤ 1<br>
+        ☑ 16 套主题下无截断、无重叠、无重复徽章<br>
+        ☑ 空态只留单块 empty，绝不伪造 0 或 "0%"<br>
+        ☑ 中英实时切换（顶部 Locale 可验证）
+      </div>
+    </div>
+    <div class="module">
+      <div class="note" style="margin:0;line-height:2">
+        ☑ 全部动效共用 4 档时长 + 2 条曲线<br>
+        ☑ 减少动态效果 / Reduce Motion 即时化<br>
+        ☑ block.id 与 action.id 刷新前后稳定<br>
+        ☑ 380pt 弹层首屏一屏直读<br>
+        ☑ 未知块 / 未知 form / 未知 tone 一律降级不丢块
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<script>
+/* ═══════════ 主题 ═══════════ */
+const THEMES = [
+  ['warm-white','暖白',['#ECEAE3','#D24514']],
+  ['pure-white','纯白',['#FFFFFF','#D24514']],
+  ['ivory','象牙',['#F4F0E4','#C2410C']],
+  ['sand','米砂',['#E8E2D6','#C64A16']],
+  ['mist','雾蓝',['#E4E8EA','#C84413']],
+  ['sage','苔绿',['#E6E9E0','#C24A15']],
+  ['clay','砖瓦',['#E9E1DC','#C03E12']],
+  ['porcelain','冷瓷',['#EAEDF1','#C84614']],
+  ['warm-charcoal','暖炭',['#161614','#FF6B35']],
+  ['oled','纯黑 OLED',['#000000','#FF6B35']],
+  ['slate','石板',['#15181B','#FF7040']],
+  ['olive','深橄榄',['#16190F','#FF7135']],
+  ['navy','藏青',['#0F1620','#FF7A3D']],
+  ['umber','棕褐',['#1A1410','#FF7B3A']],
+  ['graphite','石墨',['#191A1A','#FF6F3B']],
+  ['moss','墨绿',['#0E1512','#FF7340']]
+];
+const themesEl = document.getElementById('themes');
+const themeName = document.getElementById('themeName');
+THEMES.forEach(([id,name,sw],i)=>{
+  const b = document.createElement('button');
+  b.dataset.theme = id; b.title = name;
+  b.innerHTML = '<i style="background:'+sw[0]+'"></i><i style="background:'+sw[1]+';clip-path:inset(58% 0 0 0)"></i>';
+  b.setAttribute('aria-pressed', i===0 ? 'true':'false');
+  b.onclick = ()=> applyTheme(id,name);
+  themesEl.appendChild(b);
+});
+function applyTheme(id,name){
+  document.documentElement.dataset.theme = id;
+  [...themesEl.children].forEach(b=>b.setAttribute('aria-pressed', b.dataset.theme===id?'true':'false'));
+  themeName.textContent = name;
+  refreshVars();
+}
+function refreshVars(){
+  const cs = getComputedStyle(document.documentElement);
+  document.querySelectorAll('[data-var]').forEach(el=>{
+    const v = cs.getPropertyValue(el.dataset.var).trim();
+    el.textContent = v.toUpperCase();
+  });
+}
+
+/* ═══════════ 双语 ═══════════ */
+const I18N = {
+  zh:{s1:'材质与令牌',s1p:'插件只能声明语义 tone；色值、像素与主题由宿主拥有。切换顶部 16 套主题可验证全部组件自动适配。',
+      s2:'Bento 读数卡与单标量形态',s2p:'progress 只声明"有比例"，形态由 visual.form 决定：缺省细轨 / segments / ring / readout。纯读数卡由宿主自动双居中。',
+      s3:'环表 · 微柱 · 示波 · 柱阵',s3p:'12 刻度精密表盘带平头切角刻度槽；VU 微柱为 1.5pt 切削矩形；示波线零渐变零发光。',
+      s4:'紧凑列表与树形层级',s4p:'layout:"compact" 行高 28–32pt；indentLevel 1–2 自动切换树形：1pt 竖脊 + 6pt 前导圆点 + 24pt 级进缩进。',
+      s5:'操作件与表单',s5p:'每页至多 1 个 primary；顶栏 headerActions ≤ 2 个且单行不折行；刷新永远交给宿主 [↻]。',
+      s6:'动效规范',s6p:'全站只允许阻尼缓出，零果冻弹跳。开启 Reduce Motion 或系统无障碍开关后，全部动效即时化。',
+      s7:'菜单栏载荷',s7p:'多插件串联：当前项信号橙展开全名，其余收敛为单色图标键帽；≥10 个自动折叠为 +N ▾。compactText 不加任何前缀。',
+      s8:'380pt 弹层',s8p:'双环机身 + 8pt 缝隙；首屏核心读数控制在一屏内直读，空态只留单块 empty 与真实周期切换。',
+      s9:'主页面（758pt 起）',s9p:'顶部周期切换 → 3 列 KPI → 趋势柱阵 → 工具→模型树形。空态只留周期切换与单块 empty。',
+      s10:'host.schedule · 时间槽与补发',s10p:'2.0.0 新增。宿主拥有时钟与幂等簿记：每槽最多触发一次，睡眠/重启期间错过的多槽合并为一次推送并给出 lateBySeconds。',
+      s11:'字段映射与验收',s11p:'声明式字段 → 宿主渲染形态；插件不产生像素。',
+      addApi:'添加 API 服务',manage:'管理',dismiss:'知道了',silentUpd:'静默自动更新',baseUrl:'API 地址',apiKey:'API Key',
+      authT:'定位授权未开启',authP:'当前无法读取 Wi-Fi 名称，限定名单暂不生效。',
+      keyT:'凭据已失效',keyP:'该服务的 Key 被拒绝，额度读取已暂停。',
+      emptyT:'尚未接入额度',emptyP:'本机已登录的 AI 工具将自动识别，也可添加自定义 API。',
+      clean:'一键清理',keepAwake:'屏幕常亮',open:'打开',netSpeed:'实时网速',settings:'偏好',
+      mPress:'按压反馈',mSlide:'滑块与选轨',mEnter:'内容入场',mNum:'数值滚动 numericText',
+      mPop:'弹层高度伸缩',mBreath:'活跃态呼吸',press:'按住我',roll:'刷新数值',running:'执行中'},
+  en:{s1:'Materials & Tokens',s1p:'Plugins may only declare semantic tones; color, pixels and theme belong to the host. Switch any of the 16 themes above to verify every component adapts.',
+      s2:'Bento Readouts & Scalar Forms',s2p:'progress declares only a ratio; the form comes from visual.form: default track / segments / ring / readout. Pure readout cards are centered by the host.',
+      s3:'Dials · Micro-bars · Scope · Columns',s3p:'12-tick precision dial with butt-capped slots; VU micro-bars are 1.5pt cut rectangles; scope lines carry no gradient or glow.',
+      s4:'Compact Lists & Tree Depth',s4p:'layout:"compact" rows are 28–32pt; indentLevel 1–2 switches to tree: 1pt spine, 6pt lead dot, 24pt step indent.',
+      s5:'Controls & Forms',s5p:'At most one primary per page; headerActions ≤ 2 and never wrap; refresh always belongs to the host [↻].',
+      s6:'Motion Spec',s6p:'Damped ease-out only, zero jelly bounce. Reduce Motion collapses every transition to instant.',
+      s7:'Menu Bar Payload',s7p:'Multi-plugin strip: the active item expands in signal orange, the rest collapse to mono icon keys; 10+ folds into +N ▾. compactText carries no prefix.',
+      s8:'380pt Popover',s8p:'Double-ring chassis with 8pt gaps; core readouts must fit one screen, empty state keeps a single empty block and a real period switch.',
+      s9:'Main Page (758pt+)',s9p:'Period switch → 3-column KPIs → trend columns → tool-to-model tree. Empty state keeps only the switch and one empty block.',
+      s10:'host.schedule · Slots & Coalescing',s10p:'New in 2.0.0. The host owns the clock and idempotent bookkeeping: one fire per slot, missed slots coalesce into a single push with lateBySeconds.',
+      s11:'Field Mapping & Sign-off',s11p:'Declarative field → host form; the plugin never produces pixels.',
+      addApi:'Add API Service',manage:'Manage',dismiss:'Dismiss',silentUpd:'Silent auto-update',baseUrl:'API base URL',apiKey:'API Key',
+      authT:'Location access is off',authP:'The Wi-Fi name cannot be read, so the allowlist is inactive.',
+      keyT:'Credential rejected',keyP:'This service rejected its key; quota reads are paused.',
+      emptyT:'No quotas yet',emptyP:'Signed-in local AI tools appear automatically, or add a custom API.',
+      clean:'Clean Up',keepAwake:'Keep Awake',open:'Open',netSpeed:'Live speed',settings:'Preferences',
+      mPress:'Press feedback',mSlide:'Thumb & track',mEnter:'Content entrance',mNum:'Numeric roll',
+      mPop:'Popover resize',mBreath:'Active breathing',press:'Press me',roll:'New value',running:'Running'}
+};
+let LOC = 'zh';
+function applyLocale(l){
+  LOC = l;
+  document.documentElement.lang = l==='zh'?'zh-CN':'en';
+  document.querySelectorAll('[data-i]').forEach(el=>{
+    const k = el.dataset.i; if(I18N[l][k]) el.textContent = I18N[l][k];
+  });
+  document.querySelectorAll('#locale button').forEach(b=>b.setAttribute('aria-pressed', b.dataset.loc===l?'true':'false'));
+  buildMenubars();
+  buildTimelines();
+  drawAll();
+}
+
+/* ═══════════ Reduce Motion ═══════════ */
+document.querySelectorAll('#motion button').forEach(b=>{
+  b.onclick = ()=>{
+    const off = b.dataset.mo === 'off';
+    document.documentElement.classList.toggle('rm', off);
+    document.querySelectorAll('#motion button').forEach(x=>x.setAttribute('aria-pressed', x===b?'true':'false'));
+  };
+});
+document.querySelectorAll('#locale button').forEach(b=> b.onclick = ()=> applyLocale(b.dataset.loc));
+
+/* ═══════════ 数字滚动（模拟 numericText） ═══════════ */
+function makeRoll(el, text){
+  el.innerHTML = '';
+  const wrap = document.createElement('span');
+  wrap.style.display='inline-flex'; wrap.style.alignItems='baseline';
+  [...text].forEach((ch,i)=>{
+    if(/[0-9]/.test(ch)){
+      const d = document.createElement('span');
+      d.style.cssText='display:inline-block;overflow:hidden;height:1em;line-height:1;position:relative;width:.57em;text-align:center';
+      const strip = document.createElement('span');
+      strip.style.cssText='display:block;transition:transform var(--d-slide) var(--e-slide)';
+      strip.innerHTML = [0,1,2,3,4,5,6,7,8,9].map(n=>'<b style="display:block;height:1em;font-weight:inherit">'+n+'</b>').join('');
+      strip.style.transform = 'translateY(-'+ch+'em)';
+      d.appendChild(strip); wrap.appendChild(d);
+      d.dataset.strip = '1';
+    } else {
+      const s = document.createElement('span');
+      s.textContent = ch; s.style.opacity = '.55';
+      wrap.appendChild(s);
+    }
+  });
+  el.appendChild(wrap);
+}
+function rollTo(el, text){
+  const strips = el.querySelectorAll('[data-strip]');
+  const digits = [...text].filter(c=>/[0-9]/.test(c));
+  if(strips.length !== digits.length){ makeRoll(el, text); return; }
+  strips.forEach((d,i)=>{ d.firstChild.style.transform = 'translateY(-'+digits[i]+'em)'; });
+}
+function initRolls(){
+  document.querySelectorAll('[data-roll]').forEach(el=>{
+    makeRoll(el, el.dataset.roll);
+    el.dataset.cur = el.dataset.roll;
+    el.dataset.orig = el.dataset.roll;
+  });
+}
+// 保持与初始值完全相同的整数位与小数位——位宽不跳变，只换数字
+function randRoll(el){
+  const orig = el.dataset.orig || el.dataset.cur || '0';
+  const [intPart, decPart] = orig.split('.');
+  const dec = decPart ? decPart.length : 0;
+  const lo = Math.pow(10, intPart.length - 1);
+  const hi = Math.pow(10, intPart.length) - 1;
+  let text = (lo + Math.random() * (hi - lo)).toFixed(dec);
+  if (text.length !== orig.length) text = orig;
+  rollTo(el, text);
+  el.dataset.cur = text;
+}
+
+/* ═══════════ 环形表盘 ═══════════ */
+function ringSVG(f, tone, label, valTxt){
+  const C = 50, R = 38;
+  let ticks = '';
+  for(let i=0;i<12;i++){
+    const a = (i/12)*Math.PI*2 - Math.PI/2;
+    const x1 = C + Math.cos(a)*(R+5), y1 = C + Math.sin(a)*(R+5);
+    const x2 = C + Math.cos(a)*(R+8.5), y2 = C + Math.sin(a)*(R+8.5);
+    ticks += '<line class="tk" x1="'+x1.toFixed(1)+'" y1="'+y1.toFixed(1)+'" x2="'+x2.toFixed(1)+'" y2="'+y2.toFixed(1)+'"/>';
+  }
+  const dash = (f*100).toFixed(1);
+  return '<div class="ring '+tone+'">'
+    + '<svg viewBox="0 0 100 100">'
+    + ticks
+    + '<circle class="trackc" cx="50" cy="50" r="'+R+'"/>'
+    + '<circle class="arcc" cx="50" cy="50" r="'+R+'" pathLength="100" stroke-dasharray="100" stroke-dashoffset="'+(100-dash)+'" transform="rotate(-90 50 50)"/>'
+    + '<text class="rv" x="50" y="53" text-anchor="middle">'+valTxt+'</text>'
+    + '</svg>'
+    + '<div class="rl">'+label+'</div>'
+    + '</div>';
+}
+function buildRings(){
+  const host = document.getElementById('ringsDemo');
+  if(!host) return;
+  const L = LOC==='zh' ? ['5H','周','月','积分'] : ['5H','Week','Month','Credits'];
+  const data = [[0.72,'acc',L[0],'72'],[0.38,'warn',L[1],'38'],[0.91,'suc',L[2],'91'],[0.55,'neutral',L[3],'4.9k']];
+  host.innerHTML = data.map(([f,t,l,v])=>ringSVG(f,t,l,v)).join('');
+}
+
+/* ═══════════ 图表 ═══════════ */
+function sparkPath(data, w, h){
+  const n = data.length;
+  return data.map((v,i)=>{
+    const x = (i/(n-1))*w;
+    const y = h - v*h;
+    return (i?'L':'M')+x.toFixed(2)+' '+y.toFixed(2);
+  }).join(' ');
+}
+function drawSpark(id, data, dual){
+  const svg = document.getElementById(id);
+  if(!svg) return;
+  const w = 100, h = 30;
+  svg.setAttribute('viewBox','0 0 '+w+' '+h);
+  let html = '<path class="line" d="'+sparkPath(data,w,h)+'"/>';
+  if(dual){
+    const d2 = data.map(v=>Math.min(1, Math.max(0.05, v*0.62 + 0.12)));
+    html += '<path class="line2" d="'+sparkPath(d2,w,h)+'"/>';
+  }
+  svg.innerHTML = html;
+}
+const S1 = [.18,.32,.26,.44,.38,.55,.49,.66,.58,.74,.68,.86,.78,.92,.84,.72,.88,.95,.86,.91];
+const S2 = [.22,.18,.34,.28,.42,.36,.5,.44,.58,.52,.66,.7,.62,.74,.8,.72,.86,.78];
+
+function drawMini(id, n, vals){
+  const host = document.getElementById(id);
+  if(!host) return;
+  host.innerHTML = '';
+  for(let i=0;i<n;i++){
+    const s = document.createElement('span');
+    const v = vals[i % vals.length];
+    s.style.height = Math.max(8, v*100)+'%';
+    if(v > .86) s.classList.add('max'); else if(v > .68) s.classList.add('hot');
+    host.appendChild(s);
+  }
+}
+function drawBars(id, vals, labels){
+  const host = document.getElementById(id);
+  if(!host) return;
+  host.innerHTML = '';
+  vals.forEach((v,i)=>{
+    const col = document.createElement('div');
+    col.className = 'col';
+    const i2 = document.createElement('i');
+    i2.style.height = Math.max(4, v*100)+'%';
+    if(v > .88) i2.classList.add('acc'); else if(v > .7) i2.classList.add('warn');
+    col.appendChild(i2);
+    if(labels){
+      const b = document.createElement('b');
+      b.textContent = labels[i];
+      col.appendChild(b);
+    }
+    host.appendChild(col);
+  });
+}
+function drawSegs(){
+  const host = document.getElementById('segDemo');
+  if(!host) return;
+  host.innerHTML = '';
+  for(let i=0;i<16;i++){
+    const s = document.createElement('span');
+    if(i < 12) s.className = 'on';
+    host.appendChild(s);
+  }
+}
+
+/* ═══════════ 表单形态切换 ═══════════ */
+function bindSeg(segEl, attr, onPick){
+  const btns = [...segEl.querySelectorAll('button')];
+  const thumb = segEl.querySelector('.thumb');
+  function place(){
+    const active = segEl.querySelector('button[aria-pressed="true"]');
+    if(!active || !thumb) return;
+    thumb.style.width = (active.offsetWidth - 0) + 'px';
+    thumb.style.transform = 'translateX(' + (active.offsetLeft - 2) + 'px)';
+  }
+  btns.forEach(b=>{
+    b.onclick = ()=>{
+      btns.forEach(x=>x.setAttribute('aria-pressed', x===b?'true':'false'));
+      place();
+      onPick && onPick(b.dataset[attr], btns.indexOf(b));
+    };
+  });
+  requestAnimationFrame(place);
+  window.addEventListener('resize', place);
+  return place;
+}
+function renderForm(form){
+  const slot = document.getElementById('formSlot');
+  const card = document.getElementById('formCard');
+  card.querySelector('.card-value').style.display = form==='ring' ? 'none' : '';
+  if(form==='track'){
+    slot.innerHTML = '<div class="track"><i class="acc" style="width:91.4%"></i></div>';
+  } else if(form==='segments'){
+    let s = '<div class="segments">';
+    for(let i=0;i<16;i++) s += '<span class="'+(i<15?'on':'')+'"></span>';
+    slot.innerHTML = s + '</div>';
+  } else if(form==='ring'){
+    slot.innerHTML = '<div class="rings" style="margin-top:4px">' + ringSVG(.914,'suc','命中率','91.4') + '</div>';
+  } else {
+    slot.innerHTML = '<div style="height:12px"></div>';
+  }
+}
+
+/* ═══════════ 动效台 ═══════════ */
+function buildLadder(){
+  const host = document.getElementById('ladder');
+  if(!host) return;
+  const rows = [['press',120,34,false],['enter',210,56,false],['resize',240,64,false],['slide',260,70,true],['breathe',2400,100,false]];
+  host.innerHTML = rows.map(([n,ms,w,acc])=>
+    '<div class="dl"><em>'+n+'</em><div class="bar '+(acc?'acc':'')+'" style="width:'+w+'px"></div><span>'+ms+'ms</span></div>'
+  ).join('');
+}
+function replayEnter(){
+  const items = [...document.querySelectorAll('#enterStage .enter-item')];
+  items.forEach(i=>i.classList.remove('in'));
+  requestAnimationFrame(()=>{
+    items.forEach((i,idx)=>setTimeout(()=>i.classList.add('in'), idx*24 + 20));
+  });
+}
+function bindStages(){
+  const pop = document.getElementById('popBox');
+  pop.style.height = '30px';
+  pop.onclick = ()=>{ pop.style.height = pop.style.height==='30px' ? '132px' : '30px'; };
+  document.getElementById('enterStage').onclick = replayEnter;
+  const rollEl = document.querySelector('#rollStage [data-roll]') || document.querySelector('#rollStage');
+  document.getElementById('rollBtn').onclick = ()=>{
+    document.querySelectorAll('#rollStage [data-roll], .card-value [data-roll]').forEach(el=> randRoll(el));
+    replayEnter();
+  };
+}
+
+/* ═══════════ 菜单栏载荷 ═══════════ */
+const MB = [
+  ['cpu','Env','14.8 MB/s','acc'],
+  ['key.horizontal','Subs','72%',''],
+  ['chart.bar','Usage','4.15M',''],
+  ['timer','Tasks','3',''],
+  ['wifi.slash','Wi-Fi','22:30','warn'],
+  ['bolt','Trig','—',''],
+  ['chart.line.uptrend.xyaxis','Mkt','+0.8%','']
+];
+function svgIcon(kind){
+  const m = {
+    'cpu':'<rect x="3" y="3" width="10" height="10" rx="1.5"/><path d="M6 1v2M10 1v2M6 13v2M10 13v2M1 6h2M1 10h2M13 6h2M13 10h2"/>',
+    'key.horizontal':'<circle cx="5.5" cy="8" r="2.5"/><path d="M8 8h6"/>',
+    'chart.bar':'<path d="M2.5 13V8M6.5 13V4M10.5 13V6M14 13V9"/>',
+    'timer':'<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/>',
+    'wifi.slash':'<path d="M2 6.5A9 9 0 0 1 14 6.5M4.5 9.5a5.5 5.5 0 0 1 7 0"/><circle cx="8" cy="12.5" r=".8"/><path d="M2 2l12 12"/>',
+    'bolt':'<path d="M9 1.5 4 9h3.5L7 14.5 12 7H8.5z"/>',
+    'chart.line.uptrend.xyaxis':'<path d="M2 12l4-4 3 2 5-6"/><path d="M10 4h4v4"/>'
+  };
+  return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">'+(m[kind]||m['cpu'])+'</svg>';
+}
+function buildMenubars(){
+  const mk = (id, activeIdx, opts={})=>{
+    const host = document.getElementById(id); if(!host) return;
+    const list = opts.items || MB;
+    host.innerHTML = list.map((it,i)=>{
+      const [icon,name,val,tone] = it;
+      const active = i===activeIdx;
+      // 合同 v1.3.3：当前项信号橙展开全名，其余项收敛为单色图标键帽（不带数值文字）
+      if(!active){
+        return '<div class="mb-item" title="'+name+'">'
+          + '<span class="mbicon '+tone+'">'+svgIcon(icon)+'</span>'
+          + '</div>';
+      }
+      return '<div class="mb-item active">'
+        + '<span class="mbicon">'+svgIcon(icon)+'</span>'
+        + '<span>'+name+'</span>'
+        + '<span class="mbval '+tone+'">'+val+'</span>'
+        + (opts.live ? '<span class="live"></span>' : '')
+        + '</div>';
+    }).join('') + (opts.overflow ? '<span class="mb-overflow">+'+opts.overflow+' ▾</span>' : '');
+  };
+  mk('mbIdle', 0);
+  mk('mbActive', 0, {live:true, items: [['cpu','Env','62%','acc'],...MB.slice(1)]});
+  mk('mbWarn', 4, {items: MB.map((x,i)=> i===4?[x[0],x[1],'18%','crit']:x)});
+  mk('mbOverflow', 0, {overflow:6});
+}
+
+/* ═══════════ 时间轴 ═══════════ */
+function buildTimelines(){
+  const zh = LOC==='zh';
+  const a = document.getElementById('tlInterval');
+  if(a){
+    let ticks = '';
+    for(let i=0;i<=20;i++){
+      ticks += '<div class="tl-slot" style="left:'+(i/20*100)+'%"></div>';
+    }
+    // 休眠区间里错过的 7 个槽（期间宿主未运行，故宿主不会为它们排队）
+    let missed = '';
+    for(let i=0;i<7;i++){
+      missed += '<div class="tl-slot missed" style="left:'+(40 + i*3)+'%"></div>';
+    }
+    a.innerHTML =
+        '<div class="tl-sleep" style="left:38%;width:26%"><span>'+(zh?'休眠 / 宿主未运行':'asleep / host idle')+'</span></div>'
+      + '<div class="tl-base"></div>'
+      + ticks + missed
+      + '<div class="tl-merged" style="left:38%;width:26%"></div>'
+      + '<div class="tl-fired" style="left:66%"></div>'
+      + '<div class="tl-late" style="left:50%;top:36px">lateBySeconds = 8040s</div>'
+      + '<div class="tl-label" style="left:6px;top:44px">'+(zh?'每 30 分钟 1 槽':'1 slot / 30 min')+'</div>'
+      + '<div class="tl-label" style="left:6px;bottom:6px">'+(zh?'触发':'fire')+'</div>'
+      + '<div class="tl-label" style="left:68%;top:74px;transform:translateY(6px)">'+(zh?'唤醒后合并为 1 次推送':'coalesced into 1 push')+'</div>';
+  }
+  const d = document.getElementById('tlDaily');
+  if(d){
+    let ticks = '';
+    [0,6,16,26,46,56,66,76,86,94].forEach(p => ticks += '<div class="tl-slot" style="left:'+p+'%"></div>');
+    d.innerHTML =
+        '<div class="tl-sleep" style="left:14%;width:58%"><span>'+(zh?'宿主已退出':'host quit')+'</span></div>'
+      + '<div class="tl-base"></div>'
+      + ticks
+      + '<div class="tl-fired dim" style="left:26%"></div>'
+      + '<div class="tl-fired" style="left:86%"></div>'
+      + '<div class="tl-label" style="left:17%;top:40px">'+(zh?'不排队、不补发':'not queued')+'</div>'
+      + '<div class="tl-label" style="left:6px;top:74px;transform:translateY(6px)">22:30</div>'
+      + '<div class="tl-label" style="right:6px;top:74px;transform:translateY(6px)">'+(zh?'次日 22:30 正常触发':'next 22:30 fires')+'</div>';
+  }
+}
+
+/* ═══════════ 初始化 ═══════════ */
+function drawAll(){
+  drawSpark('sparkDemo', S1);
+  drawSpark('sparkPop', S1.slice(0,14));
+  drawSpark('sparkDual', S1, true);
+  drawSpark('sparkKpi', S2);
+  drawMini('miniDemo', 10, [.2,.34,.28,.5,.42,.66,.58,.78,.7,.9]);
+  drawMini('miniDemo2', 16, [.18,.3,.24,.44,.36,.58,.5,.72,.62,.84,.74,.9,.66,.8,.52,.4]);
+  drawSegs();
+  drawBars('barsDemo', [.22,.35,.18,.62,.48,.28,.74,.41,.55,.3], ['0','1','2','3','4','5','6','7','8','9']);
+  drawBars('barsTrend', [.12,.18,.24,.4,.52,.68,.44,.36,.58,.76,.62,.48,.3,.26,.42,.55,.7,.84,.66,.4,.28,.22,.16,.1]);
+  buildRings();
+}
+function init(){
+  applyTheme('warm-white','暖白');
+  initRolls();
+  buildLadder();
+  bindStages();
+  const formSeg = document.getElementById('formSeg');
+  const place = bindSeg(formSeg, 'form', f=> renderForm(f));
+  renderForm('track');
+  bindSeg(document.getElementById('winSeg'), 'w', ()=>clickFlash());
+  bindSeg(document.getElementById('winSeg2'), 'w', ()=>clickFlash());
+  bindSeg(document.getElementById('segDemo2'), 's', ()=>replayEnter());
+  document.getElementById('swDemo').onclick = e=>{
+    const b = e.currentTarget;
+    b.setAttribute('aria-pressed', b.getAttribute('aria-pressed')==='true'?'false':'true');
+  };
+  applyLocale('zh');
+  replayEnter();
+  setTimeout(()=>{ requestAnimationFrame(()=>{ bindSeg(document.getElementById('winSeg'),'w'); bindSeg(document.getElementById('winSeg2'),'w'); }); }, 60);
+}
+function clickFlash(){}
+document.addEventListener('DOMContentLoaded', init);
+</script>
+</body>
+</html>
