@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-08T05:21:13Z",
+  "updatedAt": "2026-12-08T06:38:15Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -328,15 +328,15 @@
       "id": "com.aibro.plugin.custom-triggers",
       "name": "自定义触发",
       "nameEn": "Custom Triggers",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "minHostVersion": "1.2.4",
-      "summary": "收录散落在文稿、桌面等位置的本地脚本，支持菜单栏一键触发、停止与定时自动执行。",
-      "summaryEn": "Organize scattered local scripts from Documents, Desktop, or anywhere—trigger in one click from the menu bar or run on custom schedules.",
+      "summary": "一键或自动触发本地脚本、.app 应用、文件/文件夹、Shell 命令、网址与 Apple 快捷指令，支持定时、Cron、唤醒、启动及文件变更触发。",
+      "summaryEn": "Trigger local scripts, .app apps, files/folders, shell commands, URLs, and Apple Shortcuts in 1 click or via schedules, cron, wake, launch, and file changes.",
       "icon": "bolt",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/custom-triggers-v1.0.1/custom-triggers-1.0.1-darwin-arm64.tar.gz",
-      "sha256": "2ead40204834bc05f58122ac482a351875b4808f9cb4d8cf1d3f94e915b31977",
-      "sizeBytes": 272383,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/custom-triggers-v1.1.0/custom-triggers-1.1.0-darwin-arm64.tar.gz",
+      "sha256": "ee2fd33bcc34a3fd23deadcf1b33c53363faaedbcd1cdccfebf6bb60d922bdf3",
+      "sizeBytes": 391160,
       "capabilities": [
         "companion",
         "ui.page",
@@ -358,15 +358,15 @@
       "permissions": [
         {
           "kind": "storage.pluginKV",
-          "reason": "在插件专属隔离目录本地保存已收录脚本清单、定时规则与最近执行记录，不上传网络。"
+          "reason": "在插件专属隔离目录本地保存触发清单、定时/事件规则与最近执行记录，不上传网络。"
         },
         {
           "kind": "process.userScripts",
-          "reason": "仅在你手动点击触发或到达你设定的定时计划时执行主动收录的本机脚本文件，不修改或删除原脚本。"
+          "reason": "仅在手动触发或命中已配置的定时/唤醒/启动/文件变更条件时执行你主动添加的脚本、.app 应用、命令、网址或快捷指令，不修改或删除原文件。"
         },
         {
           "kind": "host.notifications",
-          "reason": "在脚本执行失败（或按你的偏好在每次执行后）推送低频桌面提醒。"
+          "reason": "在触发失败（或按你的偏好在每次执行后）推送低频桌面提醒。"
         }
       ]
     }
