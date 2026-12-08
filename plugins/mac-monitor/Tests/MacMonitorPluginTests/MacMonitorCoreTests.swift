@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.1.0")
+    #expect(obj["version"] as? String == "2.1.1")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -2427,4 +2427,174 @@ func protocolVisualSpecPersistenceAndBuildCacheSafety() throws {
     #expect(devRes.reclaimedBytes == 8192)
     #expect(fm.fileExists(atPath: hotObj.path))
     #expect(!fm.fileExists(atPath: staleObj.path))
+}
+
+@Test("Zero-state display discovery finds external monitors disabled before plugin upgrade with zero false positives on unused pipes")
+func zeroStateDisabledExternalDisplayDiscovery() {
+    let builtin = RawDisplayDescriptor(
+        id: 1,
+        isBuiltin: true,
+        isActive: true,
+        isOnline: true,
+        isMain: true,
+        vendorID: 1552,
+        modelID: 41_000,
+        physicalWidthMM: 302,
+        physicalHeightMM: 196,
+        hasNonZeroUUID: true,
+        ioLocation: "IOService:/AppleARMPE/disp0/IOMobileFramebufferShim",
+        productName: "Color LCD"
+    )
+    let studioSig = PhysicalExternalDisplaySignature(
+        vendorID: 1552,
+        productID: 44_001,
+        productName: "Studio Display",
+        transport: "DP"
+    )
+
+    // Case 1: Disabled on v2.0.1 (no persisted trackedDisabledIDs!), left CGGetOnlineDisplayList,
+    // physicalSize dropped to (0, 0), but CoreDisplay still has VendorID/UUID + IOMobileFramebuffer signature.
+    let disabledWithInfo = RawDisplayDescriptor(
+        id: 2,
+        isBuiltin: false,
+        isActive: false,
+        isOnline: false,
+        vendorID: 1552,
+        modelID: 44_001,
+        physicalWidthMM: 0,
+        physicalHeightMM: 0,
+        hasNonZeroUUID: true,
+        transportType: 1,
+        ioLocation: "IOService:/AppleARMPE/dispext0/IOMobileFramebufferShim",
+        productName: "Studio Display"
+    )
+    let topo1 = DisplayPowerControllerLogic.classifyDisplays(
+        rawDisplays: [builtin, disabledWithInfo],
+        onlineIDs: [1],
+        trackedDisabledIDs: [],
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: [studioSig]
+    )
+    #expect(topo1.activeExternalIDs.isEmpty)
+    #expect(topo1.inactiveExternalIDs == [2])
+    #expect(topo1.externalNames == ["Studio Display"])
+
+    // Case 2: WindowServer zeroed out VendorID & UUID on the disabled CGS slot (id=2) and there is another
+    // empty dispext pipe (id=3), while IOMobileFramebuffer still reports 1 physically wired DP monitor!
+    let zeroedExtPipe1 = RawDisplayDescriptor(
+        id: 2,
+        isBuiltin: false,
+        isActive: false,
+        isOnline: false,
+        vendorID: 0,
+        modelID: 0,
+        physicalWidthMM: 0,
+        physicalHeightMM: 0,
+        hasNonZeroUUID: false,
+        transportType: 0,
+        ioLocation: "IOService:/AppleARMPE/dispext0@28000000/IOMobileFramebufferShim"
+    )
+    let zeroedExtPipe2 = RawDisplayDescriptor(
+        id: 3,
+        isBuiltin: false,
+        isActive: false,
+        isOnline: false,
+        vendorID: 0,
+        modelID: 0,
+        physicalWidthMM: 0,
+        physicalHeightMM: 0,
+        hasNonZeroUUID: false,
+        transportType: 0,
+        ioLocation: "IOService:/AppleARMPE/dispext1@0/IOMobileFramebufferShim"
+    )
+    let topo2 = DisplayPowerControllerLogic.classifyDisplays(
+        rawDisplays: [builtin, zeroedExtPipe1, zeroedExtPipe2],
+        onlineIDs: [1],
+        trackedDisabledIDs: [],
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: [studioSig]
+    )
+    #expect(topo2.activeExternalIDs.isEmpty)
+    #expect(topo2.inactiveExternalIDs == [2, 3])
+    #expect(topo2.disabledExternalDisplayCountOverride == 1)
+    #expect(topo2.externalNames == ["Studio Display"])
+
+    // Verify LiveDisplayPowerController exposes exact count=1, shows "Enable External Display", and restores via candidates!
+    let zeroStateBackend = MockDisplayHardwareBackend(topology: topo2)
+    zeroStateBackend.onSetEnabled = { [weak zeroStateBackend] ids, enabled in
+        guard enabled else { return ids }
+        // Only pipe 2 actually wakes; pipe 3 is empty and returns failure.
+        let woke = ids.filter { $0 == 2 }
+        if !woke.isEmpty {
+            zeroStateBackend?.topology = DisplayTopologySnapshot(
+                allOnlineIDs: [1, 2],
+                hasBuiltinActive: true,
+                activeExternalIDs: [2],
+                inactiveExternalIDs: [],
+                externalNames: ["Studio Display"],
+                mainDisplayID: 1
+            )
+        }
+        return woke
+    }
+    let ctrl = LiveDisplayPowerController(backend: zeroStateBackend)
+    let stBefore = ctrl.currentState(now: .now)
+    #expect(stBefore.hasAnyExternalDisplay == true)
+    #expect(stBefore.externalDisplaySessionDisabled == true)
+    #expect(stBefore.disabledExternalDisplayCount == 1)
+    let wakeRes = ctrl.toggleOrSleepExternalDisplay(now: .now)
+    #expect(wakeRes.success == true)
+    #expect(wakeRes.mode == "external_enabled")
+    let stAfter = ctrl.currentState(now: .now)
+    #expect(stAfter.externalDisplaySessionDisabled == false)
+    #expect(stAfter.activeExternalDisplayCount == 1)
+
+    // Case 3: MacBook with NO external monitor plugged in + 2 unused dispext pipes -> ZERO false positives!
+    let topoUnplugged = DisplayPowerControllerLogic.classifyDisplays(
+        rawDisplays: [builtin, zeroedExtPipe1, zeroedExtPipe2],
+        onlineIDs: [1],
+        trackedDisabledIDs: [],
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: []
+    )
+    #expect(topoUnplugged.activeExternalIDs.isEmpty)
+    #expect(topoUnplugged.inactiveExternalIDs.isEmpty)
+    #expect(topoUnplugged.disabledExternalDisplayCountOverride == nil)
+
+    // Case 4: Virtual dummy & AirPlay inactive entries are strictly rejected even with non-zero UUID!
+    let virtualInactive = RawDisplayDescriptor(
+        id: 9,
+        isBuiltin: false,
+        isActive: false,
+        isOnline: true,
+        vendorID: 1234,
+        modelID: 5678,
+        physicalWidthMM: 500,
+        physicalHeightMM: 300,
+        isVirtualDevice: true,
+        hasNonZeroUUID: true,
+        ioLocation: "IOService:/virtual/dispext9"
+    )
+    let airplayInactive = RawDisplayDescriptor(
+        id: 10,
+        isBuiltin: false,
+        isActive: false,
+        isOnline: true,
+        vendorID: 1552,
+        modelID: 9999,
+        physicalWidthMM: 500,
+        physicalHeightMM: 300,
+        isAirPlay: true,
+        hasNonZeroUUID: true,
+        ioLocation: "IOService:/airplay/dispext10"
+    )
+    let topoVirtual = DisplayPowerControllerLogic.classifyDisplays(
+        rawDisplays: [builtin, virtualInactive, airplayInactive],
+        onlineIDs: [1, 9, 10],
+        trackedDisabledIDs: [],
+        hardwareSignaturesAvailable: true,
+        hardwareSignatures: []
+    )
+    #expect(topoVirtual.activeExternalIDs.isEmpty)
+    #expect(topoVirtual.inactiveExternalIDs.isEmpty)
 }

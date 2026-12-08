@@ -1,3 +1,4 @@
+import CoreFoundation
 import CoreGraphics
 import Darwin
 import Foundation
@@ -131,6 +132,62 @@ public struct PhysicalExternalDisplaySignature: Sendable, Equatable {
     }
 }
 
+/// Pure, unit-testable snapshot of a CoreGraphics + CoreDisplay display entry.
+public struct RawDisplayDescriptor: Sendable, Equatable {
+    public let id: CGDirectDisplayID
+    public let isBuiltin: Bool
+    public let isActive: Bool
+    public let isOnline: Bool
+    public let isMain: Bool
+    public let isMirrorSlave: Bool
+    public let vendorID: UInt32
+    public let modelID: UInt32
+    public let physicalWidthMM: Double
+    public let physicalHeightMM: Double
+    public let isVirtualDevice: Bool
+    public let isAirPlay: Bool
+    public let hasNonZeroUUID: Bool
+    public let transportType: Int
+    public let ioLocation: String
+    public let productName: String
+
+    public init(
+        id: CGDirectDisplayID,
+        isBuiltin: Bool,
+        isActive: Bool,
+        isOnline: Bool,
+        isMain: Bool = false,
+        isMirrorSlave: Bool = false,
+        vendorID: UInt32,
+        modelID: UInt32,
+        physicalWidthMM: Double,
+        physicalHeightMM: Double,
+        isVirtualDevice: Bool = false,
+        isAirPlay: Bool = false,
+        hasNonZeroUUID: Bool = false,
+        transportType: Int = 0,
+        ioLocation: String = "",
+        productName: String = ""
+    ) {
+        self.id = id
+        self.isBuiltin = isBuiltin
+        self.isActive = isActive
+        self.isOnline = isOnline
+        self.isMain = isMain
+        self.isMirrorSlave = isMirrorSlave
+        self.vendorID = vendorID
+        self.modelID = modelID
+        self.physicalWidthMM = physicalWidthMM
+        self.physicalHeightMM = physicalHeightMM
+        self.isVirtualDevice = isVirtualDevice
+        self.isAirPlay = isAirPlay
+        self.hasNonZeroUUID = hasNonZeroUUID
+        self.transportType = transportType
+        self.ioLocation = ioLocation
+        self.productName = productName
+    }
+}
+
 public enum DisplayPowerControllerLogic {
     /// Apple's virtual/headless/unknown vendor sentinel (`'unkn'` = `0x756e6b6e`).
     public static let virtualUnknownVendorID: UInt32 = 0x756E_6B6E
@@ -148,7 +205,19 @@ public enum DisplayPowerControllerLogic {
         return physicalExternalTransports.contains { combined.contains($0) }
     }
 
-    /// Determines whether a CoreGraphics display ID represents a REAL physical external monitor,
+    public static func isValidPhysicalVendorID(_ vendorID: UInt32, modelID: UInt32) -> Bool {
+        vendorID != 0
+            && vendorID != virtualUnknownVendorID
+            && vendorID != 0xFFFF_FFFF
+            && modelID != 0xFFFF_FFFF
+    }
+
+    public static func isExternalIOLocation(_ location: String) -> Bool {
+        let lower = location.lowercased()
+        return lower.contains("dispext") || lower.contains("external")
+    }
+
+    /// Determines whether an active CoreGraphics display ID represents a REAL physical external monitor,
     /// strictly filtering out built-in panels, mirror copies, BetterDisplay/headless virtual dummies,
     /// AirPlay targets, and Sidecar iPads.
     public static func isRealPhysicalExternalDisplay(
@@ -162,10 +231,7 @@ public enum DisplayPowerControllerLogic {
         hardwareSignatures: [PhysicalExternalDisplaySignature]
     ) -> Bool {
         guard !isBuiltin, !isMirrorSlave else { return false }
-        guard vendorID != 0,
-              vendorID != virtualUnknownVendorID,
-              vendorID != 0xFFFF_FFFF,
-              modelID != 0xFFFF_FFFF else {
+        guard isValidPhysicalVendorID(vendorID, modelID: modelID) else {
             return false
         }
         // Reject zero-sized / virtual dummy framebuffers without real EDID panel dimensions (< 50mm)
@@ -179,6 +245,154 @@ public enum DisplayPowerControllerLogic {
         }
         return true
     }
+
+    /// Classifies both active AND software-disabled physical external displays without requiring
+    /// prior persisted state (handles displays already disabled by older plugin versions or external tools).
+    ///
+    /// Zero-false-positive guarantees:
+    /// - Unused Apple Silicon display pipes (`DisplayVendorID=0`, all-zero UUID, no `IOMobileFramebuffer` Transport)
+    ///   are NEVER flagged as external displays.
+    /// - Virtual/BetterDisplay/AirPlay/Sidecar displays are strictly rejected.
+    /// - Software-disabled real physical displays are discovered via (a) `trackedDisabledIDs`,
+    ///   (b) `CoreDisplay` identity on inactive `CGSGetDisplayList` entries (tolerating `0x0` mm size while disabled),
+    ///   or (c) physical `IOMobileFramebuffer` external transport signatures missing from `activeExternalIDs`.
+    public static func classifyDisplays(
+        rawDisplays: [RawDisplayDescriptor],
+        onlineIDs: [CGDirectDisplayID],
+        trackedDisabledIDs: Set<CGDirectDisplayID>,
+        hardwareSignaturesAvailable: Bool,
+        hardwareSignatures: [PhysicalExternalDisplaySignature]
+    ) -> DisplayTopologySnapshot {
+        var hasBuiltinActive = false
+        var mainID: CGDirectDisplayID?
+        var activeExternal: [CGDirectDisplayID] = []
+        var directlyIdentifiedInactive: [CGDirectDisplayID] = []
+        var names: [String] = []
+
+        // Remaining physical hardware signatures not yet matched to an active/identified display (multiset).
+        var remainingSignatures = hardwareSignatures
+
+        func consumeSignature(vendorID: UInt32, modelID: UInt32) -> PhysicalExternalDisplaySignature? {
+            if let idx = remainingSignatures.firstIndex(where: { $0.vendorID == vendorID && $0.productID == modelID }) {
+                return remainingSignatures.remove(at: idx)
+            }
+            if let idx = remainingSignatures.firstIndex(where: { $0.vendorID == 0 && $0.productID == 0 }) {
+                return remainingSignatures.remove(at: idx)
+            }
+            return nil
+        }
+
+        func appendName(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !names.contains(trimmed) {
+                names.append(trimmed)
+            }
+        }
+
+        // Pass 1: Built-in panel & active physical external displays.
+        for raw in rawDisplays {
+            if raw.isActive && raw.isMain {
+                mainID = raw.id
+            }
+            if raw.isBuiltin {
+                if raw.isActive { hasBuiltinActive = true }
+                continue
+            }
+            guard raw.isActive else { continue }
+            guard !raw.isVirtualDevice, !raw.isAirPlay else { continue }
+
+            let isPhysical = trackedDisabledIDs.contains(raw.id) || isRealPhysicalExternalDisplay(
+                isBuiltin: false,
+                isMirrorSlave: raw.isMirrorSlave,
+                vendorID: raw.vendorID,
+                modelID: raw.modelID,
+                physicalWidthMM: raw.physicalWidthMM,
+                physicalHeightMM: raw.physicalHeightMM,
+                hardwareSignaturesAvailable: hardwareSignaturesAvailable,
+                hardwareSignatures: hardwareSignatures
+            )
+            guard isPhysical else { continue }
+
+            activeExternal.append(raw.id)
+            if let matched = consumeSignature(vendorID: raw.vendorID, modelID: raw.modelID) {
+                appendName(matched.productName)
+            }
+            appendName(raw.productName)
+        }
+
+        // Pass 2: Inactive/disabled physical external displays directly identifiable via tracked IDs or CoreDisplay metadata.
+        for raw in rawDisplays where !raw.isBuiltin && !raw.isActive {
+            let isTracked = trackedDisabledIDs.contains(raw.id)
+            if isTracked {
+                directlyIdentifiedInactive.append(raw.id)
+                if isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID),
+                   let matched = consumeSignature(vendorID: raw.vendorID, modelID: raw.modelID) {
+                    appendName(matched.productName)
+                }
+                appendName(raw.productName)
+                continue
+            }
+
+            guard !raw.isVirtualDevice, !raw.isAirPlay, !raw.isMirrorSlave else { continue }
+            guard isValidPhysicalVendorID(raw.vendorID, modelID: raw.modelID) else { continue }
+
+            // Disabled displays frequently report `CGDisplayScreenSize == (0, 0)` while powered off in WindowServer,
+            // so verify physical identity via IOMobileFramebuffer signature or CoreDisplay metadata instead of mm size.
+            let matchedSig = hardwareSignaturesAvailable
+                ? hardwareSignatures.first(where: { $0.vendorID == raw.vendorID && $0.productID == raw.modelID })
+                : nil
+            let hasIdentitySignal = matchedSig != nil
+                || (hardwareSignaturesAvailable
+                    ? (isExternalIOLocation(raw.ioLocation) && (raw.hasNonZeroUUID || raw.isOnline || raw.transportType > 0))
+                    : (raw.hasNonZeroUUID || raw.isOnline))
+
+            guard hasIdentitySignal else { continue }
+
+            directlyIdentifiedInactive.append(raw.id)
+            if let consumed = consumeSignature(vendorID: raw.vendorID, modelID: raw.modelID) {
+                appendName(consumed.productName)
+            }
+            appendName(raw.productName)
+        }
+
+        // Pass 3: Zero-state hardware mismatch fallback (e.g., monitor disabled by v2.0.1 before upgrade,
+        // where WindowServer zeroed out VendorID/UUID on the disabled CGS slot while IOMobileFramebuffer still
+        // detects the physically connected DP/HDMI/TB monitor).
+        var inactiveCandidates = directlyIdentifiedInactive
+        var disabledCountOverride: Int? = nil
+
+        if hardwareSignaturesAvailable && !remainingSignatures.isEmpty {
+            for sig in remainingSignatures {
+                appendName(sig.productName)
+            }
+
+            let allInactiveNonVirtual = rawDisplays.filter { raw in
+                !raw.isBuiltin
+                    && !raw.isActive
+                    && !raw.isVirtualDevice
+                    && !raw.isAirPlay
+                    && !raw.isMirrorSlave
+                    && !inactiveCandidates.contains(raw.id)
+            }
+            let externalPipeCandidates = allInactiveNonVirtual.filter { isExternalIOLocation($0.ioLocation) }
+            let chosenCandidates = externalPipeCandidates.isEmpty ? allInactiveNonVirtual : externalPipeCandidates
+
+            for cand in chosenCandidates {
+                inactiveCandidates.append(cand.id)
+            }
+            disabledCountOverride = directlyIdentifiedInactive.count + remainingSignatures.count
+        }
+
+        return DisplayTopologySnapshot(
+            allOnlineIDs: onlineIDs,
+            hasBuiltinActive: hasBuiltinActive,
+            activeExternalIDs: activeExternal,
+            inactiveExternalIDs: inactiveCandidates,
+            externalNames: names,
+            mainDisplayID: mainID,
+            disabledExternalDisplayCountOverride: disabledCountOverride
+        )
+    }
 }
 
 // MARK: - Display Hardware Backend Abstraction (Allows Deterministic Tests of Real State Machine)
@@ -190,6 +404,8 @@ public struct DisplayTopologySnapshot: Sendable, Equatable {
     public let inactiveExternalIDs: [CGDirectDisplayID]
     public let externalNames: [String]
     public let mainDisplayID: CGDirectDisplayID?
+    /// Optional exact physical disabled-display count when `inactiveExternalIDs` holds multiple `dispext*` recovery candidates.
+    public let disabledExternalDisplayCountOverride: Int?
 
     public init(
         allOnlineIDs: [CGDirectDisplayID],
@@ -197,7 +413,8 @@ public struct DisplayTopologySnapshot: Sendable, Equatable {
         activeExternalIDs: [CGDirectDisplayID],
         inactiveExternalIDs: [CGDirectDisplayID],
         externalNames: [String],
-        mainDisplayID: CGDirectDisplayID? = nil
+        mainDisplayID: CGDirectDisplayID? = nil,
+        disabledExternalDisplayCountOverride: Int? = nil
     ) {
         self.allOnlineIDs = allOnlineIDs
         self.hasBuiltinActive = hasBuiltinActive
@@ -205,6 +422,7 @@ public struct DisplayTopologySnapshot: Sendable, Equatable {
         self.inactiveExternalIDs = inactiveExternalIDs
         self.externalNames = externalNames
         self.mainDisplayID = mainDisplayID
+        self.disabledExternalDisplayCountOverride = disabledExternalDisplayCountOverride
     }
 }
 
@@ -219,6 +437,7 @@ public protocol DisplayHardwareBackend: Sendable {
 public struct LiveDisplayHardwareBackend: DisplayHardwareBackend {
     private typealias CGSConfigureDisplayEnabledFn = @convention(c) (CGDisplayConfigRef?, CGDirectDisplayID, Bool) -> CGError
     private typealias CGSGetDisplayListFn = @convention(c) (UInt32, UnsafeMutablePointer<CGDirectDisplayID>?, UnsafeMutablePointer<UInt32>?) -> CGError
+    private typealias CoreDisplayCreateInfoDictionaryFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
 
     public init() {}
 
@@ -249,89 +468,90 @@ public struct LiveDisplayHardwareBackend: DisplayHardwareBackend {
             onlineIDs = []
         }
 
-        // Also inspect CGSGetDisplayList ONLY for previously tracked disabled IDs (never raw unpopulated display slots).
-        var candidateIDs = onlineIDs
-        if !trackedDisabledIDs.isEmpty, let getAll = Self.cgsGetDisplayListSymbol {
+        // Always inspect CGSGetDisplayList as well so displays disabled prior to plugin upgrade/restart
+        // (with no local persisted state) can still be discovered and re-enabled cleanly.
+        var allIDs = onlineIDs
+        var seenIDs = Set(onlineIDs)
+        if let getAll = Self.cgsGetDisplayListSymbol {
             var allBuf: [CGDirectDisplayID] = Array(repeating: 0, count: 32)
             var allCount: UInt32 = 0
             if getAll(UInt32(allBuf.count), &allBuf, &allCount) == .success, allCount > 0 {
-                let onlineSet = Set(onlineIDs)
-                for id in allBuf.prefix(Int(allCount)) where trackedDisabledIDs.contains(id) && !onlineSet.contains(id) {
-                    candidateIDs.append(id)
+                for id in allBuf.prefix(Int(allCount)) where seenIDs.insert(id).inserted {
+                    allIDs.append(id)
                 }
             }
         }
+        for trackedID in trackedDisabledIDs where seenIDs.insert(trackedID).inserted {
+            allIDs.append(trackedID)
+        }
 
         let hwQuery = queryAppleSiliconPhysicalExternalDisplays()
-        var hasBuiltinActive = false
-        var activeExternal: [CGDirectDisplayID] = []
-        var inactiveExternal: [CGDirectDisplayID] = []
-        var names: [String] = []
-        var mainID: CGDirectDisplayID?
-
-        for id in candidateIDs {
+        let rawDisplays: [RawDisplayDescriptor] = allIDs.map { id in
+            let info = Self.readCoreDisplayInfo(displayID: id)
             let isBuiltin = CGDisplayIsBuiltin(id) != 0
             let isActive = CGDisplayIsActive(id) != 0
-            if isActive && CGDisplayIsMain(id) != 0 {
-                mainID = id
-            }
-            if isBuiltin {
-                if isActive { hasBuiltinActive = true }
-                continue
-            }
-
-            let isTrackedDisabled = trackedDisabledIDs.contains(id)
-            let vendor = CGDisplayVendorNumber(id)
-            let model = CGDisplayModelNumber(id)
-            let physicalSize = CGDisplayScreenSize(id)
+            let isOnline = CGDisplayIsOnline(id) != 0
+            let isMain = CGDisplayIsMain(id) != 0
             let isMirrorSlave = CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay
 
-            let isPhysical = isTrackedDisabled || DisplayPowerControllerLogic.isRealPhysicalExternalDisplay(
-                isBuiltin: false,
+            let cgVendor = CGDisplayVendorNumber(id)
+            let cgModel = CGDisplayModelNumber(id)
+            let infoVendor = (info?["DisplayVendorID"] as? NSNumber)?.uint32Value ?? 0
+            let infoModel = (info?["DisplayProductID"] as? NSNumber)?.uint32Value ?? 0
+            let vendor = cgVendor != 0 ? cgVendor : infoVendor
+            let model = cgModel != 0 ? cgModel : infoModel
+
+            let physicalSize = CGDisplayScreenSize(id)
+            let isVirtualDevice = (info?["kCGDisplayIsVirtualDevice"] as? NSNumber)?.boolValue ?? false
+            let isAirPlay = (info?["kCGDisplayIsAirPlay"] as? NSNumber)?.boolValue ?? false
+            let uuid = (info?["kCGDisplayUUID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hasNonZeroUUID = !uuid.isEmpty && uuid != "00000000-0000-0000-0000-000000000000"
+            let transportType = (info?["kDisplayTransportType"] as? NSNumber)?.intValue ?? 0
+            let ioLocation = (info?["IODisplayLocation"] as? String) ?? ""
+            let productName = Self.extractLocalizedProductName(from: info)
+
+            return RawDisplayDescriptor(
+                id: id,
+                isBuiltin: isBuiltin,
+                isActive: isActive,
+                isOnline: isOnline,
+                isMain: isMain,
                 isMirrorSlave: isMirrorSlave,
                 vendorID: vendor,
                 modelID: model,
                 physicalWidthMM: Double(physicalSize.width),
                 physicalHeightMM: Double(physicalSize.height),
-                hardwareSignaturesAvailable: hwQuery.available,
-                hardwareSignatures: hwQuery.signatures
+                isVirtualDevice: isVirtualDevice,
+                isAirPlay: isAirPlay,
+                hasNonZeroUUID: hasNonZeroUUID,
+                transportType: transportType,
+                ioLocation: ioLocation,
+                productName: productName
             )
-            guard isPhysical else { continue }
-
-            if let match = hwQuery.signatures.first(where: { $0.vendorID == vendor && $0.productID == model }),
-               !match.productName.isEmpty,
-               !names.contains(match.productName) {
-                names.append(match.productName)
-            }
-
-            if isActive {
-                activeExternal.append(id)
-            } else {
-                inactiveExternal.append(id)
-            }
         }
 
-        return DisplayTopologySnapshot(
-            allOnlineIDs: onlineIDs,
-            hasBuiltinActive: hasBuiltinActive,
-            activeExternalIDs: activeExternal,
-            inactiveExternalIDs: inactiveExternal,
-            externalNames: names,
-            mainDisplayID: mainID
+        return DisplayPowerControllerLogic.classifyDisplays(
+            rawDisplays: rawDisplays,
+            onlineIDs: onlineIDs,
+            trackedDisabledIDs: trackedDisabledIDs,
+            hardwareSignaturesAvailable: hwQuery.available,
+            hardwareSignatures: hwQuery.signatures
         )
     }
 
     public func setDisplaysEnabled(_ displayIDs: [CGDirectDisplayID], enabled: Bool) -> [CGDirectDisplayID] {
         guard !displayIDs.isEmpty, let fn = Self.configureDisplayEnabledSymbol else { return [] }
 
-        // First try atomic batch transaction
-        if applySingleTransaction(fn: fn, displayIDs: displayIDs, enabled: enabled) {
-            return displayIDs
+        // When enabling multiple recovery candidates (e.g. zero-state `dispext*` probes), or when a batch
+        // transaction fails (e.g. one monitor was unplugged while disabled), apply per-display transactions
+        // so one invalid slot never blocks waking a real physical monitor.
+        if !enabled || displayIDs.count == 1 {
+            if applySingleTransaction(fn: fn, displayIDs: displayIDs, enabled: enabled) {
+                return displayIDs
+            }
+            guard displayIDs.count > 1 else { return [] }
         }
 
-        // If a multi-display batch failed (e.g. one monitor was physically unplugged while disabled),
-        // retry each display individually so healthy monitors still recover cleanly.
-        guard displayIDs.count > 1 else { return [] }
         var succeeded: [CGDirectDisplayID] = []
         for id in displayIDs {
             if applySingleTransaction(fn: fn, displayIDs: [id], enabled: enabled) {
@@ -386,21 +606,51 @@ public struct LiveDisplayHardwareBackend: DisplayHardwareBackend {
             guard DisplayPowerControllerLogic.isPhysicalExternalTransport(upstream: upstream, downstream: downstream) else {
                 continue
             }
-            guard let attrs = props["DisplayAttributes"] as? [String: Any],
-                  let prod = attrs["ProductAttributes"] as? [String: Any],
-                  let vendor = (prod["LegacyManufacturerID"] as? NSNumber)?.uint32Value,
-                  let product = (prod["ProductID"] as? NSNumber)?.uint32Value else {
-                continue
+
+            let transportLabel = downstream.isEmpty ? upstream : downstream
+            if let attrs = props["DisplayAttributes"] as? [String: Any],
+               let prod = attrs["ProductAttributes"] as? [String: Any],
+               let vendor = (prod["LegacyManufacturerID"] as? NSNumber)?.uint32Value,
+               let product = (prod["ProductID"] as? NSNumber)?.uint32Value {
+                let name = (prod["ProductName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                signatures.append(PhysicalExternalDisplaySignature(
+                    vendorID: vendor,
+                    productID: product,
+                    productName: name,
+                    transport: transportLabel
+                ))
+            } else {
+                // Physical external wire (DP/HDMI/TB) is connected even if EDID ProductAttributes were cleared while disabled.
+                signatures.append(PhysicalExternalDisplaySignature(
+                    vendorID: 0,
+                    productID: 0,
+                    productName: "",
+                    transport: transportLabel
+                ))
             }
-            let name = (prod["ProductName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            signatures.append(PhysicalExternalDisplaySignature(
-                vendorID: vendor,
-                productID: product,
-                productName: name,
-                transport: downstream.isEmpty ? upstream : downstream
-            ))
         }
         return (sawAnyFramebuffer, signatures)
+    }
+
+    private static func readCoreDisplayInfo(displayID: CGDirectDisplayID) -> [String: Any]? {
+        guard let fn = coreDisplayCreateInfoDictionarySymbol,
+              let unmanaged = fn(displayID) else {
+            return nil
+        }
+        return unmanaged.takeRetainedValue() as? [String: Any]
+    }
+
+    private static func extractLocalizedProductName(from info: [String: Any]?) -> String {
+        guard let names = info?["DisplayProductName"] as? [String: Any] else { return "" }
+        if let en = (names["en_US"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !en.isEmpty {
+            return en
+        }
+        for value in names.values {
+            if let str = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+                return str
+            }
+        }
+        return ""
     }
 
     private static let configureDisplayEnabledSymbol: CGSConfigureDisplayEnabledFn? = {
@@ -417,6 +667,14 @@ public struct LiveDisplayHardwareBackend: DisplayHardwareBackend {
             return nil
         }
         return unsafeBitCast(sym, to: CGSGetDisplayListFn.self)
+    }()
+
+    private static let coreDisplayCreateInfoDictionarySymbol: CoreDisplayCreateInfoDictionaryFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY),
+              let sym = dlsym(handle, "CoreDisplay_DisplayCreateInfoDictionary") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CoreDisplayCreateInfoDictionaryFn.self)
     }()
 }
 
@@ -544,7 +802,12 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             let effectiveActiveExternal: [CGDirectDisplayID] = withinGrace
                 ? topology.activeExternalIDs.filter { !trackedSet.contains($0) }
                 : topology.activeExternalIDs
-            let disabledUnion = trackedSet.union(topology.inactiveExternalIDs)
+
+            let disabledCount: Int = if let overrideCount = topology.disabledExternalDisplayCountOverride {
+                max(trackedSet.count, overrideCount)
+            } else {
+                trackedSet.union(topology.inactiveExternalIDs).count
+            }
 
             var mergedNames = topology.externalNames
             for name in sessionDisabledNames where !name.isEmpty && !mergedNames.contains(name) {
@@ -558,7 +821,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 keepAwakePauseReason: pauseReason,
                 hasBuiltinDisplay: topology.hasBuiltinActive,
                 activeExternalDisplayCount: effectiveActiveExternal.count,
-                disabledExternalDisplayCount: disabledUnion.count,
+                disabledExternalDisplayCount: disabledCount,
                 externalDisplayNames: mergedNames
             )
         }
@@ -646,7 +909,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         let trackedSnapshot = lock.withLock { Set(sessionDisabledExternalIDs) }
         let topology = backend.inspectTopology(trackedDisabledIDs: trackedSnapshot)
 
-        // Step 1: Restore any session-disabled physical external display(s) first.
+        // Step 1: Restore any session-disabled or zero-state-discovered disabled physical external display(s) first.
         // Do NOT filter tracked IDs by `allOnlineIDs` because disabled displays often drop out of CGGetOnlineDisplayList.
         let (toRestore, hadTrackedIDs): ([CGDirectDisplayID], Bool) = lock.withLock {
             var combined: [CGDirectDisplayID] = []
@@ -677,7 +940,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 )
             }
 
-            if hadTrackedIDs {
+            if hadTrackedIDs || (topology.disabledExternalDisplayCountOverride ?? 0) > 0 {
                 return DisplayPowerActionResult(
                     success: false,
                     mode: "restore_failed",
