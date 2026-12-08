@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.2")
+    #expect(obj["version"] as? String == "2.2.3")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -684,22 +684,28 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     let procRows = try #require(listBlocks[0]["rows"] as? [[String: Any]])
     #expect(procRows.allSatisfy { $0["progress"] == nil })
 
-    // Popover uses crisp 2x2 small-card bento grid (<= 4 cards, no full-width hero strip) + compact bluetooth & process rows
+    // Popover v2.2.3: one hero readout on top, then a 2x2 bento grid with SF Symbols, one compact process list.
     let popDoc = try #require(newCaptured.all().first { ($0["id"] as? String) == "pop1" }?["result"] as? [String: Any])
     let popBlocks = try #require(popDoc["blocks"] as? [[String: Any]])
-    #expect(popBlocks.contains { ($0["type"] as? String) == "hero" } == false)
+    let popHeroes = popBlocks.filter { ($0["type"] as? String) == "hero" }
+    #expect(popHeroes.count == 1)
+    let popHero = try #require(popHeroes.first)
+    #expect(popHero["id"] as? String == "pop-hero")
+    #expect((popHero["sparkline"] as? [Double])?.count == 4)
+    #expect((popHero["sparklineSecondary"] as? [Double])?.count == 4)
     let popMetrics = try #require(popBlocks.first { ($0["id"] as? String) == "pop-metrics" })
     #expect(popMetrics["style"] as? String == "bento")
     let popMetricItems = try #require(popMetrics["items"] as? [[String: Any]])
     #expect(popMetricItems.count == 4)
-    let popNet = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-net" })
-    #expect(popNet["badge"] as? String == "Wi-Fi")
-    #expect((popNet["sparkline"] as? [Double])?.count == 4)
-    #expect((popNet["sparklineSecondary"] as? [Double])?.count == 4)
+    #expect(popMetricItems.compactMap { $0["id"] as? String } == ["pm-cpu", "pm-mem", "pm-disk", "pm-bt"])
     let popCPU = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-cpu" })
     #expect((popCPU["miniBars"] as? [Double])?.count == 12)
-    let popBT = try #require(popBlocks.first { ($0["id"] as? String) == "pop-bt" })
-    #expect(popBT["layout"] as? String == "compact")
+    #expect(popCPU["symbol"] as? String == "cpu")
+    let popDisk = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-disk" })
+    #expect((popDisk["visual"] as? [String: Any])?["form"] as? String == "segments")
+    let popBT = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-bt" })
+    #expect((popBT["visual"] as? [String: Any])?["form"] as? String == "ring")
+    #expect(popBlocks.first { ($0["id"] as? String) == "pop-bt" } == nil, "bluetooth is a card now, not a list")
     let popProcs = try #require(popBlocks.first { ($0["id"] as? String) == "pop-procs" })
     #expect(popProcs["layout"] as? String == "compact")
     let popProcRows = try #require(popProcs["rows"] as? [[String: Any]])
@@ -745,26 +751,36 @@ func popoverDiskCardMorphsAndVisualContract() throws {
     let finished = try popoverItems(finishedState)
 
     // 1. 弹层保持 4 张 2x2 卡且 id 顺序三态完全一致 —— 宿主才能原地做数值滚动/分段填充，而不是整块重挂载
-    let expectedIDs = ["pm-net", "pm-cpu", "pm-mem", "pm-disk"]
+    let expectedIDs = ["pm-cpu", "pm-mem", "pm-disk", "pm-bt"]
     for (label, doc) in [("idle", idle), ("running", running), ("finished", finished)] {
         #expect(doc.items.count == 4, "\(label) should keep 4 cards")
         #expect(doc.items.compactMap { $0["id"] as? String } == expectedIDs, "\(label) card ids drifted")
     }
 
-    // 2. 三态里磁盘卡用同一形态（16 段电平），只改 value/progress/tone
-    let idleDisk = try #require(idle.items.first { ($0["id"] as? String) == "pm-disk" })
-    let runDisk = try #require(running.items.first { ($0["id"] as? String) == "pm-disk" })
-    let doneDisk = try #require(finished.items.first { ($0["id"] as? String) == "pm-disk" })
-    for disk in [idleDisk, runDisk, doneDisk] {
-        #expect(segmentsForm(disk) == "segments")
+    // 2. 三态变形发生在顶部 hero：干净状态是吞吐 + 示波线，进行中是百分比 + 16 段扫描，
+    //    完成后是释放量 + 全绿锁定。id 与格位不变，宿主因此能连续做数字滚动与分段填充。
+    let idleHero = try #require(idle.blocks.first { ($0["type"] as? String) == "hero" })
+    let runHero = try #require(running.blocks.first { ($0["type"] as? String) == "hero" })
+    let doneHero = try #require(finished.blocks.first { ($0["type"] as? String) == "hero" })
+    for hero in [idleHero, runHero, doneHero] {
+        #expect(hero["id"] as? String == "pop-hero")
+    }
+    #expect(idleHero["progress"] == nil)
+    #expect((idleHero["sparkline"] as? [Double])?.count ?? 0 >= 2)
+    #expect(runHero["unit"] as? String == "%")
+    #expect(runHero["progress"] as? Double == 0.45)
+    #expect(segmentsForm(runHero) == "segments")
+    #expect(runHero["tone"] as? String == "accent")
+    #expect(doneHero["progress"] as? Double == 1.0)
+    #expect(doneHero["tone"] as? String == "success")
+    #expect(segmentsForm(doneHero) == "segments")
+
+    // 磁盘卡在三态里形态恒定（16 段电平），只有数值随采样变化。
+    for (label, doc) in [("idle", idle), ("running", running), ("finished", finished)] {
+        let disk = try #require(doc.items.first { ($0["id"] as? String) == "pm-disk" })
+        #expect(segmentsForm(disk) == "segments", "\(label) disk card lost its segments form")
         #expect((disk["visual"] as? [String: Any])?["segments"] as? Int == 16)
     }
-    #expect(runDisk["tone"] as? String == "accent")
-    #expect(runDisk["unit"] as? String == "%")
-    #expect(runDisk["progress"] as? Double == 0.45)
-    #expect(doneDisk["tone"] as? String == "success")
-    #expect(doneDisk["progress"] as? Double == 1.0)
-    #expect((doneDisk["value"] as? String)?.isEmpty == false)
 
     // 3. 视觉契约：tone 只用 5 个合法语义值、visual.form 只出现在白名单内、unit <= 12 字符、每文档 primary <= 1
     let legalTones: Set<String> = ["neutral", "accent", "success", "warning", "critical"]

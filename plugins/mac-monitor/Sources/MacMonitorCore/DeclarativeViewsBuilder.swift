@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.2.2"
+    public static let pluginVersion = "2.2.3"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
@@ -1460,27 +1460,53 @@ public enum MacMonitorPresenter {
         if snapshot.network.proxy.enabled {
             netDetailParts.append(snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind)
         }
-        var popNetCard: [String: Any] = [
-            "id": "pm-net",
-            "label": locale.text("网络", "Network"),
-            "badge": portName,
-            "badgeTone": "neutral",
+        // 单一大号读数区：空闲时是实时吞吐，清理进行中/刚完成时原地变成进度条，
+        // 同一个 id 让宿主的数值滚动与分段填充连贯，而不是整块重挂载。
+        var popHero: [String: Any] = [
+            "type": "hero",
+            "id": "pop-hero",
+            "title": locale.text("实时网速 · \(portName)", "Live speed · \(portName)"),
             "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
-            "detail": netDetailParts.joined(separator: " · "),
+            "subtitle": netDetailParts.joined(separator: " · "),
             "tone": "accent",
         ]
-        if snapshot.history.netRx.count >= 2 {
-            popNetCard["sparkline"] = snapshot.history.netRx
-            if snapshot.history.netTx.count >= 2 {
-                popNetCard["sparklineSecondary"] = snapshot.history.netTx
+        switch optimization.phase {
+        case let .running(stepIndex, totalSteps, currentStep, progressFraction, reclaimedBytesSoFar, _, _):
+            let fraction = min(1, max(0, progressFraction))
+            popHero["title"] = locale.text("清理中", "Cleaning")
+            popHero["value"] = "\(Int((fraction * 100).rounded()))%"
+            popHero["unit"] = "%"
+            popHero["progress"] = fraction
+            popHero["visual"] = ["form": "segments", "segments": 16]
+            popHero["subtitle"] = reclaimedBytesSoFar >= 1_024
+                ? "\(currentStep.localizedTitle(locale)) · \(stepIndex)/\(totalSteps) · \(locale.text("已释放", "Freed")) \(formatBytes(reclaimedBytesSoFar))"
+                : "\(currentStep.localizedTitle(locale)) · \(stepIndex)/\(totalSteps)"
+        case let .finished(summary, dismissed) where !dismissed:
+            let freed = summary.reclaimedBytes
+            popHero["title"] = locale.text("清理完成", "Cleanup complete")
+            popHero["value"] = freed >= 1_024 ? formatBytes(freed) : locale.text("环境已干净", "Clean")
+            popHero["progress"] = 1.0
+            popHero["visual"] = ["form": "segments", "segments": 16]
+            popHero["subtitle"] = freed >= 1_024
+                ? locale.text("已释放 \(formatBytes(freed)) · 未触碰个人文件", "Freed \(formatBytes(freed)) · no personal files touched")
+                : locale.text("检查完成 · 无需清理", "Checked · nothing to clean")
+            popHero["tone"] = summary.succeededSteps == summary.totalSteps ? "success" : "warning"
+        default:
+            if snapshot.history.netRx.count >= 2 {
+                popHero["sparkline"] = snapshot.history.netRx
+                if snapshot.history.netTx.count >= 2 {
+                    popHero["sparklineSecondary"] = snapshot.history.netTx
+                }
             }
         }
+        blocks.append(popHero)
 
         let coresStr = locale.text("\(snapshot.cpu.logicalCores) 核", "\(snapshot.cpu.logicalCores) cores")
         let loadPrefix = locale.text("负载", "Load")
         var popCPUCard: [String: Any] = [
             "id": "pm-cpu",
             "label": "CPU",
+            "symbol": "cpu",
             "value": "\(cpuInt)%",
             "unit": "%",
             "detail": String(format: "%@ · %@ %.2f", coresStr, loadPrefix, snapshot.cpu.load1),
@@ -1507,6 +1533,7 @@ public enum MacMonitorPresenter {
         var popMemCard: [String: Any] = [
             "id": "pm-mem",
             "label": locale.text("内存", "Memory"),
+            "symbol": "memorychip",
             "value": "\(memInt)%",
             "unit": "%",
             "detail": memDetail,
@@ -1518,51 +1545,53 @@ public enum MacMonitorPresenter {
             popMemCard["badgeTone"] = memTone
         }
 
-        // 磁盘卡是弹层里唯一有「格」含义的配额，也是清理动作的作用对象：
-        // 空闲/进行中/完成三态复用同一个 id 原地变形，宿主做数值滚动与 16 段电平填充，
-        // 既拿到动效又不增加弹层高度（380pt 一屏预算不能因为加 hero 被撑爆）。
+        // 磁盘是弹层里唯一有「格」含义的配额：16 段电平比连续细轨更符合"刻度"语义。
         var popDiskCard: [String: Any] = [
             "id": "pm-disk",
             "label": locale.text("磁盘", "Disk"),
+            "symbol": "internaldrive",
+            "badge": snapshot.disks.first.map { "\("\(Int(($0.usedFraction * 100).rounded()))% \(locale.text("已用", "used"))")" } ?? "",
+            "badgeTone": "neutral",
+            "value": snapshot.disks.first.map { formatDiskBytes($0.availableBytes) } ?? "—",
+            "detail": snapshot.disks.first.map {
+                locale.text("可用 / 共 \(formatDiskBytes($0.totalBytes))", "\(formatDiskBytes($0.totalBytes)) total")
+            } ?? "",
             "progress": snapshot.disks.first?.freeFraction ?? 0,
             "visual": ["form": "segments", "segments": 16],
             "tone": snapshot.disks.first.map { diskTone($0) } ?? "neutral",
         ]
-        switch optimization.phase {
-        case let .running(stepIndex, totalSteps, currentStep, progressFraction, reclaimedBytesSoFar, _, _):
-            let fraction = min(1, max(0, progressFraction))
-            popDiskCard["label"] = locale.text("清理中", "Cleaning")
-            popDiskCard["badge"] = locale.text("进行中", "Running")
-            popDiskCard["badgeTone"] = "accent"
-            popDiskCard["value"] = "\(Int((fraction * 100).rounded()))%"
-            popDiskCard["unit"] = "%"
-            popDiskCard["progress"] = fraction
-            popDiskCard["tone"] = "accent"
-            popDiskCard["detail"] = reclaimedBytesSoFar >= 1_024
-                ? "\(stepIndex)/\(totalSteps) · \(locale.text("已释放", "Freed")) \(formatBytes(reclaimedBytesSoFar))"
-                : "\(currentStep.localizedTitle(locale)) · \(stepIndex)/\(totalSteps)"
-        case let .finished(summary, dismissed) where !dismissed:
-            let freed = summary.reclaimedBytes
-            popDiskCard["label"] = locale.text("清理完成", "Cleaned")
-            popDiskCard["badge"] = freed >= 1_024 ? locale.text("已释放", "Freed") : locale.text("已干净", "Clean")
-            popDiskCard["badgeTone"] = "success"
-            popDiskCard["value"] = freed >= 1_024 ? formatBytes(freed) : locale.text("—", "—")
-            popDiskCard["progress"] = 1.0
-            popDiskCard["tone"] = summary.succeededSteps == summary.totalSteps ? "success" : "warning"
-            popDiskCard["detail"] = summary.succeededSteps == summary.totalSteps
-                ? locale.text("未触碰个人文件", "No personal files touched")
-                : locale.text("部分步骤跳过", "Some steps skipped")
-        default:
-            popDiskCard["badge"] = snapshot.disks.first.map { "\("\(Int(($0.usedFraction * 100).rounded()))% \(locale.text("已用", "used"))")" } ?? ""
-            popDiskCard["badgeTone"] = "neutral"
-            popDiskCard["value"] = snapshot.disks.first.map { formatDiskBytes($0.availableBytes) } ?? "—"
-            popDiskCard["detail"] = snapshot.disks.first.map {
-                locale.text("可用 / 共 \(formatDiskBytes($0.totalBytes))", "\(formatDiskBytes($0.totalBytes)) total")
-            } ?? ""
-            if popDiskCard["badge"] as? String == "" { popDiskCard.removeValue(forKey: "badge") }
+        if popDiskCard["badge"] as? String == "" { popDiskCard.removeValue(forKey: "badge") }
+
+        // 蓝牙从"多行列表"升级为一张带表盘的卡：最低电量一眼可判，也不再额外占用一行高度。
+        let batteryDevices = snapshot.bluetoothDevices.filter { $0.batteryPercent != nil }
+        let lowestBattery = batteryDevices.min { ($0.batteryPercent ?? 100) < ($1.batteryPercent ?? 100) }
+        var popBTCard: [String: Any] = [
+            "id": "pm-bt",
+            "label": locale.text("蓝牙", "Bluetooth"),
+            "symbol": "dot.radiowaves.left.and.right",
+        ]
+        if let dev = lowestBattery, let pct = dev.batteryPercent {
+            popBTCard["badge"] = dev.name
+            popBTCard["badgeTone"] = batteryTone(percent: pct)
+            popBTCard["value"] = "\(pct)%"
+            popBTCard["unit"] = "%"
+            popBTCard["detail"] = batteryDevices.count > 1
+                ? locale.text("\(batteryDevices.count) 台设备 · 最低电量", "\(batteryDevices.count) devices · lowest")
+                : locale.text("已连接", "Connected")
+            popBTCard["progress"] = Double(pct) / 100.0
+            popBTCard["visual"] = ["form": "ring"]
+            popBTCard["tone"] = batteryTone(percent: pct)
+        } else {
+            popBTCard["badge"] = nil
+            popBTCard["value"] = "\(snapshot.bluetoothDevices.count)"
+            popBTCard["detail"] = snapshot.bluetoothDevices.isEmpty
+                ? locale.text("无设备", "None")
+                : locale.text("已连接设备", "Connected")
+            popBTCard["tone"] = "neutral"
+            popBTCard["visual"] = ["form": "readout"]
         }
 
-        let metricItems: [[String: Any]] = [popNetCard, popCPUCard, popMemCard, popDiskCard]
+        let metricItems: [[String: Any]] = [popCPUCard, popMemCard, popDiskCard, popBTCard]
 
         blocks.append([
             "type": "metrics",
@@ -1571,31 +1600,9 @@ public enum MacMonitorPresenter {
             "items": metricItems,
         ])
 
-        // Block 2: Compact Single-Line Bluetooth Battery Strip
-        let btWithBattery = snapshot.bluetoothDevices.filter { $0.batteryPercent != nil }
-        let btDisplay = btWithBattery.isEmpty ? Array(snapshot.bluetoothDevices.prefix(2)) : Array(btWithBattery.prefix(3))
-        if !btDisplay.isEmpty {
-            let btRows: [[String: Any]] = btDisplay.map { dev in
-                [
-                    "id": "pbt-\(dev.name)",
-                    "symbol": bluetoothSymbol(typeLabel: dev.typeLabel, name: dev.name),
-                    "title": dev.name,
-                    "badge": localizedBluetoothBatteryDetail(dev.batteryDetail, locale) ?? localizedBluetoothType(dev.typeLabel, locale),
-                    "badgeTone": dev.batteryPercent.map(batteryTone) ?? "neutral",
-                    "value": dev.batteryPercent.map { "\($0)%" } ?? locale.text("已连接", "Connected"),
-                ]
-            }
-            blocks.append([
-                "type": "list",
-                "id": "pop-bt",
-                "layout": "compact",
-                "rows": btRows,
-            ])
-        }
-
         // Block 3: Top 4 App-Grouped Processes (compact single-line rows, zero duplicate secondary/badge echo)
         let runawayPIDs = Set(snapshot.processAlerts.map(\.pid))
-        let procRows: [[String: Any]] = snapshot.topProcesses.prefix(4).map { proc in
+        let procRows: [[String: Any]] = snapshot.topProcesses.prefix(3).map { proc in
             let cpuStr = String(format: "%.1f%%", proc.cpuPercent)
             let memStr = formatBytes(proc.rssBytes)
             let isRunaway = runawayPIDs.contains(proc.pid)
@@ -1873,6 +1880,7 @@ public enum MacMonitorPresenter {
         var netCard: [String: Any] = [
             "id": "m-net",
             "label": locale.text("实时网速", "Network"),
+            "symbol": "network",
             "badge": portName,
             "badgeTone": "neutral",
             "value": "↓ \(formatRate(snapshot.network.rxBytesPerSec))",
@@ -1889,6 +1897,7 @@ public enum MacMonitorPresenter {
         var cpuCard: [String: Any] = [
             "id": "m-cpu",
             "label": locale.text("CPU", "CPU"),
+            "symbol": "cpu",
             "value": "\(cpuInt)%",
             "unit": "%",
             "detail": coreDetail,
@@ -1911,6 +1920,7 @@ public enum MacMonitorPresenter {
         var gpuCard: [String: Any] = [
             "id": "m-gpu",
             "label": locale.text("GPU", "GPU"),
+            "symbol": "cpu.fill",
             "value": gpuInt.map { "\($0)%" } ?? locale.text("空闲", "Idle"),
             "unit": "%",
             "detail": gpuDetailParts.isEmpty ? snapshot.gpu.modelName : gpuDetailParts.joined(separator: " · "),
@@ -1931,6 +1941,7 @@ public enum MacMonitorPresenter {
         var memCard: [String: Any] = [
             "id": "m-mem",
             "label": locale.text("内存", "Memory"),
+            "symbol": "memorychip",
             "value": "\(formatBytes(snapshot.memory.usedBytes)) / \(formatBytes(snapshot.memory.totalBytes))",
             "detail": snapshot.memory.swapUsedBytes > 0
                 ? locale.text("已用 \(memInt)% · Swap \(formatBytes(snapshot.memory.swapUsedBytes))", "\(memInt)% used · Swap \(formatBytes(snapshot.memory.swapUsedBytes))")
@@ -1965,6 +1976,7 @@ public enum MacMonitorPresenter {
             primaryCards.append([
                 "id": "m-disk",
                 "label": locale.text("可用空间", "Free Space"),
+                "symbol": "internaldrive",
                 "badge": formatDiskBytes(rootDisk.totalBytes),
                 "badgeTone": "neutral",
                 "value": formatDiskBytes(rootDisk.availableBytes),
