@@ -64,13 +64,37 @@ public final class TriggerStore: @unchecked Sendable {
             pruneExpiredSlots(now: now)
             return nil
         } catch {
+            // Never silently discard a user's trigger list. Preserve the unreadable
+            // file next to the fresh one so it can be recovered by hand, instead of
+            // letting the next mutation overwrite it with an empty config.
+            let stamp = Self.corruptionStampFormatter.string(from: now)
+            let backup = dirURL.appendingPathComponent("triggers.corrupt-\(stamp).json")
+            var preserved = false
+            if !FileManager.default.fileExists(atPath: backup.path) {
+                preserved = (try? FileManager.default.copyItem(at: target, to: backup)) != nil
+            }
             config = CustomTriggersConfig()
-            return locale.t(
-                "本地自定义触发配置损坏，已重置为默认空配置：\(error.localizedDescription)",
-                "Local Custom Triggers config was corrupted and reset to empty: \(error.localizedDescription)"
-            )
+            dirty = false
+            let backupName = backup.lastPathComponent
+            return preserved
+                ? locale.t(
+                    "本地自定义触发配置损坏，原文件已备份为 \(backupName)，已重置为空配置：\(error.localizedDescription)",
+                    "Local Custom Triggers config was corrupted; the original was kept as \(backupName) and a fresh empty config was started: \(error.localizedDescription)"
+                )
+                : locale.t(
+                    "本地自定义触发配置损坏，且无法备份原文件，已重置为空配置：\(error.localizedDescription)",
+                    "Local Custom Triggers config was corrupted and could not be backed up; a fresh empty config was started: \(error.localizedDescription)"
+                )
         }
     }
+
+    private static let corruptionStampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
 
     public func flushIfDirty(force: Bool = false) {
         guard dirty || force, let fileURL else { return }

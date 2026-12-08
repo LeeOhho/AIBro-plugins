@@ -513,6 +513,33 @@ final class CustomTriggersPluginTests: XCTestCase {
         XCTAssertNil(config.logs[0].outputDetail)
     }
 
+    // MARK: - Corrupt Config Recovery
+
+    /// A damaged config must never be silently replaced: the original bytes are
+    /// preserved beside the new file so the user's triggers stay recoverable.
+    func testCorruptConfigIsBackedUpBeforeReset() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let corrupt = Data("{ this is not json".utf8)
+        try corrupt.write(to: dir.appendingPathComponent("triggers.json"))
+
+        let store = TriggerStore()
+        let warning = store.configure(dataDirectory: dir.path, locale: .zhHans)
+        XCTAssertNotNil(warning, "expected a corruption banner message")
+        XCTAssertTrue(store.config.scripts.isEmpty)
+
+        let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        let backups = contents.filter { $0.hasPrefix("triggers.corrupt-") && $0.hasSuffix(".json") }
+        XCTAssertEqual(backups.count, 1, "expected exactly one backup, got \(contents)")
+        let backupURL = dir.appendingPathComponent(backups[0])
+        XCTAssertEqual(try Data(contentsOf: backupURL), corrupt, "backup must be a byte-exact copy")
+
+        // A later rewrite of the live file must not touch the preserved copy.
+        store.flushIfDirty(force: true)
+        XCTAssertEqual(try Data(contentsOf: backupURL), corrupt)
+    }
+
     // MARK: - Real Process Group Execution, Env Context & Synchronous Shutdown
 
     func testRealScriptAndInlineCommandCaptureContextEnvAndStopSync() throws {

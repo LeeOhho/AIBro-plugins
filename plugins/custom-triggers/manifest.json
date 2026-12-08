@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.custom-triggers",
   "name": "自定义触发",
   "nameEn": "Custom Triggers",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "minHostVersion": "1.2.4",
   "summary": "一键或自动触发本地脚本、.app 应用、文件/文件夹、Shell 命令、网址与 Apple 快捷指令，支持定时、Cron、唤醒、启动及文件变更触发。",
   "summaryEn": "Trigger local scripts, .app apps, files/folders, shell commands, URLs, and Apple Shortcuts in 1 click or via schedules, cron, wake, launch, and file changes.",
@@ -34,10 +34,6 @@
   },
   "permissions": [
     {
-      "kind": "storage.pluginKV",
-      "reason": "在插件专属隔离目录本地保存触发清单、定时/事件规则与最近执行记录，不上传网络。"
-    },
-    {
       "kind": "process.userScripts",
       "reason": "仅在手动触发或命中已配置的定时/唤醒/启动/文件变更条件时执行你主动添加的脚本、.app 应用、命令、网址或快捷指令，不修改或删除原文件。"
     },
@@ -53,9 +49,18 @@
       "kind": "choice",
       "defaultValue": "failuresOnly",
       "choices": [
-        { "value": "failuresOnly", "label": "仅失败时提醒（推荐）" },
-        { "value": "all", "label": "每次执行后通知" },
-        { "value": "silent", "label": "静音" }
+        {
+          "value": "failuresOnly",
+          "label": "仅失败时提醒（推荐）"
+        },
+        {
+          "value": "all",
+          "label": "每次执行后通知"
+        },
+        {
+          "value": "silent",
+          "label": "静音"
+        }
       ]
     }
   ]
