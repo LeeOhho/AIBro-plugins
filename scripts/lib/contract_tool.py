@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Verify that plugins build against the latest AI Bro host contract.
+"""Verify that plugins are compatible with the AI Bro host contract they pinned.
 
-The host workspace (AIBro/Contracts) owns the contract; this repository keeps a
-byte-identical snapshot in contracts/. Builds fail closed when the snapshot is
-missing, stale, or when a plugin targets a protocol the host does not speak.
+contracts/ holds a snapshot published by the host repository (`node scripts/contracts.mjs
+publish ../AIBro-plugins` in AIBro). Plugins never compile host sources and never compare against
+an unreleased host checkout: they build against this snapshot, which is adopted explicitly when a
+plugin needs a newer host. Builds fail closed when the snapshot is corrupt or a plugin targets a
+host the snapshot does not describe.
 """
 
 from __future__ import annotations
@@ -11,7 +13,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT_DIR = ROOT / "contracts"
 SNAPSHOT_CONTRACT = SNAPSHOT_DIR / "host-contract.json"
 SOURCE_SUFFIXES = {".swift", ".go"}
-SKIPPED_DIRS = {".build", "gen", "Tests", "dist", "node_modules"}
+SKIPPED_DIRS = {".build", ".cache", "gen", "Tests", "dist", "node_modules"}
 PROTOCOL_PATTERNS = [
     re.compile(r"\bprotocolVersion\s*[=:]\s*(\d+)"),
     re.compile(r'"protocolVersion"\s*:\s*(\d+)'),
@@ -34,11 +35,6 @@ def sha256(path: Path) -> str:
 def semver(value: str) -> tuple[int, int, int] | None:
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", value.strip())
     return tuple(int(part) for part in match.groups()) if match else None  # type: ignore[return-value]
-
-
-def host_contracts_dir() -> Path:
-    explicit = os.environ.get("AIBRO_HOST_CONTRACTS_DIR")
-    return Path(explicit).resolve() if explicit else (ROOT.parent / "Contracts")
 
 
 def plugin_dir(slug: str) -> Path:
@@ -59,33 +55,18 @@ def declared_protocol_versions(directory: Path) -> set[int]:
 
 
 def check(slugs: list[str]) -> list[str]:
-    errors: list[str] = []
     if not SNAPSHOT_CONTRACT.is_file():
-        return ["contracts/host-contract.json is missing; run scripts/workspace.sh contracts sync in the AIBro workspace"]
+        return ["contracts/host-contract.json is missing; publish one from the AIBro host repo (node scripts/contracts.mjs publish ../AIBro-plugins)"]
     contract = json.loads(SNAPSHOT_CONTRACT.read_text(encoding="utf-8"))
-
-    host_dir = host_contracts_dir()
-    host_contract = host_dir / "host-contract.json"
-    if host_contract.is_file():
-        snapshot_files = ["host-contract.json", *contract.get("documents", {}).keys()]
-        for relative in snapshot_files:
-            host_file, snapshot_file = host_dir / relative, SNAPSHOT_DIR / relative
-            if not snapshot_file.is_file() or host_file.read_bytes() != snapshot_file.read_bytes():
-                errors.append(f"contracts/{relative} is older than the host workspace; run scripts/workspace.sh contracts sync")
-    elif os.environ.get("AIBRO_ALLOW_SNAPSHOT_CONTRACT") != "1":
-        errors.append(
-            f"host contract not found at {host_contract}; build inside the AIBro workspace (Plugins/ submodule) "
-            "so plugins compile against the latest host, or set AIBRO_ALLOW_SNAPSHOT_CONTRACT=1 to use the vendored snapshot"
-        )
+    errors: list[str] = []
 
     for relative, digest in contract.get("documents", {}).items():
         file = SNAPSHOT_DIR / relative
         if not file.is_file() or sha256(file) != digest:
-            errors.append(f"contracts/{relative} does not match host-contract.json")
+            errors.append(f"contracts/{relative} does not match host-contract.json; republish the snapshot instead of editing it")
 
     host_version = semver(contract["hostVersion"])
     protocol_version = contract["pluginProtocol"]["version"]
-    pinned = [*contract.get("sharedSources", []), *contract.get("generatedSources", [])]
     for slug in slugs:
         directory = plugin_dir(slug)
         manifest_path = directory / "manifest.json"
@@ -96,25 +77,23 @@ def check(slugs: list[str]) -> list[str]:
         minimum = semver(str(manifest.get("minHostVersion", "")))
         # Pre-1.0 date-based minHostVersion values are satisfied by every SemVer host, matching the host check.
         if minimum and host_version and minimum > host_version:
-            errors.append(f"{slug}: minHostVersion {manifest['minHostVersion']} is newer than host {contract['hostVersion']}")
+            errors.append(
+                f"{slug}: minHostVersion {manifest['minHostVersion']} is newer than the pinned host contract "
+                f"{contract['hostVersion']}; publish a newer snapshot from a released host"
+            )
 
         versions = declared_protocol_versions(directory / "Sources" if (directory / "Sources").is_dir() else directory)
         if not versions:
             errors.append(f"{slug}: no plugin.handshake protocolVersion literal found")
         elif versions != {protocol_version}:
-            errors.append(f"{slug}: declares protocolVersion {sorted(versions)}, host speaks v{protocol_version}")
-
-        for entry in (item for item in pinned if item["plugin"] == slug):
-            file = ROOT / entry["path"]
-            if not file.is_file() or sha256(file) != entry["sha256"]:
-                errors.append(f"{slug}: {entry['path']} diverges from the host contract; run scripts/workspace.sh contracts sync")
+            errors.append(f"{slug}: declares protocolVersion {sorted(versions)}, pinned host speaks v{protocol_version}")
     return errors
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    p_check = sub.add_parser("check", help="verify plugins against the host contract")
+    p_check = sub.add_parser("check", help="verify plugins against the pinned host contract")
     p_check.add_argument("slugs", nargs="*", help="plugin slugs under plugins/ (default: all)")
     args = parser.parse_args()
 
@@ -126,8 +105,8 @@ def main() -> int:
         return 1
     contract = json.loads(SNAPSHOT_CONTRACT.read_text(encoding="utf-8"))
     print(
-        f"contract: {', '.join(slugs)} target host {contract['hostVersion']} "
-        f"(plugin protocol v{contract['pluginProtocol']['version']}, gateway v{contract['gatewayProtocol']['version']})"
+        f"contract: {', '.join(slugs)} compatible with pinned host {contract['hostVersion']} "
+        f"(plugin protocol v{contract['pluginProtocol']['version']})"
     )
     return 0
 

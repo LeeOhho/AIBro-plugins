@@ -1,12 +1,15 @@
 # AI Bro Official Plugins (`AIBro-plugins`) 开发规范
 
-本仓库承载 AI Bro（AI Pro）的所有官方插件（位于 `plugins/<slug>/`），并作为基座主仓库 `AIBro` 的 `Plugins/` 子模块协作开发。
+本仓库是 AI Bro 的**独立官方插件仓库**（公开仓库 `https://github.com/LeeOhho/AIBro-plugins.git`），与基座仓库 `AIBro` 彻底物理隔离、平级放置，不再作为基座子模块。所有活跃官方插件位于 `plugins/<slug>/`。
 
-## 强制前置阅读（开发任何新插件或修改 UI 前必读）
+## 强制前置阅读（开发新插件或更新任何现有插件前必读）
 
-1. **[contracts/plugin-visual-spec.md](contracts/plugin-visual-spec.md)** — **基座统一视觉规范（Direction A · 精密工业仪器）**
-2. **[contracts/plugin-protocol.md](contracts/plugin-protocol.md)** — **JSON-RPC 2.0 over stdio 通信协议与声明式块契约**
-3. **[contracts/host-contract.json](contracts/host-contract.json)** — **基座锁定合同快照（只读，由基座 `scripts/workspace.sh contracts sync` 写入，严禁手改）**
+> **每次新增功能、修改 UI 或发布插件更新前，必须先读取下方第 1 项变更日志与第 4 项合同快照**，了解基座最新已发布能力、声明式组件扩展、视觉规范变动与 `minHostVersion` 兼容/降级策略，避免沿用旧写法或漏用新基座能力。
+
+1. **[contracts/host-changelog.md](contracts/host-changelog.md)** — **基座能力变更日志（按基座版本列出新增 `hostCapabilities`、RPC、声明式 UI 块与 `minHostVersion` 速查表；所有插件更新前置必读）**
+2. **[contracts/plugin-visual-spec.md](contracts/plugin-visual-spec.md)** — **基座统一视觉规范（Direction A · 精密工业仪器）**
+3. **[contracts/plugin-protocol.md](contracts/plugin-protocol.md)** — **JSON-RPC 2.0 over stdio 通信协议与声明式块契约**
+4. **[contracts/host-contract.json](contracts/host-contract.json)** — **基座锁定合同快照（只读，由基座仓库 `node scripts/contracts.mjs publish ../AIBro-plugins` 写入，严禁手改）**
 
 ## 视觉统一铁律（面向所有后续插件）
 
@@ -18,6 +21,10 @@
 
 ## 构建与校验
 
-- 禁止直接引用 `../Host/` 源码；所有共享类型与协议文档只读 `contracts/`。
-- 本地预检：`scripts/build-and-package.sh <slug>`（在基座根目录用 `scripts/workspace.sh check plugin <slug>`）。
+- 本仓库完全独立克隆、测试、构建与发布；**严禁**引用 `../AIBro/`、`Host/`、`Contracts/` 或任何基座源码与私有材料（本仓库为公开仓库）。
+- `contracts/` 是基座已发布合同的只读快照（含 `host-changelog.md`、`host-contract.json`、`plugin-protocol.md`、`plugin-visual-spec.md`），只由基座仓库执行 `node scripts/contracts.mjs publish ../AIBro-plugins` 写入；插件只依赖快照中的已发布能力、方法、权限与文档。每次更新插件前必须先阅读 `contracts/host-changelog.md`。
+- 构建前 `scripts/lib/contract_tool.py check` 校验：快照文档摘要完整、`manifest.json` 的 `minHostVersion` 不高于快照 `hostVersion`、握手 `protocolVersion` 与快照一致。
+- 插件私有代码完全由插件自己拥有：`local-usage` 的 `Sources/AIBroDomain/`（用量模型）与 `ai-subscriptions` 的 `proto/`、`gen/`（宿主探测通道 Protobuf）都在插件内维护，不再由基座同步写入。
+- 构建缓存与本地 Go 工具链统一写入 `.cache/`（`scripts/setup.sh` 可在缺少系统 Go 时安装固定版本 Go 到 `.cache/toolchains/`），不在插件目录下生成 `.build/`。
+- 本地预检：`scripts/test-plugin.sh <slug>...|--all`、`scripts/build-and-package.sh <slug>|--all`；本地联调可直接在 AI Bro 基座「插件中心 → 本地目录热挂载」指向 `plugins/<slug>/`。
 - 发布流程见 [README.md](README.md)。

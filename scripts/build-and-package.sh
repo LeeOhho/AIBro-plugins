@@ -13,43 +13,32 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 REGISTRY_TOOL="${SCRIPT_DIR}/lib/registry_tool.py"
+# shellcheck source=lib/plugins.sh
+source "${SCRIPT_DIR}/lib/plugins.sh"
 
 REPO_OWNER="${AIBRO_PLUGINS_OWNER:-LeeOhho}"
 REPO_NAME="${AIBRO_PLUGINS_REPO:-AIBro-plugins}"
 SIGN_IDENTITY="${AIBRO_PLUGIN_SIGN_IDENTITY:--}"
 
-CATALOG_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks" "attendance" "wifi-schedule" "market-trends" "custom-triggers")
-ALL_KNOWN_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks" "attendance" "wifi-schedule" "market-trends" "custom-triggers" "codex-quota" "api-quota")
-
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage:
   scripts/build-and-package.sh <slug> [--tag <release-tag>] [--skip-tests]
   scripts/build-and-package.sh --all [--tag <release-tag>] [--skip-tests]
 
-Active catalog plugins:
-  ai-subscriptions | local-usage | mac-monitor | ai-tasks | attendance | wifi-schedule | market-trends | custom-triggers
+Active catalog plugins (plugins/<slug>/manifest.json):
+  $(aibro_catalog_slugs | tr '\n' ' ')
 
 Legacy plugins (explicit slug only, source under _archive/):
-  codex-quota | api-quota
+  $(aibro_archive_slugs | tr '\n' ' ')
 
 Notes:
   - Default release tag is per-plugin namespaced: <slug>-v<version> (e.g. local-usage-v1.1.0).
+  - Build caches go to \$AIBRO_PLUGIN_CACHE_ROOT/<slug>/ (default: .cache/<slug>/).
   - Outputs are written to isolated dist/ directories and NEVER modify registry.json.
   - To upload a GitHub Release, verify online SHA-256, and update registry.json, run:
       scripts/publish-plugin.sh <slug>
 EOF
-}
-
-is_known_slug() {
-  local needle="$1"
-  local s
-  for s in "${ALL_KNOWN_SLUGS[@]}"; do
-    if [[ "${s}" == "${needle}" ]]; then
-      return 0
-    fi
-  done
-  return 1
 }
 
 CUSTOM_TAG=""
@@ -63,7 +52,7 @@ if [[ $# -eq 0 ]]; then
 fi
 
 # Support legacy positional syntax: scripts/build-and-package.sh <release_tag> [slug]
-if [[ "${1}" != -* ]] && ! is_known_slug "${1}"; then
+if [[ "${1}" != -* ]] && ! aibro_is_known_slug "${1}"; then
   legacy_tag="${1}"
   if [[ "${legacy_tag}" != v* && "${legacy_tag}" =~ ^[0-9] ]]; then
     legacy_tag="v${legacy_tag}"
@@ -73,7 +62,7 @@ if [[ "${1}" != -* ]] && ! is_known_slug "${1}"; then
   echo "[warn] Legacy positional release tag syntax is deprecated; prefer per-plugin tags via: scripts/publish-plugin.sh <slug>" >&2
   echo "[warn] Note: build-and-package.sh no longer modifies registry.json directly." >&2
   if [[ $# -gt 0 && "${1}" != -* ]]; then
-    if is_known_slug "${1}"; then
+    if aibro_is_known_slug "${1}"; then
       TARGET_SLUGS+=("${1}")
       shift
     else
@@ -113,7 +102,7 @@ while [[ $# -gt 0 ]]; do
       exit 1
       ;;
     *)
-      if is_known_slug "$1"; then
+      if aibro_is_known_slug "$1"; then
         TARGET_SLUGS+=("$1")
         shift
       else
@@ -126,7 +115,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "${BUILD_ALL}" -eq 1 ]]; then
-  TARGET_SLUGS=("${CATALOG_SLUGS[@]}")
+  TARGET_SLUGS=()
+  while IFS= read -r slug; do TARGET_SLUGS+=("${slug}"); done < <(aibro_catalog_slugs)
 fi
 
 if [[ "${#TARGET_SLUGS[@]}" -eq 0 ]]; then
@@ -140,87 +130,57 @@ if [[ -n "${CUSTOM_TAG}" && "${CUSTOM_TAG}" == *"/"* ]]; then
   exit 1
 fi
 
-resolve_go_bin() {
-  local candidate="${AIBRO_GO_BIN:-$(command -v go || true)}"
-  if [[ -z "${candidate}" || ! -x "${candidate}" ]]; then
-    for fallback in "${ROOT}/../.aibro-local/toolchains/"*/go/bin/go "${ROOT}/../AIBro/.aibro-local/toolchains/"*/go/bin/go; do
-      if [[ -x "${fallback}" ]]; then
-        candidate="${fallback}"
-        break
-      fi
-    done
-  fi
-  if [[ -z "${candidate}" || ! -x "${candidate}" ]]; then
-    echo "error: go binary not found in PATH (or set AIBRO_GO_BIN)" >&2
-    exit 1
-  fi
-  echo "${candidate}"
-}
-
-# Retired plugins keep their source under _archive/ and are only built by explicit slug.
-plugin_source_dir() {
-  case "$1" in
-    codex-quota|api-quota) echo "${ROOT}/_archive/$1" ;;
-    *) echo "${ROOT}/plugins/$1" ;;
-  esac
-}
-
+# Prints the path of the freshly built release binary on stdout; build logs go to stderr.
 build_plugin_binary() {
   local slug="$1"
-  local plugin_dir
-  plugin_dir="$(plugin_source_dir "${slug}")"
+  local bin_name="aibro-plugin-${slug}"
+  local plugin_dir cache
+  plugin_dir="$(aibro_plugin_source_dir "${slug}")"
+  cache="$(aibro_plugin_cache_dir "${slug}")"
 
-  case "${slug}" in
-    ai-subscriptions)
-      local go_bin
-      go_bin="$(resolve_go_bin)"
-      echo "==> Building ai-subscriptions (Go arm64 Release + macOS Security.framework)"
-      (
-        cd "${plugin_dir}"
-        if [[ "${SKIP_TESTS}" -eq 0 ]]; then
-          CGO_ENABLED=1 "${go_bin}" test -race ./...
-        fi
-        mkdir -p .build/release
-        CGO_ENABLED=1 GOARCH=arm64 GOOS=darwin "${go_bin}" build -trimpath -o .build/release/aibro-plugin-ai-subscriptions ./cmd/aibro-plugin-ai-subscriptions
-      )
-      ;;
-    api-quota)
-      local go_bin
-      go_bin="$(resolve_go_bin)"
-      echo "==> Building legacy api-quota (Go arm64 Release)"
-      (
-        cd "${plugin_dir}"
-        if [[ "${SKIP_TESTS}" -eq 0 ]]; then
-          "${go_bin}" test -race ./...
-        fi
-        mkdir -p .build/release
-        GOARCH=arm64 GOOS=darwin "${go_bin}" build -trimpath -o .build/release/aibro-plugin-api-quota ./cmd/aibro-plugin-api-quota
-      )
-      ;;
-    local-usage|mac-monitor|ai-tasks|attendance|wifi-schedule|market-trends|custom-triggers|codex-quota)
-      echo "==> Building ${slug} (Swift arm64 Release)"
-      (
-        cd "${plugin_dir}"
-        if [[ "${SKIP_TESTS}" -eq 0 && -d "Tests" ]]; then
-          swift test
-        fi
-        swift build -c release
-      )
-      ;;
-    *)
-      echo "error: unsupported plugin '${slug}'" >&2
-      exit 1
-      ;;
-  esac
+  if [[ -f "${plugin_dir}/go.mod" ]]; then
+    local go_bin
+    go_bin="$(aibro_resolve_go)"
+    aibro_prepare_go_env
+    echo "==> Building ${slug} (Go arm64 Release)" >&2
+    (
+      cd "${plugin_dir}"
+      export GOCACHE="${cache}/go-build" CGO_ENABLED=1
+      if [[ "${SKIP_TESTS}" -eq 0 ]]; then
+        "${go_bin}" test -race ./... >&2
+      fi
+      mkdir -p "${cache}/release"
+      GOARCH=arm64 GOOS=darwin "${go_bin}" build -trimpath -o "${cache}/release/${bin_name}" "./cmd/${bin_name}" >&2
+    )
+    echo "${cache}/release/${bin_name}"
+  elif [[ -f "${plugin_dir}/Package.swift" ]]; then
+    echo "==> Building ${slug} (Swift arm64 Release)" >&2
+    local scratch="${cache}/swift"
+    if [[ "${SKIP_TESTS}" -eq 0 && -d "${plugin_dir}/Tests" ]]; then
+      # Same isolation as test-plugin.sh: scratch data belongs in the cache, not the plugin sources.
+      AIBRO_TEST_SCRATCH_ROOT="${cache}/test-scratch" \
+        swift test --package-path "${plugin_dir}" --scratch-path "${scratch}" >&2
+    fi
+    swift build -c release --package-path "${plugin_dir}" --scratch-path "${scratch}" >&2
+    echo "$(swift build -c release --package-path "${plugin_dir}" --scratch-path "${scratch}" --show-bin-path)/${bin_name}"
+  else
+    echo "error: ${slug} has neither go.mod nor Package.swift" >&2
+    exit 1
+  fi
 }
 
 package_plugin() {
   local slug="$1"
+  local bin_src="$2"
   local bin_name="aibro-plugin-${slug}"
   local source_dir
-  source_dir="$(plugin_source_dir "${slug}")"
-  local bin_src="${source_dir}/.build/release/${bin_name}"
+  source_dir="$(aibro_plugin_source_dir "${slug}")"
   local manifest_src="${source_dir}/manifest.json"
+
+  if [[ ! -x "${bin_src}" ]]; then
+    echo "error: built binary not found at ${bin_src}" >&2
+    exit 1
+  fi
 
   local pkg_version
   pkg_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "${manifest_src}")"
@@ -261,18 +221,18 @@ package_plugin() {
   echo "Packaged ${slug} v${pkg_version} -> ${out_dir}"
 }
 
-# Fail closed unless every active target builds against the latest host contract.
+# Fail closed unless every active target is compatible with its pinned host contract.
 contract_slugs=()
 for slug in "${TARGET_SLUGS[@]}"; do
-  [[ -d "${ROOT}/plugins/${slug}" ]] && contract_slugs+=("${slug}")
+  aibro_is_catalog_slug "${slug}" && contract_slugs+=("${slug}")
 done
 if [[ "${#contract_slugs[@]}" -gt 0 ]]; then
   python3 "${SCRIPT_DIR}/lib/contract_tool.py" check "${contract_slugs[@]}"
 fi
 
 for slug in "${TARGET_SLUGS[@]}"; do
-  build_plugin_binary "${slug}"
-  package_plugin "${slug}"
+  binary="$(build_plugin_binary "${slug}")"
+  package_plugin "${slug}" "${binary}"
 done
 
 echo ""

@@ -15,18 +15,19 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 REGISTRY_TOOL="${SCRIPT_DIR}/lib/registry_tool.py"
+# shellcheck source=lib/plugins.sh
+source "${SCRIPT_DIR}/lib/plugins.sh"
 
 REPO_OWNER="${AIBRO_PLUGINS_OWNER:-LeeOhho}"
 REPO_NAME="${AIBRO_PLUGINS_REPO:-AIBro-plugins}"
-CATALOG_SLUGS=("ai-subscriptions" "local-usage" "mac-monitor" "ai-tasks" "attendance" "wifi-schedule" "market-trends" "custom-triggers")
 
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage:
   scripts/publish-plugin.sh <slug> [options]
 
-Active catalog plugins:
-  ai-subscriptions | local-usage | mac-monitor | ai-tasks | attendance | wifi-schedule | market-trends | custom-triggers
+Active catalog plugins (plugins/<slug>/manifest.json):
+  $(aibro_catalog_slugs | tr '\n' ' ')
 
 Options:
   --tag <release-tag>     Override default tag (<slug>-v<version>); must not contain '/'
@@ -36,17 +37,6 @@ Options:
   --dry-run               Build, verify locally, and preview registry.json merge without touching GitHub or registry.json
   -h, --help              Show this help message
 EOF
-}
-
-is_catalog_slug() {
-  local needle="$1"
-  local s
-  for s in "${CATALOG_SLUGS[@]}"; do
-    if [[ "${s}" == "${needle}" ]]; then
-      return 0
-    fi
-  done
-  return 1
 }
 
 SLUG=""
@@ -118,8 +108,8 @@ if [[ -z "${SLUG}" ]]; then
   exit 1
 fi
 
-if ! is_catalog_slug "${SLUG}"; then
-  echo "error: '${SLUG}' is not an active official catalog plugin (expected one of: ${CATALOG_SLUGS[*]})" >&2
+if ! aibro_is_catalog_slug "${SLUG}"; then
+  echo "error: '${SLUG}' is not an active official catalog plugin (expected one of: $(aibro_catalog_slugs | tr '\n' ' '))" >&2
   exit 1
 fi
 

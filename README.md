@@ -1,8 +1,8 @@
-# AI Pro Official Plugins (`AIBro-plugins`)
+# AI Bro Official Plugins (`AIBro-plugins`)
 
-AI Pro（AIBro）的独立官方插件仓库与商店索引。
+AI Bro 的独立官方插件仓库与商店索引。
 
-AI Pro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 下载并校验 SHA-256 后按需安装运行；所有插件通过统一的 **AIBro Plugin Protocol v1（JSON-RPC 2.0 over stdio）** 与基座通信，不持久化明文密钥、不开放对外 TCP 监听。
+AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 下载并校验 SHA-256 后按需安装运行；所有插件通过统一的 **AIBro Plugin Protocol v1（JSON-RPC 2.0 over stdio）** 与基座通信，不持久化明文密钥、不开放对外 TCP 监听。
 
 ## 官方插件列表
 
@@ -24,13 +24,13 @@ AI Pro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 ```text
 plugins/<slug>/   活跃插件，每个插件一个独立子目录（源码、测试、manifest.json）
 _archive/<slug>/  已被合并替代的旧插件源码
-contracts/        AI Bro 基座合同快照（host-contract.json、plugin-protocol.md、plugin-visual-spec.md、proto/），不手改
+contracts/        AI Bro 基座已发布合同快照（host-changelog.md、host-contract.json、plugin-protocol.md、plugin-visual-spec.md），不手改
 scripts/          构建、发布、索引与合同校验工具
 ```
 
-> **统一视觉强制规范（所有后续插件必读）**：所有官方与第三方插件必须遵循同步自基座的 [contracts/plugin-visual-spec.md](contracts/plugin-visual-spec.md)（Direction A · 精密工业仪器视觉合同）与 [contracts/plugin-protocol.md](contracts/plugin-protocol.md)，严禁硬编码颜色、Emoji 假图标、毛玻璃假设或自建 WebView。详见 [AGENTS.md](AGENTS.md)。
+> **基座最新能力变更日志（所有插件更新前必读）**：开发或更新任何插件前，请先阅读同步自基座的 **[contracts/host-changelog.md](contracts/host-changelog.md)**（按基座版本记录新增 `hostCapabilities`、RPC、声明式 UI 块与 `minHostVersion` 兼容速查表），并严格遵循 [contracts/plugin-visual-spec.md](contracts/plugin-visual-spec.md)（Direction A · 精密工业仪器视觉合同）与 [contracts/plugin-protocol.md](contracts/plugin-protocol.md)，严禁硬编码颜色、Emoji 假图标、毛玻璃假设或自建 WebView。详见 [AGENTS.md](AGENTS.md)。
 
-本仓库作为 AI Bro 私有工作区的 `Plugins/` 子模块开发。插件始终针对最新基座合同构建：`contracts/` 与 `plugins/local-usage/Sources/AIBroDomain/`、`plugins/ai-subscriptions/gen/` 由基座工作区的 `scripts/workspace.sh contracts sync` 写入；`scripts/build-and-package.sh` 构建前运行 `scripts/lib/contract_tool.py check`，要求快照与 `../Contracts` 一致、`minHostVersion` 不高于基座版本、握手 `protocolVersion` 与基座一致。脱离工作区单独构建默认失败；确需使用已提交快照时显式设置 `AIBRO_ALLOW_SNAPSHOT_CONTRACT=1`。
+本仓库与 AI Bro 基座仓库（`AIBro`）完全物理拆分为独立平级仓库，零源码依赖。`contracts/` 是基座已发布版本的只读合同快照，由基座仓库显式运行 `node scripts/contracts.mjs publish ../AIBro-plugins` 写入；`scripts/test-plugin.sh` 与 `scripts/build-and-package.sh` 运行前自动执行 `scripts/lib/contract_tool.py check`，要求快照文档摘要完整、`minHostVersion` 不高于快照 `hostVersion`、握手 `protocolVersion` 与快照一致。插件私有共享代码（`local-usage` 用量模型、`ai-subscriptions` 的 Protobuf 与 `gen/`）由各插件自行维护。构建缓存与本地 Go 工具链统一写入 `.cache/`（缺少系统 Go 时运行一次 `scripts/setup.sh` 即可），本地联调直接在 AI Bro 基座插件中心热挂载 `plugins/<slug>/`。
 
 ## 打包与发布
 

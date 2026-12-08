@@ -22,19 +22,22 @@ from pathlib import Path
 from typing import Any
 
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024  # 128 MiB, matching PluginInstaller.maximumArchiveBytes
-CATALOG_SLUGS = ("ai-subscriptions", "local-usage", "mac-monitor", "ai-tasks", "attendance", "wifi-schedule", "market-trends", "custom-triggers")
-SLUG_TO_ID = {
-    "ai-subscriptions": "com.aibro.plugin.ai-subscriptions",
-    "local-usage": "com.aibro.plugin.local-usage",
-    "mac-monitor": "com.aibro.plugin.mac-monitor",
-    "ai-tasks": "com.aibro.plugin.ai-tasks",
-    "attendance": "com.aibro.plugin.attendance",
-    "wifi-schedule": "com.aibro.plugin.wifi-schedule",
-    "market-trends": "com.aibro.plugin.market-trends",
-    "custom-triggers": "com.aibro.plugin.custom-triggers",
-    "codex-quota": "com.aibro.plugin.codex-quota",
-    "api-quota": "com.aibro.plugin.api-quota",
-}
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _discover_slug_ids() -> dict[str, str]:
+    ids: dict[str, str] = {}
+    for manifest in sorted([*REPOSITORY_ROOT.glob("plugins/*/manifest.json"), *REPOSITORY_ROOT.glob("_archive/*/manifest.json")]):
+        try:
+            plugin_id = json.loads(manifest.read_text(encoding="utf-8")).get("id")
+        except (OSError, ValueError):
+            continue
+        if isinstance(plugin_id, str):
+            ids.setdefault(manifest.parent.name, plugin_id)
+    return ids
+
+
+SLUG_TO_ID = _discover_slug_ids()
 
 RE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 RE_VERSION = re.compile(r"^[A-Za-z0-9.+-]{1,32}$")
