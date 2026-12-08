@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-08T06:38:15Z",
+  "updatedAt": "2026-12-08T06:41:50Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -106,15 +106,15 @@
       "id": "com.aibro.plugin.mac-monitor",
       "name": "AI 环境",
       "nameEn": "AI Environment",
-      "version": "2.1.1",
+      "version": "2.2.0",
       "minHostVersion": "1.1.0",
-      "summary": "Mac 硬件遥测、AI 软件（ChatGPT、ZCode 等）与全量 CLI 一键/静默更新、屏幕常亮、关闭外接显示器及免密深度清理。",
-      "summaryEn": "Real-time Mac telemetry with one-click & silent updates for AI desktop apps and all CLIs, Keep Awake, external display off, and passwordless deep cleanup.",
+      "summary": "Mac 硬件遥测、AI 软件与 CLI 更新、屏幕常亮/关外屏、一键清理 AI 垃圾及 AI 空间治理。",
+      "summaryEn": "Real-time Mac telemetry with AI app & CLI updates, Keep Awake, external display control, one-click AI junk cleanup, and AI storage governance.",
       "icon": "cpu",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.1.1/mac-monitor-2.1.1-darwin-arm64.tar.gz",
-      "sha256": "f2fa86585e0a7d9f3b0a13205312565e330f664555ca70ff84dd2277830a8abd",
-      "sizeBytes": 630066,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.2.0/mac-monitor-2.2.0-darwin-arm64.tar.gz",
+      "sha256": "e5678040f43d2a7812c7f9fe30a77bcd39f8378753046590be4346ac68e7a46e",
+      "sizeBytes": 799222,
       "capabilities": [
         "companion",
         "ui.page",
