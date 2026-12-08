@@ -520,7 +520,8 @@ public enum AtomicAppBundleInstaller {
         targetAppURL: URL,
         expectedBundleID: String,
         verifyCodesign: Bool = true,
-        teamIdentifierProvider: ((URL) -> String?)? = nil
+        teamIdentifierProvider: ((URL) -> String?)? = nil,
+        digestVerified: Bool = false
     ) -> InstallResult {
         let fm = FileManager.default
         guard fm.fileExists(atPath: stagedAppURL.path),
@@ -560,6 +561,14 @@ public enum AtomicAppBundleInstaller {
                 guard stagedTeam == existingTeam else {
                     return .failed("开发者签名主体不匹配，已中止替换")
                 }
+            } else if !digestVerified {
+                // No Team ID means the installed app is ad-hoc or unsigned, so
+                // `codesign --verify` alone proves nothing: any self-signed bundle
+                // passes it. Without a publisher identity we require a pinned
+                // checksum AND a Gatekeeper-approved (notarized) bundle.
+                guard notarizationPassed(stagedAppURL) else {
+                    return .failed("无法验证发布方：安装包未通过 Gatekeeper 校验且缺少校验和，已中止替换")
+                }
             }
         }
 
@@ -594,14 +603,30 @@ public enum AtomicAppBundleInstaller {
             return .failed("写入新版本失败，已自动回滚")
         }
 
-        // Clear quarantine flag ONLY after codesign + TeamID + checksum already passed
-        _ = BoundedCommandRunner.run(
-            executable: "/usr/bin/xattr",
-            arguments: ["-dr", "com.apple.quarantine", targetAppURL.path],
-            timeoutSeconds: 5.0
-        )
+        // Quarantine is only cleared when the bundle is provably ours: either it
+        // passed Gatekeeper (notarized), or a pinned checksum was verified. An
+        // ad-hoc bundle with neither must keep its quarantine flag so macOS still
+        // gates its first launch.
+        if digestVerified || notarizationPassed(targetAppURL) {
+            _ = BoundedCommandRunner.run(
+                executable: "/usr/bin/xattr",
+                arguments: ["-dr", "com.apple.quarantine", targetAppURL.path],
+                timeoutSeconds: 5.0
+            )
+        }
         try? fm.removeItem(at: backupURL)
         return .installed
+    }
+
+    /// Asks Gatekeeper whether the bundle would actually be allowed to run
+    /// (`spctl` evaluates signature, team identity and notarization together,
+    /// unlike `codesign --verify`, which any self-signed certificate satisfies).
+    public static func notarizationPassed(_ appURL: URL) -> Bool {
+        BoundedCommandRunner.run(
+            executable: "/usr/sbin/spctl",
+            arguments: ["--assess", "--type", "exec", "--verbose", appURL.path],
+            timeoutSeconds: 20.0
+        ) != nil
     }
 
     /// Downloads, verifies SHA-256 / SHA-512, extracts `.zip` or mounts `.dmg`, checks running state,
@@ -650,14 +675,17 @@ public enum AtomicAppBundleInstaller {
             return .failed("下载安装包失败")
         }
 
+        var digestVerified = false
         if let expected256 = sha256, !expected256.isEmpty {
             guard verifySHA256(fileURL: archiveFile, expectedHex: expected256) else {
                 return .failed("SHA-256 校验失败，已中止安装")
             }
+            digestVerified = true
         } else if let expected512 = sha512Base64, !expected512.isEmpty {
             guard verifySHA512Base64(fileURL: archiveFile, expectedBase64: expected512) else {
                 return .failed("SHA-512 校验失败，已中止安装")
             }
+            digestVerified = true
         }
 
         if isDMG {
@@ -685,7 +713,8 @@ public enum AtomicAppBundleInstaller {
                 stagedAppURL: stagedApp,
                 targetAppURL: targetAppURL,
                 expectedBundleID: expectedBundleID,
-                verifyCodesign: true
+                verifyCodesign: true,
+                digestVerified: digestVerified
             )
         } else {
             let extractDir = stagingDir.appendingPathComponent("extract", isDirectory: true)
@@ -705,7 +734,8 @@ public enum AtomicAppBundleInstaller {
                 stagedAppURL: stagedApp,
                 targetAppURL: targetAppURL,
                 expectedBundleID: expectedBundleID,
-                verifyCodesign: true
+                verifyCodesign: true,
+                digestVerified: digestVerified
             )
         }
     }

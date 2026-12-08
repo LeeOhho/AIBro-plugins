@@ -1168,14 +1168,26 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func shutdown() {
+        // Never leave a user's external monitor video-disabled after the plugin
+        // goes away: quitting, disabling or updating the plugin would otherwise
+        // leave a black screen with no in-app way back.
+        let tracked = lock.withLock { sessionDisabledExternalIDs }
+        if !tracked.isEmpty {
+            _ = backend.setDisplaysEnabled(tracked, enabled: true)
+            lock.withLock {
+                sessionDisabledExternalIDs.removeAll()
+                sessionDisabledNames.removeAll()
+                expectedTotalExternalCount = 0
+                lastDisabledAt = nil
+            }
+            persistDisabledState()
+        }
         lock.withLock {
             keepAwakeEnabled = false
             pauseReason = nil
             startedAt = nil
             releaseAssertionLocked()
         }
-        // Intentionally preserve persisted `display-power-state.json` on disk so restarting the plugin
-        // within the same macOS session still presents the "Enable External Display" recovery control.
     }
 
     // MARK: Private Persistence & IOKit Helpers

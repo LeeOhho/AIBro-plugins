@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.0")
+    #expect(obj["version"] as? String == "2.2.1")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -2744,6 +2744,35 @@ func updaterSecurityScopeAndParserHardening() throws {
     } else {
         Issue.record("Expected TeamIdentifier mismatch failure, got \(teamMismatch)")
     }
+
+    // 4b. An unsigned / ad-hoc installed app has no publisher identity to pin, and
+    // `codesign --verify` alone is satisfied by any self-signed bundle — so the swap
+    // must require either a verified checksum or a Gatekeeper-approved bundle.
+    let unsignedInstalled = try makeApp("UnsignedInstalled")
+    let unsignedStaged = try makeApp("UnsignedStaged")
+    let unsignedRefusal = AtomicAppBundleInstaller.atomicReplaceApp(
+        stagedAppURL: unsignedStaged,
+        targetAppURL: unsignedInstalled,
+        expectedBundleID: "com.example.ai",
+        verifyCodesign: false,
+        teamIdentifierProvider: { _ in nil },
+        digestVerified: false
+    )
+    if case let .failed(reason) = unsignedRefusal {
+        #expect(reason.contains("发布方"))
+    } else {
+        Issue.record("Expected refusal for an unsigned app without a verified digest, got \(unsignedRefusal)")
+    }
+    // A pinned checksum that already verified is a valid substitute for a Team ID.
+    let digestAllowed = AtomicAppBundleInstaller.atomicReplaceApp(
+        stagedAppURL: unsignedStaged,
+        targetAppURL: unsignedInstalled,
+        expectedBundleID: "com.example.ai",
+        verifyCodesign: false,
+        teamIdentifierProvider: { _ in nil },
+        digestVerified: true
+    )
+    #expect(digestAllowed == .installed)
 
     // 5. HTTPS SSRF / downgrade URL validator & GitHub redirect tag parser
     #expect(BoundedHTTPSClient.isSafeExternalHTTPSURL(URL(string: "https://formulae.brew.sh/api/cask/chatgpt.json")!) == true)

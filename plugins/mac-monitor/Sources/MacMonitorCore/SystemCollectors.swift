@@ -322,6 +322,12 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                     if elapsed < 0.6 {
                         usagePercent = cachedCPUUsagePercent
                         perCore = cachedPerCoreUsage
+                    } else if elapsed > TelemetryAlgorithms.maxSamplingGapSeconds {
+                        // Slept or stalled: rebase ticks and keep the last reading.
+                        usagePercent = cachedCPUUsagePercent
+                        perCore = cachedPerCoreUsage
+                        prevCoreTicks = currentCores
+                        prevCPUTimestamp = now
                     } else if let result = TelemetryAlgorithms.computeParkedAwareCPUUsage(
                         previousCores: prevCoreTicks,
                         currentCores: currentCores,
@@ -532,6 +538,12 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 if elapsed < 0.6 {
                     return cachedNetwork
                 }
+                if elapsed > TelemetryAlgorithms.maxSamplingGapSeconds {
+                    // Rebase counters across the gap; never divide hours of traffic by it.
+                    prevNetCounters = counters
+                    prevNetTimestamp = now
+                    return cachedNetwork
+                }
 
                 var rates: [NetworkInterfaceRate] = []
                 rates.reserveCapacity(counters.count)
@@ -722,6 +734,12 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             if let prevTime = prevDiskIOTimestamp {
                 let elapsed = now.timeIntervalSince(prevTime)
                 if elapsed < 0.6 {
+                    return cachedDiskIO
+                }
+                if elapsed > TelemetryAlgorithms.maxSamplingGapSeconds {
+                    prevDiskReadBytes = totalRead
+                    prevDiskWriteBytes = totalWrite
+                    prevDiskIOTimestamp = now
                     return cachedDiskIO
                 }
                 let dRead = TelemetryAlgorithms.u64CounterDelta(totalRead, prevDiskReadBytes)

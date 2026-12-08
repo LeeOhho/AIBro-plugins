@@ -8,6 +8,12 @@ public enum TelemetryAlgorithms {
     public static let diskCriticalUsedFraction: Double = 0.90
     public static let diskCriticalFreeBytes: UInt64 = 30_000_000_000
 
+    // Longest sampling gap that still describes live throughput. A bigger gap means
+    // this process was not scheduled across it — lid-close sleep, a host restart or a
+    // stalled queue. Dividing such a counter delta by the gap would publish a nonsense
+    // rate, so rate collectors rebase their baseline and keep the previous reading.
+    public static let maxSamplingGapSeconds: TimeInterval = 15
+
     public static let noiseInterfacePrefixes: [String] = [
         "lo", "awdl", "llw", "bridge", "gif", "stf", "xhc", "anpi", "ap",
     ]

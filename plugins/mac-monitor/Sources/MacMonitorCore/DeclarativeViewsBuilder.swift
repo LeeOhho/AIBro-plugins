@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.2.0"
+    public static let pluginVersion = "2.2.1"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
