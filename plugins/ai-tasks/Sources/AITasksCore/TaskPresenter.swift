@@ -1,16 +1,10 @@
 import Foundation
 
 struct TaskOptions: Sendable, Equatable {
-    var refreshSeconds: Double = 3
     var showProject: Bool = true
     var english: Bool = false
 
     mutating func apply(raw: [String: Any]) {
-        if let value = raw["refreshSeconds"] as? String, let seconds = Double(value) {
-            refreshSeconds = min(30, max(2, seconds))
-        } else if let value = raw["refreshSeconds"] as? NSNumber {
-            refreshSeconds = min(30, max(2, value.doubleValue))
-        }
         if let value = raw["showProject"] as? Bool {
             showProject = value
         } else if let value = raw["showProject"] as? NSNumber {
@@ -22,12 +16,46 @@ struct TaskOptions: Sendable, Equatable {
     }
 }
 
+struct TaskRenderFingerprint: Equatable, Sendable {
+    struct Entry: Equatable, Sendable {
+        var id: String
+        var toolName: String
+        var title: String?
+        var project: String?
+        var phase: AITaskPhase
+        var formattedElapsed: String
+        var facts: TaskFacts
+    }
+
+    var english: Bool
+    var showProject: Bool
+    var entries: [Entry]
+}
+
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.0.8"
+    static let pluginVersion = "1.1.0"
 
     static func isEnglish(_ locale: String) -> Bool {
         locale.lowercased().hasPrefix("en")
+    }
+
+    static func fingerprint(snapshot: AITaskSnapshot, options: TaskOptions) -> TaskRenderFingerprint {
+        TaskRenderFingerprint(
+            english: options.english,
+            showProject: options.showProject,
+            entries: snapshot.tasks.map { task in
+                TaskRenderFingerprint.Entry(
+                    id: task.id,
+                    toolName: task.toolName,
+                    title: task.title,
+                    project: options.showProject ? task.project : nil,
+                    phase: task.phase,
+                    formattedElapsed: TaskSession.formatElapsed(task.elapsedSeconds),
+                    facts: task.facts
+                )
+            }
+        )
     }
 
     static func menuBarPayload(snapshot: AITaskSnapshot, options: TaskOptions) -> [String: Any] {
@@ -51,14 +79,15 @@ enum TaskPresenter {
             tone = "neutral"
             tooltip = english ? "AI Tasks: Idle" : "AI 任务：空闲"
         } else if snapshot.tasks.count == 1, let lead {
-            let elapsed = TaskSession.formatElapsed(lead.elapsedSeconds)
-            compact = "\(lead.toolName) \(elapsed)"
-            if let project = menuProject(lead.project) {
-                standard = "\(lead.toolName) \(elapsed) · \(project)"
-                detailed = "\(lead.toolName) · \(elapsed) · \(project)"
+            let elapsed = lead.elapsedSeconds.map { TaskSession.formatElapsed($0) }
+            compact = elapsed.map { "\(lead.toolName) \($0)" } ?? lead.toolName
+            let project = options.showProject ? menuProject(lead.project) : nil
+            if let project {
+                standard = "\(compact) · \(project)"
+                detailed = elapsed.map { "\(lead.toolName) · \($0) · \(project)" } ?? "\(lead.toolName) · \(project)"
             } else {
                 standard = compact
-                detailed = "\(lead.toolName) · \(elapsed)"
+                detailed = elapsed.map { "\(lead.toolName) · \($0)" } ?? lead.toolName
             }
             tone = menuTone(needsDecision: needsDecision, hasFailed: hasFailed, hasRunning: hasRunning)
             if let metrics = metricLine(for: lead, english: english) {
@@ -70,20 +99,26 @@ enum TaskPresenter {
             compact = "\(count)"
             standard = english ? "\(count) tasks" : "\(count) 个任务"
             if let lead {
-                let elapsed = TaskSession.formatElapsed(lead.elapsedSeconds)
-                detailed = "\(standard) · \(lead.toolName) \(elapsed)"
+                if let elapsed = lead.elapsedSeconds.map({ TaskSession.formatElapsed($0) }) {
+                    detailed = "\(standard) · \(lead.toolName) \(elapsed)"
+                } else {
+                    detailed = "\(standard) · \(lead.toolName)"
+                }
             } else {
                 detailed = standard
             }
             tone = menuTone(needsDecision: needsDecision, hasFailed: hasFailed, hasRunning: hasRunning)
             let lines = snapshot.tasks.prefix(4).map { task -> String in
-                let elapsed = TaskSession.formatElapsed(task.elapsedSeconds)
                 let phase = phaseLabel(task.phase, english: english)
-                let name = task.title ?? task.toolName
-                if let project = menuProject(task.project) {
-                    return "\(name) · \(elapsed) · \(project) (\(phase))"
+                let label = task.title ?? task.toolName
+                var parts = [label]
+                if let elapsed = task.elapsedSeconds.map({ TaskSession.formatElapsed($0) }) {
+                    parts.append(elapsed)
                 }
-                return "\(name) · \(elapsed) (\(phase))"
+                if options.showProject, let project = menuProject(task.project) {
+                    parts.append(project)
+                }
+                return "\(parts.joined(separator: " · ")) (\(phase))"
             }
             tooltip = lines.joined(separator: "\n")
         }
@@ -110,31 +145,20 @@ enum TaskPresenter {
 
     static func pageDocument(snapshot: AITaskSnapshot, options: TaskOptions) -> [String: Any] {
         let english = options.english
-        let interval = Int(options.refreshSeconds.rounded())
         let runningCount = snapshot.tasks.filter { $0.phase == .running }.count
         let attentionCount = snapshot.tasks.filter { $0.phase == .attention }.count
         let failedCount = snapshot.tasks.filter { $0.phase == .failed }.count
         let subtitle: String
         if snapshot.tasks.isEmpty {
-            subtitle = english
-                ? "Live local AI agents · Every \(interval)s"
-                : "实时监测本机 AI 代理 · 每 \(interval) 秒"
+            subtitle = english ? "Live local AI agents" : "实时监测本机 AI 代理"
         } else if attentionCount > 0 {
-            subtitle = english
-                ? "\(attentionCount) need a decision · Every \(interval)s"
-                : "\(attentionCount) 个待决定 · 每 \(interval) 秒"
+            subtitle = english ? "\(attentionCount) need a decision" : "\(attentionCount) 个待决定"
         } else if failedCount > 0 {
-            subtitle = english
-                ? "\(failedCount) failed · Every \(interval)s"
-                : "\(failedCount) 个出错 · 每 \(interval) 秒"
+            subtitle = english ? "\(failedCount) failed" : "\(failedCount) 个出错"
         } else if runningCount > 0 {
-            subtitle = english
-                ? "\(runningCount) running · Every \(interval)s"
-                : "\(runningCount) 个进行中 · 每 \(interval) 秒"
+            subtitle = english ? "\(runningCount) running" : "\(runningCount) 个进行中"
         } else {
-            subtitle = english
-                ? "\(snapshot.tasks.count) waiting · Every \(interval)s"
-                : "\(snapshot.tasks.count) 个等待中 · 每 \(interval) 秒"
+            subtitle = english ? "\(snapshot.tasks.count) waiting" : "\(snapshot.tasks.count) 个等待中"
         }
         var document: [String: Any] = [
             "title": english ? "AI Tasks" : "AI 任务",
@@ -198,15 +222,17 @@ enum TaskPresenter {
         var longestCard: [String: Any] = [
             "id": "task-longest",
             "label": english ? "Longest" : "最久",
-            "value": snapshot.tasks.first.map { TaskSession.formatElapsed($0.elapsedSeconds) } ?? "—",
+            "value": "—",
             "tone": "neutral",
         ]
-        if let longest = snapshot.tasks.max(by: { $0.elapsedSeconds < $1.elapsedSeconds }) {
-            longestCard["value"] = TaskSession.formatElapsed(longest.elapsedSeconds)
-            longestCard["detail"] = longest.toolName
+        if let longest = snapshot.tasks
+            .compactMap({ task in task.elapsedSeconds.map { (task, $0) } })
+            .max(by: { $0.1 < $1.1 }) {
+            longestCard["value"] = TaskSession.formatElapsed(longest.1)
+            longestCard["detail"] = longest.0.toolName
         }
 
-        let rows = listRows(tasks: snapshot.tasks, english: english, rowLimit: rowLimit)
+        let rows = listRows(tasks: snapshot.tasks, options: options, rowLimit: rowLimit)
         return [
             [
                 "type": "metrics",
@@ -233,10 +259,10 @@ enum TaskPresenter {
         }
     }
 
-    private static func listRows(tasks: [AITask], english: Bool, rowLimit: Int) -> [[String: Any]] {
+    private static func listRows(tasks: [AITask], options: TaskOptions, rowLimit: Int) -> [[String: Any]] {
         let tools = toolsInOrder(tasks)
         guard tools.count > 1 else {
-            return tasks.prefix(rowLimit).map { sessionRow($0, english: english, indent: 0) }
+            return tasks.prefix(rowLimit).map { sessionRow($0, options: options, indent: 0) }
         }
         var rows: [[String: Any]] = []
         for tool in tools {
@@ -250,13 +276,14 @@ enum TaskPresenter {
             ])
             for child in children {
                 if rows.count >= rowLimit { break }
-                rows.append(sessionRow(child, english: english, indent: 1))
+                rows.append(sessionRow(child, options: options, indent: 1))
             }
         }
         return rows
     }
 
-    private static func sessionRow(_ task: AITask, english: Bool, indent: Int) -> [String: Any] {
+    private static func sessionRow(_ task: AITask, options: TaskOptions, indent: Int) -> [String: Any] {
+        let english = options.english
         var row: [String: Any] = [
             "id": task.id,
             "title": task.title ?? task.toolName,
@@ -265,7 +292,7 @@ enum TaskPresenter {
             "badge": phaseLabel(task.phase, english: english),
             "badgeTone": badgeTone(task.phase),
         ]
-        let subtitle = detailLine(for: task, english: english)
+        let subtitle = detailLine(for: task, options: options)
         if !subtitle.isEmpty {
             row["subtitle"] = subtitle
         }
@@ -275,15 +302,15 @@ enum TaskPresenter {
         return row
     }
 
-    private static func detailLine(for task: AITask, english: Bool) -> String {
+    private static func detailLine(for task: AITask, options: TaskOptions) -> String {
         var parts: [String] = []
         if task.title != nil {
             parts.append(task.toolName)
         }
-        if let project = task.project, !project.isEmpty {
+        if options.showProject, let project = task.project, !project.isEmpty {
             parts.append(project)
         }
-        parts.append(contentsOf: metricParts(task.facts, english: english))
+        parts.append(contentsOf: metricParts(task.facts, english: options.english))
         return capped(parts, limit: 80)
     }
 

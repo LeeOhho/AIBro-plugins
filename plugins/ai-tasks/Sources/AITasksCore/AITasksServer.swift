@@ -6,6 +6,10 @@ import Foundation
 public final class AITasksServer: @unchecked Sendable {
     public typealias LineWriter = @Sendable ([String: Any]) -> Void
 
+    static let activePollInterval: TimeInterval = 3.0
+    static let idlePollInterval: TimeInterval = 8.0
+    static let activeGraceWindow: TimeInterval = 15.0
+
     private let writeLock = NSLock()
     private let stateLock = NSLock()
     private let workQueue = DispatchQueue(label: "com.aibro.plugin.ai-tasks.work", qos: .utility)
@@ -16,6 +20,9 @@ public final class AITasksServer: @unchecked Sendable {
     private var options = TaskOptions()
     private var latest = AITaskSnapshot.empty
     private var residentMemory: [Int32: ResidentMemory] = [:]
+    private var lastPushedFingerprint: TaskRenderFingerprint?
+    private var lastActiveAt: Date?
+    private var currentPollInterval: TimeInterval = 0
     private var timer: DispatchSourceTimer?
     private var isShuttingDown = false
 
@@ -59,6 +66,15 @@ public final class AITasksServer: @unchecked Sendable {
         handleMessage(message, now: now)
     }
 
+    /// Exposed for unit tests verifying deduplication and adaptive poll intervals.
+    func pollOnceSync(now: Date = .now) {
+        refreshAndPush(now: now, forcePush: false)
+    }
+
+    var scheduledPollInterval: TimeInterval {
+        stateLock.withLock { currentPollInterval }
+    }
+
     private func beginShutdown() {
         stateLock.withLock { isShuttingDown = true }
         stopTimer()
@@ -87,23 +103,17 @@ public final class AITasksServer: @unchecked Sendable {
                 "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
             ])
             sendLog(level: "info", message: "AI 任务 v\(TaskPresenter.pluginVersion) 已就绪")
-            refreshAndPush(now: now)
-            if enableTimer {
-                startTimer()
-            }
+            refreshAndPush(now: now, forcePush: true)
 
         case "plugin.localeChanged":
             if let locale = params["locale"] as? String {
                 stateLock.withLock { options.english = TaskPresenter.isEnglish(locale) }
             }
-            pushCurrent(now: now)
+            pushCurrent(force: true)
 
         case "plugin.optionsChanged":
             stateLock.withLock { options.apply(raw: params) }
-            if enableTimer {
-                startTimer()
-            }
-            refreshAndPush(now: now)
+            refreshAndPush(now: now, forcePush: true)
 
         case "menubar.render":
             let (snapshot, current) = stateLock.withLock { (latest, options) }
@@ -119,13 +129,16 @@ public final class AITasksServer: @unchecked Sendable {
             let snapshot = snapshotForUI(now: now, forceRefresh: forceRefresh)
             let current = stateLock.withLock { options }
             if forceRefresh {
+                let fingerprint = TaskPresenter.fingerprint(snapshot: snapshot, options: current)
+                stateLock.withLock { lastPushedFingerprint = fingerprint }
                 sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
                 sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+                updateTimerCadence(now: now)
             }
             sendResponse(id: requestID, result: TaskPresenter.pageDocument(snapshot: snapshot, options: current))
 
         case "page.action":
-            refreshAndPush(now: now)
+            refreshAndPush(now: now, forcePush: true)
             let (snapshot, current) = stateLock.withLock { (latest, options) }
             sendResponse(id: requestID, result: TaskPresenter.pageDocument(snapshot: snapshot, options: current))
 
@@ -147,15 +160,18 @@ public final class AITasksServer: @unchecked Sendable {
         return collect(now: now) ?? cached
     }
 
-    private func refreshAndPush(now: Date) {
+    private func refreshAndPush(now: Date, forcePush: Bool) {
         guard !stateLock.withLock({ isShuttingDown }) else { return }
         _ = collect(now: now)
-        pushCurrent(now: now)
+        pushCurrent(force: forcePush)
+        updateTimerCadence(now: now)
     }
 
-    private func pushCurrent(now: Date) {
-        let (snapshot, current) = stateLock.withLock { (latest, options) }
-        _ = now
+    private func pushCurrent(force: Bool) {
+        let (snapshot, current, previous) = stateLock.withLock { (latest, options, lastPushedFingerprint) }
+        let fingerprint = TaskPresenter.fingerprint(snapshot: snapshot, options: current)
+        guard force || fingerprint != previous else { return }
+        stateLock.withLock { lastPushedFingerprint = fingerprint }
         sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
         sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
     }
@@ -170,17 +186,42 @@ public final class AITasksServer: @unchecked Sendable {
         stateLock.withLock {
             residentMemory = memory
             latest = stamped
+            if !tasks.isEmpty {
+                lastActiveAt = now
+            }
         }
         return stamped
     }
 
-    private func startTimer() {
+    private func desiredPollInterval(now: Date) -> TimeInterval {
+        let (hasTasks, lastActive) = stateLock.withLock { (!latest.tasks.isEmpty, lastActiveAt) }
+        if hasTasks { return Self.activePollInterval }
+        if let lastActive, now.timeIntervalSince(lastActive) <= Self.activeGraceWindow {
+            return Self.activePollInterval
+        }
+        return Self.idlePollInterval
+    }
+
+    private func updateTimerCadence(now: Date) {
+        let target = desiredPollInterval(now: now)
+        let shouldReschedule = stateLock.withLock { () -> Bool in
+            guard !isShuttingDown else { return false }
+            if currentPollInterval == target, (timer != nil || !enableTimer) {
+                return false
+            }
+            currentPollInterval = target
+            return enableTimer
+        }
+        guard shouldReschedule else { return }
+        startTimer(interval: target)
+    }
+
+    private func startTimer(interval: TimeInterval) {
         stopTimer()
-        let interval = stateLock.withLock { options.refreshSeconds }
         let source = DispatchSource.makeTimerSource(queue: workQueue)
         source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(250))
         source.setEventHandler { [weak self] in
-            self?.refreshAndPush(now: .now)
+            self?.refreshAndPush(now: .now, forcePush: false)
         }
         stateLock.withLock { timer = source }
         source.resume()

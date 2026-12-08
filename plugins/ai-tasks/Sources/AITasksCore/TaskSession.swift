@@ -28,7 +28,8 @@ struct TaskFacts: Equatable, Sendable {
 struct AITask: Equatable, Sendable, Identifiable {
     let pid: Int32
     let toolName: String
-    let elapsedSeconds: Int
+    /// Elapsed turn or process seconds. `nil` when start time is unavailable (rendered as "—").
+    let elapsedSeconds: Int?
     let phase: AITaskPhase
     let project: String?
     /// Stays alive between turns. Shown only while busy, measured from the busy streak.
@@ -61,13 +62,27 @@ struct AgentIdentity: Equatable, Sendable {
     var resident: Bool
 }
 
-struct AntigravitySession: Equatable, Sendable {
+struct IndexedSession: Equatable, Sendable {
     var id: String
     var project: String?
     var startedAt: Date?
+    /// Latest observed write/activity timestamp for this turn (e.g. last item, DB update, or rollout mtime).
+    var lastActivityAt: Date? = nil
     var title: String? = nil
     var phase: AITaskPhase = .running
     var facts: TaskFacts = .empty
+}
+
+typealias AntigravitySession = IndexedSession
+
+struct CodexThreadMetadata: Equatable, Sendable {
+    var threadID: String
+    var archived: Bool
+    var project: String?
+    var title: String?
+    var updatedAt: Date?
+    var rolloutPath: String?
+    var facts: TaskFacts
 }
 
 struct ResidentMemory: Equatable, Sendable {
@@ -78,6 +93,16 @@ struct ResidentMemory: Equatable, Sendable {
 enum TaskSession {
     static let runningCPUThreshold = 3.0
     static let residentGrace: TimeInterval = 12
+
+    /// Maximum silence before an indexed turn is considered abandoned / crashed.
+    static let runningInactivityLimit: TimeInterval = 45 * 60
+    static let attentionInactivityLimit: TimeInterval = 2 * 60 * 60
+    static let failedRetentionLimit: TimeInterval = 30 * 60
+    /// Tolerance for clock / `ps etime` rounding when comparing activity against host process start.
+    static let hostStartSlack: TimeInterval = 120
+    /// Tolerance for minor forward clock skew; timestamps beyond this or before 2020 are invalid.
+    static let maxFutureSkew: TimeInterval = 300
+    static let minimumPlausibleEpoch: TimeInterval = 1_577_836_800 // 2020-01-01T00:00:00Z
 
     private static let strictNames: [String: String] = [
         "claude": "Claude Code",
@@ -188,35 +213,93 @@ enum TaskSession {
         isDesktopBundle(command: command, executablePath: "", marker: "antigravity.app/")
     }
 
+    static func antigravityHostIsOpen(command: String) -> Bool {
+        let lowered = command.lowercased()
+        if isDesktopBundle(command: lowered, executablePath: "", marker: "antigravity.app/") {
+            return true
+        }
+        if lowered.contains("antigravity-codex-daemon") {
+            return true
+        }
+        let name = basename(firstToken(command))
+        return (name == "agy" || name == "antigravity") && !lowered.contains(".app/")
+    }
+
     static func workbuddyHostIsOpen(command: String) -> Bool {
         isDesktopBundle(command: command, executablePath: "", marker: "workbuddy.app/")
             || (basename(firstToken(command)) == "workbuddy" && !command.lowercased().contains(".app/"))
     }
 
     static func zcodeHostIsOpen(command: String) -> Bool {
-        isDesktopBundle(command: command, executablePath: "", marker: "zcode.app/")
-            || (basename(firstToken(command)) == "zcode" && !command.lowercased().contains(".app/"))
+        let lowered = command.lowercased()
+        if isDesktopBundle(command: lowered, executablePath: "", marker: "zcode.app/") {
+            return true
+        }
+        guard !lowered.contains(".app/") else { return false }
+        let name = basename(firstToken(command))
+        return name == "zcode" || name == "zcode-cli" || name.hasPrefix("zcode-host")
     }
 
     static func opencodeHostIsOpen(command: String) -> Bool {
-        basename(firstToken(command)) == "opencode" && !command.lowercased().contains(".app/")
+        let lowered = command.lowercased()
+        if isDesktopBundle(command: lowered, executablePath: "", marker: "opencode.app/") {
+            return true
+        }
+        return basename(firstToken(command)) == "opencode" && !lowered.contains(".app/")
     }
 
     static func hermesHostIsOpen(command: String) -> Bool {
-        basename(firstToken(command)) == "hermes" && !command.lowercased().contains(".app/")
+        let lowered = command.lowercased()
+        if isDesktopBundle(command: lowered, executablePath: "", marker: "hermes.app/") {
+            return true
+        }
+        guard !lowered.contains(".app/") else { return false }
+        if basename(firstToken(command)) == "hermes" {
+            return true
+        }
+        return lowered.contains("/.hermes/") && lowered.contains("hermes")
     }
 
     static func minimaxHostIsOpen(command: String) -> Bool {
+        let lowered = command.lowercased()
+        if isDesktopBundle(command: lowered, executablePath: "", marker: "minimax inside code.app/")
+            || isDesktopBundle(command: lowered, executablePath: "", marker: "minimax.app/") {
+            return true
+        }
         let name = basename(firstToken(command))
-        return (name == "minimax" || name == "mcode") && !command.lowercased().contains(".app/")
+        return (name == "minimax" || name == "mcode") && !lowered.contains(".app/")
     }
 
-    /// Codex CLI, Codex.app, or the Codex binary hosted inside ChatGPT.app.
+    /// Codex CLI, Codex.app, VS Code Codex app-server, or the Codex binary hosted inside ChatGPT.app.
     static func codexHostIsOpen(command: String) -> Bool {
         let lowered = command.lowercased()
         if lowered.contains("/codex.app/") { return true }
         if lowered.contains("chatgpt.app/"), lowered.contains("codex") { return true }
-        return basename(firstToken(command)) == "codex" && !lowered.contains(".app/")
+        guard !lowered.contains(".app/") else { return false }
+        let name = basename(firstToken(command))
+        if name == "codex" || name == "codex-cli" { return true }
+        return lowered.contains("@openai/codex")
+    }
+
+    /// Returns the earliest start date among all live host processes matching `predicate`.
+    static func earliestHostStart(
+        in processes: [ListedProcess],
+        now: Date,
+        selfPID: Int32,
+        matching predicate: (String) -> Bool
+    ) -> Date? {
+        var maxElapsed: Int?
+        for process in processes where process.pid != selfPID && predicate(process.command) {
+            if let current = maxElapsed {
+                if process.elapsedSeconds > current {
+                    maxElapsed = process.elapsedSeconds
+                }
+            } else {
+                maxElapsed = process.elapsedSeconds
+            }
+        }
+        guard let maxElapsed else { return nil }
+        return now.addingTimeInterval(-Double(maxElapsed))
     }
 
     static func mightMatch(command: String) -> Bool {
@@ -328,26 +411,80 @@ enum TaskSession {
         return refineOrder(tasks)
     }
 
+    /// Rejects stale, orphaned, or pre-restart rows left behind in local status databases.
+    /// A long-running turn stays visible as long as its latest activity (item write, DB update,
+    /// or rollout file modification) is within the inactivity window and not older than the
+    /// earliest currently running host process.
+    static func filterLiveSessions(
+        _ sessions: [IndexedSession],
+        now: Date,
+        hostEarliestStartedAt: Date? = nil,
+        enforceInactivityWindow: Bool = true
+    ) -> [IndexedSession] {
+        sessions.filter { session in
+            let validStart = validTimestamp(session.startedAt, now: now)
+            let validActivity = validTimestamp(session.lastActivityAt, now: now)
+            let effectiveActivity: Date?
+            switch (validStart, validActivity) {
+            case let (start?, activity?):
+                effectiveActivity = max(start, activity)
+            case let (start?, nil):
+                effectiveActivity = start
+            case let (nil, activity?):
+                effectiveActivity = activity
+            case (nil, nil):
+                effectiveActivity = nil
+            }
+            guard let effectiveActivity else { return false }
+
+            if enforceInactivityWindow {
+                let idleSeconds = max(0, now.timeIntervalSince(effectiveActivity))
+                let limit: TimeInterval = switch session.phase {
+                case .running, .waiting: runningInactivityLimit
+                case .attention: attentionInactivityLimit
+                case .failed: failedRetentionLimit
+                }
+                guard idleSeconds <= limit else { return false }
+            }
+
+            if let hostEarliestStartedAt {
+                let floor = hostEarliestStartedAt.addingTimeInterval(-hostStartSlack)
+                guard effectiveActivity >= floor else { return false }
+            }
+            return true
+        }
+    }
+
+    static func validTimestamp(_ date: Date?, now: Date) -> Date? {
+        guard let date else { return nil }
+        let epoch = date.timeIntervalSince1970
+        guard epoch >= minimumPlausibleEpoch,
+              date <= now.addingTimeInterval(maxFutureSkew) else {
+            return nil
+        }
+        return date
+    }
+
     /// The desktop app is one process for every open conversation. When the session
     /// index is readable, each running conversation is its own task. `nil` keeps the
     /// process fallback.
     static func applyingAntigravitySessions(
         tasks: [AITask],
-        sessions: [AntigravitySession]?,
-        now: Date
+        sessions: [IndexedSession]?,
+        now: Date,
+        hostEarliestStartedAt: Date? = nil,
+        showProject: Bool = true
     ) -> [AITask] {
         guard let sessions else { return tasks }
+        let live = filterLiveSessions(sessions, now: now, hostEarliestStartedAt: hostEarliestStartedAt)
         let kept = tasks.filter { !($0.toolName == "AntiGravity" && $0.resident) }
-        let extras = sessions.map { session in
-            let elapsed = session.startedAt.map { max(0, Int(now.timeIntervalSince($0))) } ?? 0
-            return AITask(
-                pid: syntheticPID(for: session.id),
+        let extras = live.map { session in
+            makeTask(
                 toolName: "AntiGravity",
-                elapsedSeconds: elapsed,
-                phase: session.phase,
-                project: session.project,
-                title: session.title,
-                facts: session.facts
+                pidKey: session.id,
+                session: session,
+                now: now,
+                showProject: showProject
             )
         }
         return refineOrder(kept + extras)
@@ -357,49 +494,24 @@ enum TaskSession {
     /// `nil` keeps the process fallback.
     static func applyingCodexSessions(
         tasks: [AITask],
-        sessions: [AntigravitySession]?,
-        now: Date
+        sessions: [IndexedSession]?,
+        now: Date,
+        hostEarliestStartedAt: Date? = nil,
+        showProject: Bool = true
     ) -> [AITask] {
         guard let sessions else { return tasks }
+        let live = filterLiveSessions(sessions, now: now, hostEarliestStartedAt: hostEarliestStartedAt)
         let kept = tasks.filter { $0.toolName != "Codex" }
-        let extras = sessions.map { session in
-            let elapsed = session.startedAt.map { max(0, Int(now.timeIntervalSince($0))) } ?? 0
-            return AITask(
-                pid: syntheticPID(for: "codex-" + session.id),
+        let extras = live.map { session in
+            makeTask(
                 toolName: "Codex",
-                elapsedSeconds: elapsed,
-                phase: session.phase,
-                project: session.project,
-                title: session.title,
-                facts: session.facts
+                pidKey: "codex-" + session.id,
+                session: session,
+                now: now,
+                showProject: showProject
             )
         }
         return refineOrder(kept + extras)
-    }
-
-    /// Each thread keeps its newest turn. An older row left at `inProgress` is not a live task.
-    static func parseCodexTurns(_ text: String) -> [AntigravitySession] {
-        struct Row {
-            var startedAt: Date?
-            var status: String
-            var stamp: TimeInterval
-        }
-        var latest: [String: Row] = [:]
-        for raw in text.split(whereSeparator: \.isNewline) {
-            let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
-            guard fields.count >= 3 else { continue }
-            let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            let status = fields[2].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isTrackID(id), !status.isEmpty else { continue }
-            let startedAt = parseUnixTimestamp(fields[1])
-            let stamp = startedAt?.timeIntervalSince1970 ?? -1
-            if let existing = latest[id], existing.stamp >= stamp { continue }
-            latest[id] = Row(startedAt: startedAt, status: status, stamp: stamp)
-        }
-        return latest.compactMap { id, row in
-            guard row.status == "inProgress" else { return nil }
-            return AntigravitySession(id: id, project: nil, startedAt: row.startedAt)
-        }.sorted { $0.id < $1.id }
     }
 
     /// A session index replaces that tool's process rows. An empty index removes them
@@ -407,42 +519,142 @@ enum TaskSession {
     static func applyingToolSessions(
         tasks: [AITask],
         toolName: String,
-        sessions: [AntigravitySession]?,
+        sessions: [IndexedSession]?,
         now: Date,
-        replaceWhenEmpty: Bool
+        replaceWhenEmpty: Bool,
+        hostEarliestStartedAt: Date? = nil,
+        enforceInactivityWindow: Bool = true,
+        showProject: Bool = true
     ) -> [AITask] {
         guard let sessions else { return tasks }
-        if sessions.isEmpty, !replaceWhenEmpty { return tasks }
+        let live = filterLiveSessions(
+            sessions,
+            now: now,
+            hostEarliestStartedAt: hostEarliestStartedAt,
+            enforceInactivityWindow: enforceInactivityWindow
+        )
+        if live.isEmpty, !replaceWhenEmpty { return tasks }
         let kept = tasks.filter { $0.toolName != toolName }
-        let extras = sessions.map { session in
-            let elapsed = session.startedAt.map { max(0, Int(now.timeIntervalSince($0))) } ?? 0
-            return AITask(
-                pid: syntheticPID(for: toolName + "-" + session.id),
+        let extras = live.map { session in
+            makeTask(
                 toolName: toolName,
-                elapsedSeconds: elapsed,
-                phase: session.phase,
-                project: session.project,
-                title: session.title,
-                facts: session.facts
+                pidKey: toolName + "-" + session.id,
+                session: session,
+                now: now,
+                showProject: showProject
             )
         }
         return refineOrder(kept + extras)
     }
 
+    private static func makeTask(
+        toolName: String,
+        pidKey: String,
+        session: IndexedSession,
+        now: Date,
+        showProject: Bool
+    ) -> AITask {
+        let elapsed = validTimestamp(session.startedAt, now: now).map { max(0, Int(now.timeIntervalSince($0))) }
+        return AITask(
+            pid: syntheticPID(for: pidKey),
+            toolName: toolName,
+            elapsedSeconds: elapsed,
+            phase: session.phase,
+            project: showProject ? session.project : nil,
+            title: session.title,
+            facts: session.facts
+        )
+    }
+
+    /// Parses live Codex turn rows returned by `thread_turns`.
+    /// Supports both legacy 3-column (`thread_id`, `started_at`, `status`) and extended
+    /// 4/5-column (`thread_id`, `started_at`, `status`, `last_item_at_ms`, `rollout_ordinal`) outputs.
+    /// Each thread keeps only its newest turn by `(rollout_ordinal, started_at)`.
+    static func parseCodexTurns(_ text: String) -> [IndexedSession] {
+        let rows = text.split(whereSeparator: \.isNewline).map {
+            $0.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+        }
+        return parseCodexTurnRows(rows)
+    }
+
+    static func parseCodexTurnRows(_ rows: [[String]]) -> [IndexedSession] {
+        struct Row {
+            var startedAt: Date?
+            var lastItemAt: Date?
+            var status: String
+            var ordinal: Int64?
+            var stamp: TimeInterval
+        }
+        var latest: [String: Row] = [:]
+        for fields in rows {
+            guard fields.count >= 3 else { continue }
+            let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let status = fields[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isTrackID(id), !status.isEmpty else { continue }
+            let startedAt = parseUnixTimestamp(fields[1])
+            let lastItemAt = fields.count >= 4 ? parseUnixTimestamp(fields[3]) : nil
+            let ordinal = fields.count >= 5 ? Int64(fields[4].trimmingCharacters(in: .whitespacesAndNewlines)) : nil
+            let stamp = startedAt?.timeIntervalSince1970 ?? -1
+            if let existing = latest[id] {
+                if let existingOrd = existing.ordinal, let newOrd = ordinal {
+                    if existingOrd > newOrd { continue }
+                    if existingOrd == newOrd, existing.stamp >= stamp { continue }
+                } else if existing.stamp >= stamp {
+                    continue
+                }
+            }
+            latest[id] = Row(startedAt: startedAt, lastItemAt: lastItemAt, status: status, ordinal: ordinal, stamp: stamp)
+        }
+        return latest.compactMap { id, row in
+            guard row.status == "inProgress" else { return nil }
+            let activity = maxDate(row.startedAt, row.lastItemAt)
+            return IndexedSession(id: id, project: nil, startedAt: row.startedAt, lastActivityAt: activity)
+        }.sorted { $0.id < $1.id }
+    }
+
     static func assignCodexProjects(
-        _ sessions: [AntigravitySession],
+        _ sessions: [IndexedSession],
         projects: [String: String],
         titles: [String: String] = [:],
         facts: [String: TaskFacts] = [:]
-    ) -> [AntigravitySession] {
+    ) -> [IndexedSession] {
         sessions.map { session in
-            AntigravitySession(
+            IndexedSession(
                 id: session.id,
                 project: projects[session.id] ?? session.project,
                 startedAt: session.startedAt,
+                lastActivityAt: session.lastActivityAt,
                 title: titles[session.id] ?? session.title,
                 phase: session.phase,
                 facts: facts[session.id] ?? session.facts
+            )
+        }
+    }
+
+    /// Merges `state_*.sqlite` thread metadata into candidate Codex turns.
+    /// Drops archived threads and — when `stateIndexAvailable` is true — also drops orphaned turns
+    /// whose thread no longer exists in `state_*.sqlite`.
+    static func mergeCodexMetadata(
+        _ sessions: [IndexedSession],
+        byThreadID: [String: CodexThreadMetadata],
+        stateIndexAvailable: Bool,
+        rolloutMtimes: [String: Date] = [:]
+    ) -> [IndexedSession] {
+        sessions.compactMap { session in
+            guard let meta = byThreadID[session.id] else {
+                return stateIndexAvailable ? nil : session
+            }
+            guard !meta.archived else { return nil }
+            let mtime = meta.rolloutPath.flatMap { rolloutMtimes[$0] }
+            let activity = maxDate(maxDate(session.lastActivityAt, session.startedAt), maxDate(meta.updatedAt, mtime))
+            return IndexedSession(
+                id: session.id,
+                project: meta.project ?? session.project,
+                startedAt: session.startedAt,
+                lastActivityAt: activity,
+                title: meta.title ?? session.title,
+                phase: session.phase,
+                facts: meta.facts
             )
         }
     }
@@ -471,26 +683,35 @@ enum TaskSession {
 
     /// Rows are id, short title, directory, start time, and `running`, `attention`, or `failed`.
     /// Optional columns after that are model, effort, branch, file count, additions, deletions,
-    /// current tool, open todos, steps, nested flag, and agent name.
-    static func parseIndexedSessions(_ text: String, home: String) -> [AntigravitySession] {
-        var sessions: [AntigravitySession] = []
+    /// current tool, open todos, steps, nested flag, agent name, and optional last activity time (col 16).
+    static func parseIndexedSessions(_ text: String, home: String) -> [IndexedSession] {
+        let rows = text.split(whereSeparator: \.isNewline).map {
+            $0.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+        }
+        return parseIndexedSessionRows(rows, home: home)
+    }
+
+    static func parseIndexedSessionRows(_ rows: [[String]], home: String) -> [IndexedSession] {
+        var sessions: [IndexedSession] = []
         var seen = Set<String>()
-        for raw in text.split(whereSeparator: \.isNewline) {
-            let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+        for fields in rows {
             guard fields.count >= 5 else { continue }
             let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
             let token = fields[4].trimmingCharacters(in: .whitespacesAndNewlines)
             guard isSessionKey(id), seen.insert(id).inserted, token == "running" || token == "attention" || token == "failed" else { continue }
-            let startedAt = parseUnixTimestamp(fields[3]) ?? parseTimestamp(fields[3])
+            let startedAt = parseFlexibleTimestamp(fields[3])
+            let lastActivityRaw = fields.count >= 17 ? parseFlexibleTimestamp(fields[16]) : nil
+            let lastActivity = maxDate(startedAt, lastActivityRaw)
             let phase: AITaskPhase = switch token {
             case "attention": .attention
             case "failed": .failed
             default: .running
             }
-            sessions.append(AntigravitySession(
+            sessions.append(IndexedSession(
                 id: id,
                 project: projectBasename(cwd: fields[2], home: home),
                 startedAt: startedAt,
+                lastActivityAt: lastActivity,
                 title: sessionTitle(fields[1]),
                 phase: phase,
                 facts: parseFacts(fields, start: 5)
@@ -542,16 +763,22 @@ enum TaskSession {
         return trimmed
     }
 
-    static func parseAntigravitySessions(_ text: String, home: String) -> [AntigravitySession] {
-        var sessions: [AntigravitySession] = []
+    static func parseAntigravitySessions(_ text: String, home: String) -> [IndexedSession] {
+        let rows = text.split(whereSeparator: \.isNewline).map {
+            $0.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+        }
+        return parseAntigravitySessionRows(rows, home: home)
+    }
+
+    static func parseAntigravitySessionRows(_ rows: [[String]], home: String) -> [IndexedSession] {
+        var sessions: [IndexedSession] = []
         var seen = Set<String>()
-        for raw in text.split(whereSeparator: \.isNewline) {
-            let fields = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+        for fields in rows {
             guard fields.count >= 3 else { continue }
             let id = fields[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard isConversationID(id), seen.insert(id).inserted else { continue }
             let project = projectName(fromWorkspaceURIs: fields[1], home: home)
-            let startedAt = parseTimestamp(fields[2])
+            let startedAt = parseFlexibleTimestamp(fields[2])
             let title = fields.count >= 4 ? sessionTitle(fields[3]) : nil
             var facts = TaskFacts()
             if fields.count >= 5, let steps = Int(fields[4].trimmingCharacters(in: .whitespacesAndNewlines)), (0..<1_000_000).contains(steps) {
@@ -563,7 +790,16 @@ enum TaskSession {
             if fields.count >= 7 {
                 facts.nested = fields[6].trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             }
-            sessions.append(AntigravitySession(id: id, project: project, startedAt: startedAt, title: title, facts: facts))
+            let modifiedAt = fields.count >= 8 ? parseFlexibleTimestamp(fields[7]) : nil
+            let lastActivity = maxDate(startedAt, modifiedAt)
+            sessions.append(IndexedSession(
+                id: id,
+                project: project,
+                startedAt: startedAt,
+                lastActivityAt: lastActivity,
+                title: title,
+                facts: facts
+            ))
         }
         return sessions
     }
@@ -627,7 +863,9 @@ enum TaskSession {
     private static func refineOrder(_ tasks: [AITask]) -> [AITask] {
         tasks.sorted { lhs, rhs in
             if lhs.phase != rhs.phase { return phaseRank(lhs.phase) < phaseRank(rhs.phase) }
-            if lhs.elapsedSeconds != rhs.elapsedSeconds { return lhs.elapsedSeconds > rhs.elapsedSeconds }
+            let lhsElapsed = lhs.elapsedSeconds ?? -1
+            let rhsElapsed = rhs.elapsedSeconds ?? -1
+            if lhsElapsed != rhsElapsed { return lhsElapsed > rhsElapsed }
             if lhs.toolName != rhs.toolName { return lhs.toolName < rhs.toolName }
             return lhs.pid < rhs.pid
         }
@@ -652,8 +890,8 @@ enum TaskSession {
         return base
     }
 
-    static func formatElapsed(_ seconds: Int) -> String {
-        guard seconds >= 0 else { return "—" }
+    static func formatElapsed(_ seconds: Int?) -> String {
+        guard let seconds, seconds >= 0 else { return "—" }
         if seconds < 60 { return "\(seconds)s" }
         if seconds < 3_600 { return "\(seconds / 60)m" }
         if seconds < 86_400 {
@@ -710,11 +948,24 @@ enum TaskSession {
         return false
     }
 
+    static func parseFlexibleTimestamp(_ raw: String) -> Date? {
+        parseUnixTimestamp(raw) ?? parseTimestamp(raw)
+    }
+
     static func parseUnixTimestamp(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = Double(trimmed), value > 0 else { return nil }
         let seconds = value > 10_000_000_000 ? value / 1000 : value
         return Date(timeIntervalSince1970: seconds)
+    }
+
+    static func maxDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
+        switch (lhs, rhs) {
+        case let (a?, b?): max(a, b)
+        case let (a?, nil): a
+        case let (nil, b?): b
+        case (nil, nil): nil
+        }
     }
 
     private static func isSessionKey(_ value: String) -> Bool {

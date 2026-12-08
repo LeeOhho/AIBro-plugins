@@ -9,7 +9,10 @@ let package = Package(
         .executable(name: "aibro-plugin-ai-tasks", targets: ["AITasksPlugin"]),
     ],
     targets: [
-        .target(name: "AITasksCore"),
+        .target(
+            name: "AITasksCore",
+            linkerSettings: [.linkedLibrary("sqlite3")]
+        ),
         .executableTarget(
             name: "AITasksPlugin",
             dependencies: ["AITasksCore"]

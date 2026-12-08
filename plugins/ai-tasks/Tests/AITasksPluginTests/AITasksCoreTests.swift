@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import AITasksCore
 
@@ -11,6 +12,50 @@ private func process(
     command: String
 ) -> ListedProcess {
     ListedProcess(pid: pid, ppid: ppid, elapsedSeconds: elapsed, state: state, cpuPercent: cpu, command: command)
+}
+
+private func makeScratchDirectory(name: String) throws -> URL {
+    let base: URL
+    if let root = ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"], !root.isEmpty {
+        base = URL(fileURLWithPath: root, isDirectory: true)
+    } else {
+        base = FileManager.default.temporaryDirectory
+    }
+    let dir = base.appendingPathComponent("ai-tasks-\(name)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+private func execSQLite(at path: String, sql: String) throws {
+    let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    var db: OpaquePointer?
+    let openCode = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+    guard openCode == SQLITE_OK, let db else {
+        if let db { sqlite3_close_v2(db) }
+        throw NSError(domain: "SQLiteTest", code: Int(openCode))
+    }
+    defer { sqlite3_close_v2(db) }
+    var errorMessage: UnsafeMutablePointer<CChar>?
+    let execCode = sqlite3_exec(db, sql, nil, nil, &errorMessage)
+    if let errorMessage {
+        let message = String(cString: errorMessage)
+        sqlite3_free(errorMessage)
+        throw NSError(domain: "SQLiteTest", code: Int(execCode), userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    guard execCode == SQLITE_OK else {
+        throw NSError(domain: "SQLiteTest", code: Int(execCode))
+    }
+}
+
+private func checkpointAndRemoveWALSidecars(at path: String) throws {
+    try execSQLite(at: path, sql: "PRAGMA wal_checkpoint(TRUNCATE);")
+    for suffix in ["-shm", "-wal"] {
+        let sidecar = path + suffix
+        if FileManager.default.fileExists(atPath: sidecar) {
+            try FileManager.default.removeItem(atPath: sidecar)
+        }
+    }
 }
 
 @Test("ps parser reads etime, state, and the remainder as the command")
@@ -31,13 +76,14 @@ func parseProcessList() {
     #expect(parsed[1].elapsedSeconds == 93_600)
 }
 
-@Test("elapsed formatting stays short")
+@Test("elapsed formatting stays short and renders unknown as em-dash")
 func formatElapsed() {
     #expect(TaskSession.formatElapsed(8) == "8s")
     #expect(TaskSession.formatElapsed(125) == "2m")
     #expect(TaskSession.formatElapsed(3_700) == "1h 1m")
     #expect(TaskSession.formatElapsed(90_000) == "1d 1h")
     #expect(TaskSession.formatElapsed(-1) == "—")
+    #expect(TaskSession.formatElapsed(nil) == "—")
 }
 
 @Test("known agent executables match and GUI apps do not")
@@ -94,6 +140,16 @@ func matchAgents() {
         command: "/opt/homebrew/bin/agy",
         executablePath: "/opt/homebrew/bin/agy"
     ) == AgentIdentity(name: "AntiGravity", resident: false))
+
+    // Desktop & CLI host matchers for session index overlays.
+    #expect(TaskSession.opencodeHostIsOpen(command: "/Applications/OpenCode.app/Contents/MacOS/OpenCode"))
+    #expect(TaskSession.hermesHostIsOpen(command: "/Applications/Hermes.app/Contents/MacOS/Hermes"))
+    #expect(TaskSession.hermesHostIsOpen(command: "/Users/lee/.hermes/tools/python/bin/python3 -- /Users/lee/.hermes/bin/hermes gateway run"))
+    #expect(TaskSession.minimaxHostIsOpen(command: "/Applications/MiniMax Inside Code.app/Contents/MacOS/MiniMax Inside Code"))
+    #expect(TaskSession.zcodeHostIsOpen(command: "zcode-cli"))
+    #expect(TaskSession.codexHostIsOpen(command: "node /usr/local/lib/node_modules/@openai/codex/bin/codex.js"))
+    #expect(TaskSession.codexHostIsOpen(command: "/Users/lee/.nvm/bin/node /Users/lee/.gemini/antigravity/scripts/antigravity-codex-daemon.mjs") == false)
+    #expect(TaskSession.codexHostIsOpen(command: "/Users/lee/.codex/plugins/cache/openai-bundled/chrome/latest/ChatGPT for Chrome") == false)
 }
 
 @Test("child agents collapse into the parent session")
@@ -133,7 +189,7 @@ func projectNames() {
     #expect(TaskSession.parseLsofCwd("p42\nfcwd\nn/Users/lee/Desktop/work/AIBro\n")[42] == "/Users/lee/Desktop/work/AIBro")
 }
 
-@Test("menu bar is idle with no tasks and names the single running agent")
+@Test("menu bar is idle with no tasks, names the single running agent, and omits unknown elapsed")
 func menuBarCopy() {
     let idle = TaskPresenter.menuBarPayload(snapshot: .empty, options: TaskOptions())
     #expect(idle["compactText"] as? String == "空闲")
@@ -153,6 +209,13 @@ func menuBarCopy() {
     #expect(payload["standardText"] as? String == "Codex 12m · AIBro")
     #expect(payload["tone"] as? String == "healthy")
 
+    let unknownElapsed = AITaskSnapshot(collectedAt: .now, tasks: [
+        AITask(pid: 9, toolName: "AntiGravity", elapsedSeconds: nil, phase: .running, project: "AIBro"),
+    ])
+    let unknownPayload = TaskPresenter.menuBarPayload(snapshot: unknownElapsed, options: TaskOptions())
+    #expect(unknownPayload["compactText"] as? String == "AntiGravity")
+    #expect(unknownPayload["standardText"] as? String == "AntiGravity · AIBro")
+
     let many = AITaskSnapshot(collectedAt: .now, tasks: [
         AITask(pid: 7, toolName: "Codex", elapsedSeconds: 720, phase: .running, project: nil),
         AITask(pid: 8, toolName: "Gemini", elapsedSeconds: 30, phase: .waiting, project: nil),
@@ -166,6 +229,7 @@ func menuBarCopy() {
 func pageEmptyAndList() throws {
     let page = TaskPresenter.pageDocument(snapshot: .empty, options: TaskOptions())
     #expect(page["title"] as? String == "AI 任务")
+    #expect(page["subtitle"] as? String == "实时监测本机 AI 代理")
     let blocks = try #require(page["blocks"] as? [[String: Any]])
     #expect(blocks.count == 1)
     #expect(blocks[0]["type"] as? String == "empty")
@@ -187,11 +251,24 @@ func pageEmptyAndList() throws {
     #expect(rows[0]["value"] as? String == "5s")
     let actions = try #require(live["headerActions"] as? [[String: Any]])
     #expect(actions.isEmpty)
+
+    // Unknown elapsed renders "—" in both longest summary card and row (never fakes "0s").
+    let unknownPage = TaskPresenter.pageDocument(
+        snapshot: AITaskSnapshot(collectedAt: .now, tasks: [
+            AITask(pid: 5, toolName: "AntiGravity", elapsedSeconds: nil, phase: .running, project: nil),
+        ]),
+        options: TaskOptions()
+    )
+    let unknownBlocks = try #require(unknownPage["blocks"] as? [[String: Any]])
+    let unknownItems = try #require(unknownBlocks.first { ($0["id"] as? String) == "task-summary" }?["items"] as? [[String: Any]])
+    #expect(unknownItems[1]["value"] as? String == "—")
+    let unknownRows = try #require(unknownBlocks.first { ($0["type"] as? String) == "list" }?["rows"] as? [[String: Any]])
+    #expect(unknownRows[0]["value"] as? String == "—")
 }
 
 @Test("resident Cursor helpers stay hidden until they are actually busy")
 func residentCursorHelper() {
-    let now = Date(timeIntervalSince1970: 1_000)
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
     let idle = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .waiting, project: "AIBro", resident: true)
     let cli = AITask(pid: 6, toolName: "Codex", elapsedSeconds: 40, phase: .waiting, project: nil)
     var memory: [Int32: ResidentMemory] = [:]
@@ -241,7 +318,7 @@ func antigravityAppBusy() {
     #expect(busy[0].phase == .running)
     #expect(busy[0].resident)
 
-    let now = Date(timeIntervalSince1970: 5_000)
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
     var memory: [Int32: ResidentMemory] = [:]
     let shown = TaskSession.refineResident(tasks: busy, now: now, memory: &memory)
     #expect(shown.map(\.elapsedSeconds) == [0])
@@ -261,8 +338,8 @@ func antigravityAppBusy() {
     #expect(TaskSession.refineResident(tasks: idle, now: now, memory: &fresh).isEmpty)
 }
 
-@Test("two running AntiGravity conversations stay separate")
-func antigravitySessionsSplit() {
+@Test("two running AntiGravity conversations stay separate, drop stale ghosts, and handle year-0001 subagent starts")
+func antigravitySessionsSplit() throws {
     let app = AITask(
         pid: 10,
         toolName: "AntiGravity",
@@ -272,38 +349,53 @@ func antigravitySessionsSplit() {
         resident: true
     )
     let cli = AITask(pid: 8, toolName: "Codex", elapsedSeconds: 40, phase: .waiting, project: nil)
-    let now = Date(timeIntervalSince1970: 1_767_000_000)
+    let now = try #require(TaskSession.parseTimestamp("2026-12-06T07:20:00Z"))
     let text = """
-    e638a7f5-da2f-468f-a753-578cc5bb2854\u{1f}["file:///Users/lee/Desktop/work/AIBro"]\u{1f}2026-12-06 07:15:07.000000+00:00
-    fd8f672c-8b81-4338-9ccb-4785ece199da\u{1f}["file:///Users/lee/Desktop/work/watch"]\u{1f}2026-12-06 07:12:47.000000+00:00
+    e638a7f5-da2f-468f-a753-578cc5bb2854\u{1f}["file:///Users/lee/Desktop/work/AIBro"]\u{1f}2026-12-06 07:15:07.000000+00:00\u{1f}Main\u{1f}12\u{1f}Cascade\u{1f}0\u{1f}2026-12-06 07:19:40.000000+00:00
+    fd8f672c-8b81-4338-9ccb-4785ece199da\u{1f}["file:///Users/lee/Desktop/work/watch"]\u{1f}0001-01-01 00:00:00+00:00\u{1f}Sub\u{1f}4\u{1f}Subagent\u{1f}1\u{1f}2026-12-06 07:19:50.000000+00:00
+    a1111111-2222-3333-4444-555555555555\u{1f}["file:///Users/lee/Desktop/work/old"]\u{1f}2026-08-01 07:12:47.000000+00:00\u{1f}Ghost\u{1f}2\u{1f}\u{1f}0\u{1f}2026-08-01 07:12:47.000000+00:00
     not-a-session\u{1f}[]\u{1f}
     """
     let sessions = TaskSession.parseAntigravitySessions(text, home: "/Users/lee")
-    #expect(sessions.map(\.project) == ["AIBro", "watch"])
+    #expect(sessions.count == 3)
+
     let tasks = TaskSession.applyingAntigravitySessions(tasks: [app, cli], sessions: sessions, now: now)
+    // Ghost from August is dropped; live main + year-0001 subagent with fresh modified time stay.
     #expect(tasks.map(\.toolName) == ["AntiGravity", "AntiGravity", "Codex"])
-    #expect(tasks.filter { $0.toolName == "AntiGravity" }.map(\.pid).allSatisfy { $0 < 0 })
-    #expect(Set(tasks.map(\.pid)).count == 3)
-    #expect(tasks.contains { $0.project == "AIBro" && $0.phase == .running })
-    #expect(tasks.contains { $0.project == "watch" && $0.phase == .running })
+    #expect(tasks.contains { $0.title == "Ghost" } == false)
+    let subagent = try #require(tasks.first { $0.title == "Sub" })
+    #expect(subagent.elapsedSeconds == nil)
+    #expect(subagent.project == "watch")
+
+    // Respects showProject == false across indexed sessions too.
+    let hiddenProjects = TaskSession.applyingAntigravitySessions(tasks: [app], sessions: sessions, now: now, showProject: false)
+    #expect(hiddenProjects.allSatisfy { $0.project == nil })
 
     let fallback = TaskSession.applyingAntigravitySessions(tasks: [app, cli], sessions: nil, now: now)
     #expect(fallback.map(\.pid) == [10, 8])
 }
 
-@Test("an open Codex turn replaces the app process, and an idle host does not")
+@Test("an open Codex turn replaces the app process, stale or pre-restart turns are dropped, and idle host clears fallback")
 func codexTurnsSplit() {
     #expect(TaskSession.codexHostIsOpen(command: "/opt/homebrew/bin/codex") == true)
     #expect(TaskSession.codexHostIsOpen(command: "/Applications/Codex.app/Contents/MacOS/Codex") == true)
     #expect(TaskSession.codexHostIsOpen(command: "/Applications/ChatGPT.app/Contents/MacOS/Codex --type=renderer") == true)
     #expect(TaskSession.codexHostIsOpen(command: "/Applications/Safari.app/Contents/MacOS/Safari") == false)
 
-    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let now = Date(timeIntervalSince1970: 1_796_492_600)
+    // Row 1: started 10m ago, active.
+    // Row 2: started 3h ago, but last item written 30s ago -> long-running LIVE turn!
+    // Row 3: started 110 days ago with no recent activity -> 100+ day GHOST turn!
+    // Row 4+5: older inProgress superseded by newer completed turn.
+    let oldGhostEpoch = Int(now.timeIntervalSince1970 - 110 * 86_400)
+    let longStartEpoch = Int(now.timeIntervalSince1970 - 3 * 3_600)
+    let recentItemMs = Int((now.timeIntervalSince1970 - 30) * 1000)
     let text = """
-    01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}1796488778\u{1f}inProgress
-    01a24715-8e03-7221-b4d6-8f77ee6f550e\u{1f}1796492000\u{1f}inProgress
-    01a14002-d730-7d51\u{1f}1792241902\u{1f}inProgress
-    01a14002-d730-7d51\u{1f}1792680305\u{1f}completed
+    01a24713-53a8-7323-aa5b-86a30c6df5ce\u{1f}1796492000\u{1f}inProgress\u{1f}\u{1f}10
+    01a24715-8e03-7221-b4d6-8f77ee6f550e\u{1f}\(longStartEpoch)\u{1f}inProgress\u{1f}\(recentItemMs)\u{1f}20
+    01a00001-dead-beef-0000-111122223333\u{1f}\(oldGhostEpoch)\u{1f}inProgress\u{1f}\u{1f}5
+    01a14002-d730-7d51\u{1f}1792241902\u{1f}inProgress\u{1f}\u{1f}10
+    01a14002-d730-7d51\u{1f}1792680305\u{1f}completed\u{1f}\u{1f}20
     not-valid\u{1f}1\u{1f}inProgress
     """
     var sessions = TaskSession.parseCodexTurns(text)
@@ -317,22 +409,34 @@ func codexTurnsSplit() {
         titles: metadata.titles,
         facts: metadata.facts
     )
-    #expect(sessions.map(\.id) == [
-        "01a24713-53a8-7323-aa5b-86a30c6df5ce",
-        "01a24715-8e03-7221-b4d6-8f77ee6f550e",
-    ])
-    #expect(sessions[0].project == "AIBro")
-    #expect(sessions[0].title == "Checkout")
-    #expect(sessions[0].facts.model == "gpt-5.2")
-    #expect(sessions[0].facts.effort == "high")
-    #expect(sessions[0].facts.branch == "main")
+    #expect(sessions.count == 3)
 
     let process = AITask(pid: 20, toolName: "Codex", elapsedSeconds: 90_000, phase: .waiting, project: nil)
     let other = AITask(pid: 21, toolName: "Gemini", elapsedSeconds: 12, phase: .running, project: nil)
-    let tasks = TaskSession.applyingCodexSessions(tasks: [process, other], sessions: sessions, now: now)
+    let hostStarted = now.addingTimeInterval(-4 * 3_600)
+    let tasks = TaskSession.applyingCodexSessions(
+        tasks: [process, other],
+        sessions: sessions,
+        now: now,
+        hostEarliestStartedAt: hostStarted
+    )
+    // The 110-day ghost is dropped; both live turns stay (including the 3-hour active turn).
     #expect(tasks.filter { $0.toolName == "Codex" }.count == 2)
+    #expect(tasks.contains { $0.title == "Checkout" && $0.facts.model == "gpt-5.2" && $0.facts.branch == "main" })
+    #expect(tasks.contains { $0.elapsedSeconds == 3 * 3_600 })
     #expect(tasks.contains { $0.pid == 20 } == false)
     #expect(tasks.contains { $0.toolName == "Gemini" })
+
+    // If Codex host just restarted 10 seconds ago, turns whose last activity was 10 min ago are dropped!
+    let afterRestart = TaskSession.applyingCodexSessions(
+        tasks: [process],
+        sessions: sessions,
+        now: now,
+        hostEarliestStartedAt: now.addingTimeInterval(-10)
+    )
+    // Only the turn with activity 30s ago (within 120s slack of restart) survives; the 10-min-old one is dropped.
+    #expect(afterRestart.count == 1)
+    #expect(afterRestart.first?.elapsedSeconds == 3 * 3_600)
 
     let idle = TaskSession.applyingCodexSessions(tasks: [process, other], sessions: [], now: now)
     #expect(idle.map(\.toolName) == ["Gemini"])
@@ -340,9 +444,251 @@ func codexTurnsSplit() {
     #expect(fallback.map(\.pid) == [20])
 }
 
+@Test("Codex SQLite store handles WAL without shm, drops archived/deleted/100-day ghosts, and resolves continuation rollouts")
+func codexSQLiteEndToEnd() throws {
+    let dir = try makeScratchDirectory(name: "codex-e2e")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let home = dir.path
+    let codexDir = dir.appendingPathComponent(".codex", isDirectory: true)
+    let sessionsDir = codexDir.appendingPathComponent("sessions", isDirectory: true)
+    try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+
+    let now = Date()
+    let nowEpoch = Int64(now.timeIntervalSince1970)
+    let ghostEpoch = nowEpoch - 120 * 86_400
+    let liveEpoch = nowEpoch - 180
+    let longEpoch = nowEpoch - 2 * 3_600
+    let freshItemMs = Int64((now.timeIntervalSince1970 - 15) * 1000)
+
+    let contRollout = sessionsDir.appendingPathComponent("rollout-parent_01a24715-8e03-7221-b4d6-8f77ee6f550e.jsonl")
+    try Data("{}".utf8).write(to: contRollout)
+
+    let historyPath = codexDir.appendingPathComponent("thread_history_1.sqlite").path
+    try execSQLite(at: historyPath, sql: """
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE thread_turns (
+      thread_id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      rollout_ordinal INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      started_at INTEGER,
+      completed_at INTEGER,
+      rollout_end_ordinal INTEGER,
+      PRIMARY KEY (thread_id, turn_id)
+    );
+    CREATE TABLE thread_items (
+      thread_id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      rollout_ordinal INTEGER NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      started_at_ms INTEGER,
+      completed_at_ms INTEGER,
+      PRIMARY KEY (thread_id, turn_id, item_id)
+    );
+    -- 1. 120-day ghost turn (unarchived in state DB, no subsequent turn)
+    INSERT INTO thread_turns VALUES ('01a00001-1111-2222-3333-444444444444', 'turn-ghost', 10, 'inProgress', \(ghostEpoch), NULL, NULL);
+    -- 2. Archived thread whose latest turn is inProgress
+    INSERT INTO thread_turns VALUES ('01a00002-1111-2222-3333-444444444444', 'turn-arch', 10, 'inProgress', \(liveEpoch), NULL, NULL);
+    -- 3. Deleted thread missing from state_5.sqlite
+    INSERT INTO thread_turns VALUES ('01a00003-1111-2222-3333-444444444444', 'turn-del', 10, 'inProgress', \(liveEpoch), NULL, NULL);
+    -- 4. Old inProgress superseded by newer completed ordinal
+    INSERT INTO thread_turns VALUES ('01a00004-1111-2222-3333-444444444444', 'turn-old', 10, 'inProgress', \(liveEpoch), NULL, NULL);
+    INSERT INTO thread_turns VALUES ('01a00004-1111-2222-3333-444444444444', 'turn-new', 20, 'completed', \(liveEpoch + 10), \(liveEpoch + 20), 25);
+    -- 5. Genuine live turn (started 3 min ago)
+    INSERT INTO thread_turns VALUES ('01a24713-53a8-7323-aa5b-86a30c6df5ce', 'turn-live', 10, 'inProgress', \(liveEpoch), NULL, NULL);
+    -- 6. Long-running continuation rollout turn (started 2h ago, fresh item 15s ago)
+    INSERT INTO thread_turns VALUES ('01a24715-8e03-7221-b4d6-8f77ee6f550e', 'turn-long', 50, 'inProgress', \(longEpoch), NULL, NULL);
+    INSERT INTO thread_items VALUES ('01a24715-8e03-7221-b4d6-8f77ee6f550e', 'turn-long', 'item-1', 51, \(freshItemMs), \(freshItemMs), \(freshItemMs));
+    """)
+
+    let statePath = codexDir.appendingPathComponent("state_5.sqlite").path
+    try execSQLite(at: statePath, sql: """
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE threads (
+      id TEXT PRIMARY KEY,
+      rollout_path TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      updated_at_ms INTEGER,
+      archived INTEGER NOT NULL DEFAULT 0,
+      cwd TEXT NOT NULL,
+      name TEXT,
+      model TEXT,
+      reasoning_effort TEXT,
+      git_branch TEXT
+    );
+    INSERT INTO threads VALUES ('01a00001-1111-2222-3333-444444444444', '', \(ghostEpoch), \(ghostEpoch), \(ghostEpoch * 1000), 0, '/Users/lee/Desktop/work/OldProj', 'Ancient Ghost', 'gpt-5', 'high', 'main');
+    INSERT INTO threads VALUES ('01a00002-1111-2222-3333-444444444444', '', \(liveEpoch), \(liveEpoch), \(liveEpoch * 1000), 1, '/Users/lee/Desktop/work/ArchProj', 'Archived One', 'gpt-5', 'high', 'main');
+    INSERT INTO threads VALUES ('01a24713-53a8-7323-aa5b-86a30c6df5ce', '', \(liveEpoch), \(liveEpoch), \(liveEpoch * 1000), 0, '/Users/lee/Desktop/work/AIBro', 'Live Fix', 'gpt-5.2', 'high', 'feat/fix');
+    INSERT INTO threads VALUES ('01a14002-d730-7d51-a4bb-ccdab2ee3ed8', '\(contRollout.path)', \(longEpoch), \(nowEpoch - 10), \((nowEpoch - 10) * 1000), 0, '/Users/lee/Desktop/work/Watch', 'Long Run', 'gpt-5.2', 'xhigh', 'main');
+    """)
+
+    // Simulate cleanly closed WAL databases (no `-shm`/`-wal` sidecars, like Rust SQLite on shutdown).
+    try checkpointAndRemoveWALSidecars(at: historyPath)
+    try checkpointAndRemoveWALSidecars(at: statePath)
+    #expect(!FileManager.default.fileExists(atPath: historyPath + "-shm"))
+    #expect(!FileManager.default.fileExists(atPath: statePath + "-shm"))
+
+    let loaded = try #require(CodexSessionStore.load(home: home))
+    // Archived & deleted & superseded turns are already dropped by CodexSessionStore.load.
+    #expect(loaded.contains { $0.id == "01a00002-1111-2222-3333-444444444444" } == false)
+    #expect(loaded.contains { $0.id == "01a00003-1111-2222-3333-444444444444" } == false)
+    #expect(loaded.contains { $0.id == "01a00004-1111-2222-3333-444444444444" } == false)
+
+    // Sidecars were NOT created by read-only reads.
+    #expect(!FileManager.default.fileExists(atPath: historyPath + "-shm"))
+    #expect(!FileManager.default.fileExists(atPath: statePath + "-shm"))
+
+    // Applying liveness filter drops the 120-day ghost and keeps both live turns (including continuation rollout).
+    let liveTasks = TaskSession.applyingCodexSessions(
+        tasks: [],
+        sessions: loaded,
+        now: now,
+        hostEarliestStartedAt: now.addingTimeInterval(-3 * 3_600)
+    )
+    #expect(liveTasks.count == 2)
+    #expect(liveTasks.contains { $0.title == "Ancient Ghost" } == false)
+    let liveFix = try #require(liveTasks.first { $0.title == "Live Fix" })
+    #expect(liveFix.project == "AIBro")
+    #expect(liveFix.facts.branch == "feat/fix")
+    let longRun = try #require(liveTasks.first { $0.title == "Long Run" })
+    #expect(longRun.project == "Watch")
+    #expect(longRun.facts.effort == "xhigh")
+}
+
+@Test("ReadOnlySQLite refuses immutable fallback when an orphaned non-empty WAL exists")
+func walSafetyGuard() throws {
+    let dir = try makeScratchDirectory(name: "wal-guard")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let dbPath = dir.appendingPathComponent("test.sqlite").path
+    try execSQLite(at: dbPath, sql: """
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE t (v TEXT);
+    INSERT INTO t VALUES ('ok');
+    """)
+
+    // Simulate cleanly closed WAL without sidecars -> readable via immutable fallback without creating sidecars.
+    try checkpointAndRemoveWALSidecars(at: dbPath)
+    let cleanRead: [[String]]? = ReadOnlySQLite.withDatabase(path: dbPath) { $0.queryRows("SELECT v FROM t;") }
+    #expect(cleanRead == [["ok"]])
+    #expect(!FileManager.default.fileExists(atPath: dbPath + "-shm"))
+
+    // Simulate a non-empty `-wal` left behind without `-shm`: must NOT bypass WAL via immutable=1.
+    try Data(repeating: 0x41, count: 4096).write(to: URL(fileURLWithPath: dbPath + "-wal"))
+    let unsafeRead: [[String]]? = ReadOnlySQLite.withDatabase(path: dbPath) { $0.queryRows("SELECT v FROM t;") }
+    #expect(unsafeRead == nil)
+}
+
+@Test("zCode verifies live PID and uses explicit pending approval whitelist")
+func zcodePidAndApprovalGuard() throws {
+    let dir = try makeScratchDirectory(name: "zcode-e2e")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let now = Date()
+    let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+    let dbPath = dir.appendingPathComponent(".zcode/cli/db/db.sqlite").path
+    try execSQLite(at: dbPath, sql: """
+    CREATE TABLE session_runtime_presence (session_id TEXT NOT NULL, owner_id TEXT NOT NULL, process_id INTEGER NOT NULL, PRIMARY KEY(session_id, owner_id));
+    CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, summary_files INTEGER, summary_additions INTEGER, summary_deletions INTEGER, time_updated INTEGER, time_archived INTEGER DEFAULT 0, time_deleted INTEGER DEFAULT 0);
+    CREATE TABLE turn_usage (session_id TEXT, status TEXT, started_at INTEGER, completed_at INTEGER);
+    CREATE TABLE tool_usage (session_id TEXT, tool_name TEXT, approval_status TEXT, status TEXT, started_at INTEGER, completed_at INTEGER);
+    CREATE TABLE model_usage (session_id TEXT, model_id TEXT, started_at INTEGER);
+    CREATE TABLE todo (session_id TEXT, status TEXT);
+
+    -- 1. Dead PID presence row -> must be filtered out when livePIDs does not contain 99999
+    INSERT INTO session_runtime_presence VALUES ('sess_dead0001', 'o1', 99999);
+    INSERT INTO session VALUES ('sess_dead0001', '/Users/lee/Desktop/work/AIBro', 'Dead Owner', 0, 0, 0, \(nowMs), 0, 0);
+    INSERT INTO turn_usage VALUES ('sess_dead0001', 'running', \(nowMs - 5000), 0);
+
+    -- 2. Alive PID with rejected tool approval -> must NOT become attention
+    INSERT INTO session_runtime_presence VALUES ('sess_rej00002', 'o2', 2001);
+    INSERT INTO session VALUES ('sess_rej00002', '/Users/lee/Desktop/work/AIBro', 'Rejected Tool', 0, 0, 0, \(nowMs), 0, 0);
+    INSERT INTO turn_usage VALUES ('sess_rej00002', 'completed', \(nowMs - 10000), \(nowMs - 5000));
+    INSERT INTO tool_usage VALUES ('sess_rej00002', 'Bash', 'rejected', 'cancelled', \(nowMs - 8000), 0);
+
+    -- 3. Alive PID with pending approval -> attention
+    INSERT INTO session_runtime_presence VALUES ('sess_ask00003', 'o3', 2002);
+    INSERT INTO session VALUES ('sess_ask00003', '/Users/lee/Desktop/work/AIBro', 'Needs OK', 2, 10, 3, \(nowMs), 0, 0);
+    INSERT INTO turn_usage VALUES ('sess_ask00003', 'running', \(nowMs - 10000), 0);
+    INSERT INTO tool_usage VALUES ('sess_ask00003', 'Edit', 'pending', 'running', \(nowMs - 2000), 0);
+    """)
+
+    let sessions = try #require(ZCodeSessionStore.load(home: dir.path, livePIDs: [2001, 2002]))
+    #expect(sessions.map(\.id) == ["sess_ask00003"])
+    #expect(sessions[0].phase == .attention)
+    #expect(sessions[0].title == "Needs OK")
+    #expect(sessions[0].facts.currentTool == "Edit")
+}
+
+@Test("Hermes prefers active turn leases so idle sessions do not linger")
+func hermesTurnLeases() throws {
+    let dir = try makeScratchDirectory(name: "hermes-e2e")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let now = Date()
+    let nowSec = now.timeIntervalSince1970
+    let dbPath = dir.appendingPathComponent(".hermes/state.db").path
+    try execSQLite(at: dbPath, sql: """
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, model TEXT, git_branch TEXT, ended_at REAL, archived INTEGER DEFAULT 0, last_activity_at REAL);
+    CREATE TABLE session_turn_leases (conversation_id TEXT PRIMARY KEY, holder TEXT NOT NULL, acquired_at REAL NOT NULL, expires_at REAL NOT NULL);
+
+    -- Open idle session (active 2 min ago) with NO lease -> must NOT show as running.
+    INSERT INTO sessions VALUES ('hermes_idle01', 'Idle Chat', '/Users/lee/Desktop/work/AIBro', 'gpt-5', 'main', NULL, 0, \(nowSec - 120));
+    -- Session with EXPIRED lease -> must NOT show as running.
+    INSERT INTO sessions VALUES ('hermes_exp002', 'Expired Turn', '/Users/lee/Desktop/work/AIBro', 'gpt-5', 'main', NULL, 0, \(nowSec - 60));
+    INSERT INTO session_turn_leases VALUES ('hermes_exp002', 'worker', \(nowSec - 90), \(nowSec - 10));
+    -- Session with ACTIVE lease -> MUST show as running with acquired_at start.
+    INSERT INTO sessions VALUES ('hermes_live03', 'Active Turn', '/Users/lee/Desktop/work/AIBro', 'claude-4', 'dev', NULL, 0, \(nowSec - 5));
+    INSERT INTO session_turn_leases VALUES ('hermes_live03', 'worker', \(nowSec - 45), \(nowSec + 60));
+    """)
+
+    let sessions = try #require(HermesSessionStore.load(home: dir.path, now: now))
+    #expect(sessions.map(\.id) == ["hermes_live03"])
+    #expect(sessions[0].title == "Active Turn")
+    #expect(sessions[0].facts.model == "claude-4")
+    #expect(sessions[0].facts.branch == "dev")
+}
+
+@Test("MiniMax ignores answered or dismissed questionnaires and selects newest runtime DB")
+func miniMaxStoreGuards() throws {
+    let dir = try makeScratchDirectory(name: "minimax-e2e")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let now = Date()
+    let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+    let oldPath = dir.appendingPathComponent(".minimax/v2/sqlite/runtime-state.sqlite").path
+    let newPath = dir.appendingPathComponent(".mavis/v2/sqlite/runtime-state.sqlite").path
+
+    let schema = """
+    CREATE TABLE local_runtime_sessions (session_id TEXT PRIMARY KEY, updated_at_ms INTEGER, created_at_ms INTEGER, agent_name TEXT, status TEXT, archived INTEGER DEFAULT 0, workspace_dir TEXT, project_workspace_dir TEXT, title TEXT);
+    CREATE TABLE questionnaire_requests (request_id TEXT PRIMARY KEY, session_id TEXT, agent_name TEXT, status TEXT, created_at INTEGER, answered_at INTEGER, dismissed_at INTEGER);
+    """
+    try execSQLite(at: oldPath, sql: schema + """
+    INSERT INTO local_runtime_sessions VALUES ('mm_old0001', \(nowMs), \(nowMs), 'old-agent', 'running', 0, '/Users/lee/Desktop/work/Old', NULL, 'Old DB');
+    """)
+    try execSQLite(at: newPath, sql: schema + """
+    INSERT INTO local_runtime_sessions VALUES ('mm_live001', \(nowMs - 5000), \(nowMs - 20000), 'coder', 'running', 0, '/Users/lee/Desktop/work/AIBro', NULL, 'New DB');
+    INSERT INTO questionnaire_requests VALUES ('req_ans001', 'mm_live001', 'coder', 'pending', \(nowMs - 4000), \(nowMs - 1000), NULL);
+    INSERT INTO questionnaire_requests VALUES ('req_dis002', 'mm_live001', 'coder', 'pending', \(nowMs - 4000), NULL, \(nowMs - 1000));
+    INSERT INTO questionnaire_requests VALUES ('req_open03', 'mm_live001', 'coder', 'pending', \(nowMs - 3000), NULL, NULL);
+    """)
+    // Ensure `.mavis` is strictly newer than `.minimax`.
+    try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: oldPath)
+    try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: newPath)
+
+    let sessions = try #require(MiniMaxSessionStore.load(home: dir.path))
+    #expect(sessions.map(\.id) == ["mm_live001", "req_open03"])
+    #expect(sessions[0].title == "New DB")
+    #expect(sessions[0].project == "AIBro")
+    #expect(sessions[1].phase == .attention)
+}
+
 @Test("indexed sessions keep a short title and surface a decision separately")
 func indexedSessionTitles() {
-    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let now = Date(timeIntervalSince1970: 1_796_492_600)
     let text = """
     sess_live01\u{1f}Checkout\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}1796492000000\u{1f}running
     sess_ask001\u{1f}Approve the edit\u{1f}/Users/lee/Desktop/work/watch\u{1f}1796491000000\u{1f}attention
@@ -396,6 +742,7 @@ func indexedSessionTitles() {
 
 @Test("status facts stay on the row and tools group only when several are live")
 func sessionFactsAndGroups() {
+    let now = Date(timeIntervalSince1970: 1_796_492_600)
     let line = "sess_fact01\u{1f}Checkout\u{1f}/Users/lee/Desktop/work/AIBro\u{1f}1796492000000\u{1f}failed\u{1f}gpt-5.2\u{1f}high\u{1f}main\u{1f}4\u{1f}12\u{1f}3\u{1f}Bash\u{1f}2\u{1f}9\u{1f}1\u{1f}planner"
     let sessions = TaskSession.parseIndexedSessions(line, home: "/Users/lee")
     #expect(sessions.count == 1)
@@ -417,7 +764,6 @@ func sessionFactsAndGroups() {
     #expect(parsed.first?.facts.nested == true)
     #expect(parsed.first?.title == "AI 订阅")
 
-    let now = Date(timeIntervalSince1970: 1_796_500_000)
     let tasks = TaskSession.applyingToolSessions(
         tasks: [],
         toolName: "zCode",
@@ -447,46 +793,69 @@ func sessionFactsAndGroups() {
     #expect(mixedRows.contains { ($0["indentLevel"] as? Int) == 1 })
 }
 
-@Test("handshake speaks protocol version 1 and follows locale")
-func handshakeAndLocale() {
+@Test("handshake speaks protocol version 1, follows locale, deduplicates unchanged pushes, and adapts poll cadence")
+func handshakeLocaleAndAdaptivePolling() {
+    let baseNow = Date(timeIntervalSince1970: 1_796_500_000)
     let collector = StubCollector()
-    collector.snapshot = AITaskSnapshot(collectedAt: .now, tasks: [
-        AITask(pid: 4, toolName: "Codex", elapsedSeconds: 10, phase: .waiting, project: "AIBro"),
-    ])
+    collector.snapshot = AITaskSnapshot(collectedAt: baseNow, tasks: [])
     let box = ResponseBox()
     let server = AITasksServer(collector: collector, writer: { box.append($0) }, enableTimer: false)
+
     server.handleMessageSync([
         "jsonrpc": "2.0",
         "id": 1,
         "method": "plugin.handshake",
         "params": ["protocolVersion": 1, "locale": "zh-Hans", "options": ["refreshSeconds": "5"]],
-    ])
+    ], now: baseNow)
     let handshake = box.messages.first { $0["id"] as? Int == 1 }
     let result = handshake?["result"] as? [String: Any]
     #expect(result?["protocolVersion"] as? Int == 1)
     #expect(result?["pluginID"] as? String == "com.aibro.plugin.ai-tasks")
+    #expect(result?["pluginVersion"] as? String == TaskPresenter.pluginVersion)
+    #expect(server.scheduledPollInterval == AITasksServer.idlePollInterval)
 
+    // Repeated idle poll with unchanged state must emit zero redundant pushes.
+    box.clear()
+    server.pollOnceSync(now: baseNow.addingTimeInterval(8))
+    #expect(box.messages.isEmpty)
+
+    // Active task appears -> immediately pushes and accelerates to active poll cadence (3s).
+    collector.snapshot = AITaskSnapshot(collectedAt: baseNow.addingTimeInterval(16), tasks: [
+        AITask(pid: 4, toolName: "Codex", elapsedSeconds: 10, phase: .waiting, project: "AIBro"),
+    ])
+    server.pollOnceSync(now: baseNow.addingTimeInterval(16))
+    #expect(box.messages.contains { ($0["method"] as? String) == "host.menubar.push" })
+    #expect(server.scheduledPollInterval == AITasksServer.activePollInterval)
+
+    // Locale switch pushes immediately in English without polling-interval noise in subtitle.
     box.clear()
     server.handleMessageSync([
         "jsonrpc": "2.0",
         "method": "plugin.localeChanged",
         "params": ["locale": "en"],
-    ])
+    ], now: baseNow.addingTimeInterval(16))
     let pushed = box.messages.first { ($0["method"] as? String) == "host.menubar.push" }
     let params = pushed?["params"] as? [String: Any]
     #expect(params?["pluginName"] as? String == "AI Tasks")
     #expect(params?["compactText"] as? String == "Codex 10s")
+    #expect(params?["tone"] as? String == "neutral")
 
     box.clear()
     server.handleMessageSync([
         "jsonrpc": "2.0",
         "id": 2,
         "method": "page.render",
-    ])
+    ], now: baseNow.addingTimeInterval(16))
     let page = (box.messages.first { $0["id"] as? Int == 2 }?["result"] as? [String: Any])
     #expect(page?["title"] as? String == "AI Tasks")
-    #expect(page?["subtitle"] as? String == "1 waiting · Every 5s")
-    #expect(params?["tone"] as? String == "neutral")
+    #expect(page?["subtitle"] as? String == "1 waiting")
+
+    // Tasks clear -> stays on active cadence during 15s grace, then backs off to idle cadence.
+    collector.snapshot = AITaskSnapshot(collectedAt: baseNow.addingTimeInterval(20), tasks: [])
+    server.pollOnceSync(now: baseNow.addingTimeInterval(20))
+    #expect(server.scheduledPollInterval == AITasksServer.activePollInterval)
+    server.pollOnceSync(now: baseNow.addingTimeInterval(40))
+    #expect(server.scheduledPollInterval == AITasksServer.idlePollInterval)
 }
 
 private final class StubCollector: AgentProcessCollecting, @unchecked Sendable {
