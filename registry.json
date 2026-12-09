@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-09T04:01:25Z",
+  "updatedAt": "2026-12-09T06:04:37Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -351,6 +351,41 @@
         {
           "kind": "host.notifications",
           "reason": "在触发失败（或按你的偏好在每次执行后）推送低频桌面提醒。"
+        }
+      ]
+    },
+    {
+      "id": "com.aibro.plugin.google-translate",
+      "name": "谷歌翻译",
+      "nameEn": "Google Translate",
+      "version": "1.2.0",
+      "minHostVersion": "2.1.0",
+      "summary": "菜单栏与侧栏谷歌翻译，跟随宿主 16 套主题，支持置顶与自由缩放。",
+      "summaryEn": "Google Translate in menu bar and sidebar, synced with all 16 host themes, pin-on-top, and free resize.",
+      "icon": "character.book.closed",
+      "platform": "darwin-arm64",
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/google-translate-v1.2.0/google-translate-1.2.0-darwin-arm64.tar.gz",
+      "sha256": "eabd3104a3b8e98502a23176caaf9d9a96a81cabc325f721241e210860817930",
+      "sizeBytes": 3016,
+      "capabilities": [
+        "ui.webView"
+      ],
+      "slots": {
+        "menuBarMetrics": false,
+        "overviewCard": false,
+        "popoverCard": true,
+        "sidebarPage": {
+          "id": "google-translate",
+          "title": "谷歌翻译",
+          "titleEn": "Translate",
+          "systemImage": "character.book.closed",
+          "order": 60
+        }
+      },
+      "permissions": [
+        {
+          "kind": "ui.webView",
+          "reason": "在隔离沙箱微应用中加载 translate.google.com"
         }
       ]
     }
