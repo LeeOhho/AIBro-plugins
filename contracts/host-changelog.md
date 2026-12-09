@@ -19,9 +19,25 @@
 | 零超时原生访达文件选择器 | `ui.filePicker`（`action.filePicker` / 表单 `file` 字段） | `v1.3.7` | 缺 `ui.filePicker` 时可降级保留手动路径输入 |
 | 多插件菜单栏串联与实时工作台 | `MenuBarLayoutConfiguration` 多段串联 | `v1.3.7` | 插件保持 `compactText` 简短不加冗余前缀 |
 | 纯微内核收口（移除宿主旧业务页与 Protobuf） | 宿主仅保留「插件中心 + 设置」 | `v1.4.0` |
-| 宿主定时原语（幂等时间槽 + 唤醒合并） | `host.schedule`（`set` / `cancel` / `list`）+ `plugin.scheduleFired` | `v2.0.0` | 需检测 `hostCapabilities.contains("host.schedule")`，缺省保留自建定时 | 插件完全自治，无破坏性协议变更（v1 兼容） |
+| 宿主定时原语（幂等时间槽 + 唤醒合并） | `host.schedule`（`set` / `cancel` / `list`）+ `plugin.scheduleFired` | `v2.0.0` | 需检测 `hostCapabilities.contains("host.schedule")`，缺省保留自建定时 |
+| 受控沙箱网页微应用（零进程 `webApp` + `ui.webView` 块） | `ui.webView` / `manifest.webApp` + 权限 `ui.webView` | `v2.1.0` | 需设置 `minHostVersion: "2.1.0"` 或检测 `hostCapabilities.contains("ui.webView")` |
 
 ---
+
+## v2.1.0（2026-12-09）
+
+- **新增受控沙箱网页微应用能力（`ui.webView` + 零进程 `manifest.webApp`，协议仍为 v1，完全向后兼容 `v2.0.0`）**：
+  - `hostCapabilities` 新增 `"ui.webView"` 与 `"manifest.webApp"`；新增权限 `"ui.webView"`（`PluginProtocol.hostWebViewPermission`）。
+  - **模式 A（零进程 `manifest.webApp`）**：支持 `runtime.kind = "webApp"`（无需可执行文件、无需子进程，仅需一个 `manifest.json`）与顶层 `webApp: PluginWebAppSpec` 字段，开发者 30 行清单即可把谷歌翻译、在线词典、网页工具直接做成 AI Bro 菜单栏与侧栏微应用插件。
+  - **模式 B（混合声明式 `type: "webView"` 块）**：有子进程的插件可在 `popover.render` / `page.render` 返回 `PluginUIBlock.webView`（受 `ui.webView` 权限门控），与原生 Bento / 操作栏块混排。
+  - **安全与体验内核保障**：
+    - 仅在隔离模块 `PluginWebViewHost` 按需调用 macOS 系统 `WKWebView`（零 Chromium，冷启动零加载，最多 2 个常驻实例 LRU 回收），并由 `scripts/check-doc-drift.sh` 禁止其他模块 `import WebKit` 及禁止任何 `WKScriptMessageHandler`。
+    - 强制 HTTPS、`allowedOrigins` 域名白名单（1–16 项）及非回环/非内网地址校验；域外链接自动交由系统默认浏览器打开，OAuth 登录弹窗复用同插件隔离 `WKWebsiteDataStore(forIdentifier:)` 并在完成后自动关闭。
+    - 仅允许声明式 `injectCSS`（≤ 32 KiB，安全注入 `<style>`），严禁任意 JS 注入，严禁向网页暴露 `host.secrets` / `host.storage` 或宿主 RPC。
+    - 弹层默认采用无地址栏、零多余内边距的全出血原生微应用机身（`showsToolbar` 默认 `false`，`popoverWidth` 支持 `360...760pt`、`popoverHeight` 支持 `280...820pt`）；支持拖拽顶栏离轨浮窗（自动置顶）、拖拽右下角自由调整并记忆尺寸、顶栏单图标一键直达、宿主实时注入 16 套主题 `--aibro-*` CSS 变量与 `data-aibro-theme`（外加可选 `darkModeStrategy: "adaptive"`）、首屏防白屏渐显，以及置顶切回焦点/中文 IME、`⌘[` / `⌘R` / `⌘W` / `⌘⇧P` / `⌃Tab` / `⌘X/C/V/A/Z` 全套快捷键。
+- **插件适配建议**：
+  - 纯网页封装插件直接采用 `runtime.kind = "webApp"` 并设置 `minHostVersion: "2.1.0"`，默认使用 `userAgent: "mobile"` 与最小 `allowedOrigins` 白名单；可用 `injectCSS` 去除冗余页头/页脚。
+  - 原有原生数据型插件无需任何改动；混合插件在发送 `type: "webView"` 块前应检查 `hostCapabilities.contains("ui.webView")` 并在 `manifest.json` 中声明 `"ui.webView"` 权限。
 
 ## v2.0.0（2026-12-08）
 

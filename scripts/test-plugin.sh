@@ -55,8 +55,10 @@ test_plugin() {
     else
       swift build --package-path "${source_dir}" --scratch-path "${cache}/swift"
     fi
+  elif python3 -c 'import json,sys; m=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if (m.get("runtime") or {}).get("kind") == "webApp" else 1)' "${source_dir}/manifest.json"; then
+    python3 -c 'import json,sys; sys.path.insert(0, sys.argv[1]); import registry_tool; registry_tool.validate_manifest(json.load(open(sys.argv[2], encoding="utf-8"))); print("webApp manifest validated:", sys.argv[2])' "${SCRIPT_DIR}/lib" "${source_dir}/manifest.json"
   else
-    echo "error: ${slug} has neither go.mod nor Package.swift" >&2
+    echo "error: ${slug} has neither go.mod, Package.swift, nor runtime.kind == webApp" >&2
     return 1
   fi
 }

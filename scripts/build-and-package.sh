@@ -163,8 +163,11 @@ build_plugin_binary() {
     fi
     swift build -c release --package-path "${plugin_dir}" --scratch-path "${scratch}" >&2
     echo "$(swift build -c release --package-path "${plugin_dir}" --scratch-path "${scratch}" --show-bin-path)/${bin_name}"
+  elif python3 -c 'import json,sys; m=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if (m.get("runtime") or {}).get("kind") == "webApp" else 1)' "${plugin_dir}/manifest.json"; then
+    echo "==> Packaging ${slug} (Zero-Process WebApp)" >&2
+    echo "__WEBAPP__"
   else
-    echo "error: ${slug} has neither go.mod nor Package.swift" >&2
+    echo "error: ${slug} has neither go.mod, Package.swift, nor runtime.kind == webApp" >&2
     exit 1
   fi
 }
@@ -176,8 +179,10 @@ package_plugin() {
   local source_dir
   source_dir="$(aibro_plugin_source_dir "${slug}")"
   local manifest_src="${source_dir}/manifest.json"
-
-  if [[ ! -x "${bin_src}" ]]; then
+  local is_webapp=0
+  if [[ "${bin_src}" == "__WEBAPP__" ]]; then
+    is_webapp=1
+  elif [[ ! -x "${bin_src}" ]]; then
     echo "error: built binary not found at ${bin_src}" >&2
     exit 1
   fi
@@ -198,15 +203,21 @@ package_plugin() {
   local entry_out="${out_dir}/entry.json"
 
   rm -rf "${out_dir}"
-  mkdir -p "${stage}/bin"
+  mkdir -p "${stage}"
   cp "${manifest_src}" "${stage}/manifest.json"
-  cp "${bin_src}" "${stage}/bin/${bin_name}"
-  chmod 0755 "${stage}/bin/${bin_name}"
 
-  /usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --options runtime "${stage}/bin/${bin_name}"
-  /usr/bin/codesign --verify --strict "${stage}/bin/${bin_name}"
+  if [[ "${is_webapp}" -eq 1 ]]; then
+    COPYFILE_DISABLE=1 /usr/bin/tar -czf "${archive}" -C "${stage}" manifest.json
+  else
+    mkdir -p "${stage}/bin"
+    cp "${bin_src}" "${stage}/bin/${bin_name}"
+    chmod 0755 "${stage}/bin/${bin_name}"
 
-  COPYFILE_DISABLE=1 /usr/bin/tar -czf "${archive}" -C "${stage}" manifest.json "bin/${bin_name}"
+    /usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --options runtime "${stage}/bin/${bin_name}"
+    /usr/bin/codesign --verify --strict "${stage}/bin/${bin_name}"
+
+    COPYFILE_DISABLE=1 /usr/bin/tar -czf "${archive}" -C "${stage}" manifest.json "bin/${bin_name}"
+  fi
   rm -rf "${stage}"
 
   python3 "${REGISTRY_TOOL}" build-entry \

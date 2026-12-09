@@ -11,7 +11,7 @@
 1. **以基座 Direction A（精密工业仪器）视觉规范为唯一权威（Host-First Design Language）**
    - 插件只输出结构化声明式 JSON（`PluginPageDocument`、`PluginPopoverDocument`、`PluginMenuBarPayload`），所有视觉渲染完全交给基座 `AIBroDesignSystem`（实体哑光阳极表面、`4/5/6pt` 机加工倒角、国际信号橙单主色、12 刻度表盘与 16 格 LED 电平条；零毛玻璃、零圆体字、零紫蓝渐变）。详尽组件映射、布局模板与验收清单见 [plugin-visual-spec.md](./plugin-visual-spec.md)。
    - 优先使用独立 Bento 模组卡（`metrics style="bento"`）、内联多核 VU 微柱图（`miniBars`）/ 示波趋势线（`sparkline`）与单行紧凑列表（`list layout="compact"`），确保菜单栏 `380pt` 弹层一屏直读、主页面层次清晰。
-   - 严禁硬编码颜色、严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建 WebView 或假定浅/深色背景。
+   - 严禁硬编码颜色、严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建原生视觉或假定浅/深色背景；若插件需将外部 HTTPS 工具网页作为菜单栏/侧栏微应用承载，必须通过基座受控的 `manifest.webApp` 或声明式 `type: "webView"` 块并声明 `ui.webView` 权限（见 §3.5）。
 2. **中英文双语实时跟随（默认简体中文）**
    - 启动时读取 `plugin.handshake` 参数中的 `locale`（`"zh-Hans"` 或 `"en"`），并在收到宿主通知 `plugin.localeChanged`（`{"locale": "zh-Hans" | "en"}`）时立即切换内存语言态并刷新菜单栏、弹层与主页面内容。
    - `manifest.json` 与 `registry.json` 必须补齐 `nameEn`、`summaryEn` 与 `slots.sidebarPage.titleEn`。
@@ -50,12 +50,16 @@
     "ui.compactList",
     "ui.form",
     "ui.filePicker",
+    "ui.visual",
+    "ui.webView",
     "host.secrets",
     "host.storage",
     "host.legacyProviders",
     "host.wifi",
+    "host.schedule",
     "host.locale",
-    "manifest.replaces"
+    "manifest.replaces",
+    "manifest.webApp"
   ]
 }
 ```
@@ -174,11 +178,104 @@
 - **禁止项**：严禁在 `optionsSchema` 暴露轮询/采样秒数（由插件内部自适应节流）、与页面实时切换重复的默认项（如默认周期/默认排序，应直接通过 `host.storage` 持久化上次选择），或超过 1 个的同类碎片提醒/探测开关（详见 [plugin-visual-spec.md](./plugin-visual-spec.md) 第 4.1 节）。
 - **运维入口由宿主托管**：日志查看、进程重启、权限与 SHA-256 校验、本地目录热重载均由宿主默认收敛至 `⌥ Option` 渐进层或故障横幅就地恢复，插件不得在声明式页面中重复自建。
 
+### 3.5 受控沙箱网页微应用（`ui.webView` 与零进程 `manifest.webApp`，`v2.1.0+`）
+
+AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍为 `1`，完全向后兼容），允许插件开发者以两种模式在菜单栏弹层或主窗口侧栏中承载外部 HTTPS 轻工具网页（如翻译、词典、AI 对话、速查表等）。所有网页均由宿主隔离模块调用 macOS 系统 `WKWebView` 按需渲染（零 Chromium、冷启动零实例、最多 2 个活跃实例 LRU 自动回收）。
+
+#### 模式 A：零进程纯清单模式（`manifest.webApp` — 推荐用于纯网页封装）
+
+无需任何编译产物或子进程，只需一个 `manifest.json` 即可安装与热挂载：
+
+- `runtime.kind` 设为 `"webApp"`（`runtime.entry` 可省略或留空 `""`；宿主安装器与监督器自动跳过可执行文件校验与子进程拉起）。
+- `capabilities` 声明 `["ui.webView"]`（如需同时挂载侧栏/弹层，配置 `slots.popoverCard: true` 和/或 `slots.sidebarPage`）。
+- `permissions` **必须**声明 `{"kind": "ui.webView", "reason": "..."}`。
+- `webApp` 对象（`PluginWebAppSpec`）：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `url` | `String` | 是 | 初始入口地址，**强制 HTTPS**，禁止 `localhost` / 回环 / 私有内网 IP |
+| `allowedOrigins` | `[String]` | 是 | 允许在沙箱内直接导航的 HTTPS Origin 白名单（1–16 项，格式 `https://host[:port]`，必须包含初始 `url` 的 Origin）；域外链接自动交由系统默认浏览器打开 |
+| `popoverWidth` | `Int?` | 否 | 弹层初始宽度，范围 `360...760`（默认 `460`，用户也可拖拽右下角自由调整并持久化） |
+| `popoverHeight` | `Int?` | 否 | 弹层初始网页视口高度，范围 `280...820`（默认 `520`） |
+| `userAgent` | `String?` | 否 | `"desktop"`（默认，现代桌面响应式布局更适合 macOS 键盘与翻译/对话类工具）或 `"mobile"` |
+| `injectCSS` | `String?` | 否 | 可选声明式 CSS 样式裁剪与主题融合（可直接使用宿主注入的 `--aibro-canvas` / `--aibro-surface` / `--aibro-well` / `--aibro-border` / `--aibro-separator` / `--aibro-text` / `--aibro-secondary-text` / `--aibro-accent` / `--aibro-on-accent` 变量与 `html[data-aibro-theme="dark"|"light"]` 实时跟随 AI Bro 16 套主题），上限 `32 KiB`，严禁注入 JS |
+| `showsToolbar` | `Bool?` | 否 | 是否额外展示顶部浏览微栏，默认 `false`（推荐无框原生微应用形态；后退 `⌘[` / 刷新 `⌘R` / 浏览器打开 / 置顶 `⌘⇧P` / 还原大小已内置于底栏极简控件与快捷键） |
+| `allowPin` | `Bool?` | 否 | 是否允许置顶悬浮与拖拽顶栏离轨常显，默认 `true` |
+| `resizable` | `Bool?` | 否 | 是否允许用户拖拽弹层右下角自由调大小并按插件记忆尺寸，默认 `true` |
+| `darkModeStrategy` | `String?` | 否 | `"native"`（默认：同步 `prefers-color-scheme` 与 `--aibro-*` 变量）或 `"adaptive"`（深色主题下额外对不支持暗黑模式的旧站点应用校准反色兜底） |
+
+**示例：30 行零代码打造「Google 翻译」菜单栏微应用插件（`manifest.json`）**
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "com.example.plugin.google-translate",
+  "name": "谷歌翻译",
+  "nameEn": "Google Translate",
+  "version": "1.0.0",
+  "minHostVersion": "2.1.0",
+  "summary": "在菜单栏随时划词与互译，支持置顶对照阅读",
+  "summaryEn": "Compact Google Translate right in your menu bar with pin-on-top",
+  "icon": "character.book.closed",
+  "runtime": { "kind": "webApp" },
+  "capabilities": ["ui.webView"],
+  "slots": {
+    "popoverCard": true,
+    "sidebarPage": {
+      "id": "google-translate",
+      "title": "翻译",
+      "titleEn": "Translate",
+      "systemImage": "character.book.closed",
+      "order": 60
+    }
+  },
+  "permissions": [
+    { "kind": "ui.webView", "reason": "在隔离沙箱网页中加载 translate.google.com" }
+  ],
+  "webApp": {
+    "url": "https://translate.google.com/?sl=auto&tl=zh-CN",
+    "allowedOrigins": ["https://translate.google.com"],
+    "popoverWidth": 420,
+    "popoverHeight": 500,
+    "userAgent": "mobile",
+    "injectCSS": "header, footer { display: none !important; }",
+    "showsToolbar": true,
+    "allowPin": true
+  }
+}
+```
+
+#### 模式 B：混合声明式块（`type: "webView"`）
+
+有子进程的插件（`executable` / `script`）在声明 `ui.webView` 权限且检测到 `hostCapabilities.contains("ui.webView")` 后，可在 `popover.render` 或 `page.render` 的 `blocks` 中返回：
+
+```json
+{
+  "type": "webView",
+  "id": "translator-view",
+  "url": "https://translate.google.com/?sl=auto&tl=zh-CN",
+  "allowedOrigins": ["https://translate.google.com"],
+  "preferredWidth": 420,
+  "preferredHeight": 460,
+  "userAgent": "mobile",
+  "injectCSS": "header { display: none !important; }",
+  "showsToolbar": true,
+  "allowPin": true
+}
+```
+
+#### 强安全边界（内核不可协商）
+
+1. **权限门控**：未在 `manifest.json` 中声明 `"ui.webView"` 权限的插件，其 `type: "webView"` 块会被宿主直接拦截并提示缺少权限，绝不创建 `WKWebView`。
+2. **仅 HTTPS + 非内网 + 显式白名单**：禁止 `http:`、`file:`、`javascript:`、`data:`、`about:` 及 `localhost` / `127.0.0.0/8` / `::1` / `10.0.0.0/8` / `172.16.0.0/12` / `192.168.0.0/16` / `169.254.0.0/16` / `.local`。超出 `allowedOrigins` 的链接跳转自动交由 macOS 默认浏览器打开；网站发起的 OAuth 弹窗（`window.open` / `target="_blank"`）会在受管临时登录窗中共享同插件隔离会话，登录完成 `window.close()` 后自动关闭。
+3. **独立持久化会话与彻底清理**：每个插件拥有按插件 ID 确定性派生的独立 `WKWebsiteDataStore(forIdentifier:)`，Cookie / LocalStorage 在插件之间严格隔离；卸载并选择清除数据时由宿主一并销毁该数据存储。
+4. **纯 CSS 裁剪、零 JS 注入、零宿主桥接**：仅支持受长度限制（≤ 32 KiB）的纯声明式 `injectCSS`；宿主严禁向网页暴露 `host.secrets`、`host.storage`、`host.context` 或注册任何 `WKScriptMessageHandler`。
+
 ---
 
 ## 4. 插件发版自检清单
 
-- [ ] 无任何硬编码颜色、自建 WebView 或 Emoji 假图标，全部使用声明式语义字段与 SF Symbols。
+- [ ] 无任何硬编码颜色或 Emoji 假图标，原生界面全部使用声明式语义字段与 SF Symbols；若使用网页微应用，仅通过 `manifest.webApp` 或 `type: "webView"` 接入并声明 `ui.webView` 权限与最小 HTTPS `allowedOrigins` 白名单。
 - [ ] 已完整响应 `plugin.handshake.locale` 与 `plugin.localeChanged`，`manifest.json` / `registry.json` 含 `nameEn` / `summaryEn` / `titleEn`。
 - [ ] 文案已精简：无重复选项含义的副标题、无营销长句、无重复信息徽章。
 - [ ] 已逐项核对 [plugin-visual-spec.md](./plugin-visual-spec.md)（Direction A 精密工业仪器视觉规范）：单卡有色语义 ≤ 2 种、每页 `primary` 按钮 ≤ 1 个、纯数值卡自动居中不填伪造进度、`optionsSchema` 遵循零配置优先（≤ 2 项，无刷新秒数或重复默认项）。

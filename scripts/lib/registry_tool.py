@@ -102,7 +102,14 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         if not is_valid_identifier(rep) or rep == plugin_id:
             raise ValidationError(f"Invalid manifest replaces entry: {rep!r}")
     runtime = manifest.get("runtime")
-    if not isinstance(runtime, dict) or not is_valid_relative_path(runtime.get("entry")):
+    if not isinstance(runtime, dict):
+        raise ValidationError(f"Invalid manifest runtime: {runtime!r}")
+    runtime_kind = runtime.get("kind", "executable")
+    if runtime_kind == "webApp":
+        entry = runtime.get("entry") or ""
+        if entry and not is_valid_relative_path(entry):
+            raise ValidationError(f"Invalid manifest runtime.entry: {runtime!r}")
+    elif not is_valid_relative_path(runtime.get("entry")):
         raise ValidationError(f"Invalid manifest runtime.entry: {runtime!r}")
     capabilities = manifest.get("capabilities")
     if not isinstance(capabilities, list) or not capabilities or not all(isinstance(c, str) and c for c in capabilities):
@@ -145,6 +152,26 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             or not simg.strip()
         ):
             raise ValidationError(f"Invalid manifest slots.sidebarPage: {sidebar!r}")
+
+    if runtime_kind == "webApp":
+        web_app = manifest.get("webApp")
+        if not isinstance(web_app, dict):
+            raise ValidationError("webApp runtime requires manifest.webApp object")
+        url = web_app.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValidationError(f"webApp.url must be HTTPS: {url!r}")
+        origins = web_app.get("allowedOrigins")
+        if (
+            not isinstance(origins, list)
+            or not (1 <= len(origins) <= 16)
+            or not all(isinstance(o, str) and o.startswith("https://") for o in origins)
+        ):
+            raise ValidationError(f"webApp.allowedOrigins must contain 1..16 HTTPS origins: {origins!r}")
+        perm_kinds = {p.get("kind") for p in permissions if isinstance(p, dict)}
+        if "ui.webView" not in perm_kinds:
+            raise ValidationError("webApp runtime requires 'ui.webView' permission")
+        if not slots.get("popoverCard") and sidebar is None:
+            raise ValidationError("webApp runtime requires slots.popoverCard or slots.sidebarPage")
 
 
 def validate_download_url(url: Any) -> tuple[str, str, str, str] | None:
@@ -320,31 +347,33 @@ def inspect_archive(
                 f"Archive manifest version mismatch: expected {expected_version}, got {manifest['version']}"
             )
 
-        entry_rel = manifest["runtime"]["entry"]
-        entry_path = package_root / entry_rel
-        try:
-            entry_stat = os.lstat(entry_path)
-        except FileNotFoundError as exc:
-            raise ValidationError(f"Archive missing runtime.entry: {entry_rel}") from exc
-        if not stat.S_ISREG(entry_stat.st_mode):
-            raise ValidationError(f"Archive runtime.entry is not a regular file: {entry_rel}")
+        runtime_kind = manifest["runtime"].get("kind", "executable")
+        if runtime_kind != "webApp":
+            entry_rel = manifest["runtime"]["entry"]
+            entry_path = package_root / entry_rel
+            try:
+                entry_stat = os.lstat(entry_path)
+            except FileNotFoundError as exc:
+                raise ValidationError(f"Archive missing runtime.entry: {entry_rel}") from exc
+            if not stat.S_ISREG(entry_stat.st_mode):
+                raise ValidationError(f"Archive runtime.entry is not a regular file: {entry_rel}")
 
-        resolved_root = package_root.resolve()
-        resolved_entry = entry_path.resolve()
-        try:
-            resolved_entry.relative_to(resolved_root)
-        except ValueError as exc:
-            raise ValidationError(f"Archive runtime.entry escapes package root: {entry_rel}") from exc
+            resolved_root = package_root.resolve()
+            resolved_entry = entry_path.resolve()
+            try:
+                resolved_entry.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValidationError(f"Archive runtime.entry escapes package root: {entry_rel}") from exc
 
-        if verify_codesign and manifest["runtime"].get("kind", "executable") == "executable":
-            cs = subprocess.run(
-                ["/usr/bin/codesign", "--verify", "--strict", str(entry_path)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if cs.returncode != 0:
-                raise ValidationError(f"codesign --verify --strict failed for {entry_rel}: {cs.stderr.strip()}")
+            if verify_codesign and runtime_kind == "executable":
+                cs = subprocess.run(
+                    ["/usr/bin/codesign", "--verify", "--strict", str(entry_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if cs.returncode != 0:
+                    raise ValidationError(f"codesign --verify --strict failed for {entry_rel}: {cs.stderr.strip()}")
 
     return {
         "manifest": manifest,

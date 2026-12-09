@@ -82,6 +82,23 @@ def check(slugs: list[str]) -> list[str]:
                 f"{contract['hostVersion']}; publish a newer snapshot from a released host"
             )
 
+        runtime_kind = (manifest.get("runtime") or {}).get("kind", "executable")
+        if runtime_kind == "webApp":
+            caps = set(contract.get("pluginProtocol", {}).get("hostCapabilities") or [])
+            for req in ("manifest.webApp", "ui.webView"):
+                if req not in caps:
+                    errors.append(f"{slug}: requires host capability '{req}' missing from pinned contract")
+            web_app = manifest.get("webApp")
+            if not isinstance(web_app, dict) or not str(web_app.get("url", "")).startswith("https://"):
+                errors.append(f"{slug}: webApp runtime requires a valid HTTPS manifest.webApp.url")
+            origins = web_app.get("allowedOrigins") if isinstance(web_app, dict) else None
+            if not isinstance(origins, list) or not origins or not all(isinstance(o, str) and o.startswith("https://") for o in origins):
+                errors.append(f"{slug}: webApp runtime requires non-empty HTTPS manifest.webApp.allowedOrigins")
+            perms = {p.get("kind") for p in (manifest.get("permissions") or []) if isinstance(p, dict)}
+            if "ui.webView" not in perms:
+                errors.append(f"{slug}: webApp runtime must declare 'ui.webView' permission")
+            continue
+
         versions = declared_protocol_versions(directory / "Sources" if (directory / "Sources").is_dir() else directory)
         if not versions:
             errors.append(f"{slug}: no plugin.handshake protocolVersion literal found")

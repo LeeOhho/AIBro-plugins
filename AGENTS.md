@@ -14,7 +14,7 @@
 ## 视觉统一铁律（面向所有后续插件）
 
 - **彻底服从基座 Direction A（Braun / Leica / TE Field 精密工业仪器）视觉系统**：实体哑光阳极表面、4–6pt 机加工倒角、国际信号橙单主色、12 刻度环形表盘、16 格分段 LED 条与 `1.5pt` 切削 VU 柱阵；禁止毛玻璃、圆体字、紫蓝 AI 渐变。
-- **纯声明式 JSON 驱动**：插件只能返回 `PluginPageDocument` / `PluginPopoverDocument` / `PluginMenuBarPayload`，**严禁**硬编码 RGB/Hex 颜色、**严禁**使用 Emoji 替代 SF Symbols、**严禁**内嵌 WebView。
+- **纯声明式 JSON 驱动（或受控沙箱 `webApp`）**：常规插件只能返回 `PluginPageDocument` / `PluginPopoverDocument` / `PluginMenuBarPayload`，**严禁**硬编码 RGB/Hex 颜色、**严禁**使用 Emoji 替代 SF Symbols、**严禁**绕过基座自建 WebView；纯网页工具微应用可通过 `v2.1.0+` 的零进程 `runtime.kind = "webApp"` + `manifest.webApp` 或 `type: "webView"` 接入并遵守 HTTPS 白名单与纯 CSS 裁剪约束（见 `contracts/plugin-protocol.md` §3.5）。
 - **每卡 ≤ 2 种有色语义、每页 ≤ 1 个信号橙主按钮 (`primary`)**：优先使用 `metrics(style: "bento")`（支持 `rings` / `miniBars` / `sparkline` / `progress` 或自动居中的纯读数卡）与 `list(layout: "compact")`，适配 380pt 菜单栏弹层一屏直读。
 - **强制中英双语实时跟随**：必须处理 `plugin.handshake.locale` 与 `plugin.localeChanged`，`manifest.json` 与 `registry.json` 补全 `nameEn` / `summaryEn` / `titleEn`。
 - **零明文凭据 & 安全隔离**：敏感密钥仅经 `host.secrets.*` 存入宿主 AES-GCM 凭据仓，严禁写入明文文件、日志、argv 或环境变量；禁止对外监听 TCP 端口。
