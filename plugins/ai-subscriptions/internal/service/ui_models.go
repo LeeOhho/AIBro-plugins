@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.6.0"
+	PluginVersion = "1.6.1"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -479,14 +479,39 @@ func formatResetClockLocalized(iso string, en bool) string {
 }
 
 // ProviderAggregation strictly aggregates quotas across enabled credentials only when units are compatible
-// and never treats missing readings as zero.
+// and never treats missing readings as zero. Account-scoped providers (e.g. DeepSeek / OpenAI) share one
+// balance across keys instead of summing them.
 type ProviderAggregation struct {
 	Summary        string
 	Fraction       *float64
 	CombinedQuotas []store.QuotaItem
+	IsSharedQuota  bool
 	HasAttention   bool
 	ReadableCount  int
 	EnabledCount   int
+}
+
+func resolveProviderQuotaShared(p store.ProviderRecord, withQuota []store.CredentialRecord) bool {
+	switch p.QuotaAggregation {
+	case store.QuotaAggShared:
+		return true
+	case store.QuotaAggSum:
+		return false
+	}
+	if store.InferQuotaScopeFromURL(p.BaseURL) == store.QuotaScopeAccount {
+		return true
+	}
+	hasAccount := false
+	hasKey := false
+	for _, c := range withQuota {
+		switch c.QuotaScope {
+		case store.QuotaScopeAccount:
+			hasAccount = true
+		case store.QuotaScopeKey:
+			hasKey = true
+		}
+	}
+	return hasAccount && !hasKey
 }
 
 func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
@@ -551,7 +576,21 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		return agg
 	}
 
-	// Partial coverage: do not treat missing credentials as zero.
+	// Account-scoped / explicitly shared providers: all keys share one account wallet,
+	// so NEVER sum balances across keys. Pick the freshest (tie-break: lowest) reading.
+	if resolveProviderQuotaShared(p, withQuota) {
+		rep := pickRepresentativeSharedCredential(withQuota)
+		agg.IsSharedQuota = true
+		agg.Summary = formatQuotaListLocalized(rep.Quotas, en)
+		agg.Fraction = fractionFromQuota(rep.Quotas)
+		agg.CombinedQuotas = append([]store.QuotaItem(nil), rep.Quotas...)
+		if agg.Fraction != nil && *agg.Fraction < 0.30 {
+			agg.HasAttention = true
+		}
+		return agg
+	}
+
+	// Partial coverage for independent-key pools: do not treat missing credentials as zero.
 	if len(withQuota) < len(enabled) {
 		agg.Summary = tr(en, fmt.Sprintf("%d/%d 已读", len(withQuota), len(enabled)), fmt.Sprintf("%d/%d read", len(withQuota), len(enabled)))
 		return agg
@@ -647,4 +686,79 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		agg.HasAttention = true
 	}
 	return agg
+}
+
+func pickRepresentativeSharedCredential(withQuota []store.CredentialRecord) store.CredentialRecord {
+	best := withQuota[0]
+	bestTime := parseRFC3339OrZero(best.LastCheckedAt)
+	bestAmt := primaryQuotaAmount(best.Quotas)
+
+	for _, c := range withQuota[1:] {
+		ct := parseRFC3339OrZero(c.LastCheckedAt)
+		ca := primaryQuotaAmount(c.Quotas)
+		if ct.After(bestTime) || (ct.Equal(bestTime) && ca < bestAmt) {
+			best = c
+			bestTime = ct
+			bestAmt = ca
+		}
+	}
+	return best
+}
+
+func parseRFC3339OrZero(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+func primaryQuotaAmount(items []store.QuotaItem) float64 {
+	if m := mostConstrainedMetric(items); m != nil {
+		return m.Amount
+	}
+	return 0
+}
+
+// quotasLookSameAccount reports whether two quota snapshots look like readings from the same
+// shared account wallet (matching units/windows and amounts within minor recent-spend drift).
+func quotasLookSameAccount(a, b []store.QuotaItem) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	type qKey struct {
+		kind     string
+		window   string
+		currency string
+		unit     string
+	}
+	am := make(map[qKey]float64, len(a))
+	for _, q := range a {
+		am[qKey{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit}] = q.Amount
+	}
+	if len(am) != len(a) {
+		return false
+	}
+	for _, q := range b {
+		k := qKey{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit}
+		av, ok := am[k]
+		if !ok {
+			return false
+		}
+		diff := math.Abs(av - q.Amount)
+		if q.Kind == store.QuotaKindPercent {
+			if diff > 2.0 {
+				return false
+			}
+		} else {
+			tol := math.Max(0.05, 0.005*math.Max(math.Abs(av), math.Abs(q.Amount)))
+			if diff > tol {
+				return false
+			}
+		}
+	}
+	return true
 }

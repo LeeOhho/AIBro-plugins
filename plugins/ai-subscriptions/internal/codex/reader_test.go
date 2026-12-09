@@ -123,3 +123,33 @@ func TestReaderReturnsApplicationMissingForNonexistentApp(t *testing.T) {
 		t.Fatalf("expected applicationMissing, got %+v", resp)
 	}
 }
+
+func TestCodexPlanTypeExtractionAndFreePlanFiltering(t *testing.T) {
+	if !IsFreePlan("free") || !IsFreePlan("FREE_WORKSPACE") || !IsFreePlan("none") || !IsFreePlan("unsubscribed") {
+		t.Fatal("expected free/unsubscribed variants to be detected as free plans")
+	}
+	for _, paid := range []string{"", "go", "plus", "pro", "team", "business", "enterprise", "edu"} {
+		if IsFreePlan(paid) {
+			t.Fatalf("expected %q to NOT be detected as free plan", paid)
+		}
+	}
+	if got := FormatPlanLabel("pro"); got != "Pro" {
+		t.Fatalf("FormatPlanLabel(pro) = %q, want Pro", got)
+	}
+	if got := FormatPlanLabel("plus"); got != "Plus" {
+		t.Fatalf("FormatPlanLabel(plus) = %q, want Plus", got)
+	}
+
+	raw := map[string]any{
+		"rateLimitsByLimitId": map[string]any{
+			"codex": map[string]any{
+				"planType": "pro",
+				"primary":  map[string]any{"usedPercent": 10, "windowDurationMins": 300},
+			},
+		},
+	}
+	payload := ProjectQuota(raw, "user@example.com", time.Now())
+	if payload == nil || payload.PlanType != "pro" {
+		t.Fatalf("expected PlanType=pro extracted from rateLimits, got %+v", payload)
+	}
+}

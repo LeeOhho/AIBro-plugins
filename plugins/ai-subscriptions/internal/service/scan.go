@@ -34,8 +34,11 @@ type scanKeyCandidate struct {
 	ProtocolHint   string
 	SuggestedModel string
 
-	AlreadyImported bool
-	ExistingCredID  string
+	AlreadyImported         bool
+	ExistingCredID          string
+	SharedCoveredByExisting bool // account-scoped key whose balance matches an already-imported key under the same URL
+	SharedDuplicateInScan   bool // duplicate key for the same shared account on a brand-new URL
+	DifferentAccountBalance bool // account-scoped key whose balance differs from existing imported key(s)
 
 	ProbeState       string // probing | done
 	Reachable        bool
@@ -43,6 +46,7 @@ type scanKeyCandidate struct {
 	Models           []string
 	SelectedModel    string
 	Quotas           []store.QuotaItem
+	QuotaScope       string // "" | account | key
 	QuotaError       string
 	QuotaUnsupported bool
 	QuotaNotEntitled bool
@@ -50,14 +54,16 @@ type scanKeyCandidate struct {
 }
 
 type scanURLCandidate struct {
-	CandidateID          string
-	BaseURL              string
-	Protocol             string
-	Sources              []string
-	SuggestedNames       []string
-	Keys                 []scanKeyCandidate
-	ExistingProviderID   string
-	ExistingProviderName string
+	CandidateID                 string
+	BaseURL                     string
+	Protocol                    string
+	Sources                     []string
+	SuggestedNames              []string
+	Keys                        []scanKeyCandidate
+	ExistingProviderID          string
+	ExistingProviderName        string
+	ExistingProviderAggregation string
+	ExistingQuotas              [][]store.QuotaItem
 }
 
 type scanSession struct {
@@ -84,6 +90,10 @@ func cloneScanSessionForRender(s *scanSession) *scanSession {
 		cCopy := c
 		cCopy.Sources = append([]string(nil), c.Sources...)
 		cCopy.SuggestedNames = append([]string(nil), c.SuggestedNames...)
+		cCopy.ExistingQuotas = make([][]store.QuotaItem, len(c.ExistingQuotas))
+		for ei, eq := range c.ExistingQuotas {
+			cCopy.ExistingQuotas[ei] = append([]store.QuotaItem(nil), eq...)
+		}
 		cCopy.Keys = make([]scanKeyCandidate, len(c.Keys))
 		for j, k := range c.Keys {
 			kCopy := k
@@ -107,7 +117,17 @@ func scanCandidateIDForURL(baseURL string) string {
 func (c scanURLCandidate) newKeyCount() int {
 	n := 0
 	for _, k := range c.Keys {
-		if !k.AlreadyImported {
+		if !k.AlreadyImported && !k.SharedCoveredByExisting {
+			n++
+		}
+	}
+	return n
+}
+
+func (c scanURLCandidate) importableKeyCount() int {
+	n := 0
+	for _, k := range c.Keys {
+		if !k.AlreadyImported && !k.SharedCoveredByExisting && !k.SharedDuplicateInScan {
 			n++
 		}
 	}
@@ -116,6 +136,100 @@ func (c scanURLCandidate) newKeyCount() int {
 
 func (c scanURLCandidate) hasPendingImport() bool {
 	return c.newKeyCount() > 0
+}
+
+func (c scanURLCandidate) isAccountSharedScope() bool {
+	switch c.ExistingProviderAggregation {
+	case store.QuotaAggShared:
+		return true
+	case store.QuotaAggSum:
+		return false
+	}
+	if store.InferQuotaScopeFromURL(c.BaseURL) == store.QuotaScopeAccount {
+		return true
+	}
+	hasAccount := false
+	hasKey := false
+	for _, k := range c.Keys {
+		switch k.QuotaScope {
+		case store.QuotaScopeAccount:
+			hasAccount = true
+		case store.QuotaScopeKey:
+			hasKey = true
+		}
+	}
+	return hasAccount && !hasKey
+}
+
+func refreshCandidateSharedStatus(c *scanURLCandidate) {
+	if c == nil {
+		return
+	}
+	shared := c.isAccountSharedScope()
+	for i := range c.Keys {
+		c.Keys[i].SharedCoveredByExisting = false
+		c.Keys[i].SharedDuplicateInScan = false
+		c.Keys[i].DifferentAccountBalance = false
+	}
+	if !shared {
+		return
+	}
+
+	if c.ExistingProviderID != "" {
+		// Compare against all cached quotas of already-imported keys under this URL.
+		existingSets := make([][]store.QuotaItem, 0, len(c.ExistingQuotas)+len(c.Keys))
+		existingSets = append(existingSets, c.ExistingQuotas...)
+		for _, k := range c.Keys {
+			if k.AlreadyImported && len(k.Quotas) > 0 {
+				existingSets = append(existingSets, k.Quotas)
+			}
+		}
+		if len(existingSets) == 0 {
+			return
+		}
+		for i := range c.Keys {
+			k := &c.Keys[i]
+			if k.AlreadyImported || k.ProbeState != "done" || len(k.Quotas) == 0 {
+				continue
+			}
+			matched := false
+			for _, eq := range existingSets {
+				if quotasLookSameAccount(k.Quotas, eq) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				k.SharedCoveredByExisting = true
+				k.RawKey = ""
+			} else {
+				k.DifferentAccountBalance = true
+			}
+		}
+		return
+	}
+
+	// Brand-new account-scoped URL: if multiple discovered keys report the exact same shared
+	// account balance, keep the first key as representative and flag subsequent ones as shared duplicates.
+	var seenShared [][]store.QuotaItem
+	for i := range c.Keys {
+		k := &c.Keys[i]
+		if k.AlreadyImported || k.ProbeState != "done" || len(k.Quotas) == 0 {
+			continue
+		}
+		dup := false
+		for _, prev := range seenShared {
+			if quotasLookSameAccount(k.Quotas, prev) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			k.SharedDuplicateInScan = true
+		} else {
+			seenShared = append(seenShared, k.Quotas)
+		}
+	}
 }
 
 // clearScanSessionLocked cancels any in-flight scan probes and wipes all ephemeral raw keys from memory.
@@ -220,6 +334,12 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 		if hasExisting {
 			cand.ExistingProviderID = ep.ID
 			cand.ExistingProviderName = ep.Name
+			cand.ExistingProviderAggregation = ep.QuotaAggregation
+			for _, ec := range ep.Credentials {
+				if ec.Enabled && len(ec.Quotas) > 0 {
+					cand.ExistingQuotas = append(cand.ExistingQuotas, append([]store.QuotaItem(nil), ec.Quotas...))
+				}
+			}
 			existingKeys = existingKeyLookup[ep.ID]
 		}
 
@@ -243,12 +363,14 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 				kc.Models = append([]string(nil), match.cred.Models...)
 				kc.SelectedModel = match.cred.SelectedModel
 				kc.Quotas = append([]store.QuotaItem(nil), match.cred.Quotas...)
+				kc.QuotaScope = emptyFallback(match.cred.QuotaScope, store.InferQuotaScopeFromURL(d.BaseURL))
 				kc.QuotaError = match.cred.QuotaError
 				kc.QuotaUnsupported = match.cred.QuotaUnsupported
 				kc.QuotaNotEntitled = match.cred.QuotaNotEntitled
 				kc.LastCheckedAt = match.cred.LastCheckedAt
 			} else if prober != nil {
 				kc.ProbeState = "probing"
+				kc.QuotaScope = store.InferQuotaScopeFromURL(d.BaseURL)
 				proto := d.Protocol
 				if k.ProtocolHint != "" {
 					proto = k.ProtocolHint
@@ -263,9 +385,11 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 				})
 			} else {
 				kc.ProbeState = "done"
+				kc.QuotaScope = store.InferQuotaScopeFromURL(d.BaseURL)
 			}
 			cand.Keys = append(cand.Keys, kc)
 		}
+		refreshCandidateSharedStatus(&cand)
 		candidates = append(candidates, cand)
 	}
 
@@ -406,6 +530,7 @@ func (e *Engine) applyScanProbeResult(
 				}
 				if len(resp.GetQuota()) > 0 {
 					k.Quotas = convertProtoQuotas(resp.GetQuota())
+					k.QuotaScope = quotaScopeFromProbe(e.scanSession.Candidates[i].BaseURL, resp.GetQuotaBackend(), resp.GetQuotaEndpointPath())
 					k.QuotaError = ""
 					k.QuotaUnsupported = false
 					k.QuotaNotEntitled = false
@@ -420,6 +545,7 @@ func (e *Engine) applyScanProbeResult(
 					}
 				}
 			}
+			refreshCandidateSharedStatus(&e.scanSession.Candidates[i])
 			updated = true
 			break
 		}
@@ -499,17 +625,21 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 		return
 	}
 
-	// Collect unimported keys from the scan candidate (deduplicated).
+	// Collect unimported keys from the scan candidate (deduplicated; skip redundant shared-account keys).
 	var pendingKeys []scanKeyCandidate
 	seenRaw := make(map[string]struct{})
+	hasDistinctAccountMerge := false
 	for _, k := range candCopy.Keys {
-		if k.AlreadyImported || strings.TrimSpace(k.RawKey) == "" {
+		if k.AlreadyImported || k.SharedCoveredByExisting || k.SharedDuplicateInScan || strings.TrimSpace(k.RawKey) == "" {
 			continue
 		}
 		if _, dup := seenRaw[k.RawKey]; dup {
 			continue
 		}
 		seenRaw[k.RawKey] = struct{}{}
+		if k.DifferentAccountBalance {
+			hasDistinctAccountMerge = true
+		}
 		pendingKeys = append(pendingKeys, k)
 	}
 	if len(pendingKeys) == 0 {
@@ -606,6 +736,11 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 		e.state.Providers[pIdx].Name = name
 		e.state.Providers[pIdx].Credentials = append(e.state.Providers[pIdx].Credentials, newCreds...)
 		e.state.Providers[pIdx].Expanded = true
+		if hasDistinctAccountMerge && e.state.Providers[pIdx].QuotaAggregation == store.QuotaAggAuto {
+			// User explicitly merged a key with a distinct account balance under an account-scoped URL:
+			// switch to sum so both accounts' balances are reflected (still adjustable in Edit Page).
+			e.state.Providers[pIdx].QuotaAggregation = store.QuotaAggSum
+		}
 		snapshot := cloneState(e.state)
 		e.mu.Unlock()
 
@@ -753,6 +888,7 @@ func buildCredentialFromScanCandidate(credID, label string, k scanKeyCandidate) 
 		}
 		if len(k.Quotas) > 0 {
 			rec.Quotas = append([]store.QuotaItem(nil), k.Quotas...)
+			rec.QuotaScope = k.QuotaScope
 			if frac := fractionFromQuota(rec.Quotas); frac != nil {
 				rec.History = store.AppendHistory(nil, *frac)
 			}
@@ -778,7 +914,12 @@ func (e *Engine) markScanCandidateImported(candidateID, providerID, providerName
 		e.scanSession.Candidates[i].ExistingProviderID = providerID
 		e.scanSession.Candidates[i].ExistingProviderName = providerName
 		for j := range e.scanSession.Candidates[i].Keys {
-			e.scanSession.Candidates[i].Keys[j].AlreadyImported = true
+			if e.scanSession.Candidates[i].Keys[j].SharedDuplicateInScan {
+				e.scanSession.Candidates[i].Keys[j].SharedCoveredByExisting = true
+				e.scanSession.Candidates[i].Keys[j].SharedDuplicateInScan = false
+			} else if !e.scanSession.Candidates[i].Keys[j].SharedCoveredByExisting {
+				e.scanSession.Candidates[i].Keys[j].AlreadyImported = true
+			}
 			e.scanSession.Candidates[i].Keys[j].RawKey = ""
 		}
 		break
@@ -911,6 +1052,22 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 
 	quotaText, quotaTone := summarizeScanCandidateQuota(c, en)
 	newCount := c.newKeyCount()
+	importCount := c.importableKeyCount()
+	sharedScope := c.isAccountSharedScope()
+	hasSharedCovered := false
+	hasSharedDupInScan := false
+	hasDiffAccount := false
+	for _, k := range c.Keys {
+		if k.SharedCoveredByExisting {
+			hasSharedCovered = true
+		}
+		if k.SharedDuplicateInScan {
+			hasSharedDupInScan = true
+		}
+		if k.DifferentAccountBalance {
+			hasDiffAccount = true
+		}
+	}
 
 	parentTitle := c.BaseURL
 	parentSym := "globe"
@@ -918,14 +1075,26 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 	if c.ExistingProviderID != "" {
 		parentSym = "link.badge.plus"
 		if allowImport {
-			subParts = append(subParts, tr(en, fmt.Sprintf("已接入为「%s」· 新增 %d 把 Key", c.ExistingProviderName, newCount), fmt.Sprintf("Imported as %s · +%d new key(s)", c.ExistingProviderName, newCount)))
+			if hasDiffAccount {
+				subParts = append(subParts, tr(en, fmt.Sprintf("已接入为「%s」· 新增 %d 把不同余额 Key（疑似另一账号）", c.ExistingProviderName, newCount), fmt.Sprintf("Imported as %s · +%d key(s) with different balance", c.ExistingProviderName, newCount)))
+			} else {
+				subParts = append(subParts, tr(en, fmt.Sprintf("已接入为「%s」· 新增 %d 把 Key", c.ExistingProviderName, newCount), fmt.Sprintf("Imported as %s · +%d new key(s)", c.ExistingProviderName, newCount)))
+			}
 		} else {
 			parentSym = "checkmark.circle"
 			parentTitle = fmt.Sprintf("%s · %s", c.ExistingProviderName, c.BaseURL)
-			subParts = append(subParts, tr(en, fmt.Sprintf("%d 把 Key", len(c.Keys)), fmt.Sprintf("%d key(s)", len(c.Keys))))
+			if hasSharedCovered {
+				subParts = append(subParts, tr(en, fmt.Sprintf("%d 把 Key · 账号共享额度，无需重复合并", len(c.Keys)), fmt.Sprintf("%d keys · Shared account balance", len(c.Keys))))
+			} else {
+				subParts = append(subParts, tr(en, fmt.Sprintf("%d 把 Key", len(c.Keys)), fmt.Sprintf("%d key(s)", len(c.Keys))))
+			}
 		}
 	} else {
-		subParts = append(subParts, tr(en, fmt.Sprintf("%d 把 Key", len(c.Keys)), fmt.Sprintf("%d key(s)", len(c.Keys))))
+		if sharedScope && hasSharedDupInScan {
+			subParts = append(subParts, tr(en, fmt.Sprintf("%d 把 Key · 账号共享额度（将导入 %d 把）", len(c.Keys), importCount), fmt.Sprintf("%d keys · Shared account (imports %d)", len(c.Keys), importCount)))
+		} else {
+			subParts = append(subParts, tr(en, fmt.Sprintf("%d 把 Key", len(c.Keys)), fmt.Sprintf("%d key(s)", len(c.Keys))))
+		}
 		if len(c.SuggestedNames) > 0 {
 			subParts = append(subParts, tr(en, "工具参考名："+c.SuggestedNames[0], "Tool label: "+c.SuggestedNames[0]))
 		}
@@ -934,11 +1103,23 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 	parentBadge := ""
 	parentBadgeTone := quotaTone
 	if !allowImport {
-		parentBadge = tr(en, "已接入", "Imported")
+		if hasSharedCovered {
+			parentBadge = tr(en, "已覆盖", "Covered")
+		} else {
+			parentBadge = tr(en, "已接入", "Imported")
+		}
 		parentBadgeTone = "neutral"
 	} else if c.ExistingProviderID != "" {
-		parentBadge = tr(en, fmt.Sprintf("+%d 新 Key", newCount), fmt.Sprintf("+%d new", newCount))
-		parentBadgeTone = "accent"
+		if hasDiffAccount {
+			parentBadge = tr(en, "疑似另一账号", "Other account")
+			parentBadgeTone = "accent"
+		} else {
+			parentBadge = tr(en, fmt.Sprintf("+%d 新 Key", newCount), fmt.Sprintf("+%d new", newCount))
+			parentBadgeTone = "accent"
+		}
+	} else if sharedScope && len(c.Keys) > 1 {
+		parentBadge = tr(en, "共享额度", "Shared")
+		parentBadgeTone = "neutral"
 	}
 
 	var action *UIAction
@@ -968,16 +1149,29 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 		if kSrc != "" {
 			kSub = append(kSub, tr(en, "来自 "+kSrc, "From "+kSrc))
 		}
-		if k.ConnectionError != "" && len(k.Quotas) == 0 {
+		if k.SharedCoveredByExisting {
+			kSub = append(kSub, tr(en, "同账号共享额度，无需重复合并", "Same shared account balance; no merge needed"))
+		} else if k.SharedDuplicateInScan {
+			kSub = append(kSub, tr(en, "与上方 Key 共享同一账号余额", "Shares balance with key above"))
+		} else if k.DifferentAccountBalance {
+			kSub = append(kSub, tr(en, "余额与已接入 Key 不同，疑似另一账号", "Different balance from existing key"))
+		} else if k.ConnectionError != "" && len(k.Quotas) == 0 {
 			kSub = append(kSub, k.ConnectionError)
 		} else if k.QuotaError != "" && len(k.Quotas) == 0 {
 			kSub = append(kSub, k.QuotaError)
 		}
 		kBadge := ""
 		kBadgeTone := kTone
-		if k.AlreadyImported {
+		switch {
+		case k.AlreadyImported:
 			kBadge = tr(en, "已存在", "Imported")
 			kBadgeTone = "neutral"
+		case k.SharedCoveredByExisting || k.SharedDuplicateInScan:
+			kBadge = tr(en, "同账号共享", "Shared")
+			kBadgeTone = "neutral"
+		case k.DifferentAccountBalance:
+			kBadge = tr(en, "不同余额", "Different")
+			kBadgeTone = "accent"
 		}
 		rows = append(rows, UIRowItem{
 			ID:          "scan-key-" + k.KeyID,
@@ -998,7 +1192,7 @@ func buildScanImportAction(c scanURLCandidate, quotaText string, en bool) *UIAct
 
 	var keyHints []string
 	for _, k := range c.Keys {
-		if !k.AlreadyImported {
+		if !k.AlreadyImported && !k.SharedCoveredByExisting && !k.SharedDuplicateInScan {
 			keyHints = append(keyHints, k.MaskedHint)
 		}
 	}
@@ -1105,7 +1299,23 @@ func summarizeScanCandidateQuota(c scanURLCandidate, en bool) (string, string) {
 	if probingCount == len(c.Keys) {
 		return tr(en, "读取中…", "Probing…"), "neutral"
 	}
-	tmp := store.ProviderRecord{Name: c.BaseURL, BaseURL: c.BaseURL, Credentials: creds}
+	hasDiffAccount := false
+	for _, k := range c.Keys {
+		if k.DifferentAccountBalance {
+			hasDiffAccount = true
+			break
+		}
+	}
+	aggMode := c.ExistingProviderAggregation
+	if hasDiffAccount && aggMode == store.QuotaAggAuto {
+		aggMode = store.QuotaAggSum
+	}
+	tmp := store.ProviderRecord{
+		Name:             c.BaseURL,
+		BaseURL:          c.BaseURL,
+		QuotaAggregation: aggMode,
+		Credentials:      creds,
+	}
 	agg := AggregateProviderLocalized(tmp, en)
 	if probingCount > 0 {
 		if agg.Summary != "" && agg.Summary != "—" {

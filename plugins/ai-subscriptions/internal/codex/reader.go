@@ -85,6 +85,7 @@ func (r SwiftResetDates) MarshalJSON() ([]byte, error) {
 // AccountPayload mirrors Swift CodexAccountProjection.
 type AccountPayload struct {
 	MaskedEmail   *string         `json:"maskedEmail,omitempty"`
+	PlanType      string          `json:"planType,omitempty"`
 	Quota         []QuotaMetric   `json:"quota"`
 	LastCheckedAt ISO8601Date     `json:"lastCheckedAt"`
 	ResetDates    SwiftResetDates `json:"resetDates,omitempty"`
@@ -100,6 +101,7 @@ var (
 	errComponentChanged = errors.New("component changed")
 	errInvalidMessage   = errors.New("invalid message")
 	errSignedOut        = errors.New("signed out")
+	errFreePlan         = errors.New("free plan")
 	errTimeout          = errors.New("timeout")
 	errOutputLimit      = errors.New("output limit exceeded")
 )
@@ -159,6 +161,9 @@ func (r *Reader) Read(ctx context.Context) ReadResponse {
 	if err != nil {
 		if errors.Is(err, errSignedOut) {
 			return ReadResponse{Status: "signedOut"}
+		}
+		if errors.Is(err, errFreePlan) {
+			return ReadResponse{Status: "freePlan"}
 		}
 		return ReadResponse{Status: "unavailable"}
 	}
@@ -384,6 +389,10 @@ func (r *Reader) readTransaction(ctx context.Context, comp *component, expectedF
 		return nil, errSignedOut
 	}
 	email, _ := normalizedString(accountMap["email"])
+	planType := extractPlanType(accountMap)
+	if IsFreePlan(planType) {
+		return nil, errFreePlan
+	}
 
 	if err := sendJSONLine(stdin, map[string]any{
 		"id":     "quota",
@@ -402,7 +411,19 @@ func (r *Reader) readTransaction(ctx context.Context, comp *component, expectedF
 	quotaResult, _ := quotaMsg["result"].(map[string]any)
 	payload := ProjectQuota(quotaResult, email, now)
 	if payload == nil {
+		quotaPlan := extractPlanTypeFromQuotaResult(quotaResult)
+		if IsFreePlan(quotaPlan) {
+			return nil, errFreePlan
+		}
 		return nil, errInvalidMessage
+	}
+	if payload.PlanType == "" {
+		payload.PlanType = planType
+	} else if planType != "" && IsFreePlan(planType) {
+		payload.PlanType = planType
+	}
+	if IsFreePlan(payload.PlanType) {
+		return nil, errFreePlan
 	}
 	return payload, nil
 }
@@ -586,8 +607,13 @@ func ProjectQuota(result map[string]any, email string, now time.Time) *AccountPa
 	if len(resetDates) > 0 {
 		resets = resetDates
 	}
+	planType := extractPlanType(rateLimits)
+	if planType == "" {
+		planType = extractPlanTypeFromQuotaResult(result)
+	}
 	return &AccountPayload{
 		MaskedEmail:   masked,
+		PlanType:      planType,
 		Quota:         quota,
 		LastCheckedAt: ISO8601Date(now.UTC()),
 		ResetDates:    resets,
@@ -803,6 +829,83 @@ func normalizedString(raw any) (string, bool) {
 func isCodexLimit(value string) bool {
 	lower := strings.ToLower(value)
 	return lower == "codex" || strings.HasPrefix(lower, "codex_") || strings.HasPrefix(lower, "codex-")
+}
+
+func extractPlanType(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range []string{"planType", "plan_type", "chatgpt_plan_type", "plan"} {
+		if s, ok := normalizedString(m[k]); ok {
+			return NormalizePlanType(s)
+		}
+	}
+	return ""
+}
+
+func extractPlanTypeFromQuotaResult(result map[string]any) string {
+	if result == nil {
+		return ""
+	}
+	if p := extractPlanType(preferredRateLimits(result)); p != "" {
+		return p
+	}
+	if rl, ok := result["rateLimits"].(map[string]any); ok {
+		if p := extractPlanType(rl); p != "" {
+			return p
+		}
+	}
+	return extractPlanType(result)
+}
+
+// NormalizePlanType canonicalizes a ChatGPT/Codex subscription plan identifier (e.g. "free", "plus", "pro").
+func NormalizePlanType(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// IsFreePlan reports whether planType represents a free/unsubscribed tier whose quota should be hidden.
+func IsFreePlan(planType string) bool {
+	p := NormalizePlanType(planType)
+	if p == "" {
+		return false
+	}
+	return p == "free" || strings.HasPrefix(p, "free_") || strings.HasPrefix(p, "free-") ||
+		p == "none" || p == "unsubscribed"
+}
+
+// FormatPlanLabel converts a normalized Codex plan type into a concise silk-screen display label.
+func FormatPlanLabel(planType string) string {
+	p := NormalizePlanType(planType)
+	switch p {
+	case "":
+		return ""
+	case "free":
+		return "Free"
+	case "go":
+		return "Go"
+	case "plus":
+		return "Plus"
+	case "pro":
+		return "Pro"
+	case "team":
+		return "Team"
+	case "business":
+		return "Business"
+	case "enterprise":
+		return "Enterprise"
+	case "edu":
+		return "Edu"
+	default:
+		if IsFreePlan(p) {
+			return "Free"
+		}
+		r := []rune(p)
+		if len(r) == 0 || len(r) > 16 {
+			return ""
+		}
+		r[0] = unicode.ToUpper(r[0])
+		return string(r)
+	}
 }
 
 // MaskedEmail obscures the local part of an email address while preserving at most 2 prefix characters.

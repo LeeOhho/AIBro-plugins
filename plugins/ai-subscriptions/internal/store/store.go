@@ -43,6 +43,19 @@ const (
 	QuotaKindQuantity = "quantity"
 )
 
+// QuotaScope distinguishes account-wide shared wallets from per-key independent token pools.
+const (
+	QuotaScopeAccount = "account"
+	QuotaScopeKey     = "key"
+)
+
+// QuotaAggregation controls how multiple enabled credentials under one URL combine non-percent balances.
+const (
+	QuotaAggAuto   = ""       // Automatic: account-scoped endpoints share balance; key-scoped endpoints sum
+	QuotaAggShared = "shared" // Shared account balance (never sum across keys)
+	QuotaAggSum    = "sum"    // Independent keys / distinct accounts (sum across keys)
+)
+
 // QuotaItem represents one normalized quota reading.
 type QuotaItem struct {
 	Kind     string  `json:"kind"`               // percent | money | points | quantity
@@ -65,6 +78,7 @@ type CredentialRecord struct {
 	ConnectionState     string      `json:"connectionState"` // untested | connected | failed
 	ConnectionError     string      `json:"connectionError,omitempty"`
 	Quotas              []QuotaItem `json:"quotas,omitempty"`
+	QuotaScope          string      `json:"quotaScope,omitempty"` // "" | account | key
 	QuotaError          string      `json:"quotaError,omitempty"`
 	QuotaUnsupported    bool        `json:"quotaUnsupported,omitempty"`
 	QuotaNotEntitled    bool        `json:"quotaNotEntitled,omitempty"`
@@ -84,14 +98,16 @@ type ProviderRecord struct {
 	Protocol         string             `json:"protocol"`
 	Expanded         bool               `json:"expanded"`
 	ShowKeyBreakdown bool               `json:"showKeyBreakdown,omitempty"`
+	QuotaAggregation string             `json:"quotaAggregation,omitempty"` // "" (auto) | shared | sum
 	CreatedAt        string             `json:"createdAt"`
 	Credentials      []CredentialRecord `json:"credentials"`
 }
 
 // CodexSnapshot caches the latest read-only official Codex quota result.
 type CodexSnapshot struct {
-	Status          string    `json:"status"` // idle | available | signedOut | applicationMissing | unavailable
+	Status          string    `json:"status"` // idle | available | freePlan | signedOut | applicationMissing | unavailable
 	MaskedEmail     string    `json:"maskedEmail,omitempty"`
+	PlanType        string    `json:"planType,omitempty"` // free | go | plus | pro | team | business | enterprise | edu
 	FiveHourPercent *float64  `json:"fiveHourPercent,omitempty"`
 	SevenDayPercent *float64  `json:"sevenDayPercent,omitempty"`
 	FiveHourResetAt string    `json:"fiveHourResetAt,omitempty"`
@@ -537,6 +553,34 @@ func CanonicalURL(raw string) string {
 		return norm
 	}
 	return strings.TrimSpace(raw)
+}
+
+// InferQuotaScopeFromURL returns QuotaScopeAccount for well-known official APIs whose quota endpoints
+// report an account/organization-wide shared balance across all API keys under that account.
+func InferQuotaScopeFromURL(raw string) string {
+	canon := CanonicalURL(raw)
+	if canon == "" {
+		return ""
+	}
+	u, err := url.Parse(canon)
+	if err != nil || u == nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	switch {
+	case host == "api.deepseek.com",
+		host == "api.openai.com",
+		host == "api.openkodo.dev",
+		host == "openkodo.dev",
+		host == "opencode.ai" && strings.HasPrefix(strings.ToLower(u.Path), "/zen/go"),
+		host == "api.minimax.chat", host == "api.minimaxi.chat",
+		host == "api.minimaxi.com", host == "api.minimax.cn", host == "api.minimaxi.cn",
+		strings.HasSuffix(host, ".minimax.chat"), strings.HasSuffix(host, ".minimaxi.chat"),
+		strings.HasSuffix(host, ".minimaxi.com"),
+		strings.HasSuffix(host, ".minimax.cn"), strings.HasSuffix(host, ".minimaxi.cn"):
+		return QuotaScopeAccount
+	}
+	return ""
 }
 
 // SameCanonicalURL reports whether two URLs resolve to the same canonical base URL.

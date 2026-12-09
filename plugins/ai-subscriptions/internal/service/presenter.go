@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"aibro.plugins/ai-subscriptions/internal/codex"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
@@ -188,7 +189,9 @@ func explicitQuotaUnit(numeric []store.QuotaItem, supportsVisual bool, en bool) 
 }
 
 func isCodexVisible(cx store.CodexSnapshot) bool {
-	return cx.Status == "available" && (cx.FiveHourPercent != nil || cx.SevenDayPercent != nil)
+	return cx.Status == "available" &&
+		!codex.IsFreePlan(cx.PlanType) &&
+		(cx.FiveHourPercent != nil || cx.SevenDayPercent != nil)
 }
 
 func isLocalSubVisible(ls store.LocalSubSnapshot) bool {
@@ -202,6 +205,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 	}
 	isFocused := st.Focus.Kind == "codex"
 
+	codexTitle := codexDisplayName(cx.PlanType)
 	codexQuotas := codexQuotaItems(cx)
 	if supportsRings && len(codexQuotas) > 0 {
 		primaryFrac := codexPrimaryFraction(cx)
@@ -223,15 +227,16 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 		if len(detailParts) == 0 && cx.MaskedEmail != "" {
 			detailParts = append(detailParts, cx.MaskedEmail)
 		}
+		badge, badgeTone := codexCardBadge(isFocused, primaryFrac, en)
 		return []UIMetricItem{{
 			ID:        "card-codex-rings",
-			Label:     "Codex",
+			Label:     codexTitle,
 			Value:     primaryVal,
 			Detail:    strings.Join(detailParts, " · "),
 			Tone:      uiToneForFraction(primaryFrac),
 			Symbol:    "chevron.left.forwardslash.chevron.right",
-			Badge:     codexFocusBadge(isFocused, en),
-			BadgeTone: "accent",
+			Badge:     badge,
+			BadgeTone: badgeTone,
 			Rings:     buildRingsForQuotasLocalized("codex", codexQuotas, en),
 		}}
 	}
@@ -242,7 +247,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 		detail := emptyFallback(formatResetClockLocalized(cx.FiveHourResetAt, en), emptyFallback(cx.MaskedEmail, tr(en, "5 小时窗口", "5h window")))
 		item := UIMetricItem{
 			ID:       "card-codex-5h",
-			Label:    "Codex · 5H",
+			Label:    codexTitle + " · 5H",
 			Value:    formatPercent(*cx.FiveHourPercent),
 			Detail:   detail,
 			Progress: f,
@@ -268,17 +273,18 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 		if len(detailParts) == 0 {
 			detailParts = append(detailParts, tr(en, "7 天窗口", "7d window"))
 		}
+		badge, badgeTone := codexCardBadge(isFocused, f, en)
 		item := UIMetricItem{
 			ID:        "card-codex-7d",
-			Label:     tr(en, "Codex · 周", "Codex · 7D"),
+			Label:     codexTitle + tr(en, " · 周", " · 7D"),
 			Value:     formatPercent(*cx.SevenDayPercent),
 			Detail:    strings.Join(detailParts, " · "),
 			Progress:  f,
 			Visual:    quotaSegmentsVisual(supportsVisual),
 			Tone:      uiToneForFraction(f),
 			Symbol:    "chevron.left.forwardslash.chevron.right",
-			Badge:     codexFocusBadge(isFocused, en),
-			BadgeTone: "accent",
+			Badge:     badge,
+			BadgeTone: badgeTone,
 		}
 		if hasSparklineVariation(cx.HistorySevenDay) {
 			item.Sparkline = cx.HistorySevenDay
@@ -289,7 +295,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 	if len(out) == 0 {
 		out = append(out, UIMetricItem{
 			ID:        "card-codex-empty",
-			Label:     "Codex",
+			Label:     codexTitle,
 			Value:     tr(en, "已连接", "Connected"),
 			Detail:    emptyFallback(cx.MaskedEmail, tr(en, "暂无周期读数", "No quota data")),
 			Tone:      "neutral",
@@ -301,11 +307,31 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 	return out
 }
 
+func codexDisplayName(planType string) string {
+	if plan := codex.FormatPlanLabel(planType); plan != "" {
+		return "Codex " + plan
+	}
+	return "Codex"
+}
+
 func codexFocusBadge(isFocused bool, en bool) string {
 	if isFocused {
 		return tr(en, "盯盘", "Pinned")
 	}
 	return ""
+}
+
+func codexCardBadge(isFocused bool, frac *float64, en bool) (string, string) {
+	if isFocused {
+		return tr(en, "盯盘", "Pinned"), "accent"
+	}
+	if frac != nil && *frac < 0.15 {
+		return tr(en, "告急", "Critical"), "critical"
+	}
+	if frac != nil && *frac < 0.40 {
+		return tr(en, "偏低", "Low"), "warning"
+	}
+	return "", ""
 }
 
 func hasSparklineVariation(vals []float64) bool {
@@ -745,6 +771,9 @@ func providerCardBadge(p store.ProviderRecord, agg ProviderAggregation, isFocuse
 		if agg.HasAttention {
 			return tr(en, "需关注", "Attention"), "warning"
 		}
+		if agg.IsSharedQuota {
+			return tr(en, "共享额度", "Shared"), "neutral"
+		}
 		return tr(en, fmt.Sprintf("%d 把 Key", len(p.Credentials)), fmt.Sprintf("%d keys", len(p.Credentials))), "neutral"
 	}
 	if len(p.Credentials) == 1 {
@@ -1141,14 +1170,16 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, en bool) []UIR
 		} else if st.Codex.FiveHourPercent != nil {
 			val = formatPercent(*st.Codex.FiveHourPercent)
 		}
-		sub := tr(en, "本机只读", "Local read-only")
+		var subParts []string
 		if st.Codex.MaskedEmail != "" {
-			sub = st.Codex.MaskedEmail + " · " + sub
+			subParts = append(subParts, st.Codex.MaskedEmail)
 		}
+		subParts = append(subParts, tr(en, "本机只读", "Local read-only"))
+		sub := strings.Join(subParts, " · ")
 		rows = append(rows, UIRowItem{
 			ID:        "dir-codex",
 			Symbol:    "chevron.left.forwardslash.chevron.right",
-			Title:     "Codex",
+			Title:     codexDisplayName(st.Codex.PlanType),
 			Subtitle:  sub,
 			Value:     val,
 			Badge:     codexFocusBadge(isFocused, en),
@@ -1202,6 +1233,8 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, en bool) []UIR
 		sub := tr(en, fmt.Sprintf("API · %d 把 Key", len(p.Credentials)), fmt.Sprintf("API · %d keys", len(p.Credentials)))
 		if len(p.Credentials) == 0 {
 			sub = tr(en, "API · 未添加 Key", "API · No keys")
+		} else if len(p.Credentials) >= 2 && agg.IsSharedQuota {
+			sub = tr(en, fmt.Sprintf("API · %d 把 Key（共享额度）", len(p.Credentials)), fmt.Sprintf("API · %d keys (shared)", len(p.Credentials)))
 		}
 		rows = append(rows, UIRowItem{
 			ID:        "dir-provider-" + p.ID,
@@ -1318,30 +1351,60 @@ func renderSubscriptionEditPage(
 			}
 		}
 
+		infoRows := []UIRowItem{
+			{
+				ID:        "edit-provider-name",
+				Symbol:    "tag",
+				Title:     tr(en, "服务名称", "Name"),
+				Value:     p.Name,
+				BadgeTone: "neutral",
+				Action:    editInfoAction,
+			},
+			{
+				ID:        "edit-provider-url",
+				Symbol:    "link",
+				Title:     tr(en, "API 地址", "API URL"),
+				Subtitle:  p.BaseURL,
+				BadgeTone: "neutral",
+				Action:    editInfoAction,
+			},
+			focusRow,
+		}
+		if len(p.Credentials) >= 2 {
+			agg := AggregateProviderLocalized(p, en)
+			modeLabel := tr(en, "自动（独立累加）", "Auto (Sum)")
+			if agg.IsSharedQuota || (p.QuotaAggregation == store.QuotaAggAuto && resolveProviderQuotaShared(p, p.Credentials)) {
+				modeLabel = tr(en, "自动（共享额度）", "Auto (Shared)")
+			}
+			switch p.QuotaAggregation {
+			case store.QuotaAggShared:
+				modeLabel = tr(en, "共享额度（不累加）", "Shared (no sum)")
+			case store.QuotaAggSum:
+				modeLabel = tr(en, "独立累加", "Sum independently")
+			}
+			infoRows = append(infoRows, UIRowItem{
+				ID:        "edit-provider-aggregation",
+				Symbol:    "square.stack.3d.up",
+				Title:     tr(en, "多 Key 额度口径", "Multi-Key Quota Mode"),
+				Value:     modeLabel,
+				BadgeTone: "neutral",
+				Action: &UIAction{
+					ID:          "provider.setAggregation",
+					Title:       tr(en, "切换", "Change"),
+					SystemImage: "slider.horizontal.3",
+					Style:       "quiet",
+					Payload:     map[string]any{"providerId": p.ID},
+					Form:        providerAggregationFormSpec(p, en),
+				},
+			})
+		}
+
 		blocks = append(blocks, UIBlock{
 			Type:   "list",
 			ID:     "edit-provider-info",
 			Title:  tr(en, "基本信息", "Service Info"),
 			Layout: "compact",
-			Rows: []UIRowItem{
-				{
-					ID:        "edit-provider-name",
-					Symbol:    "tag",
-					Title:     tr(en, "服务名称", "Name"),
-					Value:     p.Name,
-					BadgeTone: "neutral",
-					Action:    editInfoAction,
-				},
-				{
-					ID:        "edit-provider-url",
-					Symbol:    "link",
-					Title:     tr(en, "API 地址", "API URL"),
-					Subtitle:  p.BaseURL,
-					BadgeTone: "neutral",
-					Action:    editInfoAction,
-				},
-				focusRow,
-			},
+			Rows:   infoRows,
 		})
 
 		if len(p.Credentials) == 0 {
@@ -1453,6 +1516,15 @@ func renderSubscriptionEditPage(
 				BadgeTone: "neutral",
 			},
 		}
+		if plan := codex.FormatPlanLabel(st.Codex.PlanType); plan != "" {
+			infoRows = append(infoRows, UIRowItem{
+				ID:        "edit-codex-plan",
+				Symbol:    "sparkles",
+				Title:     tr(en, "套餐", "Plan"),
+				Value:     plan,
+				BadgeTone: "neutral",
+			})
+		}
 		if st.Codex.MaskedEmail != "" {
 			infoRows = append(infoRows, UIRowItem{
 				ID:        "edit-codex-account",
@@ -1489,7 +1561,7 @@ func renderSubscriptionEditPage(
 			Rows:   infoRows,
 		})
 		return PageDocument{
-			Title:    "Codex",
+			Title:    codexDisplayName(st.Codex.PlanType),
 			Subtitle: tr(en, "本机只读订阅 · 无需手动录入 Key", "Read-only local subscription"),
 			HeaderActions: []UIAction{
 				backAction,
@@ -1595,6 +1667,32 @@ func renderSubscriptionEditPage(
 	}
 
 	return PageDocument{}, false
+}
+
+func providerAggregationFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
+	current := "auto"
+	if p.QuotaAggregation == store.QuotaAggShared || p.QuotaAggregation == store.QuotaAggSum {
+		current = p.QuotaAggregation
+	}
+	return &UIFormSpec{
+		Title:       tr(en, "多 Key 额度口径", "Multi-Key Quota Mode"),
+		Subtitle:    tr(en, "官方账号型 API 多把 Key 共享同一余额；独立令牌中转站可累加。", "Account-level official APIs share one balance across keys; independent token pools can be summed."),
+		SubmitTitle: tr(en, "保存", "Save"),
+		Fields: []UIFormField{
+			{
+				Key:          "mode",
+				Label:        tr(en, "统计方式", "Aggregation"),
+				Kind:         "choice",
+				DefaultValue: current,
+				Required:     true,
+				Choices: []OptionChoice{
+					{Value: "auto", Label: tr(en, "自动识别（官方/账号接口共享，令牌接口累加）", "Auto (shared for account APIs, sum for token pools)")},
+					{Value: "shared", Label: tr(en, "共享额度（同账号多把 Key，不相加）", "Shared balance (same account, do not sum)")},
+					{Value: "sum", Label: tr(en, "独立累加（多把独立令牌或多个账号）", "Sum independently (token pool or multiple accounts)")},
+				},
+			},
+		},
+	}
 }
 
 func editProviderFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
@@ -1917,25 +2015,26 @@ func renderCodexMenuBar(cx store.CodexSnapshot, en bool) MenuBarPayload {
 		primaryFrac = fiveHourFrac
 	}
 
+	codexName := codexDisplayName(cx.PlanType)
 	compact := "—"
 	standard := "Codex —"
-	detailed := "Codex —"
+	detailed := codexName + " —"
 	tipBody := "—"
 	if cx.SevenDayPercent != nil {
 		compact = formatPercent(*cx.SevenDayPercent)
 		standard = fmt.Sprintf("Codex %s %s", tr(en, "周", "7D"), compact)
 		if cx.FiveHourPercent != nil {
 			tipBody = fmt.Sprintf("%s %s · 5H %s", tr(en, "周", "7D"), compact, formatPercent(*cx.FiveHourPercent))
-			detailed = "Codex " + tipBody
+			detailed = codexName + " " + tipBody
 		} else {
 			tipBody = fmt.Sprintf("%s %s", tr(en, "周", "7D"), compact)
-			detailed = standard
+			detailed = codexName + " " + tipBody
 		}
 	} else if cx.FiveHourPercent != nil {
 		compact = formatPercent(*cx.FiveHourPercent)
 		tipBody = "5H " + compact
 		standard = "Codex " + tipBody
-		detailed = standard
+		detailed = codexName + " " + tipBody
 	}
 
 	return MenuBarPayload{
@@ -1948,7 +2047,7 @@ func renderCodexMenuBar(cx store.CodexSnapshot, en bool) MenuBarPayload {
 		GaugeFraction:          primaryFrac,
 		SecondaryGaugeFraction: fiveHourFrac,
 		Tone:                   menuBarToneForFraction(primaryFrac),
-		Tooltip:                fmt.Sprintf("%s · Codex\n%s", pluginTitle(en), tipBody),
+		Tooltip:                fmt.Sprintf("%s · %s\n%s", pluginTitle(en), codexName, tipBody),
 		NeedsAttention:         primaryFrac != nil && *primaryFrac < 0.15,
 	}
 }
@@ -2124,7 +2223,11 @@ func renderProviderMenuBar(p store.ProviderRecord, en bool) MenuBarPayload {
 		standard = shortName + " " + formatQuotaCompactLocalized(*primary, en)
 		fullQuota := formatQuotaListLocalized(agg.CombinedQuotas, en)
 		if agg.EnabledCount >= 2 {
-			detailed = fmt.Sprintf("%s %s · %d Key", p.Name, fullQuota, agg.EnabledCount)
+			if agg.IsSharedQuota {
+				detailed = fmt.Sprintf("%s %s · %s", p.Name, fullQuota, tr(en, "共享", "Shared"))
+			} else {
+				detailed = fmt.Sprintf("%s %s · %d Key", p.Name, fullQuota, agg.EnabledCount)
+			}
 		} else {
 			detailed = fmt.Sprintf("%s %s", p.Name, fullQuota)
 		}
@@ -2139,7 +2242,11 @@ func renderProviderMenuBar(p store.ProviderRecord, en bool) MenuBarPayload {
 
 	var tipLines []string
 	if len(p.Credentials) >= 2 {
-		tipLines = append(tipLines, fmt.Sprintf("%s · %s (%s)", pluginTitle(en), p.Name, tr(en, fmt.Sprintf("%d 把 Key", len(p.Credentials)), fmt.Sprintf("%d keys", len(p.Credentials)))))
+		keyMeta := tr(en, fmt.Sprintf("%d 把 Key", len(p.Credentials)), fmt.Sprintf("%d keys", len(p.Credentials)))
+		if agg.IsSharedQuota {
+			keyMeta = tr(en, fmt.Sprintf("%d 把 Key · 共享额度", len(p.Credentials)), fmt.Sprintf("%d keys · shared", len(p.Credentials)))
+		}
+		tipLines = append(tipLines, fmt.Sprintf("%s · %s (%s)", pluginTitle(en), p.Name, keyMeta))
 		tipLines = append(tipLines, emptyFallback(agg.Summary, "—"))
 		for i, c := range p.Credentials {
 			if i >= 8 {

@@ -798,17 +798,24 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 	resp := e.codex.Read(qCtx)
 	nowISO := e.now().UTC().Format(time.RFC3339)
 
+	isFreeResp := resp.Status == "freePlan" || (resp.Account != nil && codex.IsFreePlan(resp.Account.PlanType))
+
 	// Read-only CLI fallback: when ChatGPT.app is missing/signedOut, try ~/.codex/auth.json
 	// strictly read-only (access_token only, NEVER refreshes tokens) if local auto-detect is active.
+	// Never run fallback when ChatGPT.app explicitly reported a free-tier subscription.
 	var fallbackFiveH, fallbackSevenD *float64
-	var fallbackFiveReset, fallbackSevenReset string
+	var fallbackFiveReset, fallbackSevenReset, fallbackPlan string
 	usedFallback := false
-	if resp.Status != "available" {
+	if resp.Status != "available" && !isFreeResp {
 		e.mu.RLock()
 		allowFallback := e.options.EnableLocalAutoDetect && e.localScanner != nil
 		e.mu.RUnlock()
 		if allowFallback {
-			if f5, f7, r5, r7, ok := localsubs.ProbeCodexAuthJSON(qCtx, localsubs.Env{}, ""); ok {
+			f5, f7, r5, r7, pType, ok := localsubs.ProbeCodexAuthJSON(qCtx, localsubs.Env{}, "")
+			fallbackPlan = pType
+			if codex.IsFreePlan(pType) {
+				isFreeResp = true
+			} else if ok {
 				fallbackFiveH, fallbackSevenD = f5, f7
 				fallbackFiveReset, fallbackSevenReset = r5, r7
 				usedFallback = true
@@ -818,8 +825,20 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 
 	e.mu.Lock()
 	e.state.Codex.LastCheckedAt = nowISO
-	if resp.Status == "available" && resp.Account != nil {
+	if isFreeResp {
+		e.state.Codex.Status = "freePlan"
+		e.state.Codex.PlanType = emptyFallback(fallbackPlan, "free")
+		if resp.Account != nil && resp.Account.PlanType != "" {
+			e.state.Codex.PlanType = codex.NormalizePlanType(resp.Account.PlanType)
+		}
+		e.state.Codex.MaskedEmail = ""
+		e.state.Codex.FiveHourPercent = nil
+		e.state.Codex.SevenDayPercent = nil
+		e.state.Codex.FiveHourResetAt = ""
+		e.state.Codex.SevenDayResetAt = ""
+	} else if resp.Status == "available" && resp.Account != nil {
 		e.state.Codex.Status = "available"
+		e.state.Codex.PlanType = codex.NormalizePlanType(resp.Account.PlanType)
 		if resp.Account.MaskedEmail != nil {
 			e.state.Codex.MaskedEmail = *resp.Account.MaskedEmail
 		}
@@ -851,6 +870,7 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		}
 	} else if usedFallback {
 		e.state.Codex.Status = "available"
+		e.state.Codex.PlanType = fallbackPlan
 		e.state.Codex.FiveHourPercent = fallbackFiveH
 		e.state.Codex.SevenDayPercent = fallbackSevenD
 		e.state.Codex.FiveHourResetAt = fallbackFiveReset
@@ -863,6 +883,7 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		}
 	} else {
 		e.state.Codex.Status = resp.Status
+		e.state.Codex.PlanType = ""
 		e.state.Codex.MaskedEmail = ""
 		e.state.Codex.FiveHourPercent = nil
 		e.state.Codex.SevenDayPercent = nil
@@ -1008,6 +1029,7 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 	if len(resp.GetQuota()) > 0 {
 		items := convertProtoQuotas(resp.GetQuota())
 		target.Quotas = items
+		target.QuotaScope = quotaScopeFromProbe(provider.BaseURL, resp.GetQuotaBackend(), resp.GetQuotaEndpointPath())
 		target.QuotaError = ""
 		target.QuotaUnsupported = false
 		target.QuotaNotEntitled = false
@@ -1228,6 +1250,9 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 
 	case "provider.edit":
 		e.handleEditProvider(ctx, p.ProviderID, p.Values)
+
+	case "provider.setAggregation":
+		e.handleSetProviderAggregation(ctx, p.ProviderID, p.Values)
 
 	case "provider.toggleExpand":
 		e.handleToggleExpand(ctx, p.ProviderID)
@@ -1918,6 +1943,33 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 	}
 }
 
+func (e *Engine) handleSetProviderAggregation(ctx context.Context, providerID string, values map[string]any) {
+	rawMode := strings.ToLower(strings.TrimSpace(stringField(values, "mode")))
+	var mode string
+	switch rawMode {
+	case "shared":
+		mode = store.QuotaAggShared
+	case "sum":
+		mode = store.QuotaAggSum
+	default:
+		mode = store.QuotaAggAuto
+	}
+
+	e.mu.Lock()
+	pIdx := e.state.FindProviderByID(providerID)
+	if pIdx < 0 {
+		e.mu.Unlock()
+		return
+	}
+	e.state.Providers[pIdx].QuotaAggregation = mode
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+
+	_ = e.saveState(ctx, snapshot)
+	e.setBanner(nil)
+	e.pushLiveUpdates()
+}
+
 func (e *Engine) handleToggleExpand(ctx context.Context, providerID string) {
 	e.mu.Lock()
 	if idx := e.state.FindProviderByID(providerID); idx >= 0 {
@@ -2356,6 +2408,33 @@ func convertProtoQuotas(raw []*gatewayv1.QuotaMetric) []store.QuotaItem {
 		out = append(out, item)
 	}
 	return out
+}
+
+func quotaScopeFromProbe(baseURL string, backend gatewayv1.QuotaBackend, endpointPath string) string {
+	if inferred := store.InferQuotaScopeFromURL(baseURL); inferred != "" {
+		return inferred
+	}
+	ep := strings.ToLower(strings.TrimSpace(endpointPath))
+	switch {
+	case strings.HasSuffix(ep, "/api/user/self"):
+		return store.QuotaScopeAccount
+	case strings.HasSuffix(ep, "/api/usage/token"),
+		strings.HasSuffix(ep, "/api/usage/token/"),
+		strings.HasSuffix(ep, "/api/open/usage/token"),
+		strings.HasSuffix(ep, "/api/open/usage/token/"),
+		strings.HasSuffix(ep, "/api/token/usage"):
+		return store.QuotaScopeKey
+	}
+	switch backend {
+	case gatewayv1.QuotaBackend_QUOTA_BACKEND_OPENAI_OFFICIAL,
+		gatewayv1.QuotaBackend_QUOTA_BACKEND_MINIMAX_TOKEN_PLAN,
+		gatewayv1.QuotaBackend_QUOTA_BACKEND_OPENCODE_GO_USAGE:
+		return store.QuotaScopeAccount
+	case gatewayv1.QuotaBackend_QUOTA_BACKEND_NEW_API_TOKEN_USAGE,
+		gatewayv1.QuotaBackend_QUOTA_BACKEND_SUB2_API_USAGE:
+		return store.QuotaScopeKey
+	}
+	return ""
 }
 
 func protoWindowName(w gatewayv1.QuotaWindow) string {

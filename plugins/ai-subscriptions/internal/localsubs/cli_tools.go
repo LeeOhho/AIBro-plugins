@@ -2,6 +2,7 @@ package localsubs
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"aibro.plugins/ai-subscriptions/internal/codex"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
@@ -389,31 +391,42 @@ func parseCopilotUserQuota(body []byte) []store.QuotaItem {
 // ProbeCodexAuthJSON provides a strictly read-only fallback for Codex CLI users who do not have
 // ChatGPT.app installed, reading ~/.codex/auth.json (access_token only, NEVER calls refresh_token)
 // and issuing read-only GET https://chatgpt.com/backend-api/wham/usage.
-func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (fiveH, sevenD *float64, fiveReset, sevenReset string, ok bool) {
+// Free-tier accounts are detected from local JWT claims or live plan_type and return ok=false with planType="free".
+func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (fiveH, sevenD *float64, fiveReset, sevenReset, planType string, ok bool) {
 	home := env.home()
 	if home == "" {
-		return nil, nil, "", "", false
+		return nil, nil, "", "", "", false
 	}
 	raw, err := os.ReadFile(filepath.Join(home, ".codex", "auth.json"))
 	if err != nil {
-		return nil, nil, "", "", false
+		return nil, nil, "", "", "", false
 	}
 	var auth struct {
 		Tokens *struct {
 			AccessToken string `json:"access_token"`
+			IDToken     string `json:"id_token"`
 			AccountID   string `json:"account_id"`
 		} `json:"tokens"`
 	}
 	if json.Unmarshal(raw, &auth) != nil || auth.Tokens == nil || strings.TrimSpace(auth.Tokens.AccessToken) == "" {
-		return nil, nil, "", "", false
+		return nil, nil, "", "", "", false
 	}
+
+	jwtPlan := extractCodexJWTPlanType(auth.Tokens.AccessToken)
+	if jwtPlan == "" {
+		jwtPlan = extractCodexJWTPlanType(auth.Tokens.IDToken)
+	}
+	if codex.IsFreePlan(jwtPlan) {
+		return nil, nil, "", "", jwtPlan, false
+	}
+
 	endpoint := "https://chatgpt.com/backend-api/wham/usage"
 	if endpointOverride != "" {
 		endpoint = endpointOverride
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, nil, "", "", false
+		return nil, nil, "", "", jwtPlan, false
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(auth.Tokens.AccessToken))
 	req.Header.Set("Accept", "application/json")
@@ -423,7 +436,7 @@ func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (
 
 	status, body, err := doJSONRequest(ctx, env.httpClient(), req)
 	if err != nil || status < 200 || status >= 300 {
-		return nil, nil, "", "", false
+		return nil, nil, "", "", jwtPlan, false
 	}
 	type win struct {
 		UsedPercent        *float64 `json:"used_percent"`
@@ -431,13 +444,24 @@ func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (
 		ResetAt            any      `json:"reset_at"`
 	}
 	var usage struct {
+		PlanType  string `json:"plan_type"`
 		RateLimit *struct {
 			Primary   *win `json:"primary_window"`
 			Secondary *win `json:"secondary_window"`
 		} `json:"rate_limit"`
 	}
-	if json.Unmarshal(body, &usage) != nil || usage.RateLimit == nil {
-		return nil, nil, "", "", false
+	if json.Unmarshal(body, &usage) != nil {
+		return nil, nil, "", "", jwtPlan, false
+	}
+	resolvedPlan := codex.NormalizePlanType(usage.PlanType)
+	if resolvedPlan == "" {
+		resolvedPlan = jwtPlan
+	}
+	if codex.IsFreePlan(resolvedPlan) {
+		return nil, nil, "", "", resolvedPlan, false
+	}
+	if usage.RateLimit == nil {
+		return nil, nil, "", "", resolvedPlan, false
 	}
 	assign := func(w *win) {
 		if w == nil || w.UsedPercent == nil {
@@ -456,7 +480,31 @@ func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (
 	assign(usage.RateLimit.Primary)
 	assign(usage.RateLimit.Secondary)
 	if fiveH == nil && sevenD == nil {
-		return nil, nil, "", "", false
+		return nil, nil, "", "", resolvedPlan, false
 	}
-	return fiveH, sevenD, fiveReset, sevenReset, true
+	return fiveH, sevenD, fiveReset, sevenReset, resolvedPlan, true
+}
+
+func extractCodexJWTPlanType(token string) string {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	if authClaim, ok := claims["https://api.openai.com/auth"].(map[string]any); ok {
+		if p, ok := authClaim["chatgpt_plan_type"].(string); ok {
+			return codex.NormalizePlanType(p)
+		}
+	}
+	if p, ok := claims["chatgpt_plan_type"].(string); ok {
+		return codex.NormalizePlanType(p)
+	}
+	return ""
 }

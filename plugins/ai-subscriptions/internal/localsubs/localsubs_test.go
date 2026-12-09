@@ -242,7 +242,9 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 			case "/copilot":
 				_, _ = w.Write([]byte(`{"quota_reset_date_utc":"2027-01-01T00:00:00Z","quota_snapshots":{"premium_interactions":{"unlimited":false,"percent_remaining":91.5}}}`))
 			case "/codex":
-				_, _ = w.Write([]byte(`{"rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_at":1796540000},"secondary_window":{"used_percent":24,"limit_window_seconds":604800,"reset_at":1796900000}}}`))
+				_, _ = w.Write([]byte(`{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_at":1796540000},"secondary_window":{"used_percent":24,"limit_window_seconds":604800,"reset_at":1796900000}}}`))
+			case "/codex-free":
+				_, _ = w.Write([]byte(`{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":1796540000}}}`))
 			}
 		}))
 		defer srv.Close()
@@ -268,9 +270,32 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 			t.Fatalf("unexpected Copilot snapshot: %+v", found[2])
 		}
 
-		f5, f7, _, _, ok := ProbeCodexAuthJSON(context.Background(), env, srv.URL+"/codex")
-		if !ok || f5 == nil || *f5 != 88 || f7 == nil || *f7 != 76 {
-			t.Fatalf("unexpected Codex auth.json fallback: ok=%v f5=%v f7=%v", ok, f5, f7)
+		f5, f7, _, _, planType, ok := ProbeCodexAuthJSON(context.Background(), env, srv.URL+"/codex")
+		if !ok || planType != "pro" || f5 == nil || *f5 != 88 || f7 == nil || *f7 != 76 {
+			t.Fatalf("unexpected Codex auth.json fallback: ok=%v plan=%q f5=%v f7=%v", ok, planType, f5, f7)
+		}
+
+		// Live wham/usage free plan_type -> hidden (ok=false, planType="free").
+		ff5, ff7, _, _, freePlan, freeOK := ProbeCodexAuthJSON(context.Background(), env, srv.URL+"/codex-free")
+		if freeOK || freePlan != "free" || ff5 != nil || ff7 != nil {
+			t.Fatalf("expected free plan hidden from Codex fallback, got ok=%v plan=%q f5=%v f7=%v", freeOK, freePlan, ff5, ff7)
+		}
+
+		// Local JWT with chatgpt_plan_type="free" -> short-circuits with ZERO HTTP calls!
+		var freeJWTCalls atomic.Int32
+		freeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			freeJWTCalls.Add(1)
+		}))
+		defer freeSrv.Close()
+		freeTmp := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(freeTmp, ".codex"), 0o700)
+		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
+		pay := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_plan_type":"free"}}`))
+		fakeFreeJWT := hdr + "." + pay + ".sig"
+		_ = os.WriteFile(filepath.Join(freeTmp, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"`+fakeFreeJWT+`"}}`), 0o600)
+		_, _, _, _, jwtFreePlan, jwtFreeOK := ProbeCodexAuthJSON(context.Background(), Env{HomeDir: freeTmp, Client: freeSrv.Client()}, freeSrv.URL)
+		if jwtFreeOK || jwtFreePlan != "free" || freeJWTCalls.Load() != 0 {
+			t.Fatalf("expected free JWT to short-circuit with zero HTTP calls, got ok=%v plan=%q calls=%d", jwtFreeOK, jwtFreePlan, freeJWTCalls.Load())
 		}
 	})
 }
