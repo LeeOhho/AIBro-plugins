@@ -149,6 +149,7 @@ private actor LocalUsageCoordinator {
     private var usesHostSchedule = false
     private var lastCollectedAt: Date = .distantPast
     private var lastPushedRevision: Int64 = -1
+    private var hadPendingSources = false
     private var hasPushedInitial = false
     private var backgroundLoop: Task<Void, Never>?
     private var isShuttingDown = false
@@ -232,7 +233,7 @@ private actor LocalUsageCoordinator {
                 params: [
                     "id": "usage-periodic-collect",
                     "kind": "interval",
-                    "everySeconds": 60,
+                    "everySeconds": 180,
                 ]
             )
             // Fast initial warm-up pass on cold start; subsequent periodic ticks arrive via `plugin.scheduleFired`.
@@ -245,13 +246,13 @@ private actor LocalUsageCoordinator {
             return
         }
 
-        // Legacy host (< v2.0.0) fallback: self-managed 60s loop.
+        // Legacy host (< v2.0.0) fallback: self-managed 180s loop.
         guard backgroundLoop == nil else { return }
         backgroundLoop = Task { [weak self] in
             guard let self else { return }
             await self.runBackgroundCollection(force: true)
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
+                try? await Task.sleep(for: .seconds(180))
                 if Task.isCancelled { break }
                 await self.runBackgroundCollection(force: false)
             }
@@ -326,10 +327,11 @@ private actor LocalUsageCoordinator {
 
     private func runBackgroundCollection(force: Bool) async {
         guard !isShuttingDown, !isRefreshing else { return }
-        if !force, Date.now.timeIntervalSince(lastCollectedAt) < 45 {
+        if !force, Date.now.timeIntervalSince(lastCollectedAt) < 120 {
             return
         }
         guard let owner = try? await ensureMonitor(dataDirectory: nil) else { return }
+        let wasPending = hadPendingSources
         var rounds = 0
         let maxRounds = force ? 6 : 2
         var latestSnap: UsageSnapshot?
@@ -344,10 +346,12 @@ private actor LocalUsageCoordinator {
                 break
             }
         }
+        let nowPending = !(latestSnap?.pendingSources.isEmpty ?? true)
+        hadPendingSources = nowPending
         if let summary = try? await owner.dashboardSummary(window: activeWindow, source: nil) {
             let revChanged = summary.dataRevision != lastPushedRevision
-            let finishedPending = latestSnap?.pendingSources.isEmpty == true
-            if !hasPushedInitial || revChanged || finishedPending {
+            let drainedPending = wasPending && !nowPending
+            if !hasPushedInitial || revChanged || drainedPending {
                 pushMenuBarAndInvalidate(target: "all", summary: summary)
             }
         }

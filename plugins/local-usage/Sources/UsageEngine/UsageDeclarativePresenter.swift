@@ -47,7 +47,7 @@ public enum UsageScanVisualState: Equatable, Sendable {
 ///   click-to-focus compact tools.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.2.0"
+    public static let pluginVersion = "1.2.1"
 
     /// Host v1.3.0+ renders native 24pt indented tree rows with a 6pt dot when `indentLevel >= 1`.
     public static func supportsHierarchicalListRows(hostVersion: String?) -> Bool {
