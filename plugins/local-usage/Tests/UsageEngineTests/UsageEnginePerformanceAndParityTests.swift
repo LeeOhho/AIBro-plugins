@@ -804,4 +804,271 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertEqual(piSpeed.ttftSumMilliseconds, 1_000)
         await monitor.stopDiscovery()
     }
+
+    // MARK: - v1.2.0 Direction A Visual Contract, One-Screen Popover, 3-State Hero & Tool Drill-Down
+
+    func testVisualContractOneScreenPopoverThreeStateHeroAndToolFilter() async throws {
+        let root = try makeTempRoot("v120-visual"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let droidDir = home.appendingPathComponent(".factory/sessions/-Users-dev-work-AIBro", isDirectory: true)
+        let codexDir = home.appendingPathComponent(".codex/sessions/2026/12/09", isDirectory: true)
+        let piDir = home.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: droidDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+
+        let now = Date.now
+        let iso = ISO8601DateFormatter()
+        let t1h = iso.string(from: now.addingTimeInterval(-3_600))
+        let t3h = iso.string(from: now.addingTimeInterval(-3 * 3_600))
+        let t6h = iso.string(from: now.addingTimeInterval(-6 * 3_600))
+        let t30h = iso.string(from: now.addingTimeInterval(-30 * 3_600)) // preceding 24h baseline!
+
+        // Preceding 24h baseline (30h ago) -> 1_000_000 tokens so period-over-period delta is computed factually
+        try Data("""
+            {"type":"session_start","id":"d-prev","cwd":"/Users/dev/work/AIBro"}
+            {"type":"message","id":"mp1","timestamp":"\(t30h)","message":{"role":"assistant","content":"ok"}}
+            """.utf8 + Data([10])).write(to: droidDir.appendingPathComponent("d-prev.jsonl"))
+        try Data("""
+            {"model":"kimi-k3","tokenUsage":{"inputTokens":50000,"outputTokens":50000,"cacheCreationTokens":0,"cacheReadTokens":900000,"thinkingTokens":10000}}
+            """.utf8).write(to: droidDir.appendingPathComponent("d-prev.settings.json"))
+
+        // Tool 1: Droid (3 models inside 24h to test <=6 row cap & Top-6 main page)
+        for (idx, (model, cacheRead, out)) in [
+            ("claude-opus-4-5-20251101", 1_500_000, 30_000),
+            ("claude-sonnet-4-5", 600_000, 20_000),
+            ("kimi-k3", 200_000, 10_000),
+        ].enumerated() {
+            try Data("""
+                {"type":"session_start","id":"d-\(idx)","cwd":"/Users/dev/work/AIBro"}
+                {"type":"message","id":"md-\(idx)","timestamp":"\(t1h)","message":{"role":"assistant","content":"ok"}}
+                """.utf8 + Data([10])).write(to: droidDir.appendingPathComponent("d-\(idx).jsonl"))
+            try Data("""
+                {"model":"\(model)","tokenUsage":{"inputTokens":20000,"outputTokens":\(out),"cacheCreationTokens":40000,"cacheReadTokens":\(cacheRead),"thinkingTokens":5000}}
+                """.utf8).write(to: droidDir.appendingPathComponent("d-\(idx).settings.json"))
+        }
+
+        // Tool 2: Codex (2 timed speed samples in different hours so speedTrend has >= 2 points)
+        try Data("""
+            {"timestamp":"\(t3h)","type":"session_meta","payload":{"id":"cx-a","cwd":"/Users/dev/work/AIBro"}}
+            {"timestamp":"\(t3h)","type":"turn_context","payload":{"model":"gpt-5.3-codex"}}
+            {"timestamp":"\(t3h)","type":"token_usage_record","payload":{"response_id":"ra1","turn_id":"ta1","usage":{"input_tokens":400000,"cached_input_tokens":340000,"output_tokens":3000,"reasoning_output_tokens":500}}}
+            {"timestamp":"\(t3h)","type":"event_msg","payload":{"type":"task_complete","turn_id":"ta1","duration_ms":60000,"time_to_first_token_ms":10000}}
+            {"timestamp":"\(t6h)","type":"token_usage_record","payload":{"response_id":"ra2","turn_id":"ta2","usage":{"input_tokens":200000,"cached_input_tokens":160000,"output_tokens":2000,"reasoning_output_tokens":400}}}
+            {"timestamp":"\(t6h)","type":"event_msg","payload":{"type":"task_complete","turn_id":"ta2","duration_ms":30000,"time_to_first_token_ms":5000}}
+            """.utf8 + Data([10])).write(to: codexDir.appendingPathComponent("rollout-cx-a.jsonl"))
+
+        // Tool 3: Pi (4 additional models so total models = 8 > 6 to test collapsible Top-6!)
+        for (idx, model) in ["gemini-3.8-pro", "gemini-3.8-flash", "deepseek-v4", "o4-mini"].enumerated() {
+            try Data("""
+                {"type":"session","id":"pi-\(idx)","cwd":"/work/pi"}
+                {"type":"message","id":"pm-\(idx)","timestamp":"\(t1h)","message":{"role":"assistant","model":"\(model)","usage":{"input":10000,"output":2000,"cacheRead":8000,"cacheWrite":0},"duration":4000,"ttft":1000}}
+                """.utf8 + Data([10])).write(to: piDir.appendingPathComponent("pi-\(idx).jsonl"))
+        }
+
+        let dbURL = root.appendingPathComponent("usage.sqlite3")
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home, environment: [:])
+        for src in UsageSource.allCases where src != .droid && src != .codex && src != .pi {
+            _ = try await monitor.setEnabled(false, source: src)
+        }
+        _ = try await monitor.collect()
+
+        let summary = try await monitor.dashboardSummary(window: .hours24, now: now)
+        XCTAssertEqual(summary.previousPeriodTotalTokens, 1_000_000, "Preceding 24h baseline must be computed accurately")
+        XCTAssertGreaterThanOrEqual(summary.speedTrend.count, 2, "Multiple timed speed buckets must populate speedTrend")
+        XCTAssertEqual(summary.models.count, 8)
+        XCTAssertEqual(summary.tools.count, 3)
+
+        let allowedTones: Set<String> = ["neutral", "accent", "success", "warning", "critical"]
+        let allowedVisualForms: Set<String> = ["track", "segments", "ring", "readout"]
+
+        func assertDocumentContract(_ doc: [String: Any], label: String) throws {
+            let blocks = try XCTUnwrap(doc["blocks"] as? [[String: Any]])
+            let heroBlocks = blocks.filter { ($0["type"] as? String) == "hero" }
+            XCTAssertLessThanOrEqual(heroBlocks.count, 1, "\(label): at most 1 hero per document")
+
+            var primaryActionCount = 0
+            for block in blocks {
+                if let tone = block["tone"] as? String {
+                    XCTAssertTrue(allowedTones.contains(tone), "\(label): invalid block tone '\(tone)'")
+                }
+                if let visual = block["visual"] as? [String: Any], let form = visual["form"] as? String {
+                    XCTAssertTrue(allowedVisualForms.contains(form), "\(label): invalid visual.form '\(form)'")
+                }
+                if let unit = block["unit"] as? String, let val = block["value"] as? String {
+                    XCTAssertTrue(val.hasSuffix(unit), "\(label): hero value '\(val)' must end with unit '\(unit)'")
+                }
+                if let items = block["items"] as? [[String: Any]] {
+                    for item in items {
+                        if (block["type"] as? String) == "actions", (item["style"] as? String) == "primary" {
+                            primaryActionCount += 1
+                        }
+                        if let tone = item["tone"] as? String {
+                            XCTAssertTrue(allowedTones.contains(tone), "\(label): invalid item tone '\(tone)'")
+                        }
+                        if let badgeTone = item["badgeTone"] as? String {
+                            XCTAssertTrue(allowedTones.contains(badgeTone), "\(label): invalid badgeTone '\(badgeTone)'")
+                        }
+                        if let visual = item["visual"] as? [String: Any], let form = visual["form"] as? String {
+                            XCTAssertTrue(allowedVisualForms.contains(form), "\(label): invalid item visual.form '\(form)'")
+                        }
+                        if let unit = item["unit"] as? String, let val = item["value"] as? String {
+                            XCTAssertTrue(val.hasSuffix(unit), "\(label): card value '\(val)' must end with unit '\(unit)'")
+                        }
+                    }
+                }
+                if let rows = block["rows"] as? [[String: Any]] {
+                    for row in rows {
+                        if let bt = row["badgeTone"] as? String {
+                            XCTAssertTrue(allowedTones.contains(bt), "\(label): invalid row badgeTone '\(bt)'")
+                        }
+                        if let action = row["action"] as? [String: Any], (action["style"] as? String) == "primary" {
+                            primaryActionCount += 1
+                        }
+                    }
+                }
+            }
+            XCTAssertEqual(primaryActionCount, 1, "\(label): must have strictly 1 primary action")
+            let rawJSON = String(decoding: try JSONSerialization.data(withJSONObject: doc), as: UTF8.self)
+            XCTAssertFalse(rawJSON.contains("$"), "\(label): must never estimate currency costs")
+        }
+
+        // 1. Popover one-screen rules
+        let popover = UsageDeclarativePresenter.popoverDocument(summary: summary, locale: "zh-Hans")
+        try assertDocumentContract(popover, label: "popover.idle")
+        let popBlocks = try XCTUnwrap(popover["blocks"] as? [[String: Any]])
+        XCTAssertEqual(popBlocks.map { $0["id"] as? String }, [
+            "pop-window-actions",
+            "pop-hero",
+            "pop-kpis",
+            "pop-tool-model-hierarchy",
+        ])
+        let popActions = try XCTUnwrap(popBlocks[0]["items"] as? [[String: Any]])
+        XCTAssertEqual(popActions.count, 3, "Popover window rail must contain only 24h/7d/30d without extra refresh button")
+        let popHero = popBlocks[1]
+        XCTAssertTrue((popHero["title"] as? String)?.contains("+") == true, "Idle hero title must include factual period delta")
+        let spark = try XCTUnwrap(popHero["sparkline"] as? [Double])
+        XCTAssertTrue(spark.allSatisfy { $0 >= 0 && $0 <= 1 })
+        XCTAssertEqual(spark.max() ?? 0, 1.0, accuracy: 0.0001)
+        let spark2 = try XCTUnwrap(popHero["sparklineSecondary"] as? [Double])
+        XCTAssertEqual(spark2.count, spark.count)
+        XCTAssertEqual(spark2.max() ?? 0, 1.0, accuracy: 0.0001)
+
+        let popKPIItems = try XCTUnwrap(popBlocks[2]["items"] as? [[String: Any]])
+        XCTAssertEqual(popKPIItems.count, 2)
+        for card in popKPIItems {
+            XCTAssertNil(card["detail"], "Popover compact 3-row cards must omit detail to stay within one screen")
+            XCTAssertNotNil(card["symbol"])
+        }
+        let popRows = try XCTUnwrap(popBlocks[3]["rows"] as? [[String: Any]])
+        XCTAssertLessThanOrEqual(popRows.count, 6, "Popover hierarchy must stay <= 6 rows for one-screen budget")
+        for row in popRows where (row["indentLevel"] as? Int) == 1 {
+            XCTAssertNil(row["subtitle"], "Popover child rows must stay single-line (secondary metric in secondaryValue)")
+        }
+
+        // 2. Three-state in-place morphing (same block ID `pop-hero` & `card-total`)
+        let scanningState = UsageScanVisualState.scanning(progress: 0.62, currentSource: "Codex", completedSources: 18, totalSources: 30)
+        let popScan = UsageDeclarativePresenter.popoverDocument(summary: summary, locale: "zh-Hans", scanState: scanningState)
+        try assertDocumentContract(popScan, label: "popover.scanning")
+        let popScanHero = try XCTUnwrap((popScan["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+        XCTAssertEqual((popScanHero["visual"] as? [String: Any])?["form"] as? String, "segments")
+        XCTAssertEqual((popScanHero["visual"] as? [String: Any])?["segments"] as? Int, 16)
+        XCTAssertEqual(popScanHero["tone"] as? String, "accent")
+
+        let doneState = UsageScanVisualState.completed(addedTokens: 42_000, totalSources: 30)
+        let popDone = UsageDeclarativePresenter.popoverDocument(summary: summary, locale: "zh-Hans", scanState: doneState)
+        try assertDocumentContract(popDone, label: "popover.done")
+        let popDoneHero = try XCTUnwrap((popDone["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+        XCTAssertEqual(popDoneHero["tone"] as? String, "success")
+        XCTAssertEqual(popDoneHero["progress"] as? Double, 1.0)
+
+        // 3. Main Page: no duplicate sparkline on card-total, collapsible Top-6 models, click-to-focus tool drill-down
+        let page = UsageDeclarativePresenter.pageDocument(summary: summary, locale: "zh-Hans", modelsExpanded: false)
+        try assertDocumentContract(page, label: "page.idle")
+        let pageBlocks = try XCTUnwrap(page["blocks"] as? [[String: Any]])
+        let kpis = try XCTUnwrap(pageBlocks.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])
+        XCTAssertNil(kpis[0]["sparkline"], "Main page card-total must not duplicate page-trend-bars with another token sparkline")
+        XCTAssertEqual((kpis[0]["visual"] as? [String: Any])?["form"] as? String, "readout")
+        XCTAssertEqual((kpis[1]["visual"] as? [String: Any])?["form"] as? String, "track")
+        XCTAssertNotNil(kpis[2]["sparkline"], "Main page card-speed renders independent measured decode speed waveform")
+
+        let modelRowsCollapsed = try XCTUnwrap(pageBlocks.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
+        XCTAssertEqual(modelRowsCollapsed.count, 7, "8 models collapsed should show Top 6 + 1 expand toggle row")
+        XCTAssertEqual(modelRowsCollapsed.last?["id"] as? String, "models-toggle-expand")
+
+        let pageExpanded = UsageDeclarativePresenter.pageDocument(summary: summary, locale: "zh-Hans", modelsExpanded: true)
+        let modelRowsExpanded = try XCTUnwrap((pageExpanded["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
+        XCTAssertEqual(modelRowsExpanded.count, 9, "Expanded should show all 8 models + 1 collapse toggle row")
+
+        // 4. Single-tool focus drill-down keeps all tools switchable while filtering models & totals
+        let codexFocused = try await monitor.dashboardSummary(window: .hours24, source: .codex, now: now)
+        XCTAssertEqual(codexFocused.sourceFilter, .codex)
+        XCTAssertEqual(codexFocused.models.map(\.model), ["gpt-5.3-codex"])
+        XCTAssertEqual(codexFocused.tools.count, 3, "Tool list must keep all window tools visible for instant focus switching")
+        XCTAssertGreaterThan(codexFocused.allToolsGrandTotal, codexFocused.totalTokens.total)
+
+        let focusedPage = UsageDeclarativePresenter.pageDocument(summary: codexFocused, locale: "en")
+        try assertDocumentContract(focusedPage, label: "page.focused.en")
+        let focusedBlocks = try XCTUnwrap(focusedPage["blocks"] as? [[String: Any]])
+        let filterCallout = try XCTUnwrap(focusedBlocks.first { ($0["id"] as? String) == "page-tool-filter" })
+        XCTAssertEqual((filterCallout["action"] as? [String: Any])?["id"] as? String, "filter.clear")
+
+        // 5. Menu bar smart model shortening & scanning pulse
+        XCTAssertEqual(UsageDeclarativePresenter.shortModelName("claude-opus-4-5-20251101"), "opus-4-5")
+        let topModelMenu = UsageDeclarativePresenter.menuBarPayload(
+            summary: summary,
+            options: LocalUsageOptions(menuBarMetric: "top_model"),
+            locale: "en"
+        )
+        XCTAssertEqual(topModelMenu["symbol"] as? String, "chart.bar")
+        XCTAssertTrue((topModelMenu["standardText"] as? String)?.hasPrefix("opus-4-5 ") == true)
+        let scanMenu = UsageDeclarativePresenter.menuBarPayload(
+            summary: summary,
+            options: LocalUsageOptions(),
+            locale: "zh-Hans",
+            scanState: scanningState
+        )
+        XCTAssertEqual(scanMenu["symbol"] as? String, "arrow.triangle.2.circlepath")
+        XCTAssertEqual(scanMenu["compactText"] as? String, "62%")
+
+        // 6. Adaptive right-card fallback (no speed -> reasoning -> active scope, never dead "—")
+        let reasoningOnlySummary = UsageDashboardSummary(
+            window: .hours24,
+            generatedAt: now,
+            dataRevision: 1,
+            totalTokens: UsageTokens(input: 100_000, output: 10_000, cacheRead: 80_000, cacheWrite: 5_000, reasoning: 4_000),
+            totalRequests: 12,
+            overallSpeed: nil,
+            trendBuckets: summary.trendBuckets,
+            models: summary.models,
+            tools: summary.tools,
+            sources: summary.sources,
+            roots: []
+        )
+        let popReasoning = UsageDeclarativePresenter.popoverDocument(summary: reasoningOnlySummary, locale: "zh-Hans")
+        let popReasoningCards = try XCTUnwrap((popReasoning["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-kpis" }?["items"] as? [[String: Any]])
+        XCTAssertEqual(popReasoningCards[1]["label"] as? String, "推理输出")
+        XCTAssertNotEqual(popReasoningCards[1]["value"] as? String, "—")
+
+        let noTimingNoReasoning = UsageDashboardSummary(
+            window: .hours24,
+            generatedAt: now,
+            dataRevision: 1,
+            totalTokens: UsageTokens(input: 100_000, output: 10_000, cacheRead: 50_000, cacheWrite: 0, reasoning: nil),
+            totalRequests: 12,
+            overallSpeed: nil,
+            trendBuckets: summary.trendBuckets,
+            models: summary.models,
+            tools: summary.tools,
+            sources: summary.sources,
+            roots: []
+        )
+        let popActive = UsageDeclarativePresenter.popoverDocument(summary: noTimingNoReasoning, locale: "en")
+        let popActiveCards = try XCTUnwrap((popActive["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-kpis" }?["items"] as? [[String: Any]])
+        XCTAssertEqual(popActiveCards[1]["label"] as? String, "Active")
+        XCTAssertEqual(popActiveCards[1]["value"] as? String, "3 tools")
+        XCTAssertEqual(popActiveCards[1]["unit"] as? String, "tools")
+
+        await monitor.stopDiscovery()
+    }
 }

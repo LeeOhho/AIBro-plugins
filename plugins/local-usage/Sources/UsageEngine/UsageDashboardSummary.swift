@@ -69,13 +69,25 @@ public struct UsageTrendBucket: Equatable, Sendable {
     public var label: String
     public var tooltipPrefix: String
     public var totalTokens: Int64
+    public var inputTokens: Int64
+    public var outputTokens: Int64
     public var requests: Int64
 
-    public init(start: Date, label: String, tooltipPrefix: String, totalTokens: Int64 = 0, requests: Int64 = 0) {
+    public init(
+        start: Date,
+        label: String,
+        tooltipPrefix: String,
+        totalTokens: Int64 = 0,
+        inputTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        requests: Int64 = 0
+    ) {
         self.start = start
         self.label = label
         self.tooltipPrefix = tooltipPrefix
         self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
         self.requests = requests
     }
 }
@@ -132,11 +144,15 @@ public struct UsageToolGroupRow: Equatable, Sendable {
 
 public struct UsageDashboardSummary: Sendable {
     public var window: UsageDashboardWindow
+    public var sourceFilter: UsageSource?
     public var generatedAt: Date
     public var dataRevision: Int64
     public var totalTokens: UsageTokens
+    public var allToolsGrandTotal: Int64
+    public var previousPeriodTotalTokens: Int64?
     public var totalRequests: Int64
     public var overallSpeed: UsageSpeedMetric?
+    public var speedTrend: [Double]
     public var trendBuckets: [UsageTrendBucket]
     public var models: [UsageModelSummaryRow]
     public var tools: [UsageToolGroupRow]
@@ -157,11 +173,15 @@ public struct UsageDashboardSummary: Sendable {
 
     public init(
         window: UsageDashboardWindow,
+        sourceFilter: UsageSource? = nil,
         generatedAt: Date,
         dataRevision: Int64,
         totalTokens: UsageTokens,
+        allToolsGrandTotal: Int64? = nil,
+        previousPeriodTotalTokens: Int64? = nil,
         totalRequests: Int64,
         overallSpeed: UsageSpeedMetric?,
+        speedTrend: [Double] = [],
         trendBuckets: [UsageTrendBucket],
         models: [UsageModelSummaryRow],
         tools: [UsageToolGroupRow],
@@ -169,11 +189,15 @@ public struct UsageDashboardSummary: Sendable {
         roots: [UsageRootProjection]
     ) {
         self.window = window
+        self.sourceFilter = sourceFilter
         self.generatedAt = generatedAt
         self.dataRevision = dataRevision
         self.totalTokens = totalTokens
+        self.allToolsGrandTotal = allToolsGrandTotal ?? totalTokens.total
+        self.previousPeriodTotalTokens = previousPeriodTotalTokens
         self.totalRequests = totalRequests
         self.overallSpeed = overallSpeed
+        self.speedTrend = speedTrend
         self.trendBuckets = trendBuckets
         self.models = models
         self.tools = tools
@@ -188,13 +212,15 @@ extension UsageDatabase {
     /// for `.days7` / `.days30`, queries `usage_model_rollups` so sealed history (>14 days) is included seamlessly.
     func dashboardSummary(
         window: UsageDashboardWindow,
+        sourceFilter: UsageSource? = nil,
         now: Date,
         calendar: Calendar = .current
     ) throws -> UsageDashboardSummary {
         let status = try statusSnapshot(now: now)
         let revision = status.dataRevision ?? 0
         let bounds = window.interval(now: now, calendar: calendar)
-        let startTs = max(Self.historyStart(now), bounds.start.timeIntervalSince1970)
+        let historyFloor = Self.historyStart(now)
+        let startTs = max(historyFloor, bounds.start.timeIntervalSince1970)
         let endTs = now.timeIntervalSince1970 + 0.001
 
         struct Accum {
@@ -233,6 +259,7 @@ extension UsageDatabase {
         }
 
         var totalAccum = Accum()
+        var allToolsGrandTotal: Int64 = 0
         var bySourceModel: [String: (source: UsageSource, model: String, accum: Accum)] = [:]
         var byModel: [String: (accum: Accum, sources: Set<UsageSource>)] = [:]
         var bySource: [UsageSource: Accum] = [:]
@@ -313,11 +340,12 @@ extension UsageDatabase {
             let reasoning = sqlite3_column_int64(statement, 7)
             let known = sqlite3_column_int64(statement, 8)
             let count = sqlite3_column_int64(statement, 9)
-            let total = max(0, input) &+ max(0, output)
+            let posInput = max(0, input)
+            let posOutput = max(0, output)
+            let total = posInput &+ posOutput
             guard total > 0 || count > 0 else { continue }
 
-            totalAccum.add(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite,
-                           reasoning: known > 0 ? reasoning : nil, known: known, count: count)
+            allToolsGrandTotal &+= total
 
             let smKey = source.rawValue + "||" + model
             var sm = bySourceModel[smKey] ?? (source: source, model: model, accum: Accum())
@@ -325,18 +353,25 @@ extension UsageDatabase {
                          reasoning: known > 0 ? reasoning : nil, known: known, count: count)
             bySourceModel[smKey] = sm
 
+            var sEntry = bySource[source] ?? Accum()
+            sEntry.add(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite,
+                       reasoning: known > 0 ? reasoning : nil, known: known, count: count)
+            bySource[source] = sEntry
+
+            // When focused on a single tool, keep `tools` populated for switching while scoping
+            // headline metrics, models, and trend buckets strictly to the focused source.
+            guard sourceFilter == nil || source == sourceFilter else { continue }
+
+            totalAccum.add(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite,
+                           reasoning: known > 0 ? reasoning : nil, known: known, count: count)
+
             var mEntry = byModel[model] ?? (accum: Accum(), sources: Set<UsageSource>())
             mEntry.accum.add(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite,
                              reasoning: known > 0 ? reasoning : nil, known: known, count: count)
             mEntry.sources.insert(source)
             byModel[model] = mEntry
 
-            var sEntry = bySource[source] ?? Accum()
-            sEntry.add(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite,
-                       reasoning: known > 0 ? reasoning : nil, known: known, count: count)
-            bySource[source] = sEntry
-
-            // Assign to trend bucket
+            // Assign to trend bucket (with I/O breakdown for dual-track sparkline)
             let targetKey: Int64
             if window == .hours24 {
                 targetKey = Int64(floor(bucketTs / 3_600.0) * 3_600.0)
@@ -346,10 +381,14 @@ extension UsageDatabase {
             }
             if let idx = bucketIndexByKey[targetKey] {
                 buckets[idx].totalTokens &+= total
+                buckets[idx].inputTokens &+= posInput
+                buckets[idx].outputTokens &+= posOutput
                 buckets[idx].requests &+= max(0, count)
             } else if window == .hours24, !buckets.isEmpty, bucketTs < buckets[0].start.timeIntervalSince1970 {
                 // Clamp the opening sub-hour sliver of the rolling 24h window into the oldest bar so totals match 100%.
                 buckets[0].totalTokens &+= total
+                buckets[0].inputTokens &+= posInput
+                buckets[0].outputTokens &+= posOutput
                 buckets[0].requests &+= max(0, count)
             }
         }
@@ -374,12 +413,31 @@ extension UsageDatabase {
             smSpeed.merge(metric)
             speedBySourceModel[smKey] = smSpeed
 
-            var mSpeed = speedByModel[item.model] ?? UsageSpeedMetric()
-            mSpeed.merge(metric)
-            speedByModel[item.model] = mSpeed
+            if sourceFilter == nil || item.source == sourceFilter?.rawValue {
+                var mSpeed = speedByModel[item.model] ?? UsageSpeedMetric()
+                mSpeed.merge(metric)
+                speedByModel[item.model] = mSpeed
 
-            overallSpeed.merge(metric)
+                overallSpeed.merge(metric)
+            }
         }
+
+        // Chronological measured decode-speed series (for the Decode Speed card sparkline)
+        let speedTrend = try speedTrendSeries(
+            window: window,
+            sourceFilter: sourceFilter,
+            startTs: startTs,
+            endTs: endTs,
+            calendar: calendar
+        )
+
+        // Equal-length preceding period total for factual period-over-period delta
+        let previousPeriodTotalTokens = try previousPeriodTotal(
+            window: window,
+            sourceFilter: sourceFilter,
+            currentStartTs: startTs,
+            historyFloor: historyFloor
+        )
 
         // Build sorted model rows (Magpie breakdown)
         let modelRows: [UsageModelSummaryRow] = byModel.map { model, entry in
@@ -439,17 +497,152 @@ extension UsageDatabase {
 
         return UsageDashboardSummary(
             window: window,
+            sourceFilter: sourceFilter,
             generatedAt: now,
             dataRevision: revision,
             totalTokens: totalAccum.toTokens(),
+            allToolsGrandTotal: allToolsGrandTotal,
+            previousPeriodTotalTokens: previousPeriodTotalTokens,
             totalRequests: totalAccum.requests,
             overallSpeed: overallSpeed.samples > 0 ? overallSpeed : nil,
+            speedTrend: speedTrend,
             trendBuckets: buckets,
             models: modelRows,
             tools: toolRows,
             sources: status.sources,
             roots: roots
         )
+    }
+
+    private func previousPeriodTotal(
+        window: UsageDashboardWindow,
+        sourceFilter: UsageSource?,
+        currentStartTs: Double,
+        historyFloor: Double
+    ) throws -> Int64? {
+        let spanSeconds: Double = switch window {
+        case .hours24: 86_400
+        case .days7: 7 * 86_400
+        case .days30: 30 * 86_400
+        }
+        let prevStart = max(historyFloor, currentStartTs - spanSeconds)
+        let prevEnd = currentStartTs
+        guard prevStart < prevEnd else { return nil }
+
+        let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
+        var args: [String]
+        let sql: String
+        if window == .hours24 {
+            args = [String(prevStart), String(prevEnd), UsageSource.cindy.rawValue]
+            if let sourceFilter { args.append(sourceFilter.rawValue) }
+            sql = """
+                SELECT COALESCE(SUM(input + output), 0)
+                FROM usage_selected_events
+                WHERE ts >= ? AND ts < ? AND source <> ?\(sourceClause)
+                """
+        } else {
+            let prevStartBucket = floor(prevStart / 900.0) * 900.0
+            let prevEndBucket = floor(prevEnd / 900.0) * 900.0
+            guard prevStartBucket < prevEndBucket else { return nil }
+            args = [String(prevStartBucket), String(prevEndBucket), UsageSource.cindy.rawValue]
+            if let sourceFilter { args.append(sourceFilter.rawValue) }
+            sql = """
+                SELECT COALESCE(SUM(input + output), 0)
+                FROM usage_model_rollups
+                WHERE bucket >= ? AND bucket < ? AND source <> ?\(sourceClause)
+                """
+        }
+        let stmt = try prepare(sql, args)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let total = sqlite3_column_int64(stmt, 0)
+        return total > 0 ? total : nil
+    }
+
+    private func speedTrendSeries(
+        window: UsageDashboardWindow,
+        sourceFilter: UsageSource?,
+        startTs: Double,
+        endTs: Double,
+        calendar: Calendar
+    ) throws -> [Double] {
+        struct SpeedBucket {
+            var output: Int64 = 0
+            var decodeMs: Int64 = 0
+            var tps: Double? {
+                guard decodeMs > 0, output > 0 else { return nil }
+                return Double(output) / (Double(decodeMs) / 1_000.0)
+            }
+        }
+
+        let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
+        var detailArgs = [String(startTs), String(endTs)]
+        if let sourceFilter { detailArgs.append(sourceFilter.rawValue) }
+
+        let detailStmt = try prepare("""
+            SELECT ts, json_extract(state,'$.outputTokens'), json_extract(state,'$.decodeMilliseconds')
+            FROM usage_speed
+            WHERE ts >= ? AND ts <= ?\(sourceClause)
+            ORDER BY ts ASC
+            """, detailArgs)
+        defer { sqlite3_finalize(detailStmt) }
+
+        var hourlyOrDaily: [String: SpeedBucket] = [:]
+        var sampleSpeeds: [Double] = []
+
+        while sqlite3_step(detailStmt) == SQLITE_ROW {
+            let ts = sqlite3_column_double(detailStmt, 0)
+            let output = sqlite3_column_int64(detailStmt, 1)
+            let decodeMs = sqlite3_column_int64(detailStmt, 2)
+            guard output > 0, decodeMs > 0 else { continue }
+            let tps = Double(output) / (Double(decodeMs) / 1_000.0)
+            sampleSpeeds.append(tps)
+
+            let key: String
+            if window == .hours24 {
+                key = String(Int64(floor(ts / 3_600.0) * 3_600.0))
+            } else {
+                key = Self.speedDayKey(Date(timeIntervalSince1970: ts))
+            }
+            var bucket = hourlyOrDaily[key] ?? SpeedBucket()
+            bucket.output &+= output
+            bucket.decodeMs &+= decodeMs
+            hourlyOrDaily[key] = bucket
+        }
+
+        if window != .hours24 {
+            let startDay = Self.speedDayKey(Date(timeIntervalSince1970: startTs))
+            var rollupArgs = [startDay]
+            if let sourceFilter { rollupArgs.append(sourceFilter.rawValue) }
+            let rollupStmt = try prepare("""
+                SELECT day, SUM(output), SUM(decode)
+                FROM usage_speed_rollups
+                WHERE day >= ?\(sourceClause)
+                GROUP BY day
+                ORDER BY day ASC
+                """, rollupArgs)
+            defer { sqlite3_finalize(rollupStmt) }
+            while sqlite3_step(rollupStmt) == SQLITE_ROW {
+                let day = text(rollupStmt, 0)
+                let output = sqlite3_column_int64(rollupStmt, 1)
+                let decodeMs = sqlite3_column_int64(rollupStmt, 2)
+                guard output > 0, decodeMs > 0 else { continue }
+                var bucket = hourlyOrDaily[day] ?? SpeedBucket()
+                bucket.output &+= output
+                bucket.decodeMs &+= decodeMs
+                hourlyOrDaily[day] = bucket
+            }
+        }
+
+        let bucketedSeries = hourlyOrDaily.keys.sorted().compactMap { hourlyOrDaily[$0]?.tps }
+        if bucketedSeries.count >= 2 {
+            return Array(bucketedSeries.suffix(24))
+        }
+        // If all samples landed in a single hour/day, preserve per-sample progression so the speed waveform stays alive.
+        if sampleSpeeds.count >= 2 {
+            return Array(sampleSpeeds.suffix(24))
+        }
+        return []
     }
 
     private func configuredRootsSummary() throws -> [UsageRootProjection] {
@@ -460,7 +653,11 @@ extension UsageDatabase {
 
 extension UsageMonitor {
     /// Returns a fast pre-aggregated rolling dashboard summary (default 24h) for declarative plugin UI rendering.
-    public func dashboardSummary(window: UsageDashboardWindow = .hours24, now: Date = Date()) throws -> UsageDashboardSummary {
-        try database.dashboardSummary(window: window, now: now)
+    public func dashboardSummary(
+        window: UsageDashboardWindow = .hours24,
+        source: UsageSource? = nil,
+        now: Date = Date()
+    ) throws -> UsageDashboardSummary {
+        try database.dashboardSummary(window: window, sourceFilter: source, now: now)
     }
 }

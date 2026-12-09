@@ -118,6 +118,15 @@ private final class StdoutLineWriter: @unchecked Sendable {
             "params": params,
         ])
     }
+
+    func writeRequest(id: String, method: String, params: [String: Any]) {
+        writeJSONObject([
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        ])
+    }
 }
 
 private actor LocalUsageCoordinator {
@@ -128,11 +137,16 @@ private actor LocalUsageCoordinator {
     private var hostCapabilities: Set<String> = []
     private var options = LocalUsageOptions()
     private var activeWindow: UsageDashboardWindow = .hours24
+    private var focusedTool: UsageSource?
+    private var modelsExpanded = false
     /// Remembered in the plugin's own data directory: plugin-visual-spec §4.1.3
     /// forbids exposing the period as an optionsSchema default, so the in-page
     /// switcher has to persist the last choice itself.
     private var preferencesURL: URL?
     private var isRefreshing = false
+    private var scanState: UsageScanVisualState = .idle
+    private var completedLockTask: Task<Void, Never>?
+    private var usesHostSchedule = false
     private var lastCollectedAt: Date = .distantPast
     private var lastPushedRevision: Int64 = -1
     private var hasPushedInitial = false
@@ -192,7 +206,8 @@ private actor LocalUsageCoordinator {
         let payload = UsageDeclarativePresenter.menuBarPayload(
             summary: summary,
             options: options,
-            locale: locale
+            locale: locale,
+            scanState: scanState
         )
         writer.writeNotification(method: "host.menubar.push", params: payload)
         writer.writeNotification(method: "host.ui.invalidate", params: ["target": target])
@@ -202,16 +217,38 @@ private actor LocalUsageCoordinator {
 
     private func pushCurrentState(target: String = "all") async {
         guard !isShuttingDown, let owner = try? await ensureMonitor(dataDirectory: nil) else { return }
-        if let summary = try? await owner.dashboardSummary(window: activeWindow) {
+        if let summary = try? await owner.dashboardSummary(window: activeWindow, source: nil) {
             pushMenuBarAndInvalidate(target: target, summary: summary)
         }
     }
 
-    private func startBackgroundLoopIfNeeded() {
-        guard backgroundLoop == nil, !isShuttingDown else { return }
+    private func startSchedulerOrFallbackLoop() {
+        guard !isShuttingDown else { return }
+        if hostCapabilities.contains("host.schedule") {
+            usesHostSchedule = true
+            writer.writeRequest(
+                id: "sched-set-usage-periodic",
+                method: "host.schedule.set",
+                params: [
+                    "id": "usage-periodic-collect",
+                    "kind": "interval",
+                    "everySeconds": 60,
+                ]
+            )
+            // Fast initial warm-up pass on cold start; subsequent periodic ticks arrive via `plugin.scheduleFired`.
+            if backgroundLoop == nil {
+                backgroundLoop = Task { [weak self] in
+                    guard let self else { return }
+                    await self.runBackgroundCollection(force: true)
+                }
+            }
+            return
+        }
+
+        // Legacy host (< v2.0.0) fallback: self-managed 60s loop.
+        guard backgroundLoop == nil else { return }
         backgroundLoop = Task { [weak self] in
             guard let self else { return }
-            // Fast initial warm-up collection so cold start populates UI quickly
             await self.runBackgroundCollection(force: true)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
@@ -221,8 +258,74 @@ private actor LocalUsageCoordinator {
         }
     }
 
-    private func runBackgroundCollection(force: Bool) async {
+    private func runManualRefresh(monitor: UsageMonitor) async throws {
+        completedLockTask?.cancel()
+        completedLockTask = nil
+
+        let beforeSummary = try? await monitor.dashboardSummary(window: activeWindow, source: nil)
+        let beforeTokens = beforeSummary?.totalTokens.total ?? 0
+        let totalSources = max(1, beforeSummary?.sources.filter(\.enabled).count ?? UsageSource.allCases.count)
+
+        isRefreshing = true
+        var completedNormally = false
+        defer {
+            isRefreshing = false
+            if !completedNormally {
+                scanState = .idle
+            }
+        }
+        scanState = .scanning(progress: 0.16, currentSource: nil, completedSources: 0, totalSources: totalSources)
+        if let beforeSummary {
+            pushMenuBarAndInvalidate(target: "all", summary: beforeSummary)
+        }
+
+        var rounds = 0
+        let maxRounds = 6
+        var latestSnap: UsageSnapshot?
+        while rounds < maxRounds && !isShuttingDown {
+            let snap = try await monitor.collect(scheduled: false)
+            latestSnap = snap
+            lastCollectedAt = .now
+            rounds += 1
+            if snap.pendingSources.isEmpty { break }
+            let pendingCount = snap.pendingSources.count
+            let completed = max(0, totalSources - pendingCount)
+            let fraction = min(0.92, max(0.24, Double(rounds) / Double(maxRounds)))
+            scanState = .scanning(
+                progress: fraction,
+                currentSource: snap.pendingSources.first?.title,
+                completedSources: completed,
+                totalSources: totalSources
+            )
+            if let interim = try? await monitor.dashboardSummary(window: activeWindow, source: nil) {
+                pushMenuBarAndInvalidate(target: "all", summary: interim)
+            }
+        }
+
+        let afterSummary = try await monitor.dashboardSummary(window: activeWindow, source: nil)
+        let added = max(0, afterSummary.totalTokens.total - beforeTokens)
+        let verifiedCount = max(1, (latestSnap?.sources ?? afterSummary.sources).filter(\.enabled).count)
+        scanState = .completed(addedTokens: added, totalSources: verifiedCount)
+        completedNormally = true
+        pushMenuBarAndInvalidate(target: "all", summary: afterSummary)
+
+        completedLockTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(2_500))
+            guard !Task.isCancelled, let self else { return }
+            await self.clearCompletedScanLock()
+        }
+    }
+
+    private func clearCompletedScanLock() async {
         guard !isShuttingDown else { return }
+        if case .completed = scanState {
+            scanState = .idle
+            await pushCurrentState(target: "all")
+        }
+    }
+
+    private func runBackgroundCollection(force: Bool) async {
+        guard !isShuttingDown, !isRefreshing else { return }
         if !force, Date.now.timeIntervalSince(lastCollectedAt) < 45 {
             return
         }
@@ -241,7 +344,7 @@ private actor LocalUsageCoordinator {
                 break
             }
         }
-        if let summary = try? await owner.dashboardSummary(window: activeWindow) {
+        if let summary = try? await owner.dashboardSummary(window: activeWindow, source: nil) {
             let revChanged = summary.dataRevision != lastPushedRevision
             let finishedPending = latestSnap?.pendingSources.isEmpty == true
             if !hasPushedInitial || revChanged || finishedPending {
@@ -252,6 +355,8 @@ private actor LocalUsageCoordinator {
 
     func shutdown() async {
         isShuttingDown = true
+        completedLockTask?.cancel()
+        completedLockTask = nil
         backgroundLoop?.cancel()
         backgroundLoop = nil
         await monitor?.stopDiscovery()
@@ -285,6 +390,10 @@ private actor LocalUsageCoordinator {
                 activeWindow = options.defaultWindow
             }
             await pushCurrentState(target: "all")
+            return
+
+        case "plugin.scheduleFired":
+            await runBackgroundCollection(force: false)
             return
 
         default:
@@ -325,32 +434,34 @@ private actor LocalUsageCoordinator {
                     "level": "info",
                     "message": "AI 用量 v\(kPluginVersion) 已就绪（默认窗口：\(activeWindow.rawValue)）",
                 ])
-                if let summary = try? await owner.dashboardSummary(window: activeWindow) {
+                if let summary = try? await owner.dashboardSummary(window: activeWindow, source: nil) {
                     pushMenuBarAndInvalidate(target: "all", summary: summary)
                 }
-                startBackgroundLoopIfNeeded()
+                startSchedulerOrFallbackLoop()
 
             case "plugin.health":
                 writer.writeResponse(id: id, result: ["ok": true])
 
             case "menubar.render":
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let summary = try await owner.dashboardSummary(window: activeWindow)
+                let summary = try await owner.dashboardSummary(window: activeWindow, source: nil)
                 let payload = UsageDeclarativePresenter.menuBarPayload(
                     summary: summary,
                     options: options,
-                    locale: locale
+                    locale: locale,
+                    scanState: scanState
                 )
                 writer.writeResponse(id: id, result: payload)
 
             case "popover.render":
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let summary = try await owner.dashboardSummary(window: activeWindow)
+                let summary = try await owner.dashboardSummary(window: activeWindow, source: nil)
                 let doc = UsageDeclarativePresenter.popoverDocument(
                     summary: summary,
                     locale: locale,
                     isRefreshing: isRefreshing,
-                    supportsRowIndent: UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: hostVersion)
+                    supportsRowIndent: UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: hostVersion),
+                    scanState: scanState
                 )
                 writer.writeResponse(id: id, result: doc)
 
@@ -358,25 +469,16 @@ private actor LocalUsageCoordinator {
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let forceRefresh = (params["forceRefresh"] as? Bool) == true
                 if forceRefresh {
-                    isRefreshing = true
-                    defer { isRefreshing = false }
-                    var rounds = 0
-                    while rounds < 6 {
-                        let snap = try await owner.collect(scheduled: false)
-                        lastCollectedAt = .now
-                        rounds += 1
-                        if snap.pendingSources.isEmpty { break }
-                    }
+                    try await runManualRefresh(monitor: owner)
                 }
-                let summary = try await owner.dashboardSummary(window: activeWindow)
-                if forceRefresh {
-                    pushMenuBarAndInvalidate(target: "popover", summary: summary)
-                }
+                let summary = try await owner.dashboardSummary(window: activeWindow, source: focusedTool)
                 let doc = UsageDeclarativePresenter.pageDocument(
                     summary: summary,
                     locale: locale,
                     supportsBarsBlock: supportsBarsBlock(),
-                    isRefreshing: isRefreshing
+                    isRefreshing: isRefreshing,
+                    modelsExpanded: modelsExpanded,
+                    scanState: scanState
                 )
                 writer.writeResponse(id: id, result: doc)
 
@@ -460,37 +562,52 @@ private actor LocalUsageCoordinator {
         actionID: String,
         monitor: UsageMonitor
     ) async throws -> [String: Any] {
+        var invalidatePopover = false
         switch actionID {
         case "window.24h":
             activeWindow = .hours24
+            modelsExpanded = false
             persistActiveWindow()
+            invalidatePopover = true
         case "window.7d":
             activeWindow = .days7
+            modelsExpanded = false
             persistActiveWindow()
+            invalidatePopover = true
         case "window.30d":
             activeWindow = .days30
+            modelsExpanded = false
             persistActiveWindow()
-        case "refresh":
-            isRefreshing = true
-            defer { isRefreshing = false }
-            var rounds = 0
-            while rounds < 6 {
-                let snap = try await monitor.collect(scheduled: false)
-                lastCollectedAt = .now
-                rounds += 1
-                if snap.pendingSources.isEmpty { break }
+            invalidatePopover = true
+        case "models.toggleExpand":
+            modelsExpanded.toggle()
+        case "filter.clear":
+            focusedTool = nil
+            modelsExpanded = false
+        case _ where actionID.hasPrefix("filter.tool::"):
+            let raw = String(actionID.dropFirst("filter.tool::".count))
+            if let parsed = UsageSource(rawValue: raw) {
+                focusedTool = (focusedTool == parsed) ? nil : parsed
+                modelsExpanded = false
             }
+        case "refresh":
+            try await runManualRefresh(monitor: monitor)
         default:
             break
         }
 
-        let summary = try await monitor.dashboardSummary(window: activeWindow)
-        pushMenuBarAndInvalidate(target: "popover", summary: summary)
+        if invalidatePopover {
+            let popSummary = try await monitor.dashboardSummary(window: activeWindow, source: nil)
+            pushMenuBarAndInvalidate(target: "popover", summary: popSummary)
+        }
+        let pageSummary = try await monitor.dashboardSummary(window: activeWindow, source: focusedTool)
         return UsageDeclarativePresenter.pageDocument(
-            summary: summary,
+            summary: pageSummary,
             locale: locale,
             supportsBarsBlock: supportsBarsBlock(),
-            isRefreshing: isRefreshing
+            isRefreshing: isRefreshing,
+            modelsExpanded: modelsExpanded,
+            scanState: scanState
         )
     }
 }
