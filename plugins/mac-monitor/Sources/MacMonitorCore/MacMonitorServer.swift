@@ -57,6 +57,8 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var currentTimerInterval: TimeInterval = 0
     private var lastBadgeSignature: String?
     private var lastDynamicStateSignature: String?
+    private var requestSequence: Int = 0
+    private var lastScheduledUpdateCheckSeconds: Int?
     private var timer: DispatchSourceTimer?
     private var optimizationUIWorkItems: [DispatchWorkItem] = []
     private var isShuttingDown = false
@@ -192,6 +194,9 @@ public final class MacMonitorServer: @unchecked Sendable {
                 )
             )
             refreshAndPush(now: now, forceProcesses: false, forceInvalidate: true)
+            if currentSupportsHostSchedule() {
+                registerHostSchedules(options: opts)
+            }
             if enableTimer {
                 // Warm-up push ~0.85s after startup for live CPU/network/disk deltas
                 workQueue.asyncAfter(deadline: .now() + 0.85) { [weak self] in
@@ -246,6 +251,9 @@ public final class MacMonitorServer: @unchecked Sendable {
                     "Options updated: autoUpdate=\(opts.silentAutoUpdate), menuBar=\(opts.menuBarMetric), interval=\(Int(opts.refreshSeconds))s"
                 )
             )
+            if currentSupportsHostSchedule() {
+                syncUpdateCheckScheduleIfChanged(options: opts)
+            }
             if enableTimer {
                 ensureTimerCadence(interval: opts.refreshSeconds)
             }
@@ -325,6 +333,9 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         case "page.action":
             handlePageAction(reqID: reqID, params: params, now: now)
+
+        case "plugin.scheduleFired":
+            handleScheduleFired(params: params, now: now)
 
         case "plugin.shutdown":
             beginShutdown()
@@ -797,9 +808,12 @@ public final class MacMonitorServer: @unchecked Sendable {
         let source = DispatchSource.makeTimerSource(queue: workQueue)
         source.schedule(deadline: .now() + normalized, repeating: normalized, leeway: .milliseconds(250))
         source.setEventHandler { [weak self] in
+            guard let self else { return }
             let now = Date.now
-            self?.refreshAndPush(now: now, forceProcesses: false)
-            self?.runScheduledUpdateCheckIfDue(now: now)
+            self.refreshAndPush(now: now, forceProcesses: false)
+            if !self.currentSupportsHostSchedule() {
+                self.runScheduledUpdateCheckIfDue(now: now)
+            }
         }
         stateLock.withLock {
             timer = source
@@ -982,12 +996,76 @@ public final class MacMonitorServer: @unchecked Sendable {
         return TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: ver)
     }
 
+    private func currentSupportsHostSchedule() -> Bool {
+        stateLock.withLock { hostCapabilities.contains("host.schedule") }
+    }
+
+    private static let updateCheckScheduleID = "ai-env-update-check"
+    private static let aiStorageRescanScheduleID = "ai-storage-rescan"
+
+    private func updateCheckIntervalSeconds(for opts: MonitorOptions) -> Int {
+        min(604_800, max(3_600, Int((opts.updateCheckHours * 3_600).rounded())))
+    }
+
+    private func registerHostSchedules(options opts: MonitorOptions) {
+        let updateSecs = updateCheckIntervalSeconds(for: opts)
+        stateLock.withLock { lastScheduledUpdateCheckSeconds = updateSecs }
+        sendRequest(method: "host.schedule.set", params: [
+            "id": Self.updateCheckScheduleID,
+            "kind": "interval",
+            "everySeconds": updateSecs,
+        ])
+        sendRequest(method: "host.schedule.set", params: [
+            "id": Self.aiStorageRescanScheduleID,
+            "kind": "interval",
+            "everySeconds": 1_800,
+        ])
+    }
+
+    private func syncUpdateCheckScheduleIfChanged(options opts: MonitorOptions) {
+        let updateSecs = updateCheckIntervalSeconds(for: opts)
+        let changed: Bool = stateLock.withLock {
+            if lastScheduledUpdateCheckSeconds == updateSecs { return false }
+            lastScheduledUpdateCheckSeconds = updateSecs
+            return true
+        }
+        guard changed else { return }
+        sendRequest(method: "host.schedule.set", params: [
+            "id": Self.updateCheckScheduleID,
+            "kind": "interval",
+            "everySeconds": updateSecs,
+        ])
+    }
+
+    private func handleScheduleFired(params: [String: Any], now: Date) {
+        let scheduleID = params["id"] as? String ?? ""
+        switch scheduleID {
+        case Self.updateCheckScheduleID:
+            runScheduledUpdateCheckIfDue(now: now, forceInitialCheck: false)
+        case Self.aiStorageRescanScheduleID:
+            aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] _ in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+            }
+        default:
+            break
+        }
+    }
+
     private func currentSnapshot() -> MacSystemSnapshot {
         stateLock.withLock { latestSnapshot }
     }
 
     private func sendLog(level: String, message: String) {
         sendNotification(method: "host.log", params: ["level": level, "message": message])
+    }
+
+    private func sendRequest(method: String, params: [String: Any]) {
+        let seq = stateLock.withLock { () -> Int in
+            requestSequence += 1
+            return requestSequence
+        }
+        writeLine(["jsonrpc": "2.0", "id": "req-\(seq)", "method": method, "params": params])
     }
 
     private func sendNotification(method: String, params: [String: Any]) {

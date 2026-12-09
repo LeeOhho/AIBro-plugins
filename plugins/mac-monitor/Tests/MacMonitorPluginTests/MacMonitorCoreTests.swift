@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.4")
+    #expect(obj["version"] as? String == "2.2.5")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -642,13 +642,15 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(barItems[0]["label"] as? String == "C1")
     #expect(barItems[0]["valueText"] as? String == "42%")
 
-    // Sparklines, badges & icons emitted on main page metrics, details grid, and popover 2x2 bento grid
+    // Sparklines, optical units, badges & icons emitted on streamlined 6-card main page Bento and popover 2x2 grid
     let metricsBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-metrics" })
     #expect(metricsBlock["style"] as? String == "bento")
     let metricItems = try #require(metricsBlock["items"] as? [[String: Any]])
     #expect(metricItems.count == 6)
     let netMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-net" })
     #expect(netMetric["badge"] as? String == "Wi-Fi")
+    #expect((netMetric["unit"] as? String)?.isEmpty == false)
+    #expect((netMetric["value"] as? String)?.hasPrefix("↓") == false)
     #expect((netMetric["sparkline"] as? [Double])?.count == 4)
     #expect((netMetric["sparklineSecondary"] as? [Double])?.count == 4)
     let cpuMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-cpu" })
@@ -657,40 +659,37 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(cpuMetric["miniBars"] == nil)
     #expect((cpuMetric["sparkline"] as? [Double])?.count == 4)
     let diskMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-disk" })
-    #expect(diskMetric["progress"] as? Double == fixture.disks.first?.freeFraction)
-    let fanMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-fan" })
-    #expect(fanMetric["value"] as? String == "1,000 RPM")
-    #expect(fanMetric["badge"] as? String == "20%")
+    #expect(diskMetric["progress"] as? Double == fixture.disks.first?.usedFraction)
+    #expect((diskMetric["visual"] as? [String: Any])?["form"] as? String == "segments")
+    #expect(diskMetric["unit"] as? String == "TB")
+    let powerMetric = try #require(metricItems.first { ($0["id"] as? String) == "m-power" })
+    #expect(powerMetric["unit"] as? String == "W")
+    #expect(powerMetric["badge"] as? String == "1,000 RPM")
+    #expect((powerMetric["sparkline"] as? [Double])?.count == 4)
 
-    // Details grid (3x2 small cards) includes Disk I/O dual sparkline and desktop power sparkline
-    let detailsGrid = try #require(newBlocks.first { ($0["id"] as? String) == "page-details-grid" })
-    #expect(detailsGrid["type"] as? String == "metrics")
-    let detailItems = try #require(detailsGrid["items"] as? [[String: Any]])
-    #expect(detailItems.count == 6)
-    let diskIOCard = try #require(detailItems.first { ($0["id"] as? String) == "d-disk-io" })
-    #expect((diskIOCard["sparkline"] as? [Double])?.count == 4)
-    #expect((diskIOCard["sparklineSecondary"] as? [Double])?.count == 4)
-    let powerCard = try #require(detailItems.first { ($0["id"] as? String) == "d-power-thermal" })
-    #expect((powerCard["sparkline"] as? [Double])?.count == 4)
+    // Streamlined main page removes redundant secondary Bento grids (`page-details-grid` / `page-disks-grid` / `page-bluetooth-grid`)
+    #expect(newBlocks.first { ($0["id"] as? String) == "page-details-grid" } == nil)
+    #expect(newBlocks.first { ($0["id"] as? String) == "page-disks-grid" } == nil)
+    #expect(newBlocks.first { ($0["id"] as? String) == "page-bluetooth-grid" } == nil)
 
-    // Bluetooth renders as multi-column small-card grid, not a full-width list
-    let btGrid = try #require(newBlocks.first { ($0["id"] as? String) == "page-bluetooth-grid" })
-    #expect(btGrid["type"] as? String == "metrics")
+    // Compact lists: top processes (with smart SF Symbols + 2pt relative load tracks) + peripherals (Bluetooth)
+    let procsBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-processes" })
+    let procRows = try #require(procsBlock["rows"] as? [[String: Any]])
+    #expect(procRows.allSatisfy { ($0["symbol"] as? String)?.isEmpty == false })
+    #expect(procRows.allSatisfy { ($0["progress"] as? Double) != nil && (($0["visual"] as? [String: Any])?["form"] as? String) == "track" })
+    let periphBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-peripherals" })
+    #expect(periphBlock["type"] as? String == "list")
+    #expect(periphBlock["layout"] as? String == "compact")
 
-    // Only one compact list (top processes) and zero full-width progress bars on process rows
-    let listBlocks = newBlocks.filter { ($0["type"] as? String) == "list" }
-    #expect(listBlocks.count == 1)
-    #expect(listBlocks[0]["id"] as? String == "page-processes")
-    let procRows = try #require(listBlocks[0]["rows"] as? [[String: Any]])
-    #expect(procRows.allSatisfy { $0["progress"] == nil })
-
-    // Popover v2.2.3: one hero readout on top, then a 2x2 bento grid with SF Symbols, one compact process list.
+    // Popover: one morphing hero on top (with explicit unit), 2x2 bento grid with SF Symbols, compact process list with symbols + 2pt tracks.
     let popDoc = try #require(newCaptured.all().first { ($0["id"] as? String) == "pop1" }?["result"] as? [String: Any])
     let popBlocks = try #require(popDoc["blocks"] as? [[String: Any]])
     let popHeroes = popBlocks.filter { ($0["type"] as? String) == "hero" }
     #expect(popHeroes.count == 1)
     let popHero = try #require(popHeroes.first)
     #expect(popHero["id"] as? String == "pop-hero")
+    #expect((popHero["unit"] as? String)?.isEmpty == false)
+    #expect((popHero["value"] as? String)?.hasPrefix("↓") == false)
     #expect((popHero["sparkline"] as? [Double])?.count == 4)
     #expect((popHero["sparklineSecondary"] as? [Double])?.count == 4)
     let popMetrics = try #require(popBlocks.first { ($0["id"] as? String) == "pop-metrics" })
@@ -705,13 +704,14 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(popCPU["symbol"] as? String == "cpu")
     let popDisk = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-disk" })
     #expect((popDisk["visual"] as? [String: Any])?["form"] as? String == "segments")
+    #expect(popDisk["unit"] as? String == "TB")
     let popBT = try #require(popMetricItems.first { ($0["id"] as? String) == "pm-bt" })
     #expect((popBT["visual"] as? [String: Any])?["form"] as? String == "track")
     #expect(popBlocks.first { ($0["id"] as? String) == "pop-bt" } == nil, "bluetooth is a card now, not a list")
     let popProcs = try #require(popBlocks.first { ($0["id"] as? String) == "pop-procs" })
     #expect(popProcs["layout"] as? String == "compact")
     let popProcRows = try #require(popProcs["rows"] as? [[String: Any]])
-    #expect(popProcRows.allSatisfy { $0["subtitle"] == nil && $0["secondaryValue"] != nil })
+    #expect(popProcRows.allSatisfy { $0["subtitle"] == nil && $0["secondaryValue"] != nil && ($0["symbol"] as? String)?.isEmpty == false && ($0["progress"] as? Double) != nil })
 }
 
 @Test("Cleanup states morph one popover card in place and every emitted block keeps a legal tone/visual/unit vocabulary")
@@ -759,23 +759,56 @@ func popoverDiskCardMorphsAndVisualContract() throws {
         #expect(doc.items.compactMap { $0["id"] as? String } == expectedIDs, "\(label) card ids drifted")
     }
 
-    // 2. 三态变形发生在顶部 hero：干净状态是吞吐 + 示波线，进行中是百分比 + 16 段扫描，
-    //    完成后是释放量 + 全绿锁定。id 与格位不变，宿主因此能连续做数字滚动与分段填充。
+    // 2. 三态变形发生在顶部唯一 `pop-hero`：
+    //    空闲态是下行网速 + 双对数示波线；优化进行中/刚完成时切为纯净光学 `readout`（无长进度条），
+    //    且绝不额外重复渲染 `pop-opt-status`；超过 10s TTL 自动平滑回落到实时网速。
     let idleHero = try #require(idle.blocks.first { ($0["type"] as? String) == "hero" })
     let runHero = try #require(running.blocks.first { ($0["type"] as? String) == "hero" })
     let doneHero = try #require(finished.blocks.first { ($0["type"] as? String) == "hero" })
     for hero in [idleHero, runHero, doneHero] {
         #expect(hero["id"] as? String == "pop-hero")
     }
+    #expect(running.blocks.contains { ($0["id"] as? String) == "pop-opt-status" } == false, "must not duplicate optimization status above morphed pop-hero")
+    #expect(finished.blocks.contains { ($0["id"] as? String) == "pop-opt-status" } == false, "must not duplicate optimization status above morphed pop-hero")
     #expect(idleHero["progress"] == nil)
     #expect((idleHero["sparkline"] as? [Double])?.count ?? 0 >= 2)
-    #expect(runHero["unit"] as? String == "%")
-    #expect(runHero["progress"] as? Double == 0.45)
-    #expect(segmentsForm(runHero) == "segments")
+    #expect((idleHero["unit"] as? String)?.isEmpty == false)
+    #expect(runHero["progress"] == nil, "one-click optimization avoids long progress bar line")
+    #expect(segmentsForm(runHero) == "readout")
+    #expect(runHero["unit"] as? String == "MB")
     #expect(runHero["tone"] as? String == "accent")
-    #expect(doneHero["progress"] as? Double == 1.0)
+    #expect(doneHero["progress"] == nil)
     #expect(doneHero["tone"] as? String == "success")
-    #expect(segmentsForm(doneHero) == "segments")
+    #expect(segmentsForm(doneHero) == "readout")
+    #expect(doneHero["unit"] as? String == "MB")
+
+    // 超过 10s TTL 后 `pop-hero` 必须自动回落到实时网速，绝不卡死在“优化完成”态
+    let expiredDoc = MacMonitorPresenter.popoverDocument(
+        snapshot: snapshot, options: options, locale: .zhHans,
+        optimization: finishedState, updates: .empty, displayPower: .initial,
+        now: t0.addingTimeInterval(12.0)
+    )
+    let expiredBlocks = try #require(expiredDoc["blocks"] as? [[String: Any]])
+    let expiredHero = try #require(expiredBlocks.first { ($0["id"] as? String) == "pop-hero" })
+    #expect((expiredHero["sparkline"] as? [Double])?.count ?? 0 >= 2)
+    #expect(expiredHero["tone"] as? String == "accent")
+
+    // 更新进行中时同样只保留唯一 `pop-hero`（严格 heroCount == 1，不与 pop-update-status 撞车）
+    let updatingPopDoc = MacMonitorPresenter.popoverDocument(
+        snapshot: snapshot, options: options, locale: .zhHans,
+        optimization: .idle,
+        updates: EnvironmentUpdateUIState(
+            phase: .updating(stepIndex: 1, totalSteps: 2, currentName: "Cursor", progressFraction: 0.4, updatedSoFar: 0, wasSilent: false),
+            items: [],
+            lastCheckedAt: t0
+        ),
+        displayPower: .initial, now: t0
+    )
+    let updatingPopBlocks = try #require(updatingPopDoc["blocks"] as? [[String: Any]])
+    let updatingPopHeroes = updatingPopBlocks.filter { ($0["type"] as? String) == "hero" }
+    #expect(updatingPopHeroes.count == 1)
+    #expect(updatingPopHeroes.first?["id"] as? String == "pop-hero")
+    #expect(updatingPopHeroes.first?["unit"] as? String == "%")
 
     // 磁盘卡在三态里形态恒定（16 段电平），只有数值随采样变化。
     for (label, doc) in [("idle", idle), ("running", running), ("finished", finished)] {
@@ -2546,7 +2579,7 @@ func exhaustiveLayoutMatrixAndAntiBloat() throws {
     #expect(blocksPendingCollapsed.contains { ($0["id"] as? String) == "page-updates-summary" } == true)
     #expect(blocksPendingCollapsed.contains { ($0["id"] as? String) == "page-updates" } == false)
 
-    // Expanded shows full list + collapse/re-check bar
+    // Expanded shows tree-grouped list (2 group headers: AI Apps + CLIs, plus 15 indented item rows = 17)
     let expandedWithPending = MacMonitorPresenter.pageDocument(
         snapshot: snap,
         options: opts,
@@ -2558,7 +2591,11 @@ func exhaustiveLayoutMatrixAndAntiBloat() throws {
     )
     let blocksPendingExpanded = try #require(expandedWithPending["blocks"] as? [[String: Any]])
     let expandedList = try #require(blocksPendingExpanded.first { ($0["id"] as? String) == "page-updates" })
-    #expect((expandedList["rows"] as? [[String: Any]])?.count == 15)
+    let expandedRows = try #require(expandedList["rows"] as? [[String: Any]])
+    #expect(expandedRows.count == 17)
+    #expect(expandedRows.contains { ($0["id"] as? String) == "env-group-ai-apps" && ($0["indentLevel"] as? Int) == 0 })
+    #expect(expandedRows.contains { ($0["id"] as? String) == "env-group-cli" && ($0["indentLevel"] as? Int) == 0 })
+    #expect(expandedRows.filter { ($0["indentLevel"] as? Int) == 1 }.count == 15)
 
     // All up-to-date collapsed renders ONE quiet summary row at the very bottom (after page-processes)
     let collapsedAllLatest = MacMonitorPresenter.pageDocument(
@@ -3640,4 +3677,314 @@ func popoverOneScreenRules() throws {
         #expect(trace.allSatisfy { $0 >= 0 && $0 <= 1 })
         #expect((trace.max() ?? 0) == 1.0)
     }
+}
+
+// MARK: - Host v2.0.0+ Redesign & host.schedule Tests
+
+private final class SpyScheduleUpdater: EnvironmentUpdating, @unchecked Sendable {
+    private let lock = NSLock()
+    var checkCount = 0
+    var due = true
+
+    func configureDataDirectory(_ path: String?) {}
+    func currentState(now: Date) -> EnvironmentUpdateUIState { .empty }
+    func triggerCheck(
+        now: Date,
+        silentAutoUpdateAfterCheck: Bool,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onSilentCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool {
+        lock.withLock { checkCount += 1 }
+        return true
+    }
+    func triggerUpdateAll(
+        now: Date,
+        silent: Bool,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool { false }
+    func triggerUpdateItem(
+        itemID: String,
+        now: Date,
+        onStateChange: @escaping @Sendable (EnvironmentUpdateUIState) -> Void,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
+    ) -> Bool { false }
+    func shouldRunScheduledCheck(now: Date, intervalHours: Double) -> Bool {
+        lock.withLock { due }
+    }
+    func dismissBanner() {}
+    func cancel() {}
+}
+
+private final class SpyAIStorageGovernor: AIStorageGoverning, @unchecked Sendable {
+    private let lock = NSLock()
+    var forcedRefreshCount = 0
+
+    func currentState(now: Date) -> AIStorageGovernanceUIState { .empty }
+    func refreshIfNeeded(
+        now: Date,
+        force: Bool,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    ) {
+        if force {
+            lock.withLock { forcedRefreshCount += 1 }
+            onStateChange(.empty)
+        }
+    }
+    func cleanItem(
+        itemID: String,
+        retention: AIStorageRetentionPolicy,
+        deleteMode: AIStorageDeleteMode,
+        now: Date,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    ) {}
+    func revealItem(
+        itemID: String,
+        now: Date,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    ) {}
+    func dismissNotice() {}
+    func cancel() {}
+}
+
+@Test("Main page uses streamlined v2.0.0 visual vocabulary: laptop battery ring, fan fallback segments, unified disk usedFraction, and indentLevel trees")
+func mainPageStreamlinedV2VisualVocabularyAndTreeLists() throws {
+    let t0 = Date(timeIntervalSince1970: 9_100_000)
+    let base = makeFixtureSnapshot(now: t0)
+
+    // 1. Laptop snapshot: 6th card renders as 12-tick precision ring (`showsValue: true`) with explicit unit `%`
+    let laptopPower = PowerSnapshot(
+        hasBattery: true,
+        batteryPercent: 76,
+        isCharging: false,
+        isPluggedIn: false,
+        timeRemainingMinutes: 215,
+        cycleCount: 84,
+        healthPercent: 95,
+        condition: "正常",
+        batteryTempCelsius: 31.2,
+        adapterWatts: nil,
+        systemPowerWatts: 13.4,
+        batteryPowerWatts: 13.4
+    )
+    let extraDisk = DiskSnapshot(
+        name: "AI Models SSD",
+        mountPath: "/Volumes/AI-SSD",
+        totalBytes: 2_000_000_000_000,
+        availableBytes: 600_000_000_000,
+        purgeableBytes: 0,
+        isExternal: true,
+        smartStatus: .verified
+    )
+    let laptopSnapshot = MacSystemSnapshot(
+        timestamp: t0,
+        hardware: base.hardware,
+        cpu: base.cpu,
+        memory: base.memory,
+        gpu: base.gpu,
+        network: base.network,
+        diskIO: base.diskIO,
+        disks: [base.disks[0], extraDisk],
+        power: laptopPower,
+        sensors: base.sensors,
+        bluetoothDevices: base.bluetoothDevices,
+        topProcesses: base.topProcesses,
+        processCollectedAt: t0,
+        processAlerts: [],
+        zombieCount: 0,
+        zombieParents: [],
+        history: base.history
+    )
+
+    let mixedStorage = AIStorageGovernanceUIState(items: [
+        AIStorageGovernanceItem(
+            id: "codex-sessions",
+            category: .codexSessions,
+            titleZh: "Codex 会话日志",
+            titleEn: "Codex Sessions",
+            detailZh: "14 个会话文件",
+            detailEn: "14 session files",
+            symbol: "doc.text",
+            bytes: 3_000_000_000,
+            itemCount: 14,
+            rootPath: "/tmp/codex",
+            actionMode: .cleanableWithAgeFilter
+        ),
+        AIStorageGovernanceItem(
+            id: "db-bloat-antigravity",
+            category: .databaseBloat,
+            titleZh: "Antigravity 状态库",
+            titleEn: "Antigravity State DB",
+            detailZh: "只读预警 · 请在应用内管理",
+            detailEn: "Read-only advisory",
+            symbol: "cylinder.split.1x2",
+            bytes: 1_500_000_000,
+            itemCount: 1,
+            rootPath: "/tmp/ag.vscdb",
+            actionMode: .revealOnly
+        ),
+    ])
+
+    let laptopDoc = MacMonitorPresenter.pageDocument(
+        snapshot: laptopSnapshot,
+        options: MonitorOptions(),
+        supportsBarsBlock: true,
+        supportsFormAction: true,
+        locale: .zhHans,
+        aiStorage: mixedStorage,
+        now: t0
+    )
+    let blocks = try #require(laptopDoc["blocks"] as? [[String: Any]])
+    let metrics = try #require(blocks.first { ($0["id"] as? String) == "page-metrics" })
+    let items = try #require(metrics["items"] as? [[String: Any]])
+    #expect(items.count == 6)
+    // Every primary card must carry an SF Symbol
+    #expect(items.allSatisfy { ($0["symbol"] as? String)?.isEmpty == false })
+
+    let powerCard = try #require(items.first { ($0["id"] as? String) == "m-power" })
+    #expect(powerCard["unit"] as? String == "%")
+    let powerVisual = try #require(powerCard["visual"] as? [String: Any])
+    #expect(powerVisual["form"] as? String == "ring")
+    #expect(powerVisual["showsValue"] as? Bool == true)
+
+    let diskCard = try #require(items.first { ($0["id"] as? String) == "m-disk" })
+    #expect(diskCard["progress"] as? Double == base.disks[0].usedFraction)
+    #expect((diskCard["visual"] as? [String: Any])?["form"] as? String == "segments")
+    #expect(diskCard["unit"] as? String == "TB")
+
+    // AI Storage mixed cleanable + advisory emits 2-group indentLevel tree and zero dangling action bar
+    let storageBlock = try #require(blocks.first { ($0["id"] as? String) == "page-ai-storage" })
+    #expect(blocks.contains { ($0["id"] as? String) == "page-ai-storage-controls" } == false)
+    let storageRows = try #require(storageBlock["rows"] as? [[String: Any]])
+    #expect(storageRows.count == 4)
+    #expect(storageRows[0]["id"] as? String == "ai-storage-group-cleanable")
+    #expect(storageRows[0]["indentLevel"] as? Int == 0)
+    #expect(storageRows[1]["indentLevel"] as? Int == 1)
+    #expect((storageRows[1]["progress"] as? Double) != nil)
+    #expect(storageRows[2]["id"] as? String == "ai-storage-group-advisory")
+    #expect(storageRows[3]["indentLevel"] as? Int == 1)
+
+    // Peripherals with both extra volume + Bluetooth emits 2-group indentLevel tree with unified usedFraction
+    let periphBlock = try #require(blocks.first { ($0["id"] as? String) == "page-peripherals" })
+    let periphRows = try #require(periphBlock["rows"] as? [[String: Any]])
+    #expect(periphRows.contains { ($0["id"] as? String) == "periph-group-disks" && ($0["indentLevel"] as? Int) == 0 })
+    #expect(periphRows.contains { ($0["id"] as? String) == "periph-group-bt" && ($0["indentLevel"] as? Int) == 0 })
+    let extDiskRow = try #require(periphRows.first { ($0["id"] as? String) == "disk-/Volumes/AI-SSD" })
+    #expect(extDiskRow["indentLevel"] as? Int == 1)
+    #expect(extDiskRow["progress"] as? Double == extraDisk.usedFraction)
+
+    // 2. Desktop fan-only fallback (no battery, no systemPowerWatts, fan present) -> `m-fan` with 12-segment LED + `unit: "RPM"`
+    let fanOnlySnapshot = MacSystemSnapshot(
+        timestamp: t0,
+        hardware: base.hardware,
+        cpu: base.cpu,
+        memory: base.memory,
+        gpu: base.gpu,
+        network: base.network,
+        diskIO: base.diskIO,
+        disks: base.disks,
+        power: .empty,
+        sensors: base.sensors,
+        bluetoothDevices: [],
+        topProcesses: base.topProcesses,
+        processCollectedAt: t0,
+        processAlerts: [],
+        zombieCount: 0,
+        zombieParents: [],
+        history: base.history
+    )
+    let fanDoc = MacMonitorPresenter.pageDocument(snapshot: fanOnlySnapshot, options: MonitorOptions(), now: t0)
+    let fanBlocks = try #require(fanDoc["blocks"] as? [[String: Any]])
+    let fanItems = try #require(fanBlocks.first { ($0["id"] as? String) == "page-metrics" }?["items"] as? [[String: Any]])
+    let fanCard = try #require(fanItems.first { ($0["id"] as? String) == "m-fan" })
+    #expect(fanCard["unit"] as? String == "RPM")
+    #expect((fanCard["visual"] as? [String: Any])?["form"] as? String == "segments")
+    #expect((fanCard["visual"] as? [String: Any])?["segments"] as? Int == 12)
+    #expect(fanBlocks.contains { ($0["id"] as? String) == "page-peripherals" } == false)
+}
+
+@Test("Server registers host.schedule tasks on v2.0.0+ hosts, dispatches plugin.scheduleFired, and skips on legacy hosts")
+func hostScheduleRegistrationAndDispatchWithLegacyFallback() throws {
+    let t0 = Date(timeIntervalSince1970: 9_200_000)
+    let snapshot = makeFixtureSnapshot(now: t0)
+
+    // 1. Host v2.0.0+ advertising `host.schedule`
+    let captured = CapturedMessages()
+    let spyUpdater = SpyScheduleUpdater()
+    let spyStorage = SpyAIStorageGovernor()
+    let server = MacMonitorServer(
+        collector: MockCollector(snapshot: snapshot),
+        updater: spyUpdater,
+        aiStorage: spyStorage,
+        writer: { captured.append($0) },
+        enableTimer: false
+    )
+
+    server.handleMessageSync([
+        "id": "hs1",
+        "method": "plugin.handshake",
+        "params": [
+            "hostVersion": "2.0.0",
+            "hostCapabilities": ["ui.bars", "ui.form", "ui.visual", "host.schedule"],
+            "options": ["updateCheckHours": 4],
+        ],
+    ], now: t0)
+
+    let scheduleSets = captured.all().filter { ($0["method"] as? String) == "host.schedule.set" }
+    #expect(scheduleSets.count == 2)
+    let updSet = try #require(scheduleSets.first { (($0["params"] as? [String: Any])?["id"] as? String) == "ai-env-update-check" })
+    #expect((updSet["params"] as? [String: Any])?["kind"] as? String == "interval")
+    #expect((updSet["params"] as? [String: Any])?["everySeconds"] as? Int == 14_400)
+    let storageSet = try #require(scheduleSets.first { (($0["params"] as? [String: Any])?["id"] as? String) == "ai-storage-rescan" })
+    #expect((storageSet["params"] as? [String: Any])?["everySeconds"] as? Int == 1_800)
+
+    // Host JSON-RPC response to `host.schedule.set` must be silently ignored (zero error frame)
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "id": updSet["id"] as Any,
+        "result": ["id": "ai-env-update-check", "nextFireAt": "2026-12-09T14:00:00Z"],
+    ], now: t0.addingTimeInterval(0.1))
+    #expect(captured.all().contains { $0["error"] != nil } == false)
+
+    // Changing `updateCheckHours` re-syncs only `ai-env-update-check`
+    server.handleMessageSync([
+        "method": "plugin.optionsChanged",
+        "params": ["updateCheckHours": 12],
+    ], now: t0.addingTimeInterval(0.2))
+    let updatedSets = captured.all().filter { ($0["method"] as? String) == "host.schedule.set" }
+    #expect(updatedSets.count == 3)
+    #expect((updatedSets.last?["params"] as? [String: Any])?["everySeconds"] as? Int == 43_200)
+
+    // Dispatching `plugin.scheduleFired` triggers updater check & AI storage forced rescan + page invalidation
+    server.handleMessageSync([
+        "method": "plugin.scheduleFired",
+        "params": ["id": "ai-env-update-check", "scheduledFor": "2026-12-09T14:00:00Z", "lateBySeconds": 5],
+    ], now: t0.addingTimeInterval(1.0))
+    #expect(spyUpdater.checkCount == 1)
+
+    let invBefore = captured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }.count
+    server.handleMessageSync([
+        "method": "plugin.scheduleFired",
+        "params": ["id": "ai-storage-rescan", "scheduledFor": "2026-12-09T14:30:00Z", "lateBySeconds": 0],
+    ], now: t0.addingTimeInterval(2.0))
+    #expect(spyStorage.forcedRefreshCount == 1)
+    let invAfter = captured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }.count
+    #expect(invAfter == invBefore + 1)
+
+    // 2. Legacy host without `host.schedule` capability must NOT emit `host.schedule.set`
+    let legacyCaptured = CapturedMessages()
+    let legacyServer = MacMonitorServer(
+        collector: MockCollector(snapshot: snapshot),
+        writer: { legacyCaptured.append($0) },
+        enableTimer: false
+    )
+    legacyServer.handleMessageSync([
+        "id": "hs-legacy",
+        "method": "plugin.handshake",
+        "params": [
+            "hostVersion": "1.3.8",
+            "hostCapabilities": ["ui.bars", "ui.bentoMetrics"],
+        ],
+    ], now: t0)
+    #expect(legacyCaptured.all().contains { ($0["method"] as? String) == "host.schedule.set" } == false)
 }
