@@ -34,7 +34,7 @@ struct TaskRenderFingerprint: Equatable, Sendable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.1.1"
+    static let pluginVersion = "1.1.2"
 
     static func isEnglish(_ locale: String) -> Bool {
         locale.lowercased().hasPrefix("en")

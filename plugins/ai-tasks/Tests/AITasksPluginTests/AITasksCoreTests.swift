@@ -858,6 +858,33 @@ func handshakeLocaleAndAdaptivePolling() {
     #expect(server.scheduledPollInterval == AITasksServer.idlePollInterval)
 }
 
+@Test("native Darwin KERN_PROCARGS2 parser and PROC_PIDVNODEPATHINFO cwd work without subprocesses")
+func nativeDarwinProcessCollectorPrimitives() {
+    var payload: [UInt8] = []
+    var argc: Int32 = 3
+    withUnsafeBytes(of: &argc) { payload.append(contentsOf: $0) }
+    payload.append(contentsOf: "/opt/homebrew/bin/node".utf8)
+    payload.append(contentsOf: [0, 0, 0, 0]) // exec_path NUL + padding NULs
+    payload.append(contentsOf: "node".utf8); payload.append(0)
+    payload.append(contentsOf: "/Users/lee/.npm/@anthropic-ai/claude-code/cli.js".utf8); payload.append(0)
+    payload.append(contentsOf: "--resume".utf8); payload.append(0)
+    payload.append(contentsOf: "ENV=1".utf8); payload.append(0)
+
+    let parsed = AgentProcessCollector.parseProcArgs2(payload, byteCount: payload.count)
+    #expect(parsed == "node /Users/lee/.npm/@anthropic-ai/claude-code/cli.js --resume")
+    #expect(AgentProcessCollector.parseProcArgs2([0, 0], byteCount: 2) == nil)
+
+    let selfCwd = AgentProcessCollector.currentWorkingDirectory(pid: getpid())
+    #expect(selfCwd != nil)
+    #expect(selfCwd?.hasPrefix("/") == true)
+
+    let liveCollector = AgentProcessCollector()
+    let first = liveCollector.collect(showProject: true)
+    let second = liveCollector.collect(showProject: true)
+    #expect(first != nil)
+    #expect(second != nil)
+}
+
 private final class StubCollector: AgentProcessCollecting, @unchecked Sendable {
     var snapshot = AITaskSnapshot.empty
     func collect(showProject: Bool) -> AITaskSnapshot? { snapshot }
