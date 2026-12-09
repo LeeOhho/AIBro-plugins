@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.frosted-day",
+  "name": "霜雾玻璃·浅",
+  "nameEn": "Frosted Glass Light",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "原生 macOS 毛玻璃通透材质、柔和 12pt 圆角与轻盈悬浮阴影。",
+  "summaryEn": "Native macOS vibrancy frosted glass, soft 12pt corners, and subtle elevation.",
+  "minHostVersion": "2.2.0",
+  "polarity": "light",
+  "colors": {
+    "canvas": "#F4F6FA",
+    "sidebar": "#EDF1F7",
+    "surface": "#FFFFFF",
+    "well": "#E8EDF5",
+    "text": "#111827",
+    "secondaryText": "#4B5563",
+    "accent": "#0066CC",
+    "border": "#D1D9E6",
+    "overrides": {
+      "onPrimary": "#FFFFFF"
+    }
+  },
+  "material": {
+    "window": "vibrancyGlass",
+    "sidebar": "vibrancyGlass",
+    "popover": "vibrancyGlass",
+    "glassTintOpacity": 0.68,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "rounded",
+    "customFontName": null,
+    "numericDesign": "rounded"
+  },
+  "geometry": {
+    "cardRadius": 12,
+    "controlRadius": 7,
+    "borderWidth": 0.65,
+    "shadowStyle": "subtle"
+  }
+}

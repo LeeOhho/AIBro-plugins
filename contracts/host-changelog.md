@@ -21,8 +21,20 @@
 | 纯微内核收口（移除宿主旧业务页与 Protobuf） | 宿主仅保留「插件中心 + 设置」 | `v1.4.0` |
 | 宿主定时原语（幂等时间槽 + 唤醒合并） | `host.schedule`（`set` / `cancel` / `list`）+ `plugin.scheduleFired` | `v2.0.0` | 需检测 `hostCapabilities.contains("host.schedule")`，缺省保留自建定时 |
 | 受控沙箱网页微应用（零进程 `webApp` + `ui.webView` 块） | `ui.webView` / `manifest.webApp` + 权限 `ui.webView` | `v2.1.0` | 需设置 `minHostVersion: "2.1.0"` 或检测 `hostCapabilities.contains("ui.webView")` |
+| 深度主题插件化与双管理架构（`theme-spec.md` v1） | 左侧「插件管理 + 主题管理」，主题包扩展 `--aibro-radius` / `--aibro-font-family` / `--aibro-material` | `v2.2.0` | 插件协议仍为 v1（现有插件零改动，自动随深度主题换肤） |
 
 ---
+
+## v2.2.0（2026-12-09）
+
+- **深度主题插件化与双管理架构（插件协议仍为 v1，完全向后兼容 `v2.1.0`）**：
+  - 宿主左侧栏系统区拆分为平等的一级入口：**插件管理**、**主题管理**与**设置**；设置页移走原 16 色悬浮色卡，收敛为极简当前主题状态与直达「主题管理」链接。
+  - 新增独立主题包合同 `Contracts/theme-spec.md`（`themeSchemaVersion: 1`，零可执行代码）：支持语义配色、表面材质（哑光 / macOS 原生 `NSVisualEffectView` 毛玻璃 / 轻颗粒 / 本地纹理图 ≤ 2 MiB）、字体族（系统已装字体 + 通用族）、圆角与阴影配置；基座仅保留 **3 套不可卸载保底主题**（暖白 / 暖炭 / 纯白），其余 13 套迁入官方主题市场（老用户升级自动无损保留当前主题）。
+  - 主题管理页支持「固定单一主题」与「跟随系统（自由指定任意已装浅色主题 + 深色主题配对）」，并内置可视化「主题工坊」（克隆微调、实时窗口与弹层预览、WCAG 对比度校验、一键导入导出 `.aibrotheme.json` / `.aibrotheme.tar.gz`）及官方 / 社区 / 第三方主题源。
+  - 向 `webApp` 沙箱网页微应用额外注入 `--aibro-radius`、`--aibro-control-radius`、`--aibro-font-family` 与 `--aibro-material` CSS 变量，使网页微应用与原生声明式插件同步跟随深度主题换肤。
+- **插件适配建议**：
+  - 现有所有声明式插件无需改动，继续使用 `AIBroDesignSystem` 语义 `tone` 与标准块即可自动适配哑光、毛玻璃、纹理与自定义字体主题；
+  - `webApp` 插件可在 `injectCSS` 中额外读取 `--aibro-radius` 与 `--aibro-font-family` 进一步贴合用户所选深度主题。
 
 ## v2.1.0（2026-12-09）
 

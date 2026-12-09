@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.mocha",
+  "name": "拿铁焦糖",
+  "nameEn": "Caramel Latte",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "烘焙咖啡奶沫纸感，搭配深意式浓缩棕强调色。",
+  "summaryEn": "Roasted oat-latte paper surface with deep espresso accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "light",
+  "colors": {
+    "canvas": "#F2EAE1",
+    "sidebar": "#E9DFD4",
+    "surface": "#FCF9F5",
+    "well": "#E6DBC9",
+    "text": "#2A2018",
+    "secondaryText": "#625244",
+    "accent": "#5C3D28",
+    "border": "#CEBFA8",
+    "overrides": {
+      "tertiaryText": "#AA9887",
+      "onPrimary": "#FFFFFF",
+      "primaryFillHovered": "#734D34",
+      "success": "#1E7E4C",
+      "warning": "#8E5610",
+      "warningIndicator": "#B87B3B",
+      "failure": "#C1473B",
+      "separator": "#DCD0C2",
+      "field": "#FFFFFF",
+      "navigationSelected": "#E2D6C8",
+      "choiceSelected": "#FCF9F5",
+      "objectSubtle": "#F4ECE3",
+      "objectSelected": "#E0D4C6",
+      "controlHovered": "#ECE2D6",
+      "controlPressed": "#DDD0C1",
+      "keycapBottom": "#B2A089",
+      "popoverOuterFrame": "#C6B7A4",
+      "popoverInnerFrame": "#F8F3EC"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

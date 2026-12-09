@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.editorial",
+  "name": "现代留白",
+  "nameEn": "Editorial",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "瑞士现代排版冷灰留白，纯黑主视觉克制锐利。",
+  "summaryEn": "Swiss editorial cool light gray canvas with sharp monochrome accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "light",
+  "colors": {
+    "canvas": "#F4F5F7",
+    "sidebar": "#ECEEF2",
+    "surface": "#FFFFFF",
+    "well": "#E9EBF0",
+    "text": "#111318",
+    "secondaryText": "#565D6B",
+    "accent": "#18181B",
+    "border": "#D1D5DF",
+    "overrides": {
+      "tertiaryText": "#9CA3AF",
+      "onPrimary": "#FFFFFF",
+      "primaryFillHovered": "#2E2E35",
+      "success": "#15803D",
+      "warning": "#9A5600",
+      "warningIndicator": "#C77A08",
+      "failure": "#DC2626",
+      "separator": "#DFE2EA",
+      "field": "#FFFFFF",
+      "navigationSelected": "#E5E7EE",
+      "choiceSelected": "#FFFFFF",
+      "objectSubtle": "#F7F8FA",
+      "objectSelected": "#E2E5EC",
+      "controlHovered": "#EFF1F5",
+      "controlPressed": "#E0E3EB",
+      "keycapBottom": "#B6BCC9",
+      "popoverOuterFrame": "#C9CED9",
+      "popoverInnerFrame": "#F8F9FB"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

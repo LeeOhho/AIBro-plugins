@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.midnight",
+  "name": "暗夜高定",
+  "nameEn": "Midnight",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "冷调暗夜深黑表面与银白高反差主按键。",
+  "summaryEn": "Cool obsidian midnight dark surface with crisp silver-white accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "dark",
+  "colors": {
+    "canvas": "#090A0D",
+    "sidebar": "#0E1015",
+    "surface": "#14161D",
+    "well": "#1A1D26",
+    "text": "#F4F5F7",
+    "secondaryText": "#969BAA",
+    "accent": "#F4F5F7",
+    "border": "#2C3140",
+    "overrides": {
+      "tertiaryText": "#5C6170",
+      "onPrimary": "#0B0C0F",
+      "primaryFillHovered": "#FFFFFF",
+      "primaryFillPressed": "#DCE0E8",
+      "success": "#34D399",
+      "warning": "#E5B96B",
+      "failure": "#FB7185",
+      "separator": "#222633",
+      "field": "#101218",
+      "navigationSelected": "#1C202B",
+      "choiceSelected": "#242936",
+      "objectSubtle": "#1A1D26",
+      "objectSelected": "#232734",
+      "controlHovered": "#1E222D",
+      "controlPressed": "#282D3B",
+      "keycapBottom": "#41485C",
+      "popoverOuterFrame": "#363C4E",
+      "popoverInnerFrame": "#191C25"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

@@ -180,7 +180,7 @@
 
 ### 3.5 受控沙箱网页微应用（`ui.webView` 与零进程 `manifest.webApp`，`v2.1.0+`）
 
-AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍为 `1`，完全向后兼容），允许插件开发者以两种模式在菜单栏弹层或主窗口侧栏中承载外部 HTTPS 轻工具网页（如翻译、词典、AI 对话、速查表等）。所有网页均由宿主隔离模块调用 macOS 系统 `WKWebView` 按需渲染（零 Chromium、冷启动零实例、最多 2 个活跃实例 LRU 自动回收）。
+AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍为 `1`，完全向后兼容），允许插件开发者以两种模式在菜单栏弹层或主窗口侧栏中承载外部 HTTPS 轻工具网页（如翻译、词典、AI 对话、速查表等）。所有网页均由宿主隔离模块调用 macOS 系统 `WKWebView` 按需渲染（零 Chromium、冷启动零实例、最多 3 个活跃实例 LRU 自动回收）。
 
 #### 模式 A：零进程纯清单模式（`manifest.webApp` — 推荐用于纯网页封装）
 
@@ -235,12 +235,13 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍
   "webApp": {
     "url": "https://translate.google.com/?sl=auto&tl=zh-CN",
     "allowedOrigins": ["https://translate.google.com"],
-    "popoverWidth": 420,
-    "popoverHeight": 500,
-    "userAgent": "mobile",
-    "injectCSS": "header, footer { display: none !important; }",
-    "showsToolbar": true,
-    "allowPin": true
+    "popoverWidth": 480,
+    "popoverHeight": 540,
+    "userAgent": "desktop",
+    "injectCSS": "body { background: var(--aibro-canvas) !important; color: var(--aibro-text) !important; } header, footer { display: none !important; }",
+    "showsToolbar": false,
+    "allowPin": true,
+    "resizable": true
   }
 }
 ```

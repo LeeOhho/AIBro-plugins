@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.bamboo",
+  "name": "江南竹影",
+  "nameEn": "Bamboo Mist",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "淡雅竹青纸感画布配深松柏绿强调色，护眼安静。",
+  "summaryEn": "Calm pale bamboo-mist paper with deep botanical green accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "light",
+  "colors": {
+    "canvas": "#EEF3EE",
+    "sidebar": "#E5ECE5",
+    "surface": "#FAFDF9",
+    "well": "#E1EAE1",
+    "text": "#18261F",
+    "secondaryText": "#516459",
+    "accent": "#1F4D3A",
+    "border": "#C3D3C3",
+    "overrides": {
+      "tertiaryText": "#8FA197",
+      "onPrimary": "#FFFFFF",
+      "primaryFillHovered": "#2A634B",
+      "success": "#16804A",
+      "warning": "#8C5F12",
+      "warningIndicator": "#A9823B",
+      "failure": "#C64844",
+      "separator": "#D4E0D4",
+      "field": "#FFFFFF",
+      "navigationSelected": "#DCE7DC",
+      "choiceSelected": "#FAFDF9",
+      "objectSubtle": "#F0F5F0",
+      "objectSelected": "#DCE6DC",
+      "controlHovered": "#E6EFE6",
+      "controlPressed": "#D7E3D7",
+      "keycapBottom": "#A6BBA6",
+      "popoverOuterFrame": "#BDCEBD",
+      "popoverInnerFrame": "#F4F9F4"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

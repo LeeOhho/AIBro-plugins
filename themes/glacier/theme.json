@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.glacier",
+  "name": "冰川钛灰",
+  "nameEn": "Glacier Titanium",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "冷峻钛金属深灰面板，冰蓝高辨识度强调色。",
+  "summaryEn": "Machined titanium dark slate with crisp glacier-blue accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "dark",
+  "colors": {
+    "canvas": "#111317",
+    "sidebar": "#16191F",
+    "surface": "#1E2228",
+    "well": "#232830",
+    "text": "#F8FAFC",
+    "secondaryText": "#A2ADBC",
+    "accent": "#8EC5FC",
+    "border": "#373E4A",
+    "overrides": {
+      "tertiaryText": "#6C7787",
+      "onPrimary": "#0F141B",
+      "primaryFillHovered": "#93C5FD",
+      "success": "#34D399",
+      "warning": "#F0BA5A",
+      "failure": "#FB7185",
+      "separator": "#2B303A",
+      "field": "#181B21",
+      "navigationSelected": "#262B34",
+      "choiceSelected": "#303742",
+      "objectSubtle": "#232830",
+      "objectSelected": "#2C323B",
+      "controlHovered": "#282E37",
+      "controlPressed": "#323944",
+      "keycapBottom": "#4C5565",
+      "popoverOuterFrame": "#424A58",
+      "popoverInnerFrame": "#22272E"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.frosted-night",
+  "name": "霜雾玻璃·深",
+  "nameEn": "Frosted Glass Dark",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "深邃 macOS 暗夜毛玻璃材质、柔和圆角与高对比冰蓝点缀。",
+  "summaryEn": "Deep macOS dark vibrancy glass with soft corners and crisp glacier blue accent.",
+  "minHostVersion": "2.2.0",
+  "polarity": "dark",
+  "colors": {
+    "canvas": "#141821",
+    "sidebar": "#10141C",
+    "surface": "#1D2330",
+    "well": "#181D28",
+    "text": "#F3F6FC",
+    "secondaryText": "#9CA8BE",
+    "accent": "#5AC8FA",
+    "border": "#303A4F",
+    "overrides": {
+      "onPrimary": "#0A141E"
+    }
+  },
+  "material": {
+    "window": "vibrancyGlass",
+    "sidebar": "vibrancyGlass",
+    "popover": "vibrancyGlass",
+    "glassTintOpacity": 0.68,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "rounded",
+    "customFontName": null,
+    "numericDesign": "rounded"
+  },
+  "geometry": {
+    "cardRadius": 12,
+    "controlRadius": 7,
+    "borderWidth": 0.65,
+    "shadowStyle": "subtle"
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.pure-dark",
+  "name": "纯黑",
+  "nameEn": "Pure Black",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "OLED 纯黑高对比面板，配国际信号橙强调色。",
+  "summaryEn": "OLED #000000 true black canvas with Signal Orange accent.",
+  "minHostVersion": "2.2.0",
+  "polarity": "dark",
+  "colors": {
+    "canvas": "#000000",
+    "sidebar": "#070707",
+    "surface": "#0D0D0D",
+    "well": "#181818",
+    "text": "#EDEDED",
+    "secondaryText": "#949499",
+    "accent": "#FF6226",
+    "border": "#262626",
+    "overrides": {
+      "tertiaryText": "#66666B",
+      "onPrimary": "#0A0A0A",
+      "primaryFill": "#FF6226",
+      "primaryFillHovered": "#FF743D",
+      "primaryFillPressed": "#E6521A",
+      "success": "#30D158",
+      "warning": "#FFB340",
+      "warningIndicator": "#FFB340",
+      "failure": "#FF554A",
+      "separator": "#1F1F1F",
+      "field": "#090909",
+      "navigationSelected": "#161616",
+      "choiceSelected": "#242424",
+      "objectSubtle": "#0A0A0A",
+      "objectSelected": "#1E1E1E",
+      "controlHovered": "#1C1C1C",
+      "controlPressed": "#262626",
+      "keycapBottom": "#3D3D3D",
+      "popoverOuterFrame": "#333333",
+      "popoverInnerFrame": "#141414"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

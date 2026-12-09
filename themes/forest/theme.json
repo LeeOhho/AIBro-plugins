@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.forest",
+  "name": "松烟墨夜",
+  "nameEn": "Pine Ink",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "幽深墨绿夜间画布，配祖母绿微光强调色。",
+  "summaryEn": "Deep pine-ink dark canvas with luminous emerald accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "dark",
+  "colors": {
+    "canvas": "#08110E",
+    "sidebar": "#0C1713",
+    "surface": "#111E1A",
+    "well": "#152520",
+    "text": "#EFF6F2",
+    "secondaryText": "#92ADA2",
+    "accent": "#34D399",
+    "border": "#263E36",
+    "overrides": {
+      "tertiaryText": "#5A7368",
+      "onPrimary": "#06140F",
+      "success": "#34D399",
+      "warning": "#DFBA6F",
+      "failure": "#FB7185",
+      "separator": "#1D2F29",
+      "field": "#0D1915",
+      "navigationSelected": "#182A24",
+      "choiceSelected": "#1F342E",
+      "objectSubtle": "#152520",
+      "objectSelected": "#1D302A",
+      "controlHovered": "#1A2C26",
+      "controlPressed": "#233831",
+      "keycapBottom": "#39574C",
+      "popoverOuterFrame": "#2E4B41",
+      "popoverInnerFrame": "#14241F"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

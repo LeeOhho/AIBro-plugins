@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.abyss",
+  "name": "深海极光",
+  "nameEn": "Abyss Aurora",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "深海幽蓝夜间画布，搭配极光青绿强调色。",
+  "summaryEn": "Deep ocean abyss dark slate with aurora teal accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "dark",
+  "colors": {
+    "canvas": "#081016",
+    "sidebar": "#0C161E",
+    "surface": "#111E28",
+    "well": "#152430",
+    "text": "#F0FAFC",
+    "secondaryText": "#95B0BE",
+    "accent": "#45DFC8",
+    "border": "#253E52",
+    "overrides": {
+      "tertiaryText": "#5F7987",
+      "onPrimary": "#06181A",
+      "primaryFillHovered": "#5EEAD4",
+      "success": "#34D399",
+      "warning": "#E8BD6C",
+      "failure": "#FB7185",
+      "separator": "#1B2E3D",
+      "field": "#0D1821",
+      "navigationSelected": "#182A37",
+      "choiceSelected": "#1F3445",
+      "objectSubtle": "#152430",
+      "objectSelected": "#1C303F",
+      "controlHovered": "#192B39",
+      "controlPressed": "#22384A",
+      "keycapBottom": "#385770",
+      "popoverOuterFrame": "#2E4C63",
+      "popoverInnerFrame": "#14232F"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

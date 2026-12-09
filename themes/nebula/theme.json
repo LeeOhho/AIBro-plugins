@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.nebula",
+  "name": "暮紫星云",
+  "nameEn": "Dusk Nebula",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "暗夜星云深紫底色，柔和薰衣草紫强调色。",
+  "summaryEn": "Deep twilight violet canvas paired with soft lavender accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "dark",
+  "colors": {
+    "canvas": "#0C0A15",
+    "sidebar": "#110E1D",
+    "surface": "#171426",
+    "well": "#1C182E",
+    "text": "#F4F2FA",
+    "secondaryText": "#A39CBE",
+    "accent": "#A78BFA",
+    "border": "#322B4E",
+    "overrides": {
+      "tertiaryText": "#686182",
+      "onPrimary": "#0D0A18",
+      "success": "#34D399",
+      "warning": "#E5B97A",
+      "failure": "#FB7185",
+      "separator": "#25203A",
+      "field": "#131020",
+      "navigationSelected": "#201B34",
+      "choiceSelected": "#292342",
+      "objectSubtle": "#1C182E",
+      "objectSelected": "#26213D",
+      "controlHovered": "#221D37",
+      "controlPressed": "#2D2748",
+      "keycapBottom": "#473E6B",
+      "popoverOuterFrame": "#3C345C",
+      "popoverInnerFrame": "#1B172C"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

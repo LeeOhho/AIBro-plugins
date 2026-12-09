@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.ocean",
+  "name": "海盐晴空",
+  "nameEn": "Salt Sky",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "清爽低饱和海盐蓝灰纸感画布，配深海军蓝强调色。",
+  "summaryEn": "Crisp sea-salt pale blue paper canvas with deep navy accent.",
+  "minHostVersion": "2.2.0",
+  "polarity": "light",
+  "colors": {
+    "canvas": "#EEF3F8",
+    "sidebar": "#E5ECF4",
+    "surface": "#FBFCFE",
+    "well": "#E2EAF3",
+    "text": "#132030",
+    "secondaryText": "#4E6178",
+    "accent": "#1B4B82",
+    "border": "#C6D3E2",
+    "overrides": {
+      "tertiaryText": "#8C9EB2",
+      "onPrimary": "#FFFFFF",
+      "primaryFillHovered": "#2A6AB3",
+      "success": "#148256",
+      "warning": "#9A5800",
+      "warningIndicator": "#C47608",
+      "failure": "#C9454A",
+      "separator": "#D6E0EC",
+      "field": "#FFFFFF",
+      "navigationSelected": "#DCE6F1",
+      "choiceSelected": "#FBFCFE",
+      "objectSubtle": "#F1F5FA",
+      "objectSelected": "#DCE5F0",
+      "controlHovered": "#E7EFF7",
+      "controlPressed": "#D8E3EE",
+      "keycapBottom": "#AABBD0",
+      "popoverOuterFrame": "#BFCEDD",
+      "popoverInnerFrame": "#F5F8FC"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.sakura",
+  "name": "晚霞蜜桃",
+  "nameEn": "Sunset Peach",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "柔和暖粉纸感表面配玫瑰莓红强调色，温柔不腻。",
+  "summaryEn": "Soft warm rose-peach paper with muted berry-crimson accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "light",
+  "colors": {
+    "canvas": "#F8F0EE",
+    "sidebar": "#F0E6E3",
+    "surface": "#FFFDFC",
+    "well": "#EFE3E0",
+    "text": "#2C1D1B",
+    "secondaryText": "#6A5450",
+    "accent": "#9E4757",
+    "border": "#D6C4BF",
+    "overrides": {
+      "tertiaryText": "#B09995",
+      "onPrimary": "#FFFFFF",
+      "primaryFillHovered": "#B5625A",
+      "success": "#1D8254",
+      "warning": "#9A5600",
+      "warningIndicator": "#B5625A",
+      "failure": "#C83E4D",
+      "separator": "#E4D6D2",
+      "field": "#FFFFFF",
+      "navigationSelected": "#EBDDD9",
+      "choiceSelected": "#FFFDFC",
+      "objectSubtle": "#FAF2F0",
+      "objectSelected": "#E8DBD7",
+      "controlHovered": "#F3E8E5",
+      "controlPressed": "#E6D7D3",
+      "keycapBottom": "#BBA59F",
+      "popoverOuterFrame": "#D0BDB7",
+      "popoverInnerFrame": "#FBF6F4"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}

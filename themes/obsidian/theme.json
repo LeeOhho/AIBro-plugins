@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "com.aibro.theme.obsidian",
+  "name": "暖纸黑卡",
+  "nameEn": "Warm Obsidian",
+  "version": "1.0.0",
+  "author": "AI Bro",
+  "summary": "米黄典藏纸质底色与墨黑主按键的杂志对比质感。",
+  "summaryEn": "Archival warm paper canvas paired with crisp ink-black accents.",
+  "minHostVersion": "2.2.0",
+  "polarity": "light",
+  "colors": {
+    "canvas": "#F3F0E8",
+    "sidebar": "#EAE6DC",
+    "surface": "#FCFBF8",
+    "well": "#E6E2D7",
+    "text": "#1A1917",
+    "secondaryText": "#5F5B53",
+    "accent": "#181A20",
+    "border": "#CFC9B9",
+    "overrides": {
+      "tertiaryText": "#A39D93",
+      "onPrimary": "#FFFFFF",
+      "primaryFillHovered": "#2B2E38",
+      "success": "#15803D",
+      "warning": "#8F5E0A",
+      "warningIndicator": "#C28E3B",
+      "failure": "#C83E3B",
+      "separator": "#DCD7CA",
+      "field": "#FFFFFF",
+      "navigationSelected": "#E3DFD3",
+      "choiceSelected": "#FCFBF8",
+      "objectSubtle": "#F4F1E9",
+      "objectSelected": "#E1DDD1",
+      "controlHovered": "#ECE8DE",
+      "controlPressed": "#DFDACD",
+      "keycapBottom": "#B3AC9A",
+      "popoverOuterFrame": "#C8C2B2",
+      "popoverInnerFrame": "#F7F5EE"
+    }
+  },
+  "material": {
+    "window": "matte",
+    "sidebar": "matte",
+    "popover": "matte",
+    "glassTintOpacity": 0.72,
+    "grainOpacity": 0.0,
+    "texture": null
+  },
+  "typography": {
+    "family": "systemSans",
+    "customFontName": null,
+    "numericDesign": "default"
+  },
+  "geometry": {
+    "cardRadius": 8,
+    "controlRadius": 4,
+    "borderWidth": 0.75,
+    "shadowStyle": "none"
+  }
+}
