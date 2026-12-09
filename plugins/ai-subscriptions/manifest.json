@@ -3,8 +3,8 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.6.1",
-  "minHostVersion": "1.2.2",
+  "version": "1.6.2",
+  "minHostVersion": "2.2.0",
   "summary": "只读监测本机 AI 订阅与自定义 API 额度。",
   "summaryEn": "Track local AI subscriptions and custom API quotas.",
   "icon": "key.horizontal",
@@ -16,7 +16,8 @@
     "kind": "executable",
     "entry": "bin/aibro-plugin-ai-subscriptions",
     "transport": "stdio-jsonrpc",
-    "lifecycle": "resident"
+    "lifecycle": "on-demand",
+    "idleTimeoutSeconds": 300
   },
   "capabilities": [
     "quota.codex",
