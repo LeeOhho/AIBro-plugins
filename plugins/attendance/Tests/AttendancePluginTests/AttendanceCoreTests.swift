@@ -353,7 +353,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.0.6")
+        #expect(hs["pluginVersion"] as? String == "1.1.0")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -398,7 +398,7 @@ struct AttendanceCoreTests {
         #expect((pageAfterIn["subtitle"] as? String)?.contains("10:30") == true)
         #expect(countPrimaryActions(in: pageAfterIn) <= 1)
 
-        // 5. Second Punch at 18:00 -> records latest as clock-out; button transitions to calm secondary
+        // 5. Second Punch at 18:00 -> updates latest punch while KEEPING today's live timer running (Plan A)
         let midOut = makeDate(2026, 12, 7, 18, 0, cal: cal)
         server.handleMessageSync([
             "jsonrpc": "2.0",
@@ -408,8 +408,9 @@ struct AttendanceCoreTests {
         ], now: midOut)
         let pageAfterMidOut = try #require(recorder.response(for: 50))
         #expect((pageAfterMidOut["subtitle"] as? String)?.contains("10:30–18:00") == true)
+        #expect((pageAfterMidOut["subtitle"] as? String)?.contains("在岗 7h 30m") == true)
 
-        // 5b. Third Punch at 19:00 -> keeps earliest 10:30 and updates latest clock-out to 19:00!
+        // 5b. Third Punch at 19:00 -> keeps earliest 10:30, updates latest to 19:00, and keeps live working state!
         let later = makeDate(2026, 12, 7, 19, 0, cal: cal)
         server.handleMessageSync([
             "jsonrpc": "2.0",
@@ -420,8 +421,9 @@ struct AttendanceCoreTests {
         let pageAfterOut = try #require(recorder.response(for: 5))
         let actionsAfterOut = try #require(pageAfterOut["headerActions"] as? [[String: Any]])
         #expect(actionsAfterOut.count == 1)
-        #expect(actionsAfterOut[0]["style"] as? String == "secondary")
+        #expect(actionsAfterOut[0]["style"] as? String == "primary")
         #expect((pageAfterOut["subtitle"] as? String)?.contains("10:30–19:00") == true)
+        #expect((pageAfterOut["subtitle"] as? String)?.contains("在岗 8h 30m") == true)
 
         // 6. Manual edit via Host-shaped form payload (`payload.values`)
         server.handleMessageSync([
@@ -444,9 +446,9 @@ struct AttendanceCoreTests {
         let pageEdited = try #require(recorder.response(for: 6))
         let subtitleEdited = try #require(pageEdited["subtitle"] as? String)
         #expect(subtitleEdited.contains("09:00–18:30"))
-        #expect(subtitleEdited.contains("9.5h"))
+        #expect(subtitleEdited.contains("10h 00m"))
 
-        // 7. Switch locale to English -> page & menubar update cleanly
+        // 7. Switch locale to English -> page & menubar update cleanly (live elapsed 09:00 -> 19:00 = 10h00m)
         server.handleMessageSync([
             "jsonrpc": "2.0",
             "method": "plugin.localeChanged",
@@ -461,7 +463,7 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "menubar.render", "params": [:]], now: later)
         let enMenu = try #require(recorder.response(for: 8))
         #expect(enMenu["pluginName"] as? String == "Attendance")
-        #expect(enMenu["compactText"] as? String == "9.5h")
+        #expect(enMenu["compactText"] as? String == "10h00m")
     }
 
     @Test("Manifest satisfies zero-config and bilingual contract")
@@ -478,7 +480,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.0.6")
+        #expect(manifest["version"] as? String == "1.1.0")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let options = try #require(manifest["optionsSchema"] as? [Any])
         #expect(options.isEmpty) // Zero-config Direction A discipline
@@ -1042,6 +1044,281 @@ struct AttendanceCoreTests {
         #expect(normalEarly.kind == .clockedIn)
         #expect(normalEarly.record.date == "2026-12-13")
         #expect(normalEarly.record.clockInMinutes == 4 * 60 + 30)
+    }
+
+    @Test("Plan A: repeated punches never stop today's live work timer and settle into monthly average next day")
+    func repeatedPunchesStayLiveAndSettleNextDay() throws {
+        let cal = makeShanghaiCalendar()
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: makeDate(2026, 12, 9, 9, 0, cal: cal)
+        )
+
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans"],
+        ], now: makeDate(2026, 12, 9, 9, 0, cal: cal))
+
+        // Seed yesterday (Dec 8) settled shift: 09:00–18:00 (9.0h = 540m)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 2, "method": "page.action",
+            "params": ["actionId": "edit-day-2026-12-08", "payload": ["date": "2026-12-08", "values": ["clockIn": "09:00", "clockOut": "18:00"]]],
+        ], now: makeDate(2026, 12, 9, 9, 0, cal: cal))
+
+        // 1. First punch at 09:00
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 3, "method": "page.action",
+            "params": ["actionId": "punch"],
+        ], now: makeDate(2026, 12, 9, 9, 0, cal: cal))
+
+        // 2. Second (mid-day) punch at 10:15
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 4, "method": "page.action",
+            "params": ["actionId": "punch"],
+        ], now: makeDate(2026, 12, 9, 10, 15, cal: cal))
+
+        // 3. At 14:30 (4h15m AFTER the 2nd punch!):
+        //    - Live work duration MUST still be counting (09:00 -> 14:30 = 5h 30m), NOT frozen at 1h 15m!
+        //    - Monthly average MUST stay 9.0h (1 settled day), NOT polluted by today's mid-day 1h 15m!
+        let afternoon = makeDate(2026, 12, 9, 14, 30, cal: cal)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "menubar.render", "params": [:]], now: afternoon)
+        let menu = try #require(recorder.response(for: 5))
+        #expect(menu["compactText"] as? String == "5h30m")
+        #expect(menu["standardText"] as? String == "在岗 5h30m")
+        #expect((menu["detailedText"] as? String)?.contains("末卡 10:15") == true)
+        #expect(menu["tone"] as? String == "healthy")
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "popover.render", "params": [:]], now: afternoon)
+        let pop = try #require(recorder.response(for: 6))
+        let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
+        let popHero = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-today-hero" })
+        #expect(popHero["value"] as? String == "5h 30m")
+        #expect((popHero["subtitle"] as? String)?.contains("首 09:00 · 末 10:15") == true)
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.render", "params": [:]], now: afternoon)
+        let page = try #require(recorder.response(for: 7))
+        let pageBlocks = try #require(page["blocks"] as? [[String: Any]])
+        let kpis = try #require(pageBlocks.first { ($0["id"] as? String) == "attendance-kpis" })
+        let kpiItems = try #require(kpis["items"] as? [[String: Any]])
+        let todayCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-today-work" })
+        let avgCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-monthly-avg" })
+        #expect(todayCard["value"] as? String == "5h 30m")
+        #expect(todayCard["badge"] as? String == "在岗")
+        #expect((todayCard["detail"] as? String)?.contains("09:00–10:15") == true)
+        #expect(avgCard["value"] as? String == "9.0h") // Unpolluted!
+
+        // 4. Third punch at 19:00 (10.0h recorded) -> still live on Dec 9, then settles on Dec 10 into 9.5h monthly avg!
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 8, "method": "page.action",
+            "params": ["actionId": "punch"],
+        ], now: makeDate(2026, 12, 9, 19, 0, cal: cal))
+
+        let nextMorning = makeDate(2026, 12, 10, 8, 50, cal: cal)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "page.render", "params": [:]], now: nextMorning)
+        let nextDayPage = try #require(recorder.response(for: 9))
+        let nextBlocks = try #require(nextDayPage["blocks"] as? [[String: Any]])
+        let nextKPIs = try #require(nextBlocks.first { ($0["id"] as? String) == "attendance-kpis" })
+        let nextItems = try #require(nextKPIs["items"] as? [[String: Any]])
+        let nextAvg = try #require(nextItems.first { ($0["id"] as? String) == "kpi-monthly-avg" })
+        // (9.0h + 10.0h) / 2 = 9.5h
+        #expect(nextAvg["value"] as? String == "9.5h")
+    }
+
+    @Test("Overnight pre-05:00 live tracking shows continuous shift and confirmation banner on punch")
+    func overnightLiveTrackingAndBanner() throws {
+        let cal = makeShanghaiCalendar()
+        let recorder = MessageRecorder()
+        let dec8Morning = makeDate(2026, 12, 8, 10, 0, cal: cal)
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            now: dec8Morning
+        )
+
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans"],
+        ], now: dec8Morning)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 2, "method": "page.action",
+            "params": ["actionId": "punch"],
+        ], now: dec8Morning)
+
+        // At Dec 9 01:30 (pre-05:00): must show overnight live elapsed 15h 30m, NOT "未打卡"!
+        let lateNight = makeDate(2026, 12, 9, 1, 30, cal: cal)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "menubar.render", "params": [:]], now: lateNight)
+        let lateMenu = try #require(recorder.response(for: 3))
+        #expect(lateMenu["compactText"] as? String == "15h30m")
+        #expect(lateMenu["standardText"] as? String == "跨夜 15h30m")
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "popover.render", "params": [:]], now: lateNight)
+        let latePop = try #require(recorder.response(for: 4))
+        let latePopBlocks = try #require(latePop["blocks"] as? [[String: Any]])
+        let lateHero = try #require(latePopBlocks.first { ($0["id"] as? String) == "attendance-today-hero" })
+        #expect(lateHero["value"] as? String == "15h 30m")
+        #expect((lateHero["subtitle"] as? String)?.contains("跨夜计时中") == true)
+
+        // Punch at 01:30 -> updates Dec 8 overnight clock-out AND displays confirmation banner
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 5, "method": "page.action",
+            "params": ["actionId": "punch"],
+        ], now: lateNight)
+        let afterLatePunch = try #require(recorder.response(for: 5))
+        let afterJSON = String(decoding: try JSONSerialization.data(withJSONObject: afterLatePunch), as: UTF8.self)
+        #expect(afterJSON.contains("已记入昨日跨夜打卡"))
+        #expect(afterJSON.contains("次日 01:30"))
+
+        // After 05:00 cutoff -> cleanly resets to fresh day ("未打卡")
+        let afterCutoff = makeDate(2026, 12, 9, 5, 5, cal: cal)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "menubar.render", "params": [:]], now: afterCutoff)
+        let morningMenu = try #require(recorder.response(for: 6))
+        #expect(morningMenu["compactText"] as? String == "未打卡")
+    }
+
+    @Test("Corrupt ledger creates byte-exact backup before resetting")
+    func corruptLedgerPreservesBackup() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-corrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let rawBroken = Data("{ broken json!!!".utf8)
+        let ledgerURL = tmpDir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        try rawBroken.write(to: ledgerURL)
+
+        let store = AttendanceStore(calendar: cal)
+        let note = store.configure(dataDirectory: tmpDir.path, now: makeDate(2026, 12, 9, 10, 0, cal: cal))
+        #expect(note?.contains("原文件已备份为 attendance.v1.corrupt-") == true)
+
+        let files = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
+        let backupName = try #require(files.first { $0.hasPrefix("attendance.v1.corrupt-") && $0.hasSuffix(".json") })
+        let backedUpBytes = try Data(contentsOf: tmpDir.appendingPathComponent(backupName))
+        #expect(backedUpBytes == rawBroken)
+    }
+
+    @Test("P0/P1 guards: reject 0m & future edits, skip <15m/carryover/cleared days in auto-fill, keep today single-day fill open, and honor popover month payload")
+    func hardeningGuardsAndPopoverMonthConsistency() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 9, 14, 0, cal: cal) // Wednesday
+        let store = AttendanceStore(calendar: cal)
+        store.setInstalledDateKey("2026-12-01")
+
+        // 1. Reject equal clock-in/clock-out (0m shift) and future dates
+        let zeroEdit = store.editDay(dateRaw: "2026-12-08", clockInRaw: "09:00", clockOutRaw: "09:00", now: now)
+        #expect(zeroEdit == .failure(.clockOutBeforeClockIn))
+        let futureEdit = store.editDay(dateRaw: "2026-12-25", clockInRaw: "09:00", clockOutRaw: "18:00", now: now)
+        #expect(futureEdit == .failure(.futureDate("2026-12-25")))
+
+        // 2. Seed screen intervals:
+        //    - Dec 2 (Wed): only 5 minutes (300s < 15m threshold) -> MUST be skipped by auto-fill!
+        //    - Dec 3 (Thu): continuous overnight carryover into Dec 4 01:10; Dec 4 (Fri) has NO fresh morning wake -> Dec 4 MUST be skipped!
+        //    - Dec 7 (Mon): full workday 09:00–18:00, then explicitly cleared by user -> MUST stay excluded from auto-fill!
+        //    - Dec 8 (Tue): full workday 09:15–18:45 -> eligible!
+        //    - Dec 9 (Wed, today): 09:10–14:00 -> eligible (clockIn only)!
+        let intervals: [ScreenOnInterval] = [
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 2, 10, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 2, 10, 5, cal: cal).timeIntervalSince1970
+            ),
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 3, 22, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 4, 1, 10, cal: cal).timeIntervalSince1970
+            ),
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 7, 9, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 7, 18, 0, cal: cal).timeIntervalSince1970
+            ),
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 8, 9, 15, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 8, 18, 45, cal: cal).timeIntervalSince1970
+            ),
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 9, 9, 10, cal: cal).timeIntervalSince1970,
+                end: now.timeIntervalSince1970
+            ),
+        ]
+        store.mergeBackfillIntervals(intervals, through: now)
+
+        // Explicitly clear Dec 7 (e.g. leave day) -> must be excluded from auto-fill!
+        _ = store.editDay(dateRaw: "2026-12-07", clockInRaw: "", clockOutRaw: "", clearRecord: true, now: now)
+        #expect(store.autoFillExcludedDates.contains("2026-12-07"))
+
+        // Single-day screen-time fill on today fills clockIn only (leaves clockOut open)
+        let todayFill = store.editDay(dateRaw: "2026-12-09", clockInRaw: "", clockOutRaw: "", useScreenTimes: true, now: now)
+        let todayRec = try #require(try? todayFill.get())
+        #expect(todayRec.clockInMinutes == 9 * 60 + 10)
+        #expect(todayRec.clockOutMinutes == nil)
+
+        // Clear today back so we can check monthly fillable count:
+        // Only Dec 3 (22:00–23:59) and Dec 8 (09:15–18:45) should be fillable (Dec 2 <15m, Dec 4 carryover-only, Dec 7 & Dec 9 cleared)!
+        _ = store.editDay(dateRaw: "2026-12-09", clockInRaw: "", clockOutRaw: "", clearRecord: true, now: now)
+        let summary = store.monthlySummary(for: YearMonth(year: 2026, month: 12), now: now)
+        #expect(summary.fillableMissingDaysCount == 2)
+        let res = store.autoFillMissingFromScreen(in: YearMonth(year: 2026, month: 12), now: now)
+        #expect(res.filledDays == 2)
+        #expect(store.records["2026-12-02"] == nil)
+        #expect(store.records["2026-12-04"] == nil)
+        #expect(store.records["2026-12-07"] == nil)
+        #expect(store.records["2026-12-08"]?.clockInMinutes == 9 * 60 + 15)
+        #expect(store.records["2026-12-08"]?.clockOutMinutes == 18 * 60 + 45)
+
+        // 3. Server check: popover auto-fill honors explicit current-month payload even when main page is on previous month,
+        //    and renders Undo callout inside popover!
+        let recorder = MessageRecorder()
+        let novAndDecIntervals: [ScreenOnInterval] = [
+            ScreenOnInterval(
+                start: makeDate(2026, 11, 20, 9, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 11, 20, 18, 0, cal: cal).timeIntervalSince1970
+            ),
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 8, 9, 30, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 8, 18, 30, cal: cal).timeIntervalSince1970
+            ),
+        ]
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            logBackfiller: StubBackfiller(intervals: novAndDecIntervals),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-11-01",
+            now: now
+        )
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans"],
+        ], now: now)
+        server.runBackfillSync(now: now, fullLookback: true)
+
+        // Switch main page to previous month (2026-11)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.action", "params": ["actionId": "prev-month"]], now: now)
+
+        // Trigger auto-fill from popover with current-month payload ("2026-12")
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 3, "method": "page.action",
+            "params": ["actionId": "auto-fill-missing", "payload": ["month": "2026-12"]],
+        ], now: now)
+
+        // Popover must now show 0 remaining fillable days in Dec AND expose the Undo callout!
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "popover.render", "params": [:]], now: now)
+        let popAfter = try #require(recorder.response(for: 4))
+        let popAfterJSON = String(decoding: try JSONSerialization.data(withJSONObject: popAfter), as: UTF8.self)
+        #expect(popAfterJSON.contains("undo-auto-fill"))
+        #expect(!popAfterJSON.contains("一键补考勤 ("))
+        #expect(!popAfterJSON.contains("\"form\""))
     }
 }
 

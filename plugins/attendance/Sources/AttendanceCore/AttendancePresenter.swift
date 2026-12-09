@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.0.6"
+    public static let pluginVersion = "1.1.0"
 
     // MARK: - Menu Bar Payload
 
@@ -25,7 +25,10 @@ public enum AttendancePresenter {
             let durCompact = AttendanceTime.formatDuration(minutes: elapsed, compact: true)
             compact = durCompact
             standard = locale.t("在岗 \(durCompact)", "In \(durCompact)")
-            if let screen {
+            if let outMins = today.record?.clockOutMinutes {
+                let outText = AttendanceTime.formatCompactClockMinutes(outMins)
+                detailed = locale.t("在岗 \(durCompact) · 末卡 \(outText)", "In \(durCompact) · Last \(outText)")
+            } else if let screen {
                 let scrDur = AttendanceTime.formatDuration(minutes: screen.totalMinutes, compact: true)
                 detailed = locale.t("在岗 \(durCompact) · 亮屏 \(scrDur)", "In \(durCompact) · Screen \(scrDur)")
             } else {
@@ -33,18 +36,13 @@ public enum AttendancePresenter {
             }
             tone = "healthy"
             gaugeFraction = min(1.0, max(0.0, Double(elapsed) / 480.0))
-        } else if let work = today.completedWorkMinutes {
-            let durCompact = AttendanceTime.formatDuration(minutes: work, compact: true)
-            compact = AttendanceTime.formatDecimalHours(minutes: Double(work))
-            standard = locale.t("今日 \(durCompact)", "Today \(durCompact)")
-            if let avg = summary.averageWorkMinutes {
-                let avgText = AttendanceTime.formatDecimalHours(minutes: avg)
-                detailed = locale.t("今日 \(durCompact) · 月均 \(avgText)", "Today \(durCompact) · Avg \(avgText)")
-            } else {
-                detailed = standard
-            }
-            tone = "neutral"
-            gaugeFraction = min(1.0, max(0.0, Double(work) / 480.0))
+        } else if let overnight = summary.activeOvernight {
+            let durCompact = AttendanceTime.formatDuration(minutes: overnight.liveWorkMinutes, compact: true)
+            compact = durCompact
+            standard = locale.t("跨夜 \(durCompact)", "Late \(durCompact)")
+            detailed = locale.t("昨日跨夜 \(durCompact)", "Overnight \(durCompact)")
+            tone = "healthy"
+            gaugeFraction = min(1.0, max(0.0, Double(overnight.liveWorkMinutes) / 480.0))
         } else {
             compact = locale.t("未打卡", "Off")
             if let screen, screen.totalMinutes > 0 {
@@ -87,17 +85,32 @@ public enum AttendancePresenter {
         var lines: [String] = []
         let today = summary.today
 
-        if let rec = today.record, !rec.isEmpty {
+        if today.isWorking, let rec = today.record, let live = today.liveWorkMinutes {
             let range = punchRangeText(rec, locale: locale)
-            if let work = today.completedWorkMinutes {
-                let dur = AttendanceTime.formatDuration(minutes: work)
-                lines.append(locale.t("今日打卡：\(range)（\(dur)）", "Today: \(range) (\(dur))"))
-            } else if let live = today.liveWorkMinutes {
-                let dur = AttendanceTime.formatDuration(minutes: live)
-                lines.append(locale.t("今日在岗：\(range)（已工作 \(dur)）", "Working: \(range) (\(dur) elapsed)"))
+            let liveDur = AttendanceTime.formatDuration(minutes: live)
+            if let recorded = today.recordedWorkMinutes {
+                let recDur = AttendanceTime.formatDuration(minutes: recorded)
+                lines.append(
+                    locale.t(
+                        "今日在岗：\(range)（已工作 \(liveDur)，已记 \(recDur)）",
+                        "Working: \(range) (\(liveDur) live, \(recDur) logged)"
+                    )
+                )
             } else {
-                lines.append(locale.t("今日打卡：\(range)", "Today: \(range)"))
+                lines.append(locale.t("今日在岗：\(range)（已工作 \(liveDur)）", "Working: \(range) (\(liveDur) live)"))
             }
+        } else if let overnight = summary.activeOvernight {
+            let range = punchRangeText(overnight.record, locale: locale)
+            let dur = AttendanceTime.formatDuration(minutes: overnight.liveWorkMinutes)
+            lines.append(
+                locale.t(
+                    "昨日跨夜（\(overnight.dateKey)）：\(range)（已工作 \(dur)）",
+                    "Overnight (\(overnight.dateKey)): \(range) (\(dur) live)"
+                )
+            )
+        } else if let rec = today.record, !rec.isEmpty {
+            let range = punchRangeText(rec, locale: locale)
+            lines.append(locale.t("今日打卡：\(range)", "Today: \(range)"))
         } else {
             lines.append(locale.t("今日打卡：未打卡", "Today: Not clocked in"))
         }
@@ -136,12 +149,12 @@ public enum AttendancePresenter {
 
     public static func popoverDocument(
         summary: MonthlyAttendanceSummary,
+        banner: StatusBanner? = nil,
         locale: AttendanceLocale,
         calendar: Calendar = .current
     ) -> [String: Any] {
         let today = summary.today
         let isWorking = today.isWorking
-        let isCompleted = today.completedWorkMinutes != nil
 
         let heroValue: String
         let heroSubtitle: String
@@ -150,12 +163,24 @@ public enum AttendancePresenter {
         if isWorking, let elapsed = today.liveWorkMinutes, let inMins = today.record?.clockInMinutes {
             let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
             heroValue = AttendanceTime.formatDuration(minutes: elapsed)
-            heroSubtitle = locale.t("上班 \(inText) · 计时中", "In \(inText) · Live")
+            if let outMins = today.record?.clockOutMinutes, let recorded = today.recordedWorkMinutes {
+                let outText = AttendanceTime.formatClockMinutes(outMins, locale: locale)
+                let recDur = AttendanceTime.formatDuration(minutes: recorded)
+                heroSubtitle = locale.t("首 \(inText) · 末 \(outText) · 已记 \(recDur)", "In \(inText) · Last \(outText) · \(recDur)")
+            } else {
+                heroSubtitle = locale.t("上班 \(inText) · 计时中", "In \(inText) · Live")
+            }
             heroTone = "accent"
-        } else if let work = today.completedWorkMinutes, let rec = today.record {
-            heroValue = AttendanceTime.formatDuration(minutes: work)
-            heroSubtitle = "\(punchRangeText(rec, locale: locale)) · \(AttendanceTime.formatDecimalHours(minutes: Double(work)))"
-            heroTone = "neutral"
+        } else if let overnight = summary.activeOvernight, let inMins = overnight.record.clockInMinutes {
+            let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
+            heroValue = AttendanceTime.formatDuration(minutes: overnight.liveWorkMinutes)
+            if let outMins = overnight.record.clockOutMinutes {
+                let outText = AttendanceTime.formatClockMinutes(outMins, locale: locale)
+                heroSubtitle = locale.t("昨日 \(inText)–\(outText) · 跨夜计时中", "Yesterday \(inText)–\(outText) · Overnight")
+            } else {
+                heroSubtitle = locale.t("昨日 \(inText) 上班 · 跨夜计时中", "Yesterday in \(inText) · Overnight")
+            }
+            heroTone = "accent"
         } else if let rec = today.record, let outMins = rec.clockOutMinutes {
             let outText = AttendanceTime.formatClockMinutes(outMins, locale: locale)
             heroValue = "—"
@@ -167,7 +192,7 @@ public enum AttendancePresenter {
                 let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
                 heroSubtitle = locale.t("今日首次亮屏 \(first)", "First screen on \(first)")
             } else {
-                heroSubtitle = locale.t("点击打卡 · 最早记上班最晚记下班", "Tap Punch · earliest in, latest out")
+                heroSubtitle = locale.t("点击打卡 · 当日持续计时次日按首末结算", "Tap Punch · live all day, settles next day")
             }
             heroTone = "neutral"
         }
@@ -176,7 +201,7 @@ public enum AttendancePresenter {
             "id": "punch",
             "title": locale.t("打卡", "Punch"),
             "systemImage": "clock.badge.checkmark",
-            "style": isCompleted ? "secondary" : "primary",
+            "style": "primary",
         ]
 
         let heroBlock: [String: Any] = [
@@ -209,6 +234,21 @@ public enum AttendancePresenter {
             ],
         ]
 
+        if let banner, banner.actionID == "undo-auto-fill" {
+            blocks.append([
+                "type": "callout",
+                "id": "attendance-popover-banner",
+                "title": banner.title,
+                "message": banner.message,
+                "tone": banner.tone,
+                "action": [
+                    "id": "undo-auto-fill",
+                    "title": banner.actionTitle ?? locale.t("撤销", "Undo"),
+                    "style": "quiet",
+                ],
+            ])
+        }
+
         if summary.fillableMissingDaysCount > 0 {
             let count = summary.fillableMissingDaysCount
             blocks.append([
@@ -220,6 +260,7 @@ public enum AttendancePresenter {
                         "title": locale.t("一键补考勤 (\(count))", "Auto-Fill (\(count))"),
                         "systemImage": "wand.and.stars",
                         "style": "secondary",
+                        "payload": ["month": summary.month.id],
                     ],
                 ],
             ])
@@ -254,32 +295,36 @@ public enum AttendancePresenter {
     ) -> [String: Any] {
         let today = summary.today
         let isWorking = today.isWorking
-        let isCompleted = today.completedWorkMinutes != nil
 
         let subtitle: String
         if isWorking, let elapsed = today.liveWorkMinutes, let inMins = today.record?.clockInMinutes {
-            let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
             let dur = AttendanceTime.formatDuration(minutes: elapsed)
-            subtitle = locale.t("今日 \(inText) 上班 · 已工作 \(dur)", "In at \(inText) · \(dur) elapsed")
-        } else if let work = today.completedWorkMinutes, let rec = today.record {
-            let range = punchRangeText(rec, locale: locale)
-            let dec = AttendanceTime.formatDecimalHours(minutes: Double(work))
-            subtitle = locale.t("今日 \(range) · 工时 \(dec)", "Today \(range) · \(dec)")
+            if let rec = today.record, rec.clockOutMinutes != nil {
+                let range = punchRangeText(rec, locale: locale)
+                subtitle = locale.t("今日 \(range) · 在岗 \(dur)", "Today \(range) · \(dur) live")
+            } else {
+                let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
+                subtitle = locale.t("今日 \(inText) 上班 · 已工作 \(dur)", "In at \(inText) · \(dur) elapsed")
+            }
+        } else if let overnight = summary.activeOvernight, let inMins = overnight.record.clockInMinutes {
+            let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
+            let dur = AttendanceTime.formatDuration(minutes: overnight.liveWorkMinutes)
+            subtitle = locale.t("昨日 \(inText) 上班 · 跨夜在岗 \(dur)", "Yesterday in \(inText) · \(dur) overnight")
         } else if let screen = today.screen {
             let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
             let last = AttendanceTime.formatClockDate(screen.lastOnDate, calendar: calendar)
             subtitle = locale.t("今日未打卡 · 亮屏 \(first) – \(last)", "Not clocked in · Screen \(first) – \(last)")
         } else {
-            subtitle = locale.t("点击打卡记录今日考勤（最早记上班，最晚记下班）", "Click Punch to record attendance (earliest in, latest out)")
+            subtitle = locale.t("点击打卡记录今日考勤（当日持续计时，次日按首末结算）", "Click Punch to log today (tracks live all day, settles next day)")
         }
 
-        // Top-right headerActions: unified single Punch button (primary until completed, calm secondary afterward).
+        // Top-right headerActions: unified single Punch button (always primary CTA; repeated punches never stop live timing).
         let headerActions: [[String: Any]] = [
             [
                 "id": "punch",
                 "title": locale.t("打卡", "Punch"),
                 "systemImage": "clock.badge.checkmark",
-                "style": isCompleted ? "secondary" : "primary",
+                "style": "primary",
             ],
         ]
 
@@ -318,7 +363,7 @@ public enum AttendancePresenter {
         let kpiItems: [[String: Any]]
         if summary.isCurrentMonth {
             kpiItems = [
-                todayWorkMetricCard(today: today, locale: locale),
+                todayWorkMetricCard(today: today, activeOvernight: summary.activeOvernight, locale: locale),
                 monthlyAverageMetricCard(summary: summary, locale: locale, compact: false),
                 todayScreenMetricCard(screen: today.screen, locale: locale, calendar: calendar, compact: false),
             ]
@@ -580,7 +625,11 @@ public enum AttendancePresenter {
 
     // MARK: - Bento KPI Cards (Pure Readout Auto-Centered, Neutral Majority)
 
-    private static func todayWorkMetricCard(today: DayAttendanceSnapshot, locale: AttendanceLocale) -> [String: Any] {
+    private static func todayWorkMetricCard(
+        today: DayAttendanceSnapshot,
+        activeOvernight: OvernightShiftSnapshot?,
+        locale: AttendanceLocale
+    ) -> [String: Any] {
         var card: [String: Any] = [
             "id": "kpi-today-work",
             "label": locale.t("今日工时", "Today"),
@@ -592,11 +641,25 @@ public enum AttendancePresenter {
             card["badge"] = locale.t("在岗", "Working")
             card["badgeTone"] = "accent"
             card["tone"] = "accent"
+            if let rec = today.record, let recorded = today.recordedWorkMinutes {
+                let recDur = AttendanceTime.formatDuration(minutes: recorded)
+                card["detail"] = locale.t("\(punchRangeText(rec, locale: locale)) · 已记 \(recDur)", "\(punchRangeText(rec, locale: locale)) · \(recDur) logged")
+            } else {
+                let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
+                card["detail"] = locale.t("\(inText) 上班 · 计时中", "In \(inText) · Live")
+            }
+        } else if let overnight = activeOvernight, let inMins = overnight.record.clockInMinutes {
+            card["value"] = AttendanceTime.formatDuration(minutes: overnight.liveWorkMinutes)
+            card["badge"] = locale.t("跨夜", "Overnight")
+            card["badgeTone"] = "accent"
+            card["tone"] = "accent"
             let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
-            card["detail"] = locale.t("\(inText) 上班 · 计时中", "In \(inText) · Live")
-        } else if let work = today.completedWorkMinutes, let rec = today.record {
-            card["value"] = AttendanceTime.formatDuration(minutes: work)
-            card["detail"] = "\(punchRangeText(rec, locale: locale)) · \(AttendanceTime.formatDecimalHours(minutes: Double(work)))"
+            if let outMins = overnight.record.clockOutMinutes {
+                let outText = AttendanceTime.formatClockMinutes(outMins, locale: locale)
+                card["detail"] = locale.t("昨日 \(inText)–\(outText) · 计时中", "Yesterday \(inText)–\(outText) · Live")
+            } else {
+                card["detail"] = locale.t("昨日 \(inText) 上班 · 计时中", "Yesterday \(inText) · Live")
+            }
         } else if let rec = today.record, let outMins = rec.clockOutMinutes {
             card["value"] = "—"
             card["badge"] = locale.t("缺上班", "No In")
@@ -632,13 +695,19 @@ public enum AttendancePresenter {
             } else {
                 let avgHM = AttendanceTime.formatDuration(minutes: Int(avg.rounded()))
                 card["detail"] = locale.t(
-                    "\(summary.completedDays) 天有效 · 均 \(avgHM) · 共 \(totalDec)",
-                    "\(summary.completedDays)d · Avg \(avgHM) · Total \(totalDec)"
+                    "\(summary.completedDays) 天已结算 · 均 \(avgHM) · 共 \(totalDec)",
+                    "\(summary.completedDays)d settled · Avg \(avgHM) · Total \(totalDec)"
                 )
             }
         } else {
             card["value"] = "—"
-            card["detail"] = locale.t("暂无完整打卡日", "No completed days")
+            if summary.isCurrentMonth && summary.today.isWorking {
+                card["detail"] = compact
+                    ? locale.t("次日结算今日", "Settles tomorrow")
+                    : locale.t("今日将于次日按首末结算", "Today settles tomorrow")
+            } else {
+                card["detail"] = locale.t("暂无已结算打卡日", "No settled days")
+            }
         }
 
         return card
@@ -826,11 +895,22 @@ public enum AttendancePresenter {
                 minutes = day.effectiveWorkMinutes ?? 0
                 if minutes > 0 {
                     let workText = AttendanceTime.formatDuration(minutes: minutes)
+                    let workSegment: String
+                    if day.isWorking {
+                        if let outMins = day.record?.clockOutMinutes {
+                            let outText = AttendanceTime.formatCompactClockMinutes(outMins)
+                            workSegment = locale.t("在岗 \(workText)（末卡 \(outText)）", "Live \(workText) (Last \(outText))")
+                        } else {
+                            workSegment = locale.t("在岗 \(workText)", "Live \(workText)")
+                        }
+                    } else {
+                        workSegment = locale.t("工时 \(workText)", "Work \(workText)")
+                    }
                     if let screen = day.screen, screen.totalMinutes > 0 {
                         let scrText = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
-                        valueText = locale.t("\(day.dateKey) · 工时 \(workText) · 亮屏 \(scrText)", "\(day.dateKey) · Work \(workText) · Screen \(scrText)")
+                        valueText = locale.t("\(day.dateKey) · \(workSegment) · 亮屏 \(scrText)", "\(day.dateKey) · \(workSegment) · Screen \(scrText)")
                     } else {
-                        valueText = locale.t("\(day.dateKey) · 工时 \(workText)", "\(day.dateKey) · Work \(workText)")
+                        valueText = "\(day.dateKey) · \(workSegment)"
                     }
                     tone = day.isToday ? "accent" : "neutral"
                 } else {

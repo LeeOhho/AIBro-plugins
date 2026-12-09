@@ -25,6 +25,8 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private var locale: AttendanceLocale = .zhHans
     private var selectedMonth: YearMonth
+    private var lastObservedDateKey: String
+    private var lastObservedMonth: YearMonth
     private var banner: StatusBanner?
     private var lastAutoFillUndo: [String: DailyAttendanceRecord?]?
     private var sampleTimer: DispatchSourceTimer?
@@ -53,6 +55,8 @@ public final class AttendanceServer: @unchecked Sendable {
         self.customWriter = writer
         self.enableTimers = enableTimers
         self.selectedMonth = YearMonth(date: now, calendar: calendar)
+        self.lastObservedDateKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        self.lastObservedMonth = YearMonth(date: now, calendar: calendar)
     }
 
     public func run() {
@@ -124,7 +128,10 @@ public final class AttendanceServer: @unchecked Sendable {
             let dataDirectory = params["dataDirectory"] as? String
             let loadWarning: String? = stateLock.withLock {
                 locale = incomingLocale
-                selectedMonth = YearMonth(date: now, calendar: store.calendar)
+                let currentMonth = YearMonth(date: now, calendar: store.calendar)
+                selectedMonth = currentMonth
+                lastObservedMonth = currentMonth
+                lastObservedDateKey = AttendanceTime.dateKey(for: now, calendar: store.calendar)
                 return store.configure(dataDirectory: dataDirectory, now: now)
             }
 
@@ -182,8 +189,14 @@ public final class AttendanceServer: @unchecked Sendable {
         case "popover.render":
             sampleLiveScreen(now: now, shouldPush: false)
             let doc = stateLock.withLock { () -> [String: Any] in
+                syncCalendarRolloverLocked(now: now)
                 let summary = store.monthlySummary(for: YearMonth(date: now, calendar: store.calendar), now: now)
-                return AttendancePresenter.popoverDocument(summary: summary, locale: locale, calendar: store.calendar)
+                return AttendancePresenter.popoverDocument(
+                    summary: summary,
+                    banner: banner,
+                    locale: locale,
+                    calendar: store.calendar
+                )
             }
             sendResponse(id: requestID, result: doc)
 
@@ -219,17 +232,29 @@ public final class AttendanceServer: @unchecked Sendable {
         switch actionID {
         case "punch":
             let (outcome, loc) = stateLock.withLock { () -> (PunchOutcome, AttendanceLocale) in
+                syncCalendarRolloverLocked(now: now)
                 let result = store.punch(now: now)
                 selectedMonth = YearMonth(date: now, calendar: store.calendar)
                 lastAutoFillUndo = nil
-                if result.kind == .unchanged && result.record.clockOutMinutes == nil,
-                   let inMins = result.record.clockInMinutes {
+                if result.kind == .overnightClockOut {
+                    let inText = result.record.clockInMinutes.map { AttendanceTime.formatClockMinutes($0, locale: locale) } ?? "—"
+                    let outText = result.record.clockOutMinutes.map { AttendanceTime.formatClockMinutes($0, locale: locale) } ?? "—"
+                    banner = StatusBanner(
+                        title: locale.t("已记入昨日跨夜打卡", "Recorded Overnight Punch"),
+                        message: locale.t(
+                            "\(result.record.date) \(inText)–\(outText)（次日 05:00 前自动归入昨日班次）。",
+                            "\(result.record.date) \(inText)–\(outText) (punches before 05:00 extend yesterday's shift)."
+                        ),
+                        tone: "neutral"
+                    )
+                } else if result.kind == .unchanged && result.record.clockOutMinutes == nil,
+                          let inMins = result.record.clockInMinutes {
                     let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
                     banner = StatusBanner(
                         title: locale.t("今日已在 \(inText) 打卡上班", "Already punched in at \(inText)"),
                         message: locale.t(
-                            "同一分钟内重复点击不会误记下班；跨分钟后再次点击「打卡」将自动更新为下班时间。",
-                            "Repeated clicks within the same minute keep your shift open; punch again in a later minute to record clock-out."
+                            "当日在岗时长会持续实时统计；跨分钟后再次点击「打卡」会更新末卡时间，次日按首末自动结算。",
+                            "Live work hours keep counting all day; punch again later to update your latest punch for next-day settlement."
                         ),
                         tone: "neutral"
                     )
@@ -288,16 +313,24 @@ public final class AttendanceServer: @unchecked Sendable {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "auto-fill-missing":
+            let requestedMonth = (payload["month"] as? String).flatMap(YearMonth.init(id:))
             let (result, loc, targetMonth) = stateLock.withLock { () -> (AutoFillResult, AttendanceLocale, YearMonth) in
-                let month = selectedMonth
+                syncCalendarRolloverLocked(now: now)
+                let current = YearMonth(date: now, calendar: store.calendar)
+                let month: YearMonth
+                if let requestedMonth, requestedMonth <= current {
+                    month = requestedMonth
+                } else {
+                    month = selectedMonth
+                }
                 let res = store.autoFillMissingFromScreen(in: month, now: now)
                 if res.filledDays > 0 {
                     lastAutoFillUndo = res.previousRecords
                     banner = StatusBanner(
                         title: locale.t("已完成一键补考勤", "Missing Attendance Filled"),
                         message: locale.t(
-                            "已按首末亮屏补齐 \(res.filledDays) 个工作日空白考勤（仅含安装日起工作日，已跳过周末与已有打卡）。",
-                            "Filled \(res.filledDays) workday(s) from install date onward (weekends & existing punches skipped)."
+                            "已按首末亮屏补齐 \(res.filledDays) 个工作日空白考勤（仅含安装日起有效亮屏 ≥15 分钟的工作日，已跳过周末、已清除日期与已有打卡）。",
+                            "Filled \(res.filledDays) workday(s) with ≥15m screen time since install (weekends, cleared days & existing punches skipped)."
                         ),
                         tone: "success",
                         actionID: "undo-auto-fill",
@@ -309,8 +342,8 @@ public final class AttendanceServer: @unchecked Sendable {
                     banner = StatusBanner(
                         title: locale.t("无需补充", "Nothing to Fill"),
                         message: locale.t(
-                            "自安装日（\(sinceLabel)）起，当前月份有亮屏记录的工作日均已打卡（安装前日期与周末不参与一键补齐）。",
-                            "All workdays with screen-on logs since install (\(sinceLabel)) already have punches (earlier dates & weekends are excluded)."
+                            "自安装日（\(sinceLabel)）起，当前月份满足条件（有效亮屏 ≥15 分钟）的工作日均已打卡（安装前、周末与已清除日期不参与补齐）。",
+                            "All eligible workdays (≥15m active screen time) since install (\(sinceLabel)) are already logged (pre-install, weekends & cleared days skipped)."
                         ),
                         tone: "neutral"
                     )
@@ -325,7 +358,7 @@ public final class AttendanceServer: @unchecked Sendable {
                         "Auto-filled \(targetMonth.id): \(result.filledDays) day(s) (\(result.filledClockIns) clock-in, \(result.filledClockOuts) clock-out)"
                     )
                 )
-                pushUpdates(now: now, target: "popover")
+                pushUpdates(now: now, target: "all")
             }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
@@ -342,7 +375,7 @@ public final class AttendanceServer: @unchecked Sendable {
             }
             if restoredCount > 0 {
                 sendLog(level: "info", message: loc.t("已撤销一键补考勤（恢复 \(restoredCount) 天）", "Undid auto-fill (\(restoredCount) day(s) restored)"))
-                pushUpdates(now: now, target: "popover")
+                pushUpdates(now: now, target: "all")
             }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
@@ -453,7 +486,8 @@ public final class AttendanceServer: @unchecked Sendable {
     private func sampleLiveScreen(now: Date, shouldPush: Bool) {
         let isOn = screenProbe.isScreenActivelyOn()
         let keyReading = keyboardProbe.currentReading()
-        let (stateTransitioned, keystrokeDelta, minuteChanged, isWorking) = stateLock.withLock { () -> (Bool, Int, Bool, Bool) in
+        let (dateChanged, stateTransitioned, keystrokeDelta, minuteChanged, isWorking) = stateLock.withLock { () -> (Bool, Bool, Int, Bool, Bool) in
+            let rolledOver = syncCalendarRolloverLocked(now: now)
             let transitioned = store.recordLiveScreenSample(isScreenOn: isOn, at: now)
             let delta = keyReading.map { store.recordKeyboardSample($0, at: now) } ?? 0
             store.flushIfDirty(now: now, minInterval: 60)
@@ -462,13 +496,30 @@ public final class AttendanceServer: @unchecked Sendable {
             if shouldPush {
                 lastMinuteBucket = bucket
             }
-            let todayKey = AttendanceTime.dateKey(for: now, calendar: store.calendar)
-            let working = store.records[todayKey]?.clockInMinutes != nil && store.records[todayKey]?.clockOutMinutes == nil
-            return (transitioned, delta, minuteChanged, working)
+            let working = store.hasActiveLiveShift(at: now)
+            return (rolledOver, transitioned, delta, minuteChanged, working)
         }
-        if shouldPush && (stateTransitioned || keystrokeDelta > 0 || (minuteChanged && (isWorking || isOn))) {
+        if shouldPush && (dateChanged || stateTransitioned || keystrokeDelta > 0 || (minuteChanged && (isWorking || isOn))) {
             pushUpdates(now: now, target: "all")
         }
+    }
+
+    @discardableResult
+    private func syncCalendarRolloverLocked(now: Date) -> Bool {
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: store.calendar)
+        let currentMonth = YearMonth(date: now, calendar: store.calendar)
+        let dateChanged = (todayKey != lastObservedDateKey)
+        if currentMonth != lastObservedMonth {
+            if selectedMonth == lastObservedMonth {
+                selectedMonth = currentMonth
+            }
+            lastObservedMonth = currentMonth
+        }
+        if selectedMonth > currentMonth {
+            selectedMonth = currentMonth
+        }
+        lastObservedDateKey = todayKey
+        return dateChanged
     }
 
     private func computeBackfillStart(now: Date, fullLookback: Bool) -> Date {
@@ -547,10 +598,8 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func buildCurrentPageDocument(now: Date) -> [String: Any] {
         stateLock.withLock {
+            syncCalendarRolloverLocked(now: now)
             let currentMonth = YearMonth(date: now, calendar: store.calendar)
-            if selectedMonth > currentMonth {
-                selectedMonth = currentMonth
-            }
             let summary = store.monthlySummary(for: selectedMonth, now: now)
             return AttendancePresenter.pageDocument(
                 summary: summary,

@@ -34,6 +34,20 @@ public struct YearMonth: Codable, Equatable, Hashable, Comparable, Sendable {
         self.month = min(12, max(1, comps.month ?? 1))
     }
 
+    public init?(id: String) {
+        let parts = id.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-")
+        guard parts.count == 2,
+              parts[0].count == 4,
+              let y = Int(parts[0]),
+              let m = Int(parts[1]),
+              (2000...2100).contains(y),
+              (1...12).contains(m) else {
+            return nil
+        }
+        self.year = y
+        self.month = m
+    }
+
     public var id: String {
         String(format: "%04d-%02d", year, month)
     }
@@ -115,9 +129,10 @@ public struct DailyAttendanceRecord: Codable, Equatable, Hashable, Sendable {
         self.updatedAt = updatedAt
     }
 
-    /// Completed work duration in minutes when both clock-in and clock-out are present and valid.
+    /// Recorded work duration in minutes when both clock-in and clock-out are present and strictly positive.
+    /// A 0-minute span (`clockOut == clockIn`) is never treated as a valid completed workday.
     public var completedWorkMinutes: Int? {
-        guard let clockIn = clockInMinutes, let clockOut = clockOutMinutes, clockOut >= clockIn else {
+        guard let clockIn = clockInMinutes, let clockOut = clockOutMinutes, clockOut > clockIn else {
             return nil
         }
         return clockOut - clockIn
@@ -148,19 +163,24 @@ public struct DailyScreenSummary: Equatable, Hashable, Sendable {
     public let firstOnDate: Date
     public let lastOnDate: Date
     public let isCurrentlyOn: Bool
+    /// True when at least one significant screen-on segment started fresh on this calendar day
+    /// (false when the day only contains an overnight midnight carryover tail from the previous day).
+    public let hasFreshStartOnDay: Bool
 
     public init(
         date: String,
         totalSeconds: TimeInterval,
         firstOnDate: Date,
         lastOnDate: Date,
-        isCurrentlyOn: Bool = false
+        isCurrentlyOn: Bool = false,
+        hasFreshStartOnDay: Bool = true
     ) {
         self.date = date
         self.totalSeconds = max(0, totalSeconds)
         self.firstOnDate = firstOnDate
         self.lastOnDate = lastOnDate
         self.isCurrentlyOn = isCurrentlyOn
+        self.hasFreshStartOnDay = hasFreshStartOnDay
     }
 
     public var totalMinutes: Int {
@@ -189,7 +209,9 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
     public let isToday: Bool
     public let record: DailyAttendanceRecord?
     public let screen: DailyScreenSummary?
-    /// Live elapsed minutes since clock-in when clocked in today without clock-out.
+    /// Live elapsed minutes since clock-in while today's workday is active.
+    /// Under Plan A (continuous live tracking with midnight settlement), repeated punches on today
+    /// record the latest punch without stopping live duration tracking.
     public let liveWorkMinutes: Int?
     /// Daily keyboard press count (nil when no sampling occurred on this date).
     public let keystrokes: Int?
@@ -212,16 +234,40 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
         self.keystrokes = keystrokes
     }
 
-    public var completedWorkMinutes: Int? {
+    /// Recorded earliest-to-latest punch span (available both during today after 2+ punches and on settled past days).
+    public var recordedWorkMinutes: Int? {
         record?.completedWorkMinutes
     }
 
-    public var effectiveWorkMinutes: Int? {
-        completedWorkMinutes ?? liveWorkMinutes
+    /// Settled work duration counted toward monthly totals and averages.
+    /// Today stays live until midnight and settles automatically on the next calendar day.
+    public var completedWorkMinutes: Int? {
+        isToday ? nil : record?.completedWorkMinutes
     }
 
+    public var effectiveWorkMinutes: Int? {
+        isWorking ? liveWorkMinutes : completedWorkMinutes
+    }
+
+    /// Today remains actively working once clocked in, even after subsequent punches update the latest punch time.
     public var isWorking: Bool {
-        isToday && record?.clockInMinutes != nil && record?.clockOutMinutes == nil
+        isToday && record?.clockInMinutes != nil
+    }
+
+    public var hasLatestPunch: Bool {
+        record?.clockInMinutes != nil && record?.clockOutMinutes != nil
+    }
+}
+
+public struct OvernightShiftSnapshot: Equatable, Sendable {
+    public let dateKey: String
+    public let record: DailyAttendanceRecord
+    public let liveWorkMinutes: Int
+
+    public init(dateKey: String, record: DailyAttendanceRecord, liveWorkMinutes: Int) {
+        self.dateKey = dateKey
+        self.record = record
+        self.liveWorkMinutes = max(0, liveWorkMinutes)
     }
 }
 
@@ -229,6 +275,8 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
     public let month: YearMonth
     public let isCurrentMonth: Bool
     public let today: DayAttendanceSnapshot
+    /// Active pre-05:00 overnight shift carried over from yesterday when today has no punches yet.
+    public let activeOvernight: OvernightShiftSnapshot?
     public let completedDays: Int
     public let totalWorkMinutes: Int
     public let averageWorkMinutes: Double?
@@ -250,6 +298,7 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         month: YearMonth,
         isCurrentMonth: Bool,
         today: DayAttendanceSnapshot,
+        activeOvernight: OvernightShiftSnapshot? = nil,
         completedDays: Int,
         totalWorkMinutes: Int,
         averageWorkMinutes: Double?,
@@ -267,6 +316,7 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         self.month = month
         self.isCurrentMonth = isCurrentMonth
         self.today = today
+        self.activeOvernight = activeOvernight
         self.completedDays = completedDays
         self.totalWorkMinutes = totalWorkMinutes
         self.averageWorkMinutes = averageWorkMinutes
@@ -322,6 +372,8 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var installedDateKey: String?
     /// One-time migration revision (1 = cleared legacy pre-install records that were auto-filled before v1.0.3).
     public var preInstallCleanupVersion: Int
+    /// Dates explicitly cleared by the user (e.g. leave/holiday) so one-click auto-fill skips them until punched/edited again.
+    public var autoFillExcludedDates: Set<String>
 
     public init(
         schemaVersion: Int = 1,
@@ -334,7 +386,8 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         dailyKeystrokes: [String: Int] = [:],
         keyboardCheckpoint: KeyboardCounterCheckpoint? = nil,
         installedDateKey: String? = nil,
-        preInstallCleanupVersion: Int = 1
+        preInstallCleanupVersion: Int = 1,
+        autoFillExcludedDates: Set<String> = []
     ) {
         self.schemaVersion = schemaVersion
         self.records = records
@@ -347,12 +400,13 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         self.keyboardCheckpoint = keyboardCheckpoint
         self.installedDateKey = installedDateKey
         self.preInstallCleanupVersion = preInstallCleanupVersion
+        self.autoFillExcludedDates = autoFillExcludedDates
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, records, screenIntervals, liveInactiveIntervals, lastBackfillTimestamp
         case backfillVersion, weekendCleanupVersion, dailyKeystrokes, keyboardCheckpoint
-        case installedDateKey, preInstallCleanupVersion
+        case installedDateKey, preInstallCleanupVersion, autoFillExcludedDates
     }
 
     public init(from decoder: any Decoder) throws {
@@ -368,6 +422,7 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         keyboardCheckpoint = try c.decodeIfPresent(KeyboardCounterCheckpoint.self, forKey: .keyboardCheckpoint)
         installedDateKey = try c.decodeIfPresent(String.self, forKey: .installedDateKey)
         preInstallCleanupVersion = try c.decodeIfPresent(Int.self, forKey: .preInstallCleanupVersion) ?? 0
+        autoFillExcludedDates = try c.decodeIfPresent(Set<String>.self, forKey: .autoFillExcludedDates) ?? []
     }
 }
 
@@ -415,6 +470,7 @@ public struct StatusBanner: Equatable, Sendable {
 
 public enum AttendanceEditError: Error, Equatable, Sendable {
     case invalidDate(String)
+    case futureDate(String)
     case invalidClockIn(String)
     case invalidClockOut(String)
     case clockOutBeforeClockIn
@@ -426,6 +482,11 @@ public enum AttendanceEditError: Error, Equatable, Sendable {
             return locale.t(
                 "日期格式无效（\(raw)），请使用 YYYY-MM-DD（如 2026-12-07）。",
                 "Invalid date (\(raw)). Use YYYY-MM-DD (e.g. 2026-12-07)."
+            )
+        case let .futureDate(raw):
+            return locale.t(
+                "不支持补录未来日期（\(raw)）。",
+                "Cannot log attendance for a future date (\(raw))."
             )
         case let .invalidClockIn(raw):
             return locale.t(
@@ -439,8 +500,8 @@ public enum AttendanceEditError: Error, Equatable, Sendable {
             )
         case .clockOutBeforeClockIn:
             return locale.t(
-                "下班时间不能早于上班时间（跨夜加班请填写 24:30 等格式）。",
-                "Clock-out cannot be earlier than clock-in (use 24:30 for overnight shifts)."
+                "下班时间必须晚于上班时间（跨夜加班请填写 24:30 等格式）。",
+                "Clock-out must be later than clock-in (use 24:30 for overnight shifts)."
             )
         case .noScreenDataAvailable:
             return locale.t(

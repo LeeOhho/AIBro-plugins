@@ -180,6 +180,14 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
         var events = readOSLogEvents(since: since, until: until)
         if events.isEmpty {
             events = readPmsetFallbackEvents(since: since, until: until)
+        } else if let earliest = events.map(\.date).min(),
+                  earliest.timeIntervalSince(since) > 6 * 3600 {
+            // OSLogStore retention is often shorter than pmset's log window; supplement only the earlier gap
+            // while preserving high-precision OSLog lock/screensaver transitions for recent days.
+            let olderPmset = readPmsetFallbackEvents(since: since, until: earliest.addingTimeInterval(-1))
+            if !olderPmset.isEmpty {
+                events = olderPmset + events
+            }
         }
         return Self.reconstructIntervals(
             from: events,
@@ -232,17 +240,24 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
             return []
         }
 
-        let deadline = Date().addingTimeInterval(3.0)
-        var output = Data()
+        // Drain stdout concurrently before waiting so large `pmset -g log` output (>64KB) never deadlocks the pipe.
         let handle = pipe.fileHandleForReading
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
+        let buffer = LockedDataBuffer()
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            buffer.set(handle.readDataToEndOfFile())
+            readDone.signal()
         }
-        if process.isRunning {
-            process.terminate()
+
+        if readDone.wait(timeout: .now() + 3.0) == .timedOut {
+            if process.isRunning {
+                process.terminate()
+            }
             return []
         }
-        output = handle.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        let output = buffer.get()
         guard let text = String(data: output, encoding: .utf8), !text.isEmpty else {
             return []
         }
@@ -472,5 +487,18 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
         let suffix = text[range.upperBound...]
         let digits = suffix.prefix { $0.isNumber }
         return Int(digits)
+    }
+}
+
+private final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ value: Data) {
+        lock.withLock { data = value }
+    }
+
+    func get() -> Data {
+        lock.withLock { data }
     }
 }
