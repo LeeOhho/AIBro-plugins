@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-09T10:49:18Z",
+  "updatedAt": "2026-12-09T10:49:42Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.6.1",
-      "minHostVersion": "1.2.2",
+      "version": "1.6.2",
+      "minHostVersion": "2.2.0",
       "summary": "只读监测本机 AI 订阅与自定义 API 额度。",
       "summaryEn": "Track local AI subscriptions and custom API quotas.",
       "icon": "key.horizontal",
@@ -16,9 +16,9 @@
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.6.1/ai-subscriptions-1.6.1-darwin-arm64.tar.gz",
-      "sha256": "c2175d9d8d2e868695e1a9382f4a83e301bfb803c024058e52fbf582dc89c71b",
-      "sizeBytes": 7549001,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.6.2/ai-subscriptions-1.6.2-darwin-arm64.tar.gz",
+      "sha256": "f19e4823d1e9691e4d577f86bd731b7b5d6daeebf42e39394e439659870e1aff",
+      "sizeBytes": 7549019,
       "capabilities": [
         "quota.codex",
         "quota.api",
