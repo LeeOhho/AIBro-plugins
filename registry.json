@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-09T03:46:30Z",
+  "updatedAt": "2026-12-09T04:01:25Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -194,15 +194,15 @@
       "id": "com.aibro.plugin.attendance",
       "name": "考勤助手",
       "nameEn": "Attendance",
-      "version": "1.0.6",
+      "version": "1.1.0",
       "minHostVersion": "1.2.4",
-      "summary": "一键打卡（最早记上班、最晚记下班）与工作日一键补考勤（跳过周末），支持手动修改、每日/月均工时、有效亮屏时长（排除锁屏与屏保）及今日键盘敲击次数匿名统计。",
-      "summaryEn": "One-click punch (earliest in, latest out) and workday auto-fill (skipping weekends), manual edits, daily & monthly average hours, active screen-on tracking (excluding lock screen & screensaver), and zero-permission daily keystroke count.",
+      "summary": "一键打卡（当日持续计时、多次点击不中断，次日自动按首末结算）与工作日一键补考勤（跳过周末与已清除日期），支持手动修改、每日/月均工时、有效亮屏时长及今日键盘敲击次数匿名统计。",
+      "summaryEn": "One-click punch (tracks live all day across repeated clicks and settles next day by earliest/latest punch) and workday auto-fill, manual edits, daily & monthly average hours, active screen-on tracking, and zero-permission daily keystrokes.",
       "icon": "clock.badge.checkmark",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v1.0.6/attendance-1.0.6-darwin-arm64.tar.gz",
-      "sha256": "d055c4695e005ac36fad243dd3c85c841a5aab7e4ebf1d07bd92b29e4e327b18",
-      "sizeBytes": 199150,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v1.1.0/attendance-1.1.0-darwin-arm64.tar.gz",
+      "sha256": "ba16b97318ed16cb8f687c84104cb1938fd2e08e8005b2e5622f8557fbf102ce",
+      "sizeBytes": 211477,
       "capabilities": [
         "companion",
         "ui.page",
