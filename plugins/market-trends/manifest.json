@@ -3,8 +3,8 @@
   "id": "com.aibro.plugin.market-trends",
   "name": "投资趋势",
   "nameEn": "Market Trends",
-  "version": "1.0.3",
-  "minHostVersion": "1.2.4",
+  "version": "1.0.4",
+  "minHostVersion": "2.2.0",
   "summary": "实时查看纳指 100、标普 500、国际与国内金价、上证指数、恒生指数与自选股走势。",
   "summaryEn": "Track NASDAQ 100, S&P 500, spot & SGE gold, SSE, Hang Seng, and custom watchlist trends.",
   "icon": "chart.line.uptrend.xyaxis",
@@ -12,7 +12,8 @@
     "kind": "executable",
     "entry": "bin/aibro-plugin-market-trends",
     "transport": "stdio-jsonrpc",
-    "lifecycle": "resident"
+    "lifecycle": "on-demand",
+    "idleTimeoutSeconds": 180
   },
   "capabilities": [
     "companion",

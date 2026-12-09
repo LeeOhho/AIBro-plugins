@@ -30,6 +30,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private var snapshotInFlight = false
     private var trendsInFlight: Set<MarketRange> = []
     private var pollTimer: DispatchSourceTimer?
+    private var lastMenuBarSignature: String?
     private var isShuttingDown = false
 
     public init(
@@ -165,7 +166,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                     "Market Trends v\(MarketPresenter.pluginVersion) ready"
                 )
             )
-            pushUpdates(now: now, target: "all")
+            pushUpdates(now: now, target: "all", forceMenuBarPush: true)
 
             if enableTimers {
                 triggerAsyncRefresh(includeTrends: true, forceTrends: true)
@@ -175,14 +176,14 @@ public final class MarketTrendsServer: @unchecked Sendable {
         case "plugin.localeChanged":
             let incomingLocale = MarketLocale(raw: params["locale"] as? String)
             stateLock.withLock { locale = incomingLocale }
-            pushUpdates(now: now, target: "all")
+            pushUpdates(now: now, target: "all", forceMenuBarPush: true)
 
         case "plugin.optionsChanged":
             let optionMap = (params["options"] as? [String: Any]) ?? params
             stateLock.withLock {
                 applyOptionsLocked(optionMap, clearPinOverride: optionMap["menuBarSymbol"] != nil)
             }
-            pushUpdates(now: now, target: "all")
+            pushUpdates(now: now, target: "all", forceMenuBarPush: true)
 
         case "menubar.render":
             let payload = stateLock.withLock {
@@ -497,12 +498,27 @@ public final class MarketTrendsServer: @unchecked Sendable {
         }
     }
 
-    private func pushUpdates(now: Date, target: String) {
-        let payload = stateLock.withLock {
-            MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now)
+    private func pushUpdates(now: Date, target: String, forceMenuBarPush: Bool = false) {
+        let (payload, isUIActive) = stateLock.withLock {
+            (
+                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now),
+                now.timeIntervalSince(lastUIRequestAt) <= 90
+            )
         }
-        sendNotification(method: "host.menubar.push", params: payload)
-        sendNotification(method: "host.ui.invalidate", params: ["target": target])
+        let signature = "\(payload["compactText"] as? String ?? "")|\(payload["standardText"] as? String ?? "")|\(payload["tone"] as? String ?? "")|\(payload["needsAttention"] as? Bool ?? false)"
+        let menuBarChanged: Bool = stateLock.withLock {
+            if !forceMenuBarPush, lastMenuBarSignature == signature {
+                return false
+            }
+            lastMenuBarSignature = signature
+            return true
+        }
+        if menuBarChanged {
+            sendNotification(method: "host.menubar.push", params: payload)
+        }
+        if forceMenuBarPush || isUIActive || menuBarChanged {
+            sendNotification(method: "host.ui.invalidate", params: ["target": target])
+        }
     }
 
     private func boolValue(_ raw: Any?) -> Bool {
