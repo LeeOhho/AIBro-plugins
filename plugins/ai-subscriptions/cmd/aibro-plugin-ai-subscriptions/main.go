@@ -68,6 +68,12 @@ type pageActionParams struct {
 	Payload  json.RawMessage `json:"payload,omitempty"`
 }
 
+type scheduleFiredParams struct {
+	ID            string  `json:"id"`
+	ScheduledFor  string  `json:"scheduledFor,omitempty"`
+	LateBySeconds float64 `json:"lateBySeconds,omitempty"`
+}
+
 type probeParams struct {
 	PayloadBase64 string `json:"payloadBase64"`
 }
@@ -94,6 +100,7 @@ func main() {
 	codexReader := codex.NewReader("aibro-plugin-ai-subscriptions", service.PluginVersion)
 	engine := service.NewEngine(rpcClient, codexReader, probeSvc)
 	engine.SetLocalScanner(localsubs.NewDefaultScanner())
+	engine.SetLocalAPIScanner(localsubs.NewDefaultAPIScanner())
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer func() {
@@ -174,6 +181,12 @@ func main() {
 			var lp localeChangedParams
 			if json.Unmarshal(msg.Params, &lp) == nil && lp.Locale != "" {
 				engine.SetLocale(lp.Locale)
+			}
+
+		case "plugin.scheduleFired":
+			var sp scheduleFiredParams
+			if json.Unmarshal(msg.Params, &sp) == nil && sp.ID != "" {
+				engine.HandleScheduleFired(rootCtx, sp.ID, sp.ScheduledFor, sp.LateBySeconds)
 			}
 
 		case "plugin.handshake":

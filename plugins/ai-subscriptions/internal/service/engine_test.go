@@ -21,6 +21,8 @@ type fakeHostClient struct {
 	storage            map[string]json.RawMessage
 	legacyExport       *hostrpc.LegacyProvidersExport
 	legacyExportCalled int
+	scheduleSets       []hostrpc.ScheduleSetRequest
+	scheduleCancels    []string
 	menuBarPushes      []MenuBarPayload
 	invalidates        int
 	badges             []any
@@ -106,6 +108,20 @@ func (f *fakeHostClient) ExportLegacyProviders(_ context.Context) (*hostrpc.Lega
 		return &hostrpc.LegacyProvidersExport{}, nil
 	}
 	return f.legacyExport, nil
+}
+
+func (f *fakeHostClient) ScheduleSet(_ context.Context, req hostrpc.ScheduleSetRequest) error {
+	f.mu.Lock()
+	f.scheduleSets = append(f.scheduleSets, req)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeHostClient) ScheduleCancel(_ context.Context, id string) error {
+	f.mu.Lock()
+	f.scheduleCancels = append(f.scheduleCancels, id)
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *fakeHostClient) PushMenuBar(payload any) {

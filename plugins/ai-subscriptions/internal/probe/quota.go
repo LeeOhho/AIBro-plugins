@@ -64,50 +64,58 @@ func (service *Service) readQuota(
 		)
 	}
 	if isOfficialOpenKodo(source.BaseURL) {
-		return service.readQuotaCandidate(ctx, source,
+		bearerSource := bearerQuotaSource(source)
+		return service.readQuotaCandidate(ctx, bearerSource,
 			&url.URL{Scheme: "https", Host: "api.openkodo.dev", Path: "/api/plugin/usage"},
 			quotaCandidate{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_OPENAI_COMPATIBLE_USAGE, endpoint: "/api/plugin/usage", parse: parseOpenKodoQuota},
 		)
 	}
-	if source.Protocol != config.ProtocolOpenAI {
+	// Official Anthropic and Gemini APIs do not expose API-key quota endpoints.
+	// Third-party relays configured with Anthropic/OpenAI protocols share Bearer-authenticated
+	// balance/usage endpoints (Sub2API / NewAPI / OpenKodo / DeepSeek-compatible) and are probed below.
+	if isOfficialAnthropic(source.BaseURL) || isOfficialGemini(source.BaseURL) {
 		return quotaReadResult{}, probeError{code: "quota_unsupported"}
 	}
-	if isOfficialDeepSeek(source.BaseURL) {
-		return service.readQuotaCandidate(ctx, source,
+	if source.Protocol == config.ProtocolGemini {
+		return quotaReadResult{}, probeError{code: "quota_unsupported"}
+	}
+	quotaSource := bearerQuotaSource(source)
+	if isOfficialDeepSeek(quotaSource.BaseURL) {
+		return service.readQuotaCandidate(ctx, quotaSource,
 			&url.URL{Scheme: "https", Host: "api.deepseek.com", Path: "/user/balance"},
 			quotaCandidate{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_DEEPSEEK_OFFICIAL, endpoint: "/user/balance", parse: parseDeepSeekQuota},
 		)
 	}
-	if isOfficialOpenAI(source.BaseURL) {
-		return service.readQuotaCandidate(ctx, source,
+	if isOfficialOpenAI(quotaSource.BaseURL) {
+		return service.readQuotaCandidate(ctx, quotaSource,
 			&url.URL{Scheme: "https", Host: "api.openai.com", Path: "/v1/dashboard/billing/credit_grants"},
 			quotaCandidate{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_OPENAI_OFFICIAL, endpoint: "/v1/dashboard/billing/credit_grants", parse: parseOpenAIOfficialQuota},
 		)
 	}
-	if isOfficialMiniMax(source.BaseURL) {
-		return service.readQuotaCandidate(ctx, source,
-			&url.URL{Scheme: source.BaseURL.Scheme, Host: source.BaseURL.Host, Path: "/v1/token_plan/remains"},
+	if isOfficialMiniMax(quotaSource.BaseURL) {
+		return service.readQuotaCandidate(ctx, quotaSource,
+			&url.URL{Scheme: quotaSource.BaseURL.Scheme, Host: quotaSource.BaseURL.Host, Path: "/v1/token_plan/remains"},
 			quotaCandidate{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_MINIMAX_TOKEN_PLAN, endpoint: "/v1/token_plan/remains", parse: parseMiniMaxQuota},
 		)
 	}
 
 	attempted := make(map[string]struct{})
-	if candidate, target, ok := quotaHintTarget(source.BaseURL, hint); ok {
+	if candidate, target, ok := quotaHintTarget(quotaSource.BaseURL, hint); ok {
 		attempted[quotaAttemptIdentity(candidate.backend, target.Path)] = struct{}{}
-		if result, err := service.readQuotaCandidate(ctx, source, target, candidate); err == nil {
+		if result, err := service.readQuotaCandidate(ctx, quotaSource, target, candidate); err == nil {
 			return result, nil
 		} else if ctx.Err() != nil {
 			return quotaReadResult{}, probeError{code: "network_unavailable"}
 		}
 	}
 	for _, candidate := range genericQuotaCandidates {
-		for _, target := range quotaTargets(source.BaseURL, candidate.endpoint) {
+		for _, target := range quotaTargets(quotaSource.BaseURL, candidate.endpoint) {
 			identity := quotaAttemptIdentity(candidate.backend, target.Path)
 			if _, exists := attempted[identity]; exists {
 				continue
 			}
 			attempted[identity] = struct{}{}
-			result, err := service.readQuotaCandidate(ctx, source, target, candidate)
+			result, err := service.readQuotaCandidate(ctx, quotaSource, target, candidate)
 			if err != nil {
 				if ctx.Err() != nil {
 					return quotaReadResult{}, probeError{code: "network_unavailable"}
@@ -218,6 +226,25 @@ func quotaTargets(baseURL *url.URL, endpoint string) []*url.URL {
 		})
 	}
 	return targets
+}
+
+func bearerQuotaSource(source config.Source) config.Source {
+	cp := source
+	cp.Protocol = config.ProtocolOpenAI
+	return cp
+}
+
+func isOfficialAnthropic(baseURL *url.URL) bool {
+	if baseURL == nil || baseURL.Scheme != "https" || baseURL.Port() != "" {
+		return false
+	}
+	host := strings.ToLower(baseURL.Hostname())
+	return host == "api.anthropic.com" || strings.HasSuffix(host, ".anthropic.com")
+}
+
+func isOfficialGemini(baseURL *url.URL) bool {
+	return baseURL != nil && baseURL.Scheme == "https" && baseURL.Port() == "" &&
+		strings.EqualFold(baseURL.Hostname(), "generativelanguage.googleapis.com")
 }
 
 func isOfficialDeepSeek(baseURL *url.URL) bool {

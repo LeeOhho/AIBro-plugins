@@ -16,6 +16,7 @@ func (e *Engine) RenderPage() PageDocument {
 	st := cloneState(e.state)
 	opts := e.options
 	supportsRings := e.hostCapabilities["ui.rings"]
+	supportsVisual := e.hostCapabilities["ui.visual"]
 	en := isEnglishLocale(e.locale)
 	var bannerCopy *statusBanner
 	if e.banner != nil {
@@ -29,10 +30,14 @@ func (e *Engine) RenderPage() PageDocument {
 		et := *e.editingTarget
 		editCopy = &et
 	}
+	scanCopy := cloneScanSessionForRender(e.scanSession)
 	e.mu.RUnlock()
 
+	if scanCopy != nil {
+		return renderScanResultsPage(scanCopy, bannerCopy, en)
+	}
 	if editCopy != nil {
-		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, supportsRings, bannerCopy, lastUpdated, en); ok {
+		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, supportsRings, supportsVisual, bannerCopy, lastUpdated, en); ok {
 			return editDoc
 		}
 	}
@@ -55,7 +60,7 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	// 1. Primary Bento Small-Card Grid (auto-detected local subscriptions that have readable quota + merged API cards)
-	topCards, periodGroups := buildSubscriptionCards(st, opts, supportsRings, false, en)
+	topCards, periodGroups := buildSubscriptionCards(st, opts, supportsRings, supportsVisual, false, en)
 
 	if len(topCards) > 0 {
 		blocks = append(blocks, buildPageSubscriptionBlocks(topCards, supportsRings, en)...)
@@ -78,20 +83,32 @@ func (e *Engine) RenderPage() PageDocument {
 	// 4. Empty onboarding card when user has neither detected local subscriptions nor custom API services
 	isEmpty := len(topCards) == 0 && len(periodGroups) == 0 && len(st.Providers) == 0
 	if isEmpty {
-		blocks = append(blocks, UIBlock{
-			Type:        "empty",
-			ID:          "api-empty",
-			SystemImage: "key.horizontal",
-			Title:       tr(en, "尚未接入额度", "No Quotas Yet"),
-			Message:     tr(en, "本机已登录的 AI 工具将自动识别，也可添加自定义 API。", "Signed-in local AI tools appear automatically, or add a custom API."),
-			Action:      addProviderAction(tr(en, "添加 API 服务", "Add API Service"), "primary", en),
-		})
+		blocks = append(blocks,
+			UIBlock{
+				Type:        "empty",
+				ID:          "api-empty",
+				SystemImage: "key.horizontal",
+				Title:       tr(en, "尚未接入额度", "No Quotas Yet"),
+				Message:     tr(en, "可一键扫描本机 AI 工具已配置的 API，或手动添加自定义 API。", "Scan APIs already configured in your local AI tools, or add one manually."),
+				Action:      scanLocalAPIsAction(tr(en, "扫描本机 API", "Scan Local APIs"), "primary", en),
+			},
+			UIBlock{
+				Type: "actions",
+				ID:   "api-empty-actions",
+				Items: []UIAction{
+					*addProviderAction(tr(en, "手动添加 API", "Add API Manually"), "secondary", en),
+				},
+			},
+		)
 	}
 
-	// Header Actions (strictly <= 1 primary Add button; each subscription row opens its own Edit Page)
+	// Header Actions (strictly <= 2 actions, <= 1 primary button)
 	var headerActions []UIAction
 	if !isEmpty {
-		headerActions = append(headerActions, *addProviderAction(tr(en, "添加服务", "Add"), "primary", en))
+		headerActions = append(headerActions,
+			*addProviderAction(tr(en, "添加服务", "Add"), "primary", en),
+			*scanLocalAPIsAction(tr(en, "扫描本机 API", "Scan Local"), "secondary", en),
+		)
 	}
 
 	refreshedISO := ""
@@ -112,6 +129,7 @@ func buildSubscriptionCards(
 	st store.State,
 	opts Options,
 	supportsRings bool,
+	supportsVisual bool,
 	compact bool,
 	en bool,
 ) ([]UIMetricItem, []UIBlock) {
@@ -119,11 +137,11 @@ func buildSubscriptionCards(
 	barCards := make([]UIBlock, 0, 4)
 
 	if opts.EnableCodex {
-		metricCards = append(metricCards, buildCodexSmallCards(st, supportsRings, compact, en)...)
+		metricCards = append(metricCards, buildCodexSmallCards(st, supportsRings, supportsVisual, compact, en)...)
 	}
 	if opts.EnableLocalAutoDetect {
 		for _, ls := range st.LocalSubs {
-			mItems, barBlock := buildLocalSubCardRepresentation(ls, st.Focus, supportsRings, compact, en)
+			mItems, barBlock := buildLocalSubCardRepresentation(ls, st.Focus, supportsRings, supportsVisual, compact, en)
 			metricCards = append(metricCards, mItems...)
 			if barBlock != nil {
 				barCards = append(barCards, *barBlock)
@@ -132,7 +150,7 @@ func buildSubscriptionCards(
 	}
 
 	for _, p := range st.Providers {
-		mItems, barBlock := buildProviderCardRepresentation(p, st.Focus, supportsRings, compact, en)
+		mItems, barBlock := buildProviderCardRepresentation(p, st.Focus, supportsRings, supportsVisual, compact, en)
 		metricCards = append(metricCards, mItems...)
 		if barBlock != nil {
 			barCards = append(barCards, *barBlock)
@@ -140,6 +158,33 @@ func buildSubscriptionCards(
 	}
 
 	return metricCards, barCards
+}
+
+func quotaSegmentsVisual(supportsVisual bool) *UIVisual {
+	if !supportsVisual {
+		return nil
+	}
+	return &UIVisual{
+		Form:     "segments",
+		Segments: intPtr(16),
+	}
+}
+
+func explicitQuotaUnit(numeric []store.QuotaItem, supportsVisual bool, en bool) string {
+	if !supportsVisual || len(numeric) != 1 {
+		return ""
+	}
+	q := numeric[0]
+	switch q.Kind {
+	case store.QuotaKindPoints:
+		return tr(en, "积分", "pts")
+	case store.QuotaKindQuantity:
+		u := strings.TrimSpace(q.Unit)
+		if u != "" && len([]rune(u)) <= 12 {
+			return u
+		}
+	}
+	return ""
 }
 
 func isCodexVisible(cx store.CodexSnapshot) bool {
@@ -150,7 +195,7 @@ func isLocalSubVisible(ls store.LocalSubSnapshot) bool {
 	return ls.Status == "available" && len(ls.Quotas) > 0
 }
 
-func buildCodexSmallCards(st store.State, supportsRings bool, compact bool, en bool) []UIMetricItem {
+func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual bool, compact bool, en bool) []UIMetricItem {
 	cx := st.Codex
 	if !isCodexVisible(cx) {
 		return nil
@@ -201,11 +246,13 @@ func buildCodexSmallCards(st store.State, supportsRings bool, compact bool, en b
 			Value:    formatPercent(*cx.FiveHourPercent),
 			Detail:   detail,
 			Progress: f,
+			Visual:   quotaSegmentsVisual(supportsVisual),
 			Tone:     uiToneForFraction(f),
 			Symbol:   "chevron.left.forwardslash.chevron.right",
 		}
 		if hasSparklineVariation(cx.HistoryFiveHour) {
 			item.Sparkline = cx.HistoryFiveHour
+			item.Visual = nil
 		}
 		out = append(out, item)
 	}
@@ -227,6 +274,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, compact bool, en b
 			Value:     formatPercent(*cx.SevenDayPercent),
 			Detail:    strings.Join(detailParts, " · "),
 			Progress:  f,
+			Visual:    quotaSegmentsVisual(supportsVisual),
 			Tone:      uiToneForFraction(f),
 			Symbol:    "chevron.left.forwardslash.chevron.right",
 			Badge:     codexFocusBadge(isFocused, en),
@@ -234,6 +282,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, compact bool, en b
 		}
 		if hasSparklineVariation(cx.HistorySevenDay) {
 			item.Sparkline = cx.HistorySevenDay
+			item.Visual = nil
 		}
 		out = append(out, item)
 	}
@@ -279,6 +328,7 @@ func buildLocalSubCardRepresentation(
 	ls store.LocalSubSnapshot,
 	focus store.FocusTarget,
 	supportsRings bool,
+	supportsVisual bool,
 	compact bool,
 	en bool,
 ) ([]UIMetricItem, *UIBlock) {
@@ -333,6 +383,7 @@ func buildLocalSubCardRepresentation(
 				ID:        "card-local-" + ls.ID,
 				Label:     ls.Name,
 				Value:     val,
+				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 				Detail:    detail,
 				Tone:      uiToneForFraction(frac),
 				Symbol:    sym,
@@ -354,8 +405,10 @@ func buildLocalSubCardRepresentation(
 				ID:        "card-local-" + ls.ID,
 				Label:     ls.Name,
 				Value:     val,
+				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 				Detail:    strings.Join(wParts, " · "),
 				Progress:  frac,
+				Visual:    quotaSegmentsVisual(supportsVisual),
 				Tone:      uiToneForFraction(frac),
 				Symbol:    sym,
 				Badge:     badge,
@@ -377,6 +430,7 @@ func buildLocalSubCardRepresentation(
 				Value:     formatPercent(q.Amount),
 				Detail:    wDetail,
 				Progress:  &fCopy,
+				Visual:    quotaSegmentsVisual(supportsVisual),
 				Tone:      uiToneForFraction(&fCopy),
 				Symbol:    sym,
 				Badge:     cBadge,
@@ -395,6 +449,7 @@ func buildLocalSubCardRepresentation(
 				ID:        "card-local-num-" + ls.ID,
 				Label:     ls.Name,
 				Value:     formatQuotaListLocalized(numeric, en),
+				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 				Detail:    detail,
 				Tone:      "neutral",
 				Symbol:    providerNumericSymbol(numeric),
@@ -417,6 +472,7 @@ func buildLocalSubCardRepresentation(
 			ID:        "card-local-" + ls.ID,
 			Label:     ls.Name,
 			Value:     val,
+			Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 			Detail:    detail,
 			Tone:      uiToneForFraction(&fCopy),
 			Symbol:    sym,
@@ -427,6 +483,7 @@ func buildLocalSubCardRepresentation(
 			item.Rings = buildRingsForQuotasLocalized("local-"+ls.ID, periodic, en)
 		} else {
 			item.Progress = &fCopy
+			item.Visual = quotaSegmentsVisual(supportsVisual)
 		}
 		return []UIMetricItem{item}, nil
 	}
@@ -435,6 +492,7 @@ func buildLocalSubCardRepresentation(
 		ID:        "card-local-" + ls.ID,
 		Label:     ls.Name,
 		Value:     formatQuotaListLocalized(numeric, en),
+		Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 		Detail:    detail,
 		Tone:      "neutral",
 		Symbol:    sym,
@@ -484,6 +542,7 @@ func buildProviderCardRepresentation(
 	p store.ProviderRecord,
 	focus store.FocusTarget,
 	supportsRings bool,
+	supportsVisual bool,
 	compact bool,
 	en bool,
 ) ([]UIMetricItem, *UIBlock) {
@@ -510,6 +569,7 @@ func buildProviderCardRepresentation(
 				ID:        "card-provider-" + p.ID,
 				Label:     p.Name,
 				Value:     val,
+				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 				Detail:    detail,
 				Tone:      tone,
 				Symbol:    "gauge.with.dots.needle.67percent",
@@ -536,8 +596,10 @@ func buildProviderCardRepresentation(
 				ID:        "card-provider-" + p.ID,
 				Label:     p.Name,
 				Value:     val,
+				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 				Detail:    strings.Join(wParts, " · "),
 				Progress:  agg.Fraction,
+				Visual:    quotaSegmentsVisual(supportsVisual),
 				Tone:      tone,
 				Symbol:    "gauge.with.dots.needle.67percent",
 				Badge:     badge,
@@ -565,6 +627,7 @@ func buildProviderCardRepresentation(
 				Value:     formatPercent(q.Amount),
 				Detail:    wDetail,
 				Progress:  &fCopy,
+				Visual:    quotaSegmentsVisual(supportsVisual),
 				Tone:      uiToneForFraction(&fCopy),
 				Symbol:    "gauge.with.dots.needle.67percent",
 				Badge:     cardBadge,
@@ -583,6 +646,7 @@ func buildProviderCardRepresentation(
 				ID:        "card-provider-money-" + p.ID,
 				Label:     p.Name,
 				Value:     formatQuotaListLocalized(numeric, en),
+				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 				Detail:    detail,
 				Tone:      "neutral",
 				Symbol:    providerNumericSymbol(numeric),
@@ -615,6 +679,7 @@ func buildProviderCardRepresentation(
 			item.Rings = buildRingsForQuotasLocalized("p-"+p.ID, periodic, en)
 		} else {
 			item.Progress = f
+			item.Visual = quotaSegmentsVisual(supportsVisual)
 		}
 		return []UIMetricItem{item}, nil
 	}
@@ -633,6 +698,7 @@ func buildProviderCardRepresentation(
 		ID:        "card-provider-" + p.ID,
 		Label:     p.Name,
 		Value:     agg.Summary,
+		Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
 		Detail:    detail,
 		Tone:      tone,
 		Symbol:    providerNumericSymbol(numeric),
@@ -1005,6 +1071,15 @@ func credentialStatusBadge(c store.CredentialRecord, frac *float64, en bool) (st
 
 // MARK: - Native Modal Forms (`PluginUIAction.form`)
 
+func scanLocalAPIsAction(title, style string, en bool) *UIAction {
+	return &UIAction{
+		ID:          "scan.localAPIs",
+		Title:       title,
+		SystemImage: "magnifyingglass",
+		Style:       style,
+	}
+}
+
 func addProviderAction(title, style string, en bool) *UIAction {
 	return &UIAction{
 		ID:          "provider.add",
@@ -1164,6 +1239,7 @@ func renderSubscriptionEditPage(
 	opts Options,
 	target editTarget,
 	supportsRings bool,
+	supportsVisual bool,
 	bannerCopy *statusBanner,
 	lastUpdated time.Time,
 	en bool,
@@ -1360,7 +1436,7 @@ func renderSubscriptionEditPage(
 			return PageDocument{}, false
 		}
 		isFocused := st.Focus.Kind == "codex"
-		if cards := buildCodexSmallCards(st, supportsRings, false, en); len(cards) > 0 {
+		if cards := buildCodexSmallCards(st, supportsRings, supportsVisual, false, en); len(cards) > 0 {
 			blocks = append(blocks, UIBlock{
 				Type:  "metrics",
 				ID:    "edit-codex-card",
@@ -1444,7 +1520,7 @@ func renderSubscriptionEditPage(
 			return PageDocument{}, false
 		}
 		isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == matched.ID
-		cards, barBlock := buildLocalSubCardRepresentation(*matched, st.Focus, supportsRings, false, en)
+		cards, barBlock := buildLocalSubCardRepresentation(*matched, st.Focus, supportsRings, supportsVisual, false, en)
 		if len(cards) > 0 {
 			blocks = append(blocks, UIBlock{
 				Type:  "metrics",
@@ -1626,117 +1702,6 @@ func deleteProviderFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
 	}
 }
 
-func headerManageSubscriptionAction(st store.State, opts Options, en bool) *UIAction {
-	targets := make([]OptionChoice, 0, st.TotalCredentialCount()+len(st.LocalSubs)+1)
-	if opts.EnableCodex && isCodexVisible(st.Codex) {
-		targets = append(targets, OptionChoice{
-			Value: "codex",
-			Label: "Codex" + optionalSuffix(" · ", st.Codex.MaskedEmail, ""),
-		})
-	}
-	if opts.EnableLocalAutoDetect {
-		for _, ls := range st.LocalSubs {
-			if !isLocalSubVisible(ls) {
-				continue
-			}
-			targets = append(targets, OptionChoice{
-				Value: "local:" + ls.ID,
-				Label: fmt.Sprintf("%s · %s", ls.Name, formatQuotaListLocalized(ls.Quotas, en)),
-			})
-		}
-	}
-	for _, p := range st.Providers {
-		if len(p.Credentials) == 0 {
-			targets = append(targets, OptionChoice{
-				Value: "provider:" + p.ID,
-				Label: fmt.Sprintf("%s · %s", p.Name, tr(en, "无 Key", "No keys")),
-			})
-			continue
-		}
-		if len(p.Credentials) >= 2 {
-			targets = append(targets, OptionChoice{
-				Value: "provider:" + p.ID,
-				Label: fmt.Sprintf("%s · %s", p.Name, tr(en, fmt.Sprintf("%d 把 Key", len(p.Credentials)), fmt.Sprintf("%d keys", len(p.Credentials)))),
-			})
-		}
-		for _, c := range p.Credentials {
-			suffix := c.MaskedHint
-			if !c.Enabled {
-				suffix = tr(en, "已停用", "Disabled")
-			}
-			targets = append(targets, OptionChoice{
-				Value: fmt.Sprintf("cred:%s:%s", p.ID, c.ID),
-				Label: fmt.Sprintf("%s · %s%s", p.Name, c.Label, optionalSuffix(" (", suffix, ")")),
-			})
-		}
-	}
-	defaultTarget := ""
-	if len(targets) > 0 {
-		defaultTarget = targets[0].Value
-	}
-
-	return &UIAction{
-		ID:          "subscription.manage",
-		Title:       tr(en, "管理", "Manage"),
-		SystemImage: "slider.horizontal.3",
-		Style:       "secondary",
-		Form: &UIFormSpec{
-			Title:       tr(en, "管理订阅", "Manage Subscriptions"),
-			SubmitTitle: tr(en, "执行", "Apply"),
-			Fields: []UIFormField{
-				{
-					Key:          "target",
-					Label:        tr(en, "对象", "Target"),
-					Kind:         "choice",
-					DefaultValue: defaultTarget,
-					Required:     true,
-					Choices:      targets,
-				},
-				{
-					Key:          "operation",
-					Label:        tr(en, "操作", "Action"),
-					Kind:         "choice",
-					DefaultValue: "focus",
-					Required:     true,
-					Choices: []OptionChoice{
-						{Value: "focus", Label: tr(en, "设为菜单栏盯盘", "Pin to Menu Bar")},
-						{Value: "refresh", Label: tr(en, "刷新额度", "Refresh Quota")},
-						{Value: "verify", Label: tr(en, "验证调用", "Verify Call")},
-						{Value: "toggleBreakdown", Label: tr(en, "展开 / 收起 Key 明细", "Toggle Key Breakdown")},
-						{Value: "save", Label: tr(en, "保存修改", "Save Changes")},
-						{Value: "deleteKey", Label: tr(en, "删除此 Key", "Delete Key")},
-						{Value: "deleteProvider", Label: tr(en, "移除整个服务", "Remove Service")},
-					},
-				},
-				{
-					Key:          "enabled",
-					Label:        tr(en, "启用 Key（保存修改时生效）", "Enable Key (applies on Save)"),
-					Kind:         "toggle",
-					DefaultValue: true,
-				},
-				{
-					Key:         "manualModel",
-					Label:       tr(en, "指定模型", "Model"),
-					Kind:        "text",
-					Placeholder: tr(en, "如 gpt-5.4、claude-sonnet-4", "e.g. gpt-5.4, claude-sonnet-4"),
-				},
-				{
-					Key:         "renameProvider",
-					Label:       tr(en, "重命名服务", "Rename Service"),
-					Kind:        "text",
-					Placeholder: tr(en, "留空不变", "Leave empty to keep"),
-				},
-				{
-					Key:         "editBaseURL",
-					Label:       tr(en, "修改 API 地址", "Base URL"),
-					Kind:        "text",
-					Placeholder: "https://api.example.com/v1",
-				},
-			},
-		},
-	}
-}
-
 // MARK: - Declarative Menu Bar Popover (`popover.render`)
 
 func (e *Engine) RenderPopover() PopoverDocument {
@@ -1744,12 +1709,13 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	st := cloneState(e.state)
 	opts := e.options
 	supportsRings := e.hostCapabilities["ui.rings"]
+	supportsVisual := e.hostCapabilities["ui.visual"]
 	en := isEnglishLocale(e.locale)
 	e.mu.RUnlock()
 
-	blocks := make([]UIBlock, 0, 5)
+	blocks := make([]UIBlock, 0, 4)
 
-	metricCards, barCards := buildSubscriptionCards(st, opts, supportsRings, true, en)
+	metricCards, barCards := buildSubscriptionCards(st, opts, supportsRings, supportsVisual, true, en)
 
 	if len(metricCards) == 0 && len(barCards) == 0 {
 		blocks = append(blocks, UIBlock{
@@ -1757,14 +1723,13 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			ID:          "pop-empty",
 			SystemImage: "key.horizontal",
 			Title:       tr(en, "尚未接入额度", "No Quotas Yet"),
-			Message:     tr(en, "本机已登录的 AI 工具将自动识别，或在主窗口添加 API。", "Signed-in local AI tools appear automatically, or add an API in the main window."),
+			Message:     tr(en, "本机已登录的 AI 工具将自动识别，或在主窗口一键扫描本机 API。", "Signed-in local AI tools appear automatically, or scan local APIs in the main window."),
 		})
 	} else {
+		// Fit cleanly into the host v1.3.8+ 272pt one-screen popover budget (2x2 Bento cap).
+		metricCards = selectPopoverMetricCards(metricCards, st, 4)
 		if supportsRings && len(metricCards) > 1 {
 			metricCards = orderRingCardsFirst(metricCards)
-		}
-		if len(metricCards) > 6 {
-			metricCards = metricCards[:6]
 		}
 		if len(metricCards) > 0 {
 			blocks = append(blocks, UIBlock{
@@ -1775,7 +1740,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			})
 		}
 		for i, bc := range barCards {
-			if i >= 2 || len(blocks) >= 6 {
+			if i >= 1 || len(blocks) >= 3 {
 				break
 			}
 			bc.ID = "pop-" + bc.ID
@@ -1816,6 +1781,55 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		BadgeTone: badgeTone,
 		Blocks:    blocks,
 	}
+}
+
+func selectPopoverMetricCards(cards []UIMetricItem, st store.State, limit int) []UIMetricItem {
+	if len(cards) <= limit {
+		return cards
+	}
+	type ranked struct {
+		item UIMetricItem
+		tier int
+		idx  int
+	}
+	isFocusedCard := func(item UIMetricItem) bool {
+		switch st.Focus.Kind {
+		case "codex":
+			return strings.HasPrefix(item.ID, "card-codex")
+		case "local":
+			return st.Focus.LocalID != "" && strings.HasPrefix(item.ID, "card-local-"+st.Focus.LocalID)
+		case "provider", "credential":
+			return st.Focus.ProviderID != "" && strings.HasPrefix(item.ID, "card-provider-"+st.Focus.ProviderID)
+		}
+		return false
+	}
+	items := make([]ranked, 0, len(cards))
+	for i, c := range cards {
+		tier := 3
+		if isFocusedCard(c) {
+			tier = 0
+		} else if c.Tone == "critical" || c.BadgeTone == "critical" {
+			tier = 1
+		} else if c.Tone == "warning" || c.BadgeTone == "warning" {
+			tier = 2
+		}
+		items = append(items, ranked{item: c, tier: tier, idx: i})
+	}
+	// Stable selection by priority tier while preserving original order within each tier.
+	for i := 1; i < len(items); i++ {
+		cur := items[i]
+		j := i - 1
+		for j >= 0 && items[j].tier > cur.tier {
+			items[j+1] = items[j]
+			j--
+		}
+		items[j+1] = cur
+	}
+	out := make([]UIMetricItem, 0, limit)
+	for i := 0; i < limit; i++ {
+		out = append(out, items[i].item)
+	}
+	return out
 }
 
 func countSwitchableFocusTargets(st store.State, opts Options) int {

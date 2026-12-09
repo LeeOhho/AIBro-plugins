@@ -64,37 +64,43 @@ type editTarget struct {
 	LocalID    string
 }
 
+const hostScheduleRefreshID = "quota-refresh"
+
 // Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
 type Engine struct {
-	host         hostrpc.HostClient
-	codex        CodexReader
-	prober       APIProber
-	localScanner LocalSubsScanner
-	now          func() time.Time
+	host            hostrpc.HostClient
+	codex           CodexReader
+	prober          APIProber
+	localScanner    LocalSubsScanner
+	localAPIScanner LocalAPIScanner
+	now             func() time.Time
 
-	mu               sync.RWMutex
-	state            store.State
-	options          Options
-	locale           string
-	hostCapabilities map[string]bool
-	banner           *statusBanner
-	editingTarget    *editTarget
-	loadOnce         sync.Once
-	loadedCh         chan struct{}
-	loadedClose      sync.Once
-	loadedFlag       atomic.Bool
-	loadingFlag      atomic.Bool
-	refreshing       bool
-	codexBusy        bool
-	localBusy        bool
-	busyCredIDs      map[string]bool
-	lastUpdated      time.Time
+	mu                 sync.RWMutex
+	state              store.State
+	options            Options
+	locale             string
+	hostCapabilities     map[string]bool
+	hostScheduleActive   bool
+	lastScheduledSeconds int
+	banner               *statusBanner
+	editingTarget      *editTarget
+	scanSession        *scanSession
+	loadOnce           sync.Once
+	loadedCh           chan struct{}
+	loadedClose        sync.Once
+	loadedFlag         atomic.Bool
+	loadingFlag        atomic.Bool
+	refreshing         bool
+	codexBusy          bool
+	localBusy          bool
+	busyCredIDs        map[string]bool
+	lastUpdated        time.Time
 
-	sem         chan struct{}
-	optionsCh   chan struct{}
-	rootCtx     context.Context
-	rootCancel  context.CancelFunc
-	wg          sync.WaitGroup
+	sem        chan struct{}
+	optionsCh  chan struct{}
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 // NewEngine creates a new AI Subscriptions plugin engine.
@@ -119,6 +125,13 @@ func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProbe
 func (e *Engine) SetLocalScanner(scanner LocalSubsScanner) {
 	e.mu.Lock()
 	e.localScanner = scanner
+	e.mu.Unlock()
+}
+
+// SetLocalAPIScanner attaches a user-triggered read-only scanner for custom API URLs and keys across local AI tools.
+func (e *Engine) SetLocalAPIScanner(scanner LocalAPIScanner) {
+	e.mu.Lock()
+	e.localAPIScanner = scanner
 	e.mu.Unlock()
 }
 
@@ -248,6 +261,20 @@ func (e *Engine) Start(ctx context.Context) {
 		e.maybeMigrateLegacyProviders(runCtx)
 		e.RefreshAll(runCtx)
 
+		if e.syncHostSchedule(runCtx) {
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-e.optionsCh:
+					if !e.syncHostSchedule(runCtx) {
+						goto localTimerLoop
+					}
+				}
+			}
+		}
+
+	localTimerLoop:
 		for {
 			interval := e.refreshInterval()
 			timer := time.NewTimer(interval)
@@ -257,6 +284,18 @@ func (e *Engine) Start(ctx context.Context) {
 				return
 			case <-e.optionsCh:
 				timer.Stop()
+				if e.syncHostSchedule(runCtx) {
+					for {
+						select {
+						case <-runCtx.Done():
+							return
+						case <-e.optionsCh:
+							if !e.syncHostSchedule(runCtx) {
+								goto localTimerLoop
+							}
+						}
+					}
+				}
 				continue
 			case <-timer.C:
 				e.RefreshAll(runCtx)
@@ -265,10 +304,64 @@ func (e *Engine) Start(ctx context.Context) {
 	}()
 }
 
-// Stop cancels all background work cleanly.
+func (e *Engine) syncHostSchedule(ctx context.Context) bool {
+	if e.host == nil || !e.hasHostCapability("host.schedule") {
+		e.mu.Lock()
+		e.hostScheduleActive = false
+		e.lastScheduledSeconds = 0
+		e.mu.Unlock()
+		return false
+	}
+	sec := int(e.refreshInterval() / time.Second)
+	if sec < 60 {
+		sec = 60
+	}
+	if sec > 604800 {
+		sec = 604800
+	}
+	e.mu.RLock()
+	alreadySynced := e.hostScheduleActive && e.lastScheduledSeconds == sec
+	e.mu.RUnlock()
+	if alreadySynced {
+		return true
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := e.host.ScheduleSet(callCtx, hostrpc.ScheduleSetRequest{
+		ID:           hostScheduleRefreshID,
+		Kind:         "interval",
+		EverySeconds: sec,
+	})
+	if err != nil {
+		e.host.Log("warning", "注册宿主定时失败，已回退本地定时器："+err.Error())
+		e.mu.Lock()
+		e.hostScheduleActive = false
+		e.lastScheduledSeconds = 0
+		e.mu.Unlock()
+		return false
+	}
+	e.mu.Lock()
+	e.hostScheduleActive = true
+	e.lastScheduledSeconds = sec
+	e.mu.Unlock()
+	return true
+}
+
+// HandleScheduleFired responds to host v2.0.0+ plugin.scheduleFired notifications.
+func (e *Engine) HandleScheduleFired(_ context.Context, scheduleID, _ string, _ float64) {
+	if scheduleID != hostScheduleRefreshID {
+		return
+	}
+	e.launchBackground(func(bgCtx context.Context) {
+		e.RefreshAll(bgCtx)
+	})
+}
+
+// Stop cancels all background work cleanly and wipes ephemeral scan secrets from memory.
 func (e *Engine) Stop() {
 	e.mu.Lock()
 	cancel := e.rootCancel
+	e.clearScanSessionLocked()
 	e.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -1055,6 +1148,7 @@ type actionPayload struct {
 	CredentialID string         `json:"credentialId,omitempty"`
 	LocalID      string         `json:"localId,omitempty"`
 	FocusKind    string         `json:"focusKind,omitempty"`
+	CandidateID  string         `json:"candidateId,omitempty"`
 	Values       map[string]any `json:"values,omitempty"`
 }
 
@@ -1099,6 +1193,19 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		e.editingTarget = nil
 		e.banner = nil
 		e.mu.Unlock()
+
+	case "scan.localAPIs":
+		e.handleScanLocalAPIs(ctx)
+
+	case "scan.close":
+		e.handleScanClose()
+
+	case "scan.importURL":
+		cid := p.CandidateID
+		if cid == "" {
+			cid = stringField(p.Values, "candidateId")
+		}
+		e.handleScanImportURL(ctx, cid, p.Values)
 
 	case "focus.set":
 		e.handleFocusSet(ctx, p)
@@ -1543,6 +1650,7 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 
 	e.mu.Lock()
 	e.state.Providers = append(e.state.Providers, newProvider)
+	e.clearScanSessionLocked()
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
@@ -1766,7 +1874,7 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 		return
 	}
 	for i, other := range e.state.Providers {
-		if i != pIdx && other.BaseURL == baseURL && other.Protocol == proto {
+		if i != pIdx && store.SameCanonicalURL(other.BaseURL, baseURL) {
 			e.mu.Unlock()
 			e.setBanner(&statusBanner{
 				Title:   tr(en, "地址冲突", "URL Conflict"),

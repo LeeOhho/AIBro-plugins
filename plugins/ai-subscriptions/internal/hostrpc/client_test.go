@@ -110,4 +110,29 @@ func TestStdioClientRoundTripSecretsAndStorage(t *testing.T) {
 	if badgeReq.ID != "" {
 		t.Fatalf("badge notification must not carry an id, got %q", badgeReq.ID)
 	}
+
+	// 5. host.schedule.set & host.schedule.cancel round-trip
+	schedErrCh := make(chan error, 1)
+	go func() {
+		schedErrCh <- client.ScheduleSet(context.Background(), ScheduleSetRequest{
+			ID:           "quota-refresh",
+			Kind:         "interval",
+			EverySeconds: 300,
+		})
+	}()
+	schedReq := waitForRequest(t, out, "host.schedule.set")
+	client.HandleResponse(schedReq.ID, json.RawMessage(`{"id":"quota-refresh","nextFireAt":"2026-12-09T06:00:00Z"}`), nil)
+	if err := <-schedErrCh; err != nil {
+		t.Fatalf("ScheduleSet failed: %v", err)
+	}
+
+	cancelErrCh := make(chan error, 1)
+	go func() {
+		cancelErrCh <- client.ScheduleCancel(context.Background(), "quota-refresh")
+	}()
+	cancelReq := waitForRequest(t, out, "host.schedule.cancel")
+	client.HandleResponse(cancelReq.ID, json.RawMessage(`{"ok":true}`), nil)
+	if err := <-cancelErrCh; err != nil {
+		t.Fatalf("ScheduleCancel failed: %v", err)
+	}
 }

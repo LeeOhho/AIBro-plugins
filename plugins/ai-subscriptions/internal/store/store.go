@@ -531,14 +531,42 @@ func (s *State) FindProviderByID(id string) int {
 	return -1
 }
 
-// FindProviderByURL locates an existing provider sharing the same normalized URL and protocol.
+// CanonicalURL normalizes a URL to its site-level canonical form for cross-protocol URL deduplication.
+func CanonicalURL(raw string) string {
+	if norm, _, err := NormalizeBaseURL(raw); err == nil {
+		return norm
+	}
+	return strings.TrimSpace(raw)
+}
+
+// SameCanonicalURL reports whether two URLs resolve to the same canonical base URL.
+func SameCanonicalURL(a, b string) bool {
+	ca, cb := CanonicalURL(a), CanonicalURL(b)
+	return ca != "" && ca == cb
+}
+
+// FindProviderByCanonicalURL locates an existing provider sharing the same canonical URL regardless of protocol.
+func (s *State) FindProviderByCanonicalURL(baseURL string) int {
+	target := CanonicalURL(baseURL)
+	if target == "" {
+		return -1
+	}
+	for i := range s.Providers {
+		if CanonicalURL(s.Providers[i].BaseURL) == target {
+			return i
+		}
+	}
+	return -1
+}
+
+// FindProviderByURL locates an existing provider sharing the same canonical URL (preferring exact protocol match).
 func (s *State) FindProviderByURL(baseURL, proto string) int {
 	for i := range s.Providers {
 		if s.Providers[i].BaseURL == baseURL && s.Providers[i].Protocol == proto {
 			return i
 		}
 	}
-	return -1
+	return s.FindProviderByCanonicalURL(baseURL)
 }
 
 // NextKeyNumber returns the next sequential Key label number for a provider.

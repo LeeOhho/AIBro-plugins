@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.5.0"
+	PluginVersion = "1.6.0"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -92,12 +92,20 @@ type UIRingItem struct {
 	Detail   string  `json:"detail,omitempty"`
 }
 
+type UIVisual struct {
+	Form       string `json:"form,omitempty"`       // track | segments | ring | readout
+	Segments   *int   `json:"segments,omitempty"`   // 4...24
+	ShowsValue *bool  `json:"showsValue,omitempty"` // optional override for rings
+}
+
 type UIMetricItem struct {
 	ID                 string       `json:"id"`
 	Label              string       `json:"label"`
 	Value              string       `json:"value"`
+	Unit               string       `json:"unit,omitempty"`
 	Detail             string       `json:"detail,omitempty"`
 	Progress           *float64     `json:"progress,omitempty"`
+	Visual             *UIVisual    `json:"visual,omitempty"`
 	Tone               string       `json:"tone"` // neutral | accent | success | warning | critical
 	Sparkline          []float64    `json:"sparkline,omitempty"`
 	SparklineSecondary []float64    `json:"sparklineSecondary,omitempty"`
@@ -118,6 +126,7 @@ type UIRowItem struct {
 	Badge          string    `json:"badge,omitempty"`
 	BadgeTone      string    `json:"badgeTone"` // neutral | accent | success | warning | critical
 	Progress       *float64  `json:"progress,omitempty"`
+	Visual         *UIVisual `json:"visual,omitempty"`
 	Action         *UIAction `json:"action,omitempty"`
 	IndentLevel    *int      `json:"indentLevel,omitempty"`
 }
@@ -137,10 +146,12 @@ type UIBlock struct {
 	Style              string      `json:"style,omitempty"`  // metrics: "bento"
 	Layout             string      `json:"layout,omitempty"` // list: "standard" | "compact"
 	Value              string      `json:"value,omitempty"`
+	Unit               string      `json:"unit,omitempty"`
 	Subtitle           string      `json:"subtitle,omitempty"`
 	Message            string      `json:"message,omitempty"`
 	SystemImage        string      `json:"systemImage,omitempty"`
 	Progress           *float64    `json:"progress,omitempty"`
+	Visual             *UIVisual   `json:"visual,omitempty"`
 	Tone               string      `json:"tone,omitempty"`
 	Sparkline          []float64   `json:"sparkline,omitempty"`
 	SparklineSecondary []float64   `json:"sparklineSecondary,omitempty"`

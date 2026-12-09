@@ -119,6 +119,16 @@ func (service *Service) readModels(ctx context.Context, source config.Source) ([
 	target.Fragment = ""
 	body, err := service.getJSON(ctx, &target, source)
 	if err != nil {
+		// Third-party Anthropic-compatible relays often authenticate /v1/models with Bearer
+		// rather than x-api-key. Never send Bearer to official api.anthropic.com.
+		if source.Protocol == config.ProtocolAnthropic && !isOfficialAnthropic(source.BaseURL) {
+			var typed probeError
+			if errors.As(err, &typed) && (typed.code == "authentication_failed" || typed.code == "request_rejected") {
+				if fallbackBody, fallbackErr := service.getJSON(ctx, &target, bearerQuotaSource(source)); fallbackErr == nil {
+					return parseModels(fallbackBody, config.ProtocolOpenAI)
+				}
+			}
+		}
 		return nil, err
 	}
 	return parseModels(body, source.Protocol)

@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "minHostVersion": "1.2.2",
   "summary": "只读监测本机 AI 订阅与自定义 API 额度。",
   "summaryEn": "Track local AI subscriptions and custom API quotas.",
@@ -43,7 +43,7 @@
   "permissions": [
     {
       "kind": "local.codexRuntime",
-      "reason": "严格只读探测本机已登录 AI 工具的非钥匙串本地额度（不修改外部工具文件、不刷新凭据、不触碰系统钥匙串）"
+      "reason": "严格只读监测本机已登录 AI 工具的非钥匙串本地额度，并在用户主动触发时只读扫描本机 AI 工具已配置的自定义 API 地址与 Key（不修改外部文件、不触碰系统钥匙串）"
     },
     {
       "kind": "network.userConfiguredOrigins",

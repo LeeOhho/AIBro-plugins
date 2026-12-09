@@ -64,6 +64,13 @@ type LegacyProvidersExport struct {
 	Providers []LegacyProviderExport `json:"providers"`
 }
 
+// ScheduleSetRequest is the request payload for host.schedule.set (host v2.0.0+).
+type ScheduleSetRequest struct {
+	ID           string `json:"id"`
+	Kind         string `json:"kind"` // interval | daily | once
+	EverySeconds int    `json:"everySeconds,omitempty"`
+}
+
 // HostClient abstracts all Plugin -> Host reverse RPC calls and push notifications.
 type HostClient interface {
 	SecretGet(ctx context.Context, key string) (string, bool, error)
@@ -76,6 +83,9 @@ type HostClient interface {
 	StorageDelete(ctx context.Context, key string) error
 
 	ExportLegacyProviders(ctx context.Context) (*LegacyProvidersExport, error)
+
+	ScheduleSet(ctx context.Context, req ScheduleSetRequest) error
+	ScheduleCancel(ctx context.Context, id string) error
 
 	PushMenuBar(payload any)
 	InvalidateUI(target string)
@@ -314,6 +324,18 @@ func (c *StdioClient) ExportLegacyProviders(ctx context.Context) (*LegacyProvide
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// ScheduleSet registers or resets a host-managed schedule (requires host capability "host.schedule").
+func (c *StdioClient) ScheduleSet(ctx context.Context, req ScheduleSetRequest) error {
+	_, err := c.Call(ctx, "host.schedule.set", req)
+	return err
+}
+
+// ScheduleCancel removes a host-managed schedule by ID.
+func (c *StdioClient) ScheduleCancel(ctx context.Context, id string) error {
+	_, err := c.Call(ctx, "host.schedule.cancel", map[string]any{"id": id})
+	return err
 }
 
 func (c *StdioClient) PushMenuBar(payload any) {

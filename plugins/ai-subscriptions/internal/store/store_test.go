@@ -89,3 +89,25 @@ func TestParseAPIKeysSupportsSingleAndMultiLineBatchDedup(t *testing.T) {
 		t.Fatalf("unexpected masked hint: %q", hint)
 	}
 }
+
+func TestFindProviderByURLMatchesAcrossProtocolsAndPathVariants(t *testing.T) {
+	st := State{
+		Providers: []ProviderRecord{
+			{
+				ID:       "p1",
+				Name:     "云桥",
+				BaseURL:  "https://api.relay.example",
+				Protocol: ProtocolAnthropic,
+			},
+		},
+	}
+	if !SameCanonicalURL("https://api.relay.example", "https://api.relay.example/v1/chat/completions") {
+		t.Fatal("expected canonical URL match across root and /v1/chat/completions")
+	}
+	if idx := st.FindProviderByURL("https://api.relay.example/v1", ProtocolOpenAI); idx != 0 {
+		t.Fatalf("expected cross-protocol URL match at index 0, got %d", idx)
+	}
+	if idx := st.FindProviderByCanonicalURL("https://api.relay.example/v1/messages"); idx != 0 {
+		t.Fatalf("expected canonical URL match at index 0, got %d", idx)
+	}
+}

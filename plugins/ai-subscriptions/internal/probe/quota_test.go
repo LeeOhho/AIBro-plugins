@@ -447,3 +447,70 @@ func TestIsOfficialOpenKodoRejectsLookalikes(t *testing.T) {
 		t.Fatal("expected lookalike or non-HTTPS openkodo URLs to be rejected")
 	}
 }
+
+func TestProbeThirdPartyAnthropicRelayReadsQuotaViaBearerAndKeepsOfficialAnthropicStrict(t *testing.T) {
+	t.Parallel()
+
+	// 1. Third-party Anthropic-configured relay reads Sub2API/NewAPI quota with Bearer
+	//    and falls back to Bearer on /v1/models when relay rejects x-api-key.
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		switch request.URL.Path {
+		case "/v1/models":
+			if request.Header.Get("Authorization") == "Bearer top-secret-value" {
+				return jsonResponse(`{"data":[{"id":"claude-opus-5-5"}]}`), nil
+			}
+			return statusJSONResponse(http.StatusUnauthorized, `{"error":"bearer required"}`), nil
+		case "/v1/usage":
+			if request.Header.Get("Authorization") != "Bearer top-secret-value" {
+				t.Fatalf("expected Bearer auth on relay quota endpoint, got %#v", request.Header)
+			}
+			return jsonResponse(`{"isValid":true,"remaining":88.5,"unit":"USD"}`), nil
+		default:
+			return statusJSONResponse(http.StatusNotFound, `{}`), nil
+		}
+	})}
+	svc := NewServiceWithClient(client, time.Now)
+	res := svc.Probe(context.Background(), protocolSource(t, config.ProtocolAnthropic, "https://anthropic-relay.example/v1"), true)
+	if !res.GetReachable() || len(res.GetModels()) != 1 || res.GetModels()[0] != "claude-opus-5-5" {
+		t.Fatalf("expected relay models via Bearer fallback, got %#v", res)
+	}
+	if len(res.GetQuota()) != 1 || res.GetQuota()[0].GetAmountDecimal() != "88.5" {
+		t.Fatalf("expected relay USD balance quota, got %#v", res.GetQuota())
+	}
+
+	// 2. Official api.anthropic.com never receives Bearer headers and reports quota_unsupported.
+	officialClient := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Header.Get("Authorization") != "" {
+			t.Fatalf("official Anthropic must never receive Authorization Bearer: %#v", request.Header)
+		}
+		if request.URL.Path == "/v1/models" {
+			return jsonResponse(`{"data":[{"id":"claude-sonnet-4"}]}`), nil
+		}
+		t.Fatalf("official Anthropic should not probe unexpected quota path %q", request.URL.Path)
+		return nil, nil
+	})}
+	officialSvc := NewServiceWithClient(officialClient, time.Now)
+	officialRes := officialSvc.Probe(context.Background(), protocolSource(t, config.ProtocolAnthropic, "https://api.anthropic.com/v1"), true)
+	if !officialRes.GetReachable() || officialRes.GetQuotaErrorCode() != "quota_unsupported" {
+		t.Fatalf("expected official Anthropic reachable + quota_unsupported, got %#v", officialRes)
+	}
+
+	// 3. Official OpenKodo configured as Anthropic still queries /api/plugin/usage with Bearer.
+	kodoClient := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		switch request.URL.Path {
+		case "/v1/models":
+			return jsonResponse(`{"data":[{"id":"claude-opus-5-5"}]}`), nil
+		case "/api/plugin/usage":
+			if request.Header.Get("Authorization") != "Bearer top-secret-value" {
+				t.Fatalf("OpenKodo usage must use Bearer auth, got %#v", request.Header)
+			}
+			return jsonResponse(`{"credits_per_5h_micros":10000000,"cost_5h_micros":2000000}`), nil
+		default:
+			return statusJSONResponse(http.StatusNotFound, `{}`), nil
+		}
+	})}
+	kodoRes := NewServiceWithClient(kodoClient, time.Now).Probe(context.Background(), protocolSource(t, config.ProtocolAnthropic, "https://api.openkodo.dev/v1"), true)
+	if len(kodoRes.GetQuota()) != 1 || kodoRes.GetQuota()[0].GetAmountDecimal() != "80" {
+		t.Fatalf("expected OpenKodo 80%% 5h window even under Anthropic protocol, got %#v", kodoRes.GetQuota())
+	}
+}
