@@ -13,6 +13,7 @@ let package = Package(
             name: "AttendanceCore",
             linkerSettings: [
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreWLAN"),
                 .linkedFramework("OSLog"),
             ]
         ),

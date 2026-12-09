@@ -44,6 +44,26 @@ private struct StubBackfiller: ScreenLogBackfilling {
     }
 }
 
+private final class StubWifiProbe: WifiStateProbing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: AttendanceWifiStatus
+
+    init(_ initial: AttendanceWifiStatus = .unavailable) {
+        self.status = initial
+    }
+
+    func set(_ next: AttendanceWifiStatus) {
+        lock.withLock { status = next }
+    }
+
+    func currentStatus() -> AttendanceWifiStatus {
+        lock.withLock { status }
+    }
+
+    func startMonitoring(onChange: @escaping @Sendable () -> Void) {}
+    func stopMonitoring() {}
+}
+
 private final class MessageRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var messages: [[String: Any]] = []
@@ -353,7 +373,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.1.0")
+        #expect(hs["pluginVersion"] as? String == "1.2.0")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -480,8 +500,12 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.1.0")
+        #expect(manifest["version"] as? String == "1.2.0")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
+        let permissions = try #require(manifest["permissions"] as? [[String: Any]])
+        let permKinds = permissions.compactMap { $0["kind"] as? String }
+        #expect(permKinds.contains("system.telemetry"))
+        #expect(permKinds.contains("system.wifiSSID"))
         let options = try #require(manifest["optionsSchema"] as? [Any])
         #expect(options.isEmpty) // Zero-config Direction A discipline
         let slots = try #require(manifest["slots"] as? [String: Any])
@@ -1319,6 +1343,244 @@ struct AttendanceCoreTests {
         #expect(popAfterJSON.contains("undo-auto-fill"))
         #expect(!popAfterJSON.contains("一键补考勤 ("))
         #expect(!popAfterJSON.contains("\"form\""))
+    }
+
+    @Test("Company Wi-Fi lock excludes home 23:59 usage and Wi-Fi-blind OSLog backfill from office screen summary and auto-fill")
+    func companyWifiExcludesHomeAndBackfill() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-wifi-scope-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = AttendanceStore(calendar: cal)
+        store.setInstalledDateKey("2026-12-01")
+        store.configure(dataDirectory: tmpDir.path, now: makeDate(2026, 12, 8, 9, 15, cal: cal))
+
+        // Dec 8 (Tue): office on Corp-5G 09:15–12:00 & Corp-Meeting 12:00:30–18:45, then home on Home-5G 20:30–23:59!
+        // Simulate 1-minute live ticks in key segments + rapid SSID switch check
+        let officeMorningTicks = stride(from: 0, through: 165, by: 1).map {
+            makeDate(2026, 12, 8, 9, 15, cal: cal).addingTimeInterval(TimeInterval($0 * 60))
+        }
+        for t in officeMorningTicks {
+            store.recordLiveScreenSample(isScreenOn: true, wifiSSID: "Corp-5G", at: t)
+        }
+        // Roam within 30s to Corp-Meeting (12:00:30 -> 18:45)
+        let roamStart = makeDate(2026, 12, 8, 12, 0, 30, cal: cal)
+        store.recordLiveScreenSample(isScreenOn: true, wifiSSID: "Corp-Meeting", at: roamStart)
+        for m in 1...404 {
+            store.recordLiveScreenSample(
+                isScreenOn: true,
+                wifiSSID: "Corp-Meeting",
+                at: makeDate(2026, 12, 8, 12, 1, cal: cal).addingTimeInterval(TimeInterval(m * 60))
+            )
+        }
+        // Quick switch to Home-5G (even if within 15s, MUST NOT bridge Corp-Meeting into Home-5G!)
+        store.recordLiveScreenSample(isScreenOn: true, wifiSSID: "Home-5G", at: makeDate(2026, 12, 8, 18, 45, 15, cal: cal))
+        // Evening at home 20:30 -> 23:59 on Home-5G
+        for m in 0...209 {
+            store.recordLiveScreenSample(
+                isScreenOn: true,
+                wifiSSID: "Home-5G",
+                at: makeDate(2026, 12, 8, 20, 30, cal: cal).addingTimeInterval(TimeInterval(m * 60))
+            )
+        }
+
+        // Dec 9 (Wed): WFH / sick day all day on Home-5G 09:30 -> 18:00 (NEVER connected to company Wi-Fi!)
+        for m in 0...510 {
+            store.recordLiveScreenSample(
+                isScreenOn: true,
+                wifiSSID: "Home-5G",
+                at: makeDate(2026, 12, 9, 9, 30, cal: cal).addingTimeInterval(TimeInterval(m * 60))
+            )
+        }
+
+        // Wi-Fi-blind OSLog backfill also arrives covering 09:15–23:59 on Dec 8 and 09:30–18:00 on Dec 9!
+        let nextDay = makeDate(2026, 12, 10, 9, 0, cal: cal)
+        store.mergeBackfillIntervals([
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 8, 9, 15, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 8, 23, 59, cal: cal).timeIntervalSince1970
+            ),
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 9, 9, 30, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 9, 18, 0, cal: cal).timeIntervalSince1970
+            ),
+        ], through: nextDay)
+
+        // Before locking company Wi-Fi: Dec 8 stretches to 23:59 and both days are fillable
+        let unrestrictedDec8 = try #require(store.dailyScreenSummary(for: "2026-12-08", now: nextDay))
+        #expect(AttendanceTime.formatClockDate(unrestrictedDec8.lastOnDate, calendar: cal) == "23:59")
+        #expect(store.monthlySummary(for: YearMonth(year: 2026, month: 12), now: nextDay).fillableMissingDaysCount == 2)
+
+        // Lock company Wi-Fi allowlist: ["Corp-5G", "Corp-Meeting"]
+        store.addCompanySSID("Corp-5G")
+        store.addCompanySSID("Corp-Meeting")
+        #expect(store.isOfficeWifiScoped == true)
+
+        // Dec 8 office summary MUST stop at 18:45 (home 20:30–23:59 & OSLog backfill excluded!)
+        let officeDec8 = try #require(store.dailyScreenSummary(for: "2026-12-08", now: nextDay))
+        #expect(AttendanceTime.formatClockDate(officeDec8.firstOnDate, calendar: cal) == "09:15")
+        #expect(AttendanceTime.formatClockDate(officeDec8.lastOnDate, calendar: cal) == "18:45")
+        // Dec 9 (pure Home-5G) MUST have nil office summary and MUST NOT be auto-filled!
+        #expect(store.dailyScreenSummary(for: "2026-12-09", now: nextDay) == nil)
+
+        let scopedSummary = store.monthlySummary(for: YearMonth(year: 2026, month: 12), now: nextDay)
+        #expect(scopedSummary.isOfficeWifiScoped == true)
+        #expect(scopedSummary.fillableMissingDaysCount == 1)
+
+        // One-click auto-fill populates ONLY Dec 8 as 09:15–18:45 (NOT 23:59, NOT Dec 9!)
+        let filled = store.autoFillMissingFromScreen(in: YearMonth(year: 2026, month: 12), now: nextDay)
+        #expect(filled.filledDays == 1)
+        #expect(store.records["2026-12-08"]?.clockInMinutes == 9 * 60 + 15)
+        #expect(store.records["2026-12-08"]?.clockOutMinutes == 18 * 60 + 45)
+        #expect(store.records["2026-12-09"] == nil)
+
+        // Manual punch still works regardless of Wi-Fi!
+        let manualPunch = store.punch(now: makeDate(2026, 12, 10, 9, 5, cal: cal))
+        #expect(manualPunch.kind == .clockedIn)
+        #expect(manualPunch.record.clockInMinutes == 9 * 60 + 5)
+
+        // Persistence across reload keeps companySSIDs and wifiScreenIntervals intact
+        let reloaded = AttendanceStore(calendar: cal)
+        reloaded.configure(dataDirectory: tmpDir.path, now: nextDay)
+        #expect(reloaded.companySSIDs == ["Corp-5G", "Corp-Meeting"])
+        let reloadedDec8 = try #require(reloaded.dailyScreenSummary(for: "2026-12-08", now: nextDay))
+        #expect(AttendanceTime.formatClockDate(reloadedDec8.firstOnDate, calendar: cal) == "09:15")
+        #expect(AttendanceTime.formatClockDate(reloadedDec8.lastOnDate, calendar: cal) == "18:45")
+    }
+
+    @Test("AttendanceServer integrates host.wifi RPC: zero cold-start auth prompt, 1-click lock/undo, form edit, and fail-closed auth warning")
+    func serverHostWifiRPCAndUI() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 9, 10, 0, cal: cal)
+        let recorder = MessageRecorder()
+
+        final class HostWifiBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var authStatus = "authorized"
+            var ssid: String? = "Corp-5G"
+            var saved = ["Corp-5G", "Corp-Meeting", "Home-5G"]
+            var requestedMethods: [String] = []
+
+            func handle(method: String) -> [String: Any] {
+                lock.withLock {
+                    requestedMethods.append(method)
+                    var out: [String: Any] = [
+                        "authorizationStatus": authStatus,
+                        "interfaceName": "en0",
+                        "powerOn": true,
+                        "savedSSIDs": saved,
+                    ]
+                    if let ssid {
+                        out["ssid"] = ssid
+                    }
+                    return out
+                }
+            }
+
+            func setState(auth: String, ssid: String?) {
+                lock.withLock {
+                    authStatus = auth
+                    self.ssid = ssid
+                }
+            }
+
+            func methods() -> [String] {
+                lock.withLock { requestedMethods }
+            }
+        }
+
+        let hostWifi = HostWifiBox()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: StubWifiProbe(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: nil, savedSSIDs: [], locationAuthStatus: .notDetermined)),
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            hostCaller: { method, _ in hostWifi.handle(method: method) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+
+        // 1. Handshake with host.wifi: MUST only call host.wifi.status (NEVER requestAuthorization on cold start!)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": ["host.wifi"]],
+        ], now: now)
+        #expect(hostWifi.methods().contains("host.wifi.status"))
+        #expect(!hostWifi.methods().contains("host.wifi.requestAuthorization"))
+
+        // 2. Render page before locking: shows "当前 Wi-Fi：Corp-5G" + 1-click "设为公司 Wi-Fi"
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: now)
+        let pageBefore = try #require(recorder.response(for: 2))
+        let pageBeforeJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageBefore), as: UTF8.self)
+        #expect(pageBeforeJSON.contains("当前 Wi-Fi：Corp-5G"))
+        #expect(pageBeforeJSON.contains("设为公司 Wi-Fi"))
+        #expect(countPrimaryActions(in: pageBefore) <= 1)
+
+        // 3. 1-click lock current Wi-Fi -> banner with undo + "在司亮屏" KPI + "在公司" badge
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 3, "method": "page.action",
+            "params": ["actionId": "add-current-wifi", "payload": ["ssid": "Corp-5G"]],
+        ], now: now)
+        let pageLocked = try #require(recorder.response(for: 3))
+        let pageLockedJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageLocked), as: UTF8.self)
+        #expect(pageLockedJSON.contains("已锁定公司 Wi-Fi：Corp-5G"))
+        #expect(pageLockedJSON.contains("undo-add-company-wifi"))
+        #expect(pageLockedJSON.contains("在司亮屏"))
+        #expect(pageLockedJSON.contains("在公司"))
+        #expect(countPrimaryActions(in: pageLocked) <= 1)
+
+        // 4. Undo quick add restores unrestricted mode cleanly
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 4, "method": "page.action",
+            "params": ["actionId": "undo-add-company-wifi"],
+        ], now: now)
+        let pageUndone = try #require(recorder.response(for: 4))
+        let pageUndoneJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageUndone), as: UTF8.self)
+        #expect(pageUndoneJSON.contains("今日亮屏"))
+        #expect(pageUndoneJSON.contains("设为公司 Wi-Fi"))
+
+        // 5. Form edit adds Corp-5G + picks saved Corp-Meeting
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 5, "method": "page.action",
+            "params": [
+                "actionId": "edit-company-wifis",
+                "payload": [
+                    "values": [
+                        "companySSIDs": "Corp-5G",
+                        "pickSavedWifi": "Corp-Meeting",
+                        "clearCompanyWifis": false,
+                    ],
+                ],
+            ],
+        ], now: now)
+        let pageEdited = try #require(recorder.response(for: 5))
+        let pageEditedBlocks = try #require(pageEdited["blocks"] as? [[String: Any]])
+        let wifiBlock = try #require(pageEditedBlocks.first { ($0["id"] as? String) == "attendance-company-wifi" })
+        let wifiRows = try #require(wifiBlock["rows"] as? [[String: Any]])
+        let listRow = try #require(wifiRows.first { ($0["id"] as? String) == "company-wifi-list-row" })
+        #expect(listRow["title"] as? String == "公司 Wi-Fi 名单（2 个）")
+        #expect(listRow["subtitle"] as? String == "Corp-5G / Corp-Meeting")
+
+        // 6. Simulate revoked Location permission -> fail-closed: popover shows compact auth strip (zero forms!)
+        hostWifi.setState(auth: "denied", ssid: nil)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "popover.render", "params": [:]], now: now.addingTimeInterval(60))
+        let popAuth = try #require(recorder.response(for: 6))
+        let popAuthJSON = String(decoding: try JSONSerialization.data(withJSONObject: popAuth), as: UTF8.self)
+        #expect(popAuthJSON.contains("attendance-popover-wifi-auth"))
+        #expect(popAuthJSON.contains("request-wifi-auth"))
+        #expect(!popAuthJSON.contains("\"form\""))
+        #expect(countPrimaryActions(in: popAuth) <= 1)
+
+        // 7. Explicit user click on request-wifi-auth calls host.wifi.requestAuthorization
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 7, "method": "page.action",
+            "params": ["actionId": "request-wifi-auth"],
+        ], now: now.addingTimeInterval(70))
+        #expect(hostWifi.methods().contains("host.wifi.requestAuthorization"))
     }
 }
 

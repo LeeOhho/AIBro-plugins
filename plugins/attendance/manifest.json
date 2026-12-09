@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.attendance",
   "name": "考勤助手",
   "nameEn": "Attendance",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minHostVersion": "1.2.4",
-  "summary": "一键打卡（当日持续计时、多次点击不中断，次日自动按首末结算）与工作日一键补考勤（跳过周末与已清除日期），支持手动修改、每日/月均工时、有效亮屏时长及今日键盘敲击次数匿名统计。",
-  "summaryEn": "One-click punch (tracks live all day across repeated clicks and settles next day by earliest/latest punch) and workday auto-fill, manual edits, daily & monthly average hours, active screen-on tracking, and zero-permission daily keystrokes.",
+  "summary": "一键打卡（当日持续计时、多次点击不中断，次日自动按首末结算）与工作日一键补考勤，支持锁定公司 Wi-Fi 仅统计在司首末亮屏（带电脑回家不补到 23:59）、手动修改、每日/月均工时及今日键盘敲击次数匿名统计。",
+  "summaryEn": "One-click punch (live all day across repeated clicks, settles next day), workday auto-fill with optional office Wi-Fi lock (excludes home screen usage), manual edits, daily & monthly average hours, and zero-permission daily keystrokes.",
   "icon": "clock.badge.checkmark",
   "runtime": {
     "kind": "executable",
@@ -36,6 +36,10 @@
     {
       "kind": "system.telemetry",
       "reason": "只读读取本机显示器开关、锁屏与屏保状态、系统电源日志及 WindowServer 匿名全局按键计数，用于统计有效亮屏时长与今日敲击次数，绝不读取屏幕或按键内容。"
+    },
+    {
+      "kind": "system.wifiSSID",
+      "reason": "可选通过基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表，以仅记录连接公司 Wi-Fi 期间的在司亮屏首末与一键补考勤（需用户主动授予定位服务，绝不记录或上传地理位置）。"
     }
   ],
   "optionsSchema": []

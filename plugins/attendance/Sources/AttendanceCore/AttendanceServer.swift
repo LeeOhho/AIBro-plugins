@@ -10,37 +10,48 @@ import Foundation
 ///   a separate low-priority `backfillQueue` so handshake and UI RPCs respond immediately.
 public final class AttendanceServer: @unchecked Sendable {
     public typealias LineWriter = @Sendable ([String: Any]) -> Void
+    public typealias HostCaller = @Sendable (String, [String: Any]) -> [String: Any]?
 
     private let writeLock = NSLock()
     private let stateLock = NSLock()
+    private let hostCallLock = NSLock()
     private let workQueue = DispatchQueue(label: "com.aibro.plugin.attendance.work", qos: .utility)
     private let backfillQueue = DispatchQueue(label: "com.aibro.plugin.attendance.backfill", qos: .utility)
 
     private let store: AttendanceStore
     private let screenProbe: any ScreenStateProbing
     private let keyboardProbe: any KeyboardCounterProbing
+    private let wifiProbe: any WifiStateProbing
     private let logBackfiller: any ScreenLogBackfilling
     private let customWriter: LineWriter?
+    private let customHostCaller: HostCaller?
     private let enableTimers: Bool
 
     private var locale: AttendanceLocale = .zhHans
     private var selectedMonth: YearMonth
     private var lastObservedDateKey: String
     private var lastObservedMonth: YearMonth
+    private var hostSupportsWifiRPC = false
+    private var wifiHardwareStatus: AttendanceWifiStatus
     private var banner: StatusBanner?
     private var lastAutoFillUndo: [String: DailyAttendanceRecord?]?
+    private var lastQuickAddedCompanySSID: String?
     private var sampleTimer: DispatchSourceTimer?
     private var backfillInFlight = false
     private var lastBackfillAttemptAt: Date = .distantPast
     private var lastMinuteBucket: Int = -1
     private var isShuttingDown = false
+    private var hostRequestSeq = 0
+    private var pendingHostCalls: [String: PendingAttendanceHostReply] = [:]
 
     public init(
         calendar: Calendar = .current,
         screenProbe: (any ScreenStateProbing)? = nil,
         keyboardProbe: (any KeyboardCounterProbing)? = nil,
+        wifiProbe: (any WifiStateProbing)? = nil,
         logBackfiller: (any ScreenLogBackfilling)? = nil,
         writer: LineWriter? = nil,
+        hostCaller: HostCaller? = nil,
         enableTimers: Bool = true,
         installedDateKey: String? = nil,
         now: Date = .now
@@ -51,8 +62,12 @@ public final class AttendanceServer: @unchecked Sendable {
         }
         self.screenProbe = screenProbe ?? CoreGraphicsScreenProbe()
         self.keyboardProbe = keyboardProbe ?? CoreGraphicsKeyboardProbe()
+        let resolvedWifiProbe = wifiProbe ?? CoreWLANWifiProbe()
+        self.wifiProbe = resolvedWifiProbe
+        self.wifiHardwareStatus = resolvedWifiProbe.currentStatus()
         self.logBackfiller = logBackfiller ?? MacOSScreenLogBackfiller()
         self.customWriter = writer
+        self.customHostCaller = hostCaller
         self.enableTimers = enableTimers
         self.selectedMonth = YearMonth(date: now, calendar: calendar)
         self.lastObservedDateKey = AttendanceTime.dateKey(for: now, calendar: calendar)
@@ -67,6 +82,13 @@ public final class AttendanceServer: @unchecked Sendable {
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
             }
+
+            // Route Host -> Plugin reply for outbound Plugin -> Host RPCs (`host.wifi.*`) without deadlocking `workQueue`.
+            if object["method"] == nil, let replyID = object["id"] {
+                resolvePendingHostCall(id: replyID, envelope: object)
+                continue
+            }
+
             if (object["method"] as? String) == "plugin.shutdown" {
                 beginShutdown()
                 break
@@ -105,6 +127,8 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func beginShutdown() {
         stopTimer()
+        wifiProbe.stopMonitoring()
+        cancelAllPendingHostCalls()
         let keyReading = keyboardProbe.currentReading()
         let now = Date()
         stateLock.withLock {
@@ -126,8 +150,13 @@ public final class AttendanceServer: @unchecked Sendable {
         case "plugin.handshake":
             let incomingLocale = AttendanceLocale(raw: params["locale"] as? String)
             let dataDirectory = params["dataDirectory"] as? String
+            let hostCaps = params["hostCapabilities"] as? [String] ?? []
+            let supportsHostWifi = hostCaps.contains("host.wifi")
+            let baseWifi = wifiProbe.currentStatus()
             let loadWarning: String? = stateLock.withLock {
                 locale = incomingLocale
+                hostSupportsWifiRPC = supportsHostWifi
+                wifiHardwareStatus = applyHostWifiCapabilityFallback(baseWifi, supportsHostWifi: supportsHostWifi)
                 let currentMonth = YearMonth(date: now, calendar: store.calendar)
                 selectedMonth = currentMonth
                 lastObservedMonth = currentMonth
@@ -135,23 +164,29 @@ public final class AttendanceServer: @unchecked Sendable {
                 return store.configure(dataDirectory: dataDirectory, now: now)
             }
 
-            // Record an immediate live display + anonymous keyboard counter sample (<1ms).
-            let isOn = screenProbe.isScreenActivelyOn()
-            let keyReading = keyboardProbe.currentReading()
-            stateLock.withLock {
-                _ = store.recordLiveScreenSample(isScreenOn: isOn, at: now)
-                if let keyReading {
-                    _ = store.recordKeyboardSample(keyReading, at: now)
-                }
-                lastMinuteBucket = Int(now.timeIntervalSince1970 / 60)
-            }
-
+            // Reply to handshake immediately before issuing any outbound Host RPC (`host.wifi.status`).
             sendResponse(id: requestID, result: [
                 "protocolVersion": 1,
                 "pluginID": AttendancePresenter.pluginID,
                 "pluginVersion": AttendancePresenter.pluginVersion,
                 "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
             ])
+
+            if supportsHostWifi {
+                refreshWifiStatus(requestAuthorization: false)
+            }
+
+            // Record an immediate live display + Wi-Fi + anonymous keyboard counter sample.
+            let isOn = screenProbe.isScreenActivelyOn()
+            let keyReading = keyboardProbe.currentReading()
+            stateLock.withLock {
+                let currentSSID = wifiHardwareStatus.isPowerOn ? wifiHardwareStatus.currentSSID : nil
+                _ = store.recordLiveScreenSample(isScreenOn: isOn, wifiSSID: currentSSID, at: now)
+                if let keyReading {
+                    _ = store.recordKeyboardSample(keyReading, at: now)
+                }
+                lastMinuteBucket = Int(now.timeIntervalSince1970 / 60)
+            }
 
             if let loadWarning {
                 sendLog(level: "warning", message: loadWarning)
@@ -166,6 +201,12 @@ public final class AttendanceServer: @unchecked Sendable {
             pushUpdates(now: now, target: "all")
 
             if enableTimers {
+                wifiProbe.startMonitoring { [weak self] in
+                    guard let self else { return }
+                    self.workQueue.async {
+                        self.sampleLiveScreen(now: .now, shouldPush: true, refreshWifi: true)
+                    }
+                }
                 triggerAsyncBackfill(now: now, fullLookback: true)
                 startTimer()
             }
@@ -179,20 +220,29 @@ public final class AttendanceServer: @unchecked Sendable {
             pushUpdates(now: now, target: "all")
 
         case "menubar.render":
-            sampleLiveScreen(now: now, shouldPush: false)
+            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true)
             let payload = stateLock.withLock { () -> [String: Any] in
+                syncCalendarRolloverLocked(now: now)
                 let summary = store.monthlySummary(for: YearMonth(date: now, calendar: store.calendar), now: now)
-                return AttendancePresenter.menuBarPayload(summary: summary, locale: locale, calendar: store.calendar)
+                let wifiScope = currentWifiScopeLocked()
+                return AttendancePresenter.menuBarPayload(
+                    summary: summary,
+                    wifiScope: wifiScope,
+                    locale: locale,
+                    calendar: store.calendar
+                )
             }
             sendResponse(id: requestID, result: payload)
 
         case "popover.render":
-            sampleLiveScreen(now: now, shouldPush: false)
+            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true)
             let doc = stateLock.withLock { () -> [String: Any] in
                 syncCalendarRolloverLocked(now: now)
                 let summary = store.monthlySummary(for: YearMonth(date: now, calendar: store.calendar), now: now)
+                let wifiScope = currentWifiScopeLocked()
                 return AttendancePresenter.popoverDocument(
                     summary: summary,
+                    wifiScope: wifiScope,
                     banner: banner,
                     locale: locale,
                     calendar: store.calendar
@@ -202,7 +252,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
         case "page.render":
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
-            sampleLiveScreen(now: now, shouldPush: false)
+            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true)
             if forceRefresh {
                 if enableTimers {
                     triggerAsyncBackfill(now: now, fullLookback: true)
@@ -326,11 +376,14 @@ public final class AttendanceServer: @unchecked Sendable {
                 let res = store.autoFillMissingFromScreen(in: month, now: now)
                 if res.filledDays > 0 {
                     lastAutoFillUndo = res.previousRecords
+                    let scopeHint = store.isOfficeWifiScoped
+                        ? locale.t("在司亮屏", "office screen time")
+                        : locale.t("有效亮屏", "active screen time")
                     banner = StatusBanner(
                         title: locale.t("已完成一键补考勤", "Missing Attendance Filled"),
                         message: locale.t(
-                            "已按首末亮屏补齐 \(res.filledDays) 个工作日空白考勤（仅含安装日起有效亮屏 ≥15 分钟的工作日，已跳过周末、已清除日期与已有打卡）。",
-                            "Filled \(res.filledDays) workday(s) with ≥15m screen time since install (weekends, cleared days & existing punches skipped)."
+                            "已按首末\(scopeHint)补齐 \(res.filledDays) 个工作日空白考勤（仅含安装日起\(scopeHint) ≥15 分钟的工作日，已跳过周末、已清除日期与已有打卡）。",
+                            "Filled \(res.filledDays) workday(s) with ≥15m \(scopeHint) since install (weekends, cleared days & existing punches skipped)."
                         ),
                         tone: "success",
                         actionID: "undo-auto-fill",
@@ -339,11 +392,14 @@ public final class AttendanceServer: @unchecked Sendable {
                 } else {
                     lastAutoFillUndo = nil
                     let sinceLabel = store.installedDateKey ?? AttendanceTime.dateKey(for: now, calendar: store.calendar)
+                    let scopeHint = store.isOfficeWifiScoped
+                        ? locale.t("在司亮屏", "office screen time")
+                        : locale.t("有效亮屏", "active screen time")
                     banner = StatusBanner(
                         title: locale.t("无需补充", "Nothing to Fill"),
                         message: locale.t(
-                            "自安装日（\(sinceLabel)）起，当前月份满足条件（有效亮屏 ≥15 分钟）的工作日均已打卡（安装前、周末与已清除日期不参与补齐）。",
-                            "All eligible workdays (≥15m active screen time) since install (\(sinceLabel)) are already logged (pre-install, weekends & cleared days skipped)."
+                            "自安装日（\(sinceLabel)）起，当前月份满足条件（\(scopeHint) ≥15 分钟）的工作日均已打卡（安装前、周末与已清除日期不参与补齐）。",
+                            "All eligible workdays (≥15m \(scopeHint)) since install (\(sinceLabel)) are already logged (pre-install, weekends & cleared days skipped)."
                         ),
                         tone: "neutral"
                     )
@@ -409,7 +465,28 @@ public final class AttendanceServer: @unchecked Sendable {
             stateLock.withLock {
                 banner = nil
                 lastAutoFillUndo = nil
+                lastQuickAddedCompanySSID = nil
             }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        case "add-current-wifi":
+            handleAddCurrentCompanyWifi(requestID: requestID, payload: payload, now: now)
+
+        case "remove-current-wifi":
+            handleRemoveCurrentCompanyWifi(requestID: requestID, payload: payload, now: now)
+
+        case "undo-add-company-wifi":
+            handleUndoAddCompanyWifi(requestID: requestID, now: now)
+
+        case "edit-company-wifis":
+            handleEditCompanyWifis(requestID: requestID, payload: payload, now: now)
+
+        case "request-wifi-auth":
+            handleRequestWifiAuth(requestID: requestID, now: now)
+
+        case "refresh-wifi":
+            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true)
+            pushUpdates(now: now, target: "popover")
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "edit-any-day":
@@ -481,14 +558,278 @@ public final class AttendanceServer: @unchecked Sendable {
         sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
     }
 
-    // MARK: - Background Sampling & Backfill
+    // MARK: - Company Wi-Fi Scope Actions
 
-    private func sampleLiveScreen(now: Date, shouldPush: Bool) {
+    private func handleAddCurrentCompanyWifi(requestID: Any?, payload: [String: Any], now: Date) {
+        refreshWifiStatus(requestAuthorization: false)
+        let explicitSSID = AttendanceWifiSSIDMatcher.normalize(payload["ssid"] as? String)
+
+        let (addedInfo, loc) = stateLock.withLock { () -> ((ssid: String, alreadyPresent: Bool)?, AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            lastAutoFillUndo = nil
+            let target = wifiHardwareStatus.currentSSID ?? explicitSSID
+            guard let target, let info = store.addCompanySSID(target) else {
+                banner = StatusBanner(
+                    title: locale.t("无法获取当前 Wi-Fi 名称", "Current Wi-Fi Unavailable"),
+                    message: locale.t(
+                        "请先连接公司 Wi-Fi 并授权读取 Wi-Fi 名称，再点击「设为公司 Wi-Fi」。",
+                        "Connect to your office Wi-Fi and authorize SSID access first."
+                    ),
+                    tone: "warning"
+                )
+                return (nil, locale)
+            }
+
+            if info.alreadyPresent {
+                lastQuickAddedCompanySSID = nil
+                banner = StatusBanner(
+                    title: locale.t("当前 Wi-Fi 已在公司名单内", "Wi-Fi Already Locked"),
+                    message: locale.t(
+                        "「\(info.ssid)」已在公司 Wi-Fi 名单中，在司亮屏统计已生效。",
+                        "\"\(info.ssid)\" is already in your office Wi-Fi list."
+                    ),
+                    tone: "neutral"
+                )
+            } else {
+                lastQuickAddedCompanySSID = info.ssid
+                banner = StatusBanner(
+                    title: locale.t("已锁定公司 Wi-Fi：\(info.ssid)", "Locked Office Wi-Fi: \(info.ssid)"),
+                    message: locale.t(
+                        "后续仅记录连接公司 Wi-Fi 期间的在司首末亮屏与一键补考勤，带电脑回家不再拉长到 23:59。",
+                        "Only screen activity on office Wi-Fi counts toward office presence & auto-fill; home usage is excluded."
+                    ),
+                    tone: "success",
+                    actionID: "undo-add-company-wifi",
+                    actionTitle: locale.t("撤销", "Undo")
+                )
+            }
+            return (info, locale)
+        }
+
+        if let addedInfo, !addedInfo.alreadyPresent {
+            sendLog(level: "info", message: loc.t("已添加公司 Wi-Fi：\(addedInfo.ssid)", "Added office Wi-Fi: \(addedInfo.ssid)"))
+        }
+        sampleLiveScreen(now: now, shouldPush: false, refreshWifi: false)
+        pushUpdates(now: now, target: "all")
+        sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+    }
+
+    private func handleRemoveCurrentCompanyWifi(requestID: Any?, payload: [String: Any], now: Date) {
+        let explicitSSID = AttendanceWifiSSIDMatcher.normalize(payload["ssid"] as? String)
+        let (removed, loc) = stateLock.withLock { () -> (String?, AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            lastAutoFillUndo = nil
+            lastQuickAddedCompanySSID = nil
+            let target = explicitSSID ?? wifiHardwareStatus.currentSSID
+            guard let target, store.removeCompanySSID(target) else {
+                return (nil, locale)
+            }
+            banner = StatusBanner(
+                title: locale.t("已移出公司 Wi-Fi「\(target)」", "Removed \"\(target)\""),
+                message: store.companySSIDs.isEmpty
+                    ? locale.t("公司 Wi-Fi 名单已清空，现已恢复记录本机全部亮屏。", "Office Wi-Fi list is now empty; tracking all screen-on time.")
+                    : locale.t("「\(target)」已移出名单，连接该 Wi-Fi 时不再计入在司亮屏。", "\"\(target)\" removed; screen time on it won't count as office time."),
+                tone: "neutral"
+            )
+            return (target, locale)
+        }
+        if let removed {
+            sendLog(level: "info", message: loc.t("已移出公司 Wi-Fi：\(removed)", "Removed office Wi-Fi: \(removed)"))
+        }
+        pushUpdates(now: now, target: "all")
+        sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+    }
+
+    private func handleUndoAddCompanyWifi(requestID: Any?, now: Date) {
+        let (removed, loc) = stateLock.withLock { () -> (String?, AttendanceLocale) in
+            guard let target = lastQuickAddedCompanySSID else {
+                banner = nil
+                return (nil, locale)
+            }
+            _ = store.removeCompanySSID(target)
+            lastQuickAddedCompanySSID = nil
+            banner = nil
+            return (target, locale)
+        }
+        if let removed {
+            sendLog(level: "info", message: loc.t("已撤销添加公司 Wi-Fi：\(removed)", "Undid adding office Wi-Fi: \(removed)"))
+        }
+        pushUpdates(now: now, target: "all")
+        sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+    }
+
+    private func handleEditCompanyWifis(requestID: Any?, payload: [String: Any], now: Date) {
+        refreshWifiStatus(requestAuthorization: false)
+        let values = payload["values"] as? [String: Any] ?? payload
+        let rawText = (values["companySSIDs"] as? String) ?? ""
+        let addCurrent = boolValue(values["addCurrentWifi"])
+        let pickSaved = (values["pickSavedWifi"] as? String) ?? ""
+        let clearAll = boolValue(values["clearCompanyWifis"])
+
+        let (updated, loc) = stateLock.withLock { () -> ([String], AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            lastAutoFillUndo = nil
+            lastQuickAddedCompanySSID = nil
+            let next = store.updateCompanySSIDs(
+                rawText: rawText,
+                addCurrentSSID: addCurrent,
+                pickSavedSSID: pickSaved,
+                clearAll: clearAll,
+                currentSSID: wifiHardwareStatus.currentSSID
+            )
+            if next.isEmpty {
+                banner = StatusBanner(
+                    title: locale.t("已清空公司 Wi-Fi 名单", "Office Wi-Fi List Cleared"),
+                    message: locale.t(
+                        "已恢复记录本机全部亮屏时长与首末亮屏时间。",
+                        "Restored tracking for all local screen-on activity."
+                    ),
+                    tone: "neutral"
+                )
+            } else {
+                banner = StatusBanner(
+                    title: locale.t("已保存公司 Wi-Fi 名单（\(next.count) 个）", "Office Wi-Fi List Saved (\(next.count))"),
+                    message: locale.t(
+                        "仅连接名单内 Wi-Fi 才计入在司亮屏与一键补考勤，带回家用电脑不再污染补卡。",
+                        "Only screen activity on listed office Wi-Fi counts toward office presence & auto-fill."
+                    ),
+                    tone: "success"
+                )
+            }
+            return (next, locale)
+        }
+
+        let desc = updated.isEmpty ? loc.t("清空（全部亮屏）", "cleared (all screen time)") : updated.joined(separator: ", ")
+        sendLog(level: "info", message: loc.t("公司 Wi-Fi 名单已更新：\(desc)", "Updated office Wi-Fi list: \(desc)"))
+        sampleLiveScreen(now: now, shouldPush: false, refreshWifi: false)
+        pushUpdates(now: now, target: "all")
+        sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+    }
+
+    private func handleRequestWifiAuth(requestID: Any?, now: Date) {
+        refreshWifiStatus(requestAuthorization: true)
+        let loc = stateLock.withLock { () -> AttendanceLocale in
+            syncCalendarRolloverLocked(now: now)
+            lastAutoFillUndo = nil
+            switch wifiHardwareStatus.locationAuthStatus {
+            case .authorized:
+                if let ssid = wifiHardwareStatus.currentSSID {
+                    let alreadyListed = AttendanceWifiSSIDMatcher.contains(ssid: ssid, in: store.companySSIDs)
+                    banner = StatusBanner(
+                        title: locale.t("已识别当前 Wi-Fi：\(ssid)", "Detected Wi-Fi: \(ssid)"),
+                        message: alreadyListed
+                            ? locale.t("已命中公司名单，正在记录在司亮屏首末。", "Matched your office Wi-Fi list; office tracking is active.")
+                            : locale.t("可直接点击「设为公司 Wi-Fi」锁定该网络。", "Tap Lock as Office to scope auto-fill to this Wi-Fi."),
+                        tone: "success",
+                        actionID: alreadyListed ? nil : "add-current-wifi",
+                        actionTitle: alreadyListed ? nil : locale.t("设为公司 Wi-Fi", "Lock as Office")
+                    )
+                } else {
+                    banner = nil
+                }
+            case .notDetermined:
+                banner = StatusBanner(
+                    title: locale.t("请在系统弹窗中点击「允许」", "Click Allow in the System Prompt"),
+                    message: locale.t(
+                        "授权后即可自动识别当前 Wi-Fi 名称（仅用于匹配公司 Wi-Fi，绝不上传位置）。",
+                        "Once allowed, your current Wi-Fi name will appear automatically (never uploads location)."
+                    ),
+                    tone: "neutral"
+                )
+            case .denied, .restricted, .disabled:
+                banner = StatusBanner(
+                    title: locale.t("已打开系统定位服务设置", "Opened Location Services Settings"),
+                    message: locale.t(
+                        "请开启「定位服务」并勾选 AI Bro，完成后返回点击刷新。",
+                        "Enable Location Services and toggle AI Bro on, then refresh."
+                    ),
+                    tone: "warning"
+                )
+            case .hostUpgradeRequired:
+                banner = StatusBanner(
+                    title: locale.t("请升级 AI Bro 基座", "Upgrade AI Bro Host"),
+                    message: locale.t(
+                        "当前基座尚未开放宿主 Wi-Fi 名称读取接口；更新基座至 v1.3.5+ 后即可授权自动识别。",
+                        "Current host lacks host.wifi capability; update AI Bro to v1.3.5+ to auto-detect SSID."
+                    ),
+                    tone: "warning"
+                )
+            }
+            return locale
+        }
+        sendLog(level: "info", message: loc.t("已触发 Wi-Fi 名称读取授权请求", "Requested Wi-Fi SSID authorization"))
+        sampleLiveScreen(now: now, shouldPush: false, refreshWifi: false)
+        pushUpdates(now: now, target: "all")
+        sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+    }
+
+    // MARK: - Background Sampling, Wi-Fi Refresh & Backfill
+
+    private func refreshWifiStatus(requestAuthorization: Bool) {
+        let base = wifiProbe.currentStatus()
+        let supportsHost = stateLock.withLock { hostSupportsWifiRPC }
+
+        let merged: AttendanceWifiStatus
+        if supportsHost,
+           let hostResult = callHostSync(
+               method: requestAuthorization ? "host.wifi.requestAuthorization" : "host.wifi.status",
+               params: [:]
+           ) {
+            let hostAuth = AttendanceWifiAuthStatus(rawHostValue: hostResult["authorizationStatus"] as? String)
+            let hostSSID = AttendanceWifiSSIDMatcher.normalize(hostResult["ssid"] as? String)
+            let hostSaved = (hostResult["savedSSIDs"] as? [String]) ?? base.savedSSIDs
+            let hostIface = (hostResult["interfaceName"] as? String) ?? base.interfaceName
+            let hostPower = (hostResult["powerOn"] as? Bool) ?? base.isPowerOn
+
+            merged = AttendanceWifiStatus(
+                interfaceName: hostIface,
+                isPowerOn: hostPower,
+                currentSSID: hostSSID ?? base.currentSSID,
+                savedSSIDs: hostSaved.isEmpty ? base.savedSSIDs : hostSaved,
+                locationAuthStatus: (hostSSID != nil || base.currentSSID != nil) ? .authorized : hostAuth
+            )
+        } else {
+            merged = applyHostWifiCapabilityFallback(base, supportsHostWifi: supportsHost)
+        }
+
+        stateLock.withLock {
+            wifiHardwareStatus = merged
+        }
+    }
+
+    private func applyHostWifiCapabilityFallback(
+        _ status: AttendanceWifiStatus,
+        supportsHostWifi: Bool
+    ) -> AttendanceWifiStatus {
+        guard !supportsHostWifi, status.currentSSID == nil, status.locationAuthStatus != .authorized else {
+            return status
+        }
+        return AttendanceWifiStatus(
+            interfaceName: status.interfaceName,
+            isPowerOn: status.isPowerOn,
+            currentSSID: status.currentSSID,
+            savedSSIDs: status.savedSSIDs,
+            locationAuthStatus: .hostUpgradeRequired
+        )
+    }
+
+    private func currentWifiScopeLocked() -> AttendanceWifiScopeState {
+        AttendanceWifiScopeState(
+            companySSIDs: store.companySSIDs,
+            hardware: wifiHardwareStatus
+        )
+    }
+
+    private func sampleLiveScreen(now: Date, shouldPush: Bool, refreshWifi: Bool = true) {
+        if refreshWifi {
+            refreshWifiStatus(requestAuthorization: false)
+        }
         let isOn = screenProbe.isScreenActivelyOn()
         let keyReading = keyboardProbe.currentReading()
         let (dateChanged, stateTransitioned, keystrokeDelta, minuteChanged, isWorking) = stateLock.withLock { () -> (Bool, Bool, Int, Bool, Bool) in
             let rolledOver = syncCalendarRolloverLocked(now: now)
-            let transitioned = store.recordLiveScreenSample(isScreenOn: isOn, at: now)
+            let currentSSID = wifiHardwareStatus.isPowerOn ? wifiHardwareStatus.currentSSID : nil
+            let transitioned = store.recordLiveScreenSample(isScreenOn: isOn, wifiSSID: currentSSID, at: now)
             let delta = keyReading.map { store.recordKeyboardSample($0, at: now) } ?? 0
             store.flushIfDirty(now: now, minInterval: 60)
             let bucket = Int(now.timeIntervalSince1970 / 60)
@@ -601,8 +942,10 @@ public final class AttendanceServer: @unchecked Sendable {
             syncCalendarRolloverLocked(now: now)
             let currentMonth = YearMonth(date: now, calendar: store.calendar)
             let summary = store.monthlySummary(for: selectedMonth, now: now)
+            let wifiScope = currentWifiScopeLocked()
             return AttendancePresenter.pageDocument(
                 summary: summary,
+                wifiScope: wifiScope,
                 currentMonth: currentMonth,
                 banner: banner,
                 locale: locale,
@@ -614,11 +957,78 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func pushUpdates(now: Date, target: String) {
         let payload: [String: Any] = stateLock.withLock {
+            syncCalendarRolloverLocked(now: now)
             let summary = store.monthlySummary(for: YearMonth(date: now, calendar: store.calendar), now: now)
-            return AttendancePresenter.menuBarPayload(summary: summary, locale: locale, calendar: store.calendar)
+            let wifiScope = currentWifiScopeLocked()
+            return AttendancePresenter.menuBarPayload(
+                summary: summary,
+                wifiScope: wifiScope,
+                locale: locale,
+                calendar: store.calendar
+            )
         }
         sendNotification(method: "host.menubar.push", params: payload)
         sendNotification(method: "host.ui.invalidate", params: ["target": target])
+    }
+
+    // MARK: - Bidirectional Plugin -> Host RPC
+
+    private func callHostSync(method: String, params: [String: Any], timeoutSeconds: TimeInterval = 2.5) -> [String: Any]? {
+        if let customHostCaller {
+            return customHostCaller(method, params)
+        }
+        // In unit tests with customWriter (no stdin loop), do not block on stdio.
+        if customWriter != nil {
+            return nil
+        }
+
+        let reqID: String = hostCallLock.withLock {
+            hostRequestSeq += 1
+            return "attendance-host-\(hostRequestSeq)"
+        }
+        let pending = PendingAttendanceHostReply()
+        hostCallLock.withLock {
+            pendingHostCalls[reqID] = pending
+        }
+
+        writeLine([
+            "jsonrpc": "2.0",
+            "id": reqID,
+            "method": method,
+            "params": params,
+        ])
+
+        let waited = pending.semaphore.wait(timeout: .now() + timeoutSeconds)
+        hostCallLock.withLock {
+            _ = pendingHostCalls.removeValue(forKey: reqID)
+        }
+        guard waited == .success else { return nil }
+        return pending.result()
+    }
+
+    private func resolvePendingHostCall(id: Any, envelope: [String: Any]) {
+        let key: String
+        if let s = id as? String {
+            key = s
+        } else if let n = id as? NSNumber {
+            key = n.stringValue
+        } else {
+            return
+        }
+        let pending = hostCallLock.withLock { pendingHostCalls.removeValue(forKey: key) }
+        guard let pending else { return }
+        pending.complete(result: envelope["result"] as? [String: Any])
+    }
+
+    private func cancelAllPendingHostCalls() {
+        let all = hostCallLock.withLock { () -> [PendingAttendanceHostReply] in
+            let values = Array(pendingHostCalls.values)
+            pendingHostCalls.removeAll()
+            return values
+        }
+        for item in all {
+            item.complete(result: nil)
+        }
     }
 
     private func boolValue(_ raw: Any?) -> Bool {
@@ -659,6 +1069,21 @@ public final class AttendanceServer: @unchecked Sendable {
         writeLock.withLock {
             FileHandle.standardOutput.write(line)
         }
+    }
+}
+
+private final class PendingAttendanceHostReply: @unchecked Sendable {
+    let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var payload: [String: Any]?
+
+    func complete(result: [String: Any]?) {
+        lock.withLock { payload = result }
+        semaphore.signal()
+    }
+
+    func result() -> [String: Any]? {
+        lock.withLock { payload }
     }
 }
 

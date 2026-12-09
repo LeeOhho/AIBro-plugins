@@ -157,6 +157,29 @@ public struct ScreenOnInterval: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Live active screen-on interval tagged with the connected Wi-Fi SSID.
+/// Kept strictly separate from Wi-Fi-blind OSLog/pmset backfill so home usage can never
+/// leak into office-scoped attendance summaries or one-click auto-fill.
+public struct WifiScreenInterval: Codable, Equatable, Hashable, Sendable {
+    public let start: TimeInterval
+    public let end: TimeInterval
+    public let ssid: String
+
+    public init(start: TimeInterval, end: TimeInterval, ssid: String) {
+        self.start = min(start, end)
+        self.end = max(start, end)
+        self.ssid = ssid
+    }
+
+    public var duration: TimeInterval {
+        max(0, end - start)
+    }
+
+    public var asScreenInterval: ScreenOnInterval {
+        ScreenOnInterval(start: start, end: end)
+    }
+}
+
 public struct DailyScreenSummary: Equatable, Hashable, Sendable {
     public let date: String
     public let totalSeconds: TimeInterval
@@ -287,6 +310,8 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
     public let totalKeystrokes: Int
     public let averageDailyKeystrokes: Double?
     public let peakDailyKeystrokes: Int?
+    /// True when screen summaries & one-click auto-fill are scoped to locked company Wi-Fi SSIDs.
+    public let isOfficeWifiScoped: Bool
     /// Number of days in this month with blank clock-in/out that can be filled from screen-on first/last times.
     public let fillableMissingDaysCount: Int
     /// Newest-first days with attendance or screen-on activity (always includes today for current month).
@@ -309,6 +334,7 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         totalKeystrokes: Int = 0,
         averageDailyKeystrokes: Double? = nil,
         peakDailyKeystrokes: Int? = nil,
+        isOfficeWifiScoped: Bool = false,
         fillableMissingDaysCount: Int = 0,
         listDays: [DayAttendanceSnapshot],
         chartDays: [DayAttendanceSnapshot]
@@ -327,6 +353,7 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         self.totalKeystrokes = totalKeystrokes
         self.averageDailyKeystrokes = averageDailyKeystrokes
         self.peakDailyKeystrokes = peakDailyKeystrokes
+        self.isOfficeWifiScoped = isOfficeWifiScoped
         self.fillableMissingDaysCount = fillableMissingDaysCount
         self.listDays = listDays
         self.chartDays = chartDays
@@ -374,6 +401,10 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var preInstallCleanupVersion: Int
     /// Dates explicitly cleared by the user (e.g. leave/holiday) so one-click auto-fill skips them until punched/edited again.
     public var autoFillExcludedDates: Set<String>
+    /// Optional locked company Wi-Fi SSID allowlist. Empty = track all screen-on (default); non-empty = scope screen-on & auto-fill to office Wi-Fi only.
+    public var companySSIDs: [String]
+    /// Live active screen-on intervals tagged with the connected Wi-Fi SSID.
+    public var wifiScreenIntervals: [WifiScreenInterval]
 
     public init(
         schemaVersion: Int = 1,
@@ -387,7 +418,9 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         keyboardCheckpoint: KeyboardCounterCheckpoint? = nil,
         installedDateKey: String? = nil,
         preInstallCleanupVersion: Int = 1,
-        autoFillExcludedDates: Set<String> = []
+        autoFillExcludedDates: Set<String> = [],
+        companySSIDs: [String] = [],
+        wifiScreenIntervals: [WifiScreenInterval] = []
     ) {
         self.schemaVersion = schemaVersion
         self.records = records
@@ -401,12 +434,15 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         self.installedDateKey = installedDateKey
         self.preInstallCleanupVersion = preInstallCleanupVersion
         self.autoFillExcludedDates = autoFillExcludedDates
+        self.companySSIDs = companySSIDs
+        self.wifiScreenIntervals = wifiScreenIntervals
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, records, screenIntervals, liveInactiveIntervals, lastBackfillTimestamp
         case backfillVersion, weekendCleanupVersion, dailyKeystrokes, keyboardCheckpoint
         case installedDateKey, preInstallCleanupVersion, autoFillExcludedDates
+        case companySSIDs, wifiScreenIntervals
     }
 
     public init(from decoder: any Decoder) throws {
@@ -423,6 +459,8 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         installedDateKey = try c.decodeIfPresent(String.self, forKey: .installedDateKey)
         preInstallCleanupVersion = try c.decodeIfPresent(Int.self, forKey: .preInstallCleanupVersion) ?? 0
         autoFillExcludedDates = try c.decodeIfPresent(Set<String>.self, forKey: .autoFillExcludedDates) ?? []
+        companySSIDs = try c.decodeIfPresent([String].self, forKey: .companySSIDs) ?? []
+        wifiScreenIntervals = try c.decodeIfPresent([WifiScreenInterval].self, forKey: .wifiScreenIntervals) ?? []
     }
 }
 

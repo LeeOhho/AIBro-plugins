@@ -21,6 +21,7 @@ public final class AttendanceStore {
     private var ledger = AttendanceLedgerFile()
     private var lastLiveSampleAt: Date?
     private var lastLiveSampleWasOn = false
+    private var lastLiveSampleSSID: String?
     private var hasInProcessKeyboardSample = false
     private var screenDirty = false
     private var lastScreenSaveAt: Date = .distantPast
@@ -31,10 +32,13 @@ public final class AttendanceStore {
 
     public var records: [String: DailyAttendanceRecord] { ledger.records }
     public var screenIntervals: [ScreenOnInterval] { ledger.screenIntervals }
+    public var wifiScreenIntervals: [WifiScreenInterval] { ledger.wifiScreenIntervals }
     public var liveInactiveIntervals: [ScreenOnInterval] { ledger.liveInactiveIntervals }
     public var dailyKeystrokes: [String: Int] { ledger.dailyKeystrokes }
     public var installedDateKey: String? { ledger.installedDateKey }
     public var autoFillExcludedDates: Set<String> { ledger.autoFillExcludedDates }
+    public var companySSIDs: [String] { ledger.companySSIDs }
+    public var isOfficeWifiScoped: Bool { !ledger.companySSIDs.isEmpty }
     public var lastBackfillTimestamp: TimeInterval? { ledger.lastBackfillTimestamp }
     public var needsBackfillUpgrade: Bool { ledger.backfillVersion < Self.currentBackfillVersion }
 
@@ -115,10 +119,17 @@ public final class AttendanceStore {
             let data = try Data(contentsOf: fileURL)
             let decoded = try JSONDecoder().decode(AttendanceLedgerFile.self, from: data)
             ledger = decoded
+            let retentionCutoff = now.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
+            ledger.companySSIDs = AttendanceWifiSSIDMatcher.parseList(decoded.companySSIDs.joined(separator: "\n"))
             ledger.screenIntervals = Self.normalizeIntervals(
                 decoded.screenIntervals,
                 mergeGap: Self.intervalMergeGapSeconds,
-                retentionCutoff: now.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
+                retentionCutoff: retentionCutoff
+            )
+            ledger.wifiScreenIntervals = Self.normalizeWifiIntervals(
+                decoded.wifiScreenIntervals,
+                mergeGap: Self.intervalMergeGapSeconds,
+                retentionCutoff: retentionCutoff
             )
             ledger.liveInactiveIntervals = Self.normalizeIntervals(
                 decoded.liveInactiveIntervals,
@@ -528,6 +539,7 @@ public final class AttendanceStore {
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
         let minAllowedDateKey = ledger.installedDateKey ?? todayKey
         let activeOvernightKey = activeOvernightShift(at: now)?.dateKey
+        let effectiveIntervals = effectiveAttendanceScreenIntervals()
         let lastDay = (month == currentMonth)
             ? calendar.component(.day, from: now)
             : month.dayCount(calendar: calendar)
@@ -540,7 +552,7 @@ public final class AttendanceStore {
         for day in 1...lastDay {
             let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
             guard let dayDate = AttendanceTime.parseDateKey(key, calendar: calendar) else { continue }
-            let screen = dailyScreenSummary(for: key, now: now)
+            let screen = dailyScreenSummary(for: key, intervals: effectiveIntervals, now: now)
             guard let proposal = proposedAutoFillRecord(
                 dateKey: key,
                 dayDate: dayDate,
@@ -585,26 +597,91 @@ public final class AttendanceStore {
         saveNow()
     }
 
+    // MARK: - Company Wi-Fi Allowlist Management
+
+    /// Adds a single SSID to the locked company Wi-Fi allowlist (case-insensitive deduplication).
+    @discardableResult
+    public func addCompanySSID(_ raw: String) -> (ssid: String, alreadyPresent: Bool)? {
+        guard let clean = AttendanceWifiSSIDMatcher.normalize(raw) else { return nil }
+        if AttendanceWifiSSIDMatcher.contains(ssid: clean, in: ledger.companySSIDs) {
+            return (clean, true)
+        }
+        ledger.companySSIDs.append(clean)
+        saveNow()
+        return (clean, false)
+    }
+
+    /// Removes a single SSID from the locked company Wi-Fi allowlist (case-insensitive).
+    @discardableResult
+    public func removeCompanySSID(_ raw: String) -> Bool {
+        guard let clean = AttendanceWifiSSIDMatcher.normalize(raw) else { return false }
+        let target = clean.lowercased()
+        let before = ledger.companySSIDs.count
+        ledger.companySSIDs.removeAll { AttendanceWifiSSIDMatcher.normalize($0)?.lowercased() == target }
+        guard ledger.companySSIDs.count != before else { return false }
+        saveNow()
+        return true
+    }
+
+    /// Updates the locked company Wi-Fi allowlist from the management form.
+    @discardableResult
+    public func updateCompanySSIDs(
+        rawText: String,
+        addCurrentSSID: Bool,
+        pickSavedSSID: String,
+        clearAll: Bool,
+        currentSSID: String?
+    ) -> [String] {
+        if clearAll {
+            ledger.companySSIDs = []
+            saveNow()
+            return []
+        }
+
+        var next = AttendanceWifiSSIDMatcher.parseList(rawText)
+        if addCurrentSSID,
+           let current = AttendanceWifiSSIDMatcher.normalize(currentSSID),
+           !AttendanceWifiSSIDMatcher.contains(ssid: current, in: next) {
+            next.append(current)
+        }
+        let trimmedPick = pickSavedSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPick.isEmpty,
+           trimmedPick != "__none__",
+           let picked = AttendanceWifiSSIDMatcher.normalize(trimmedPick),
+           !AttendanceWifiSSIDMatcher.contains(ssid: picked, in: next) {
+            next.append(picked)
+        }
+        ledger.companySSIDs = next
+        saveNow()
+        return next
+    }
+
     // MARK: - Screen-On Tracking & Backfill Merging
 
-    /// Records a live probe tick (called every ~15s while resident).
-    /// - Active ticks extend `screenIntervals`.
+    /// Records a live probe tick (called every ~15s while resident, plus immediately on Wi-Fi transitions).
+    /// - Active ticks extend `screenIntervals` (all-location screen-on) and, when `wifiSSID` is known,
+    ///   separately extend `wifiScreenIntervals` tagged with that exact SSID without ever bridging across different SSIDs.
     /// - Confirmed inactive ticks (off / locked / screensaver) extend `liveInactiveIntervals` so
     ///   historical OSLog backfills never resurrect confirmed screensaver or lock periods.
-    /// Returns `true` if screen-on state transitioned (`on <-> off`), false for steady-state ticks.
+    /// Returns `true` if active screen-on state or active Wi-Fi SSID transitioned.
     @discardableResult
     public func recordLiveScreenSample(
         isScreenOn: Bool,
+        wifiSSID: String? = nil,
         at now: Date,
         maxBridgeGap: TimeInterval = 75
     ) -> Bool {
         let nowTS = now.timeIntervalSince1970
         let prevDate = lastLiveSampleAt
         let prevWasOn = lastLiveSampleWasOn
+        let prevSSID = lastLiveSampleSSID
+        let normalizedSSID = isScreenOn ? AttendanceWifiSSIDMatcher.normalize(wifiSSID) : nil
         let hadPrevious = (prevDate != nil)
         let stateTransitioned = !hadPrevious || (prevWasOn != isScreenOn)
+        let ssidTransitioned = isScreenOn && (prevSSID?.lowercased() != normalizedSSID?.lowercased())
         lastLiveSampleAt = now
         lastLiveSampleWasOn = isScreenOn
+        lastLiveSampleSSID = normalizedSSID
 
         guard isScreenOn else {
             if hadPrevious, !prevWasOn, let prevDate {
@@ -637,6 +714,7 @@ public final class AttendanceStore {
             startTS = nowTS
         }
 
+        let retentionCutoff = nowTS - Double(Self.retentionDays) * 86_400
         let added = ScreenOnInterval(start: startTS, end: nowTS)
         var next = ledger.screenIntervals
         if let last = next.last, added.start <= last.end + Self.intervalMergeGapSeconds {
@@ -646,14 +724,52 @@ public final class AttendanceStore {
             next = Self.normalizeIntervals(
                 next,
                 mergeGap: Self.intervalMergeGapSeconds,
-                retentionCutoff: nowTS - Double(Self.retentionDays) * 86_400
+                retentionCutoff: retentionCutoff
             )
         }
         if next != ledger.screenIntervals {
             ledger.screenIntervals = next
             screenDirty = true
         }
-        return stateTransitioned
+
+        // Independently record SSID-tagged screen-on intervals for office Wi-Fi scoping.
+        // Strictly never bridge across different SSIDs or unknown/disconnected states.
+        if let ssid = normalizedSSID {
+            let wifiStartTS: TimeInterval
+            if prevWasOn,
+               let prevDate,
+               prevSSID?.lowercased() == ssid.lowercased() {
+                let delta = nowTS - prevDate.timeIntervalSince1970
+                wifiStartTS = (delta >= 0 && delta <= maxBridgeGap) ? prevDate.timeIntervalSince1970 : nowTS
+            } else {
+                wifiStartTS = nowTS
+            }
+
+            let addedWifi = WifiScreenInterval(start: wifiStartTS, end: nowTS, ssid: ssid)
+            var nextWifi = ledger.wifiScreenIntervals
+            if let last = nextWifi.last,
+               last.ssid.lowercased() == ssid.lowercased(),
+               addedWifi.start <= last.end + Self.intervalMergeGapSeconds {
+                nextWifi[nextWifi.count - 1] = WifiScreenInterval(
+                    start: min(last.start, addedWifi.start),
+                    end: max(last.end, addedWifi.end),
+                    ssid: last.ssid
+                )
+            } else {
+                nextWifi.append(addedWifi)
+                nextWifi = Self.normalizeWifiIntervals(
+                    nextWifi,
+                    mergeGap: Self.intervalMergeGapSeconds,
+                    retentionCutoff: retentionCutoff
+                )
+            }
+            if nextWifi != ledger.wifiScreenIntervals {
+                ledger.wifiScreenIntervals = nextWifi
+                screenDirty = true
+            }
+        }
+
+        return stateTransitioned || ssidTransitioned
     }
 
     /// Accumulates anonymous keyboard key-up deltas into today's counter while cleanly handling:
@@ -841,9 +957,67 @@ public final class AttendanceStore {
         return merged
     }
 
+    public static func normalizeWifiIntervals(
+        _ raw: [WifiScreenInterval],
+        mergeGap: TimeInterval = intervalMergeGapSeconds,
+        retentionCutoff: TimeInterval = -.infinity
+    ) -> [WifiScreenInterval] {
+        var groupedByLowerSSID: [String: (displaySSID: String, intervals: [ScreenOnInterval])] = [:]
+        for item in raw {
+            guard item.start.isFinite,
+                  item.end.isFinite,
+                  item.end >= retentionCutoff,
+                  let cleanSSID = AttendanceWifiSSIDMatcher.normalize(item.ssid) else {
+                continue
+            }
+            let key = cleanSSID.lowercased()
+            var entry = groupedByLowerSSID[key] ?? (cleanSSID, [])
+            entry.intervals.append(ScreenOnInterval(start: item.start, end: item.end))
+            groupedByLowerSSID[key] = entry
+        }
+
+        var result: [WifiScreenInterval] = []
+        for (_, entry) in groupedByLowerSSID {
+            let normalized = normalizeIntervals(entry.intervals, mergeGap: mergeGap, retentionCutoff: retentionCutoff)
+            for span in normalized {
+                result.append(WifiScreenInterval(start: span.start, end: span.end, ssid: entry.displaySSID))
+            }
+        }
+        result.sort { lhs, rhs in
+            if lhs.start != rhs.start { return lhs.start < rhs.start }
+            if lhs.end != rhs.end { return lhs.end < rhs.end }
+            return lhs.ssid.lowercased() < rhs.ssid.lowercased()
+        }
+        return result
+    }
+
+    /// Returns the effective screen-on intervals used for attendance display and one-click auto-fill:
+    /// - When `companySSIDs` is empty (default): all-location `screenIntervals` (live + OSLog/pmset backfill).
+    /// - When `companySSIDs` is non-empty: ONLY live `wifiScreenIntervals` matching the locked company SSIDs
+    ///   (strictly excluding home Wi-Fi sessions and Wi-Fi-blind OSLog/pmset backfills).
+    public func effectiveAttendanceScreenIntervals() -> [ScreenOnInterval] {
+        guard !ledger.companySSIDs.isEmpty else {
+            return ledger.screenIntervals
+        }
+        let matched = ledger.wifiScreenIntervals.compactMap { item -> ScreenOnInterval? in
+            AttendanceWifiSSIDMatcher.contains(ssid: item.ssid, in: ledger.companySSIDs)
+                ? item.asScreenInterval
+                : nil
+        }
+        return Self.normalizeIntervals(matched, mergeGap: Self.intervalMergeGapSeconds)
+    }
+
     // MARK: - Daily & Monthly Aggregation
 
     public func dailyScreenSummary(for dateKey: String, now: Date) -> DailyScreenSummary? {
+        dailyScreenSummary(for: dateKey, intervals: effectiveAttendanceScreenIntervals(), now: now)
+    }
+
+    private func dailyScreenSummary(
+        for dateKey: String,
+        intervals: [ScreenOnInterval],
+        now: Date
+    ) -> DailyScreenSummary? {
         guard let dayStart = AttendanceTime.parseDateKey(dateKey, calendar: calendar),
               let nextMidnight = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
             return nil
@@ -862,7 +1036,7 @@ public final class AttendanceStore {
 
         var segments: [ClippedSegment] = []
         var totalSeconds: TimeInterval = 0
-        for interval in ledger.screenIntervals {
+        for interval in intervals {
             if interval.end < dayStartTS { continue }
             if interval.start > hardEndTS { break }
             let segStart = max(interval.start, dayStartTS)
@@ -893,7 +1067,12 @@ public final class AttendanceStore {
             ? (nextMidnight.timeIntervalSince1970 - 60)
             : rawLastTS
 
-        let currentlyOn = isToday && lastLiveSampleWasOn
+        let isCurrentlyMatchedWifi: Bool = {
+            guard isOfficeWifiScoped else { return true }
+            guard let liveSSID = lastLiveSampleSSID else { return false }
+            return AttendanceWifiSSIDMatcher.contains(ssid: liveSSID, in: ledger.companySSIDs)
+        }()
+        let currentlyOn = isToday && lastLiveSampleWasOn && isCurrentlyMatchedWifi
             && (now.timeIntervalSince1970 - (segments.last?.end ?? 0)) <= 90
 
         return DailyScreenSummary(
@@ -941,11 +1120,19 @@ public final class AttendanceStore {
     }
 
     public func daySnapshot(for dateKey: String, now: Date) -> DayAttendanceSnapshot? {
+        daySnapshot(for: dateKey, intervals: effectiveAttendanceScreenIntervals(), now: now)
+    }
+
+    private func daySnapshot(
+        for dateKey: String,
+        intervals: [ScreenOnInterval],
+        now: Date
+    ) -> DayAttendanceSnapshot? {
         guard let date = AttendanceTime.parseDateKey(dateKey, calendar: calendar) else { return nil }
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
         let isToday = (dateKey == todayKey)
         let record = ledger.records[dateKey]
-        let screen = dailyScreenSummary(for: dateKey, now: now)
+        let screen = dailyScreenSummary(for: dateKey, intervals: intervals, now: now)
         let liveMinutes: Int?
         if isToday, let clockIn = record?.clockInMinutes {
             liveMinutes = max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - clockIn)
@@ -978,7 +1165,8 @@ public final class AttendanceStore {
             lastChartDay = totalDaysInMonth
         }
 
-        let todaySnapshot = daySnapshot(for: todayKey, now: now) ?? DayAttendanceSnapshot(
+        let effectiveIntervals = effectiveAttendanceScreenIntervals()
+        let todaySnapshot = daySnapshot(for: todayKey, intervals: effectiveIntervals, now: now) ?? DayAttendanceSnapshot(
             dateKey: todayKey,
             date: calendar.startOfDay(for: now),
             isToday: true,
@@ -1003,7 +1191,7 @@ public final class AttendanceStore {
         let minAutoFillDateKey = ledger.installedDateKey ?? todayKey
         for day in 1...totalDaysInMonth {
             let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
-            guard let snap = daySnapshot(for: key, now: now) else { continue }
+            guard let snap = daySnapshot(for: key, intervals: effectiveIntervals, now: now) else { continue }
             if let work = snap.completedWorkMinutes {
                 completedDays += 1
                 totalWorkMinutes += work
@@ -1061,6 +1249,7 @@ public final class AttendanceStore {
             totalKeystrokes: totalKeystrokes,
             averageDailyKeystrokes: avgKeystrokes,
             peakDailyKeystrokes: peakDailyKeystrokes,
+            isOfficeWifiScoped: isOfficeWifiScoped,
             fillableMissingDaysCount: fillableMissingDaysCount,
             listDays: listDays,
             chartDays: chartDays
