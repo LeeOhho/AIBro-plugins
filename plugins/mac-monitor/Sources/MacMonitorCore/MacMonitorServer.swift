@@ -57,6 +57,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var currentTimerInterval: TimeInterval = 0
     private var lastBadgeSignature: String?
     private var lastDynamicStateSignature: String?
+    private var lastMenuBarSignature: String?
     private var requestSequence: Int = 0
     private var lastScheduledUpdateCheckSeconds: Int?
     private var timer: DispatchSourceTimer?
@@ -665,17 +666,15 @@ public final class MacMonitorServer: @unchecked Sendable {
                 now: now
             )
         )
-        sendNotification(
-            method: "host.menubar.push",
-            params: MacMonitorPresenter.menuBarPayload(
-                snapshot: snap,
-                options: opts,
-                locale: loc,
-                optimization: optState,
-                updates: updState,
-                displayPower: dispState,
-                now: now
-            )
+        pushMenuBarIfChanged(
+            snapshot: snap,
+            options: opts,
+            locale: loc,
+            optimization: optState,
+            updates: updState,
+            displayPower: dispState,
+            now: now,
+            force: true
         )
         sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
     }
@@ -688,17 +687,15 @@ public final class MacMonitorServer: @unchecked Sendable {
         let optState = optimizer.currentState(now: now)
         let updState = updater.currentState(now: now)
         let dispState = displayPower.currentState(now: now)
-        sendNotification(
-            method: "host.menubar.push",
-            params: MacMonitorPresenter.menuBarPayload(
-                snapshot: snap,
-                options: opts,
-                locale: loc,
-                optimization: optState,
-                updates: updState,
-                displayPower: dispState,
-                now: now
-            )
+        pushMenuBarIfChanged(
+            snapshot: snap,
+            options: opts,
+            locale: loc,
+            optimization: optState,
+            updates: updState,
+            displayPower: dispState,
+            now: now,
+            force: true
         )
         sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
         pushBadgeIfNeeded(snapshot: snap, options: opts, locale: loc, updates: updState)
@@ -847,7 +844,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         } else if uiActive {
             mode = procAge >= max(3.0, opts.refreshSeconds * 0.9) ? .withProcesses : .fast
         } else if opts.runawayProcessAlert {
-            mode = procAge >= 10.0 ? .withProcesses : .fast
+            mode = procAge >= 25.0 ? .withProcesses : .fast
         } else {
             mode = .fast
         }
@@ -874,17 +871,15 @@ public final class MacMonitorServer: @unchecked Sendable {
             ensureTimerCadence(interval: targetInterval)
         }
 
-        sendNotification(
-            method: "host.menubar.push",
-            params: MacMonitorPresenter.menuBarPayload(
-                snapshot: snap,
-                options: opts,
-                locale: loc,
-                optimization: optState,
-                updates: updState,
-                displayPower: dispState,
-                now: now
-            )
+        pushMenuBarIfChanged(
+            snapshot: snap,
+            options: opts,
+            locale: loc,
+            optimization: optState,
+            updates: updState,
+            displayPower: dispState,
+            now: now,
+            force: forceInvalidate
         )
 
         let stateSig = "\(primaryAlert?.id ?? "none")|\(updState.pendingUpdateCount)|\(optState.isRunning)|\(dispState.keepAwakeEnabled)|\(dispState.disabledExternalDisplayCount)"
@@ -907,6 +902,38 @@ public final class MacMonitorServer: @unchecked Sendable {
             ])
         }
         pushBadgeIfNeeded(snapshot: snap, options: opts, locale: loc, updates: updState)
+    }
+
+    private func pushMenuBarIfChanged(
+        snapshot: MacSystemSnapshot,
+        options: MonitorOptions,
+        locale: MonitorLocale,
+        optimization: OptimizationUIState,
+        updates: EnvironmentUpdateUIState,
+        displayPower: DisplayPowerState,
+        now: Date,
+        force: Bool
+    ) {
+        let menuBarPayload = MacMonitorPresenter.menuBarPayload(
+            snapshot: snapshot,
+            options: options,
+            locale: locale,
+            optimization: optimization,
+            updates: updates,
+            displayPower: displayPower,
+            now: now
+        )
+        let menuBarSig = "\(menuBarPayload["compactText"] as? String ?? "")|\(menuBarPayload["standardText"] as? String ?? "")|\(menuBarPayload["tone"] as? String ?? "")|\(menuBarPayload["gaugeFraction"] as? Double ?? -1)|\(menuBarPayload["needsAttention"] as? Bool ?? false)"
+        let shouldPush: Bool = stateLock.withLock {
+            if !force, lastMenuBarSignature == menuBarSig {
+                return false
+            }
+            lastMenuBarSignature = menuBarSig
+            return true
+        }
+        if shouldPush {
+            sendNotification(method: "host.menubar.push", params: menuBarPayload)
+        }
     }
 
     private func pushBadgeIfNeeded(

@@ -842,7 +842,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         guard !mounts.isEmpty else { return }
         let shouldStart = lock.withLock { () -> Bool in
             if isFetchingDiskMeta { return false }
-            if !force && Date.now.timeIntervalSince(lastDiskMetaFetch) < 120 { return false }
+            if !force && Date.now.timeIntervalSince(lastDiskMetaFetch) < 300 { return false }
             isFetchingDiskMeta = true
             return true
         }
@@ -921,7 +921,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private func triggerPowerInfoRefreshIfNeeded(force: Bool) {
         let shouldStart = lock.withLock { () -> Bool in
             if isFetchingPowerInfo { return false }
-            if !force && Date.now.timeIntervalSince(lastPowerInfoFetch) < 60 { return false }
+            if !force && Date.now.timeIntervalSince(lastPowerInfoFetch) < 600 { return false }
             isFetchingPowerInfo = true
             return true
         }
@@ -1141,7 +1141,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private func triggerPmsetRefreshIfNeeded(force: Bool) {
         let shouldStart = lock.withLock { () -> Bool in
             if isFetchingPmset { return false }
-            if !force && Date.now.timeIntervalSince(lastPmsetFetch) < 15 { return false }
+            if !force && Date.now.timeIntervalSince(lastPmsetFetch) < 60 { return false }
             isFetchingPmset = true
             return true
         }
@@ -1172,7 +1172,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private func triggerSPBluetoothRefreshIfNeeded(force: Bool) {
         let shouldStart = lock.withLock { () -> Bool in
             if isFetchingSPBluetooth { return false }
-            if !force && Date.now.timeIntervalSince(lastSPBluetoothFetch) < 60 { return false }
+            if !force && Date.now.timeIntervalSince(lastSPBluetoothFetch) < 180 { return false }
             isFetchingSPBluetooth = true
             return true
         }
