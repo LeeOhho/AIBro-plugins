@@ -110,6 +110,7 @@ final class UsageDatabase {
                       source TEXT NOT NULL, id TEXT NOT NULL, ts REAL NOT NULL, state TEXT NOT NULL,
                       PRIMARY KEY(source,id)) WITHOUT ROWID
                     """)
+                try execute("CREATE INDEX IF NOT EXISTS usage_speed_time ON usage_speed(ts)")
                 try execute("""
                     CREATE TABLE IF NOT EXISTS usage_speed_rollups(
                       source TEXT NOT NULL, day TEXT NOT NULL, model TEXT NOT NULL,

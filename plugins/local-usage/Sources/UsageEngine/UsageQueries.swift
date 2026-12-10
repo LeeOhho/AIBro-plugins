@@ -27,8 +27,19 @@ extension UsageDatabase {
         defer { sqlite3_finalize(next) }
         guard sqlite3_step(next) == SQLITE_ROW else { throw UsageReadError.storage }
         if sqlite3_column_type(next, 0) != SQLITE_NULL { result.nextDataChangeAt = Date(timeIntervalSince1970: sqlite3_column_double(next, 0)) }
-        result.sources = try UsageSource.allCases.map {
-            try read(UsageSourceStatus.self, table: "usage_config", id: $0.rawValue) ?? UsageSourceStatus(source: $0)
+        // Single batched read replaces 30 separate per-source point queries.
+        var configBySource: [String: UsageSourceStatus] = [:]
+        let cfgStmt = try prepare("SELECT source, state FROM usage_config")
+        defer { sqlite3_finalize(cfgStmt) }
+        while sqlite3_step(cfgStmt) == SQLITE_ROW {
+            let srcKey = text(cfgStmt, 0)
+            let rawState = text(cfgStmt, 1)
+            if let decoded = try? jsonDecoder.decode(UsageSourceStatus.self, from: Data(rawState.utf8)) {
+                configBySource[srcKey] = decoded
+            }
+        }
+        result.sources = UsageSource.allCases.map {
+            configBySource[$0.rawValue] ?? UsageSourceStatus(source: $0)
         }
         return result
     }

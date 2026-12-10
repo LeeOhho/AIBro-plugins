@@ -129,6 +129,16 @@ private final class StdoutLineWriter: @unchecked Sendable {
     }
 }
 
+private struct SendableJSONBox: @unchecked Sendable {
+    let value: [String: Any]
+}
+
+private struct SummaryCacheKey: Hashable {
+    let window: UsageDashboardWindow
+    let source: UsageSource?
+    let includeProjects: Bool
+}
+
 private actor LocalUsageCoordinator {
     private let writer: StdoutLineWriter
     private var monitor: UsageMonitor?
@@ -139,6 +149,7 @@ private actor LocalUsageCoordinator {
     private var activeWindow: UsageDashboardWindow = .hours24
     private var focusedTool: UsageSource?
     private var modelsExpanded = false
+    private var distributionMode: UsageDistributionMode = .tools
     /// Remembered in the plugin's own data directory: plugin-visual-spec §4.1.3
     /// forbids exposing the period as an optionsSchema default, so the in-page
     /// switcher has to persist the last choice itself.
@@ -149,10 +160,16 @@ private actor LocalUsageCoordinator {
     private var usesHostSchedule = false
     private var lastCollectedAt: Date = .distantPast
     private var lastPushedRevision: Int64 = -1
+    private var lastMenuBarSignature: String?
+    private var lastInvalidateAt: Date = .distantPast
     private var hadPendingSources = false
     private var hasPushedInitial = false
     private var backgroundLoop: Task<Void, Never>?
     private var isShuttingDown = false
+    private var nextHostRequestSeq: Int64 = 0
+    private var pendingHostResponses: [String: CheckedContinuation<SendableJSONBox?, Never>] = [:]
+    private var summaryCache: [SummaryCacheKey: (summary: UsageDashboardSummary, cachedAt: Date)] = [:]
+    private let summaryCacheTTL: TimeInterval = 15
 
     init(writer: StdoutLineWriter) {
         self.writer = writer
@@ -203,53 +220,135 @@ private actor LocalUsageCoordinator {
         return parsed
     }
 
-    private func pushMenuBarAndInvalidate(target: String, summary: UsageDashboardSummary) {
+    private func invalidateSummaryCache() {
+        summaryCache.removeAll(keepingCapacity: true)
+    }
+
+    private func cachedSummary(
+        monitor: UsageMonitor,
+        window: UsageDashboardWindow,
+        source: UsageSource?,
+        includeProjects: Bool = false,
+        bypassCache: Bool = false
+    ) async throws -> UsageDashboardSummary {
+        let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects)
+        let now = Date.now
+        if !bypassCache,
+           let cached = summaryCache[key],
+           now.timeIntervalSince(cached.cachedAt) < summaryCacheTTL {
+            return cached.summary
+        }
+        let fresh = try await monitor.dashboardSummary(
+            window: window,
+            source: source,
+            includeProjects: includeProjects,
+            now: now
+        )
+        summaryCache[key] = (fresh, now)
+        return fresh
+    }
+
+    private func responseIDString(from raw: Any?) -> String? {
+        if let str = raw as? String { return str }
+        if let num = raw as? Int { return String(num) }
+        if let num = raw as? Int64 { return String(num) }
+        return nil
+    }
+
+    private func sendHostRequest(
+        method: String,
+        params: [String: Any],
+        timeoutMs: Int = 2_000
+    ) async -> [String: Any]? {
+        guard !isShuttingDown else { return nil }
+        nextHostRequestSeq += 1
+        let reqID = "host-req-\(nextHostRequestSeq)"
+        let box: SendableJSONBox? = await withCheckedContinuation { continuation in
+            pendingHostResponses[reqID] = continuation
+            writer.writeRequest(id: reqID, method: method, params: params)
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                await self?.timeoutHostRequest(id: reqID)
+            }
+        }
+        return box?.value
+    }
+
+    private func timeoutHostRequest(id: String) {
+        if let continuation = pendingHostResponses.removeValue(forKey: id) {
+            continuation.resume(returning: nil)
+        }
+    }
+
+    private func resolveHostResponse(id: String, object: [String: Any]) {
+        guard let continuation = pendingHostResponses.removeValue(forKey: id) else { return }
+        if let result = object["result"] as? [String: Any] {
+            continuation.resume(returning: SendableJSONBox(value: result))
+        } else {
+            continuation.resume(returning: nil)
+        }
+    }
+
+    private func pushMenuBarIfChanged(summary: UsageDashboardSummary, force: Bool = false) {
         let payload = UsageDeclarativePresenter.menuBarPayload(
             summary: summary,
             options: options,
             locale: locale,
             scanState: scanState
         )
-        writer.writeNotification(method: "host.menubar.push", params: payload)
-        writer.writeNotification(method: "host.ui.invalidate", params: ["target": target])
+        let signature = UsageDeclarativePresenter.menuBarSignature(for: payload)
+        if force || signature != lastMenuBarSignature {
+            writer.writeNotification(method: "host.menubar.push", params: payload)
+            lastMenuBarSignature = signature
+        }
         lastPushedRevision = summary.dataRevision
         hasPushedInitial = true
     }
 
-    private func pushCurrentState(target: String = "all") async {
+    private func notifyInvalidate(target: String, minInterval: TimeInterval = 0) {
+        let now = Date.now
+        if minInterval > 0, now.timeIntervalSince(lastInvalidateAt) < minInterval {
+            return
+        }
+        lastInvalidateAt = now
+        writer.writeNotification(method: "host.ui.invalidate", params: ["target": target])
+    }
+
+    private func pushMenuBarAndInvalidate(
+        target: String,
+        summary: UsageDashboardSummary,
+        forceMenuBar: Bool = false,
+        minInvalidateInterval: TimeInterval = 0
+    ) {
+        pushMenuBarIfChanged(summary: summary, force: forceMenuBar)
+        notifyInvalidate(target: target, minInterval: minInvalidateInterval)
+    }
+
+    private func pushCurrentState(target: String = "all", forceMenuBar: Bool = false) async {
         guard !isShuttingDown, let owner = try? await ensureMonitor(dataDirectory: nil) else { return }
-        if let summary = try? await owner.dashboardSummary(window: activeWindow, source: nil) {
-            pushMenuBarAndInvalidate(target: target, summary: summary)
+        if let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil) {
+            pushMenuBarAndInvalidate(target: target, summary: summary, forceMenuBar: forceMenuBar)
         }
     }
 
     private func startSchedulerOrFallbackLoop() {
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, backgroundLoop == nil else { return }
         if hostCapabilities.contains("host.schedule") {
             usesHostSchedule = true
-            writer.writeRequest(
-                id: "sched-set-usage-periodic",
-                method: "host.schedule.set",
-                params: [
-                    "id": "usage-periodic-collect",
-                    "kind": "interval",
-                    "everySeconds": 180,
-                ]
-            )
-            // Fast initial warm-up pass on cold start; subsequent periodic ticks arrive via `plugin.scheduleFired`.
-            if backgroundLoop == nil {
-                backgroundLoop = Task { [weak self] in
-                    guard let self else { return }
-                    await self.runBackgroundCollection(force: true)
-                }
+            backgroundLoop = Task { [weak self] in
+                // Yield briefly so cold-start `menubar.render` / `popover.render` / `page.render`
+                // return immediately from SQLite without waiting behind disk scanning.
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                await self.reconcileHostScheduleAndWarmCollect()
             }
             return
         }
 
         // Legacy host (< v2.0.0) fallback: self-managed 180s loop.
-        guard backgroundLoop == nil else { return }
         backgroundLoop = Task { [weak self] in
-            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
             await self.runBackgroundCollection(force: true)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(180))
@@ -259,11 +358,57 @@ private actor LocalUsageCoordinator {
         }
     }
 
-    private func runManualRefresh(monitor: UsageMonitor) async throws {
+    private func reconcileHostScheduleAndWarmCollect() async {
+        guard !isShuttingDown else { return }
+        let scheduleID = "usage-periodic-collect"
+        var existingFound = false
+        var missedSlots = 0
+
+        // Host v2.7.1+: query `host.schedule.list` BEFORE calling `host.schedule.set` so an
+        // already-registered schedule preserves its `lastFiredAt` and `missedSlots` bookkeeping.
+        if let listResult = await sendHostRequest(method: "host.schedule.list", params: [:]),
+           let items = listResult["items"] as? [[String: Any]],
+           let existing = items.first(where: { ($0["id"] as? String) == scheduleID }) {
+            existingFound = true
+            missedSlots = (existing["missedSlots"] as? Int) ?? 0
+        }
+
+        if !existingFound {
+            writer.writeRequest(
+                id: "sched-set-usage-periodic",
+                method: "host.schedule.set",
+                params: [
+                    "id": scheduleID,
+                    "kind": "interval",
+                    "everySeconds": 180,
+                ]
+            )
+        }
+
+        guard !isShuttingDown, let owner = try? await ensureMonitor(dataDirectory: nil) else { return }
+        let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil)
+        let checkedAt = summary?.lastCheckedAt
+        let isFresh = checkedAt.map { Date.now.timeIntervalSince($0) < 90 } ?? false
+        let hasPending = summary?.sources.contains(where: { $0.enabled && $0.pending == true }) ?? false
+
+        if missedSlots > 0 || !isFresh || hasPending {
+            let rounds: Int
+            if checkedAt == nil || hasPending {
+                rounds = 6
+            } else if missedSlots > 1 {
+                rounds = 4
+            } else {
+                rounds = 2
+            }
+            await runBackgroundCollection(force: true, maxRounds: rounds)
+        }
+    }
+
+    private func runManualRefresh(monitor: UsageMonitor, returningPageDocument: Bool = false) async throws {
         completedLockTask?.cancel()
         completedLockTask = nil
 
-        let beforeSummary = try? await monitor.dashboardSummary(window: activeWindow, source: nil)
+        let beforeSummary = try? await cachedSummary(monitor: monitor, window: activeWindow, source: nil)
         let beforeTokens = beforeSummary?.totalTokens.total ?? 0
         let totalSources = max(1, beforeSummary?.sources.filter(\.enabled).count ?? UsageSource.allCases.count)
 
@@ -287,6 +432,7 @@ private actor LocalUsageCoordinator {
             let snap = try await monitor.collect(scheduled: false)
             latestSnap = snap
             lastCollectedAt = .now
+            invalidateSummaryCache()
             rounds += 1
             if snap.pendingSources.isEmpty { break }
             let pendingCount = snap.pendingSources.count
@@ -298,17 +444,24 @@ private actor LocalUsageCoordinator {
                 completedSources: completed,
                 totalSources: totalSources
             )
-            if let interim = try? await monitor.dashboardSummary(window: activeWindow, source: nil) {
-                pushMenuBarAndInvalidate(target: "all", summary: interim)
+            if let interim = try? await cachedSummary(monitor: monitor, window: activeWindow, source: nil, bypassCache: true) {
+                // Respect Host v2.7.1 180ms invalidate coalescing while keeping progress responsive.
+                pushMenuBarAndInvalidate(target: "all", summary: interim, minInvalidateInterval: 0.22)
             }
         }
 
-        let afterSummary = try await monitor.dashboardSummary(window: activeWindow, source: nil)
+        invalidateSummaryCache()
+        let afterSummary = try await cachedSummary(monitor: monitor, window: activeWindow, source: nil, bypassCache: true)
         let added = max(0, afterSummary.totalTokens.total - beforeTokens)
         let verifiedCount = max(1, (latestSnap?.sources ?? afterSummary.sources).filter(\.enabled).count)
         scanState = .completed(addedTokens: added, totalSources: verifiedCount)
         completedNormally = true
-        pushMenuBarAndInvalidate(target: "all", summary: afterSummary)
+        // When invoked inside `page.render` or `page.action`, the fresh page document is returned directly;
+        // only invalidate `popover` to avoid triggering a redundant coalesced host `page.render`.
+        pushMenuBarAndInvalidate(
+            target: returningPageDocument ? "popover" : "all",
+            summary: afterSummary
+        )
 
         completedLockTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(2_500))
@@ -325,7 +478,7 @@ private actor LocalUsageCoordinator {
         }
     }
 
-    private func runBackgroundCollection(force: Bool) async {
+    private func runBackgroundCollection(force: Bool, maxRounds overrideRounds: Int? = nil) async {
         guard !isShuttingDown, !isRefreshing else { return }
         if !force, Date.now.timeIntervalSince(lastCollectedAt) < 120 {
             return
@@ -333,13 +486,14 @@ private actor LocalUsageCoordinator {
         guard let owner = try? await ensureMonitor(dataDirectory: nil) else { return }
         let wasPending = hadPendingSources
         var rounds = 0
-        let maxRounds = force ? 6 : 2
+        let maxRounds = overrideRounds ?? (force ? 6 : 2)
         var latestSnap: UsageSnapshot?
         while rounds < maxRounds && !Task.isCancelled && !isShuttingDown {
             do {
                 let snap = try await owner.collect(scheduled: !force && rounds == 0)
                 latestSnap = snap
                 lastCollectedAt = .now
+                invalidateSummaryCache()
                 rounds += 1
                 if snap.pendingSources.isEmpty { break }
             } catch {
@@ -348,7 +502,7 @@ private actor LocalUsageCoordinator {
         }
         let nowPending = !(latestSnap?.pendingSources.isEmpty ?? true)
         hadPendingSources = nowPending
-        if let summary = try? await owner.dashboardSummary(window: activeWindow, source: nil) {
+        if let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil, bypassCache: true) {
             let revChanged = summary.dataRevision != lastPushedRevision
             let drainedPending = wasPending && !nowPending
             if !hasPushedInitial || revChanged || drainedPending {
@@ -363,11 +517,22 @@ private actor LocalUsageCoordinator {
         completedLockTask = nil
         backgroundLoop?.cancel()
         backgroundLoop = nil
+        let pending = pendingHostResponses
+        pendingHostResponses.removeAll()
+        for (_, continuation) in pending {
+            continuation.resume(returning: nil)
+        }
         await monitor?.stopDiscovery()
     }
 
     func handleMessage(rawData: Data, object: [String: Any]) async {
         guard !isShuttingDown else { return }
+        if object["method"] == nil {
+            if let responseID = responseIDString(from: object["id"]) {
+                resolveHostResponse(id: responseID, object: object)
+            }
+            return
+        }
         guard let method = object["method"] as? String else { return }
         let reqID = object["id"]
         let params = object["params"] as? [String: Any] ?? [:]
@@ -383,7 +548,7 @@ private actor LocalUsageCoordinator {
         case "plugin.localeChanged":
             if let incoming = params["locale"] as? String, !incoming.isEmpty {
                 locale = incoming
-                await pushCurrentState(target: "all")
+                await pushCurrentState(target: "all", forceMenuBar: true)
             }
             return
 
@@ -393,11 +558,17 @@ private actor LocalUsageCoordinator {
             if options.defaultWindow != prevDefault {
                 activeWindow = options.defaultWindow
             }
-            await pushCurrentState(target: "all")
+            await pushCurrentState(target: "all", forceMenuBar: true)
             return
 
         case "plugin.scheduleFired":
-            await runBackgroundCollection(force: false)
+            let reportedMissed = (params["missedSlots"] as? Int) ?? 1
+            let coalesced = (params["coalesced"] as? Bool) == true
+            let effectiveMissed = max(reportedMissed, coalesced ? 2 : 1)
+            await runBackgroundCollection(
+                force: effectiveMissed > 1,
+                maxRounds: effectiveMissed > 1 ? 4 : 2
+            )
             return
 
         default:
@@ -438,8 +609,8 @@ private actor LocalUsageCoordinator {
                     "level": "info",
                     "message": "AI 用量 v\(kPluginVersion) 已就绪（默认窗口：\(activeWindow.rawValue)）",
                 ])
-                if let summary = try? await owner.dashboardSummary(window: activeWindow, source: nil) {
-                    pushMenuBarAndInvalidate(target: "all", summary: summary)
+                if let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil) {
+                    pushMenuBarAndInvalidate(target: "all", summary: summary, forceMenuBar: true)
                 }
                 startSchedulerOrFallbackLoop()
 
@@ -448,18 +619,19 @@ private actor LocalUsageCoordinator {
 
             case "menubar.render":
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let summary = try await owner.dashboardSummary(window: activeWindow, source: nil)
+                let summary = try await cachedSummary(monitor: owner, window: activeWindow, source: nil)
                 let payload = UsageDeclarativePresenter.menuBarPayload(
                     summary: summary,
                     options: options,
                     locale: locale,
                     scanState: scanState
                 )
+                lastMenuBarSignature = UsageDeclarativePresenter.menuBarSignature(for: payload)
                 writer.writeResponse(id: id, result: payload)
 
             case "popover.render":
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let summary = try await owner.dashboardSummary(window: activeWindow, source: nil)
+                let summary = try await cachedSummary(monitor: owner, window: activeWindow, source: nil)
                 let doc = UsageDeclarativePresenter.popoverDocument(
                     summary: summary,
                     locale: locale,
@@ -473,15 +645,21 @@ private actor LocalUsageCoordinator {
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let forceRefresh = (params["forceRefresh"] as? Bool) == true
                 if forceRefresh {
-                    try await runManualRefresh(monitor: owner)
+                    try await runManualRefresh(monitor: owner, returningPageDocument: true)
                 }
-                let summary = try await owner.dashboardSummary(window: activeWindow, source: focusedTool)
+                let summary = try await cachedSummary(
+                    monitor: owner,
+                    window: activeWindow,
+                    source: focusedTool,
+                    includeProjects: distributionMode == .projects
+                )
                 let doc = UsageDeclarativePresenter.pageDocument(
                     summary: summary,
                     locale: locale,
                     supportsBarsBlock: supportsBarsBlock(),
                     isRefreshing: isRefreshing,
                     modelsExpanded: modelsExpanded,
+                    distributionMode: distributionMode,
                     scanState: scanState
                 )
                 writer.writeResponse(id: id, result: doc)
@@ -504,6 +682,7 @@ private actor LocalUsageCoordinator {
                 let parsed = try? decoder.decode(CollectRequest.self, from: rawData)
                 let snap = try await owner.collect(scheduled: parsed?.params?.scheduled ?? false)
                 lastCollectedAt = .now
+                invalidateSummaryCache()
                 writer.writeEncodableResponse(id: id, result: snap)
                 if let rev = snap.dataRevision, rev != lastPushedRevision || !hasPushedInitial {
                     await pushCurrentState(target: "all")
@@ -519,6 +698,7 @@ private actor LocalUsageCoordinator {
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let parsed = try decoder.decode(SetEnabledRequest.self, from: rawData)
                 let snap = try await owner.setEnabled(parsed.params.enabled, source: parsed.params.source)
+                invalidateSummaryCache()
                 writer.writeEncodableResponse(id: id, result: snap)
                 await pushCurrentState(target: "all")
 
@@ -526,6 +706,7 @@ private actor LocalUsageCoordinator {
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let parsed = try decoder.decode(AddRootRequest.self, from: rawData)
                 let snap = try await owner.addRoot(URL(fileURLWithPath: parsed.params.path, isDirectory: true), source: parsed.params.source)
+                invalidateSummaryCache()
                 writer.writeEncodableResponse(id: id, result: snap)
                 await pushCurrentState(target: "all")
 
@@ -533,12 +714,14 @@ private actor LocalUsageCoordinator {
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let parsed = try decoder.decode(RemoveRootRequest.self, from: rawData)
                 let snap = try await owner.removeRoot(parsed.params.id)
+                invalidateSummaryCache()
                 writer.writeEncodableResponse(id: id, result: snap)
                 await pushCurrentState(target: "all")
 
             case "usage.reindex":
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let snap = try await owner.reindex()
+                invalidateSummaryCache()
                 writer.writeEncodableResponse(id: id, result: snap)
                 await pushCurrentState(target: "all")
 
@@ -585,6 +768,10 @@ private actor LocalUsageCoordinator {
             invalidatePopover = true
         case "models.toggleExpand":
             modelsExpanded.toggle()
+        case "distribution.projects":
+            distributionMode = .projects
+        case "distribution.tools":
+            distributionMode = .tools
         case "filter.clear":
             focusedTool = nil
             modelsExpanded = false
@@ -595,29 +782,31 @@ private actor LocalUsageCoordinator {
                 modelsExpanded = false
             }
         case "refresh":
-            try await runManualRefresh(monitor: monitor)
+            try await runManualRefresh(monitor: monitor, returningPageDocument: true)
         default:
             break
         }
 
         if invalidatePopover {
-            let popSummary = try await monitor.dashboardSummary(window: activeWindow, source: nil)
+            let popSummary = try await cachedSummary(monitor: monitor, window: activeWindow, source: nil)
             pushMenuBarAndInvalidate(target: "popover", summary: popSummary)
         }
-        let pageSummary = try await monitor.dashboardSummary(window: activeWindow, source: focusedTool)
+        let pageSummary = try await cachedSummary(
+            monitor: monitor,
+            window: activeWindow,
+            source: focusedTool,
+            includeProjects: distributionMode == .projects
+        )
         return UsageDeclarativePresenter.pageDocument(
             summary: pageSummary,
             locale: locale,
             supportsBarsBlock: supportsBarsBlock(),
             isRefreshing: isRefreshing,
             modelsExpanded: modelsExpanded,
+            distributionMode: distributionMode,
             scanState: scanState
         )
     }
-}
-
-private struct SendableJSONBox: @unchecked Sendable {
-    let value: [String: Any]
 }
 
 @main

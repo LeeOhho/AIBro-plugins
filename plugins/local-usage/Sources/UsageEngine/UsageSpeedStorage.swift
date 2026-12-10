@@ -3,15 +3,19 @@ import Foundation
 import SQLite3
 
 extension UsageDatabase {
-    /// 速度行是独立小表计量，不外泄到用量汇总；首次打开时创建明细表与封存 rollup。
+    /// 速度行是独立小表计量，不外泄到用量汇总；首次打开时创建明细表、时间索引与封存 rollup。
     func ensureSpeedSchema() throws {
         let hasDetail = try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_speed'") > 0
         let hasRollup = try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_speed_rollups'") > 0
-        guard !(hasDetail && hasRollup) else { return }
+        let hasIndex = try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='usage_speed_time'") > 0
+        guard !(hasDetail && hasRollup && hasIndex) else { return }
         try execute("BEGIN IMMEDIATE")
         do {
             if !hasDetail {
                 try execute("CREATE TABLE usage_speed(source TEXT NOT NULL,id TEXT NOT NULL,ts REAL NOT NULL,state TEXT NOT NULL,PRIMARY KEY(source,id)) WITHOUT ROWID")
+            }
+            if !hasIndex {
+                try execute("CREATE INDEX IF NOT EXISTS usage_speed_time ON usage_speed(ts)")
             }
             if !hasRollup, try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_speed_rollups'") == 0 {
                 try execute("""

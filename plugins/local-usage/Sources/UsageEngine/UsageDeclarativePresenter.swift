@@ -35,19 +35,26 @@ public enum UsageScanVisualState: Equatable, Sendable {
     }
 }
 
+/// Distribution dimension shown in the bottom section of the Main Page (zero extra blocks).
+public enum UsageDistributionMode: String, Equatable, Sendable {
+    case tools
+    case projects
+}
+
 /// Builds Host-First native declarative documents (`PluginPageDocument`, `PluginPopoverDocument`, `PluginMenuBarPayload`)
-/// for `com.aibro.plugin.local-usage` (AI 用量 v1.2.0):
-/// - Strict Direction A (Host v2.1.0 / v1.4.0 `ui.visual` + `unit` optical splitting).
-/// - 380pt Popover fits cleanly on one screen: pure 3-way window rail -> 3-state morphing `pop-hero`
-///   with `log1p` dual-track I/O sparkline -> 2 compact 3-row Bento cards (zero `detail`, adaptive right card)
+/// for `com.aibro.plugin.local-usage` (AI 用量 v1.2.2):
+/// - Strict Direction A (Host v2.7.1 `ui.activityState` + v1.4.0 `ui.visual` + `unit` optical splitting).
+/// - 380pt Popover fits within v2.7.1 quantitative one-screen budget (~251pt core < 272pt preview, ~456pt total <= 460pt):
+///   pure 3-way window rail -> 3-state morphing `pop-hero` (`state: running/done`, `log1p` dual-track I/O sparkline)
+///   -> 2 compact 3-row Bento cards (zero `detail`, `readout` speed card so `pop-hero` stays the sole popover sparkline)
 ///   -> single-line `indentLevel: 1` tool->model tree (<= 6 rows).
 /// - 758pt+ Main Page: zero `headerActions` -> 3-way window rail -> optional focused-tool banner ->
-///   3 distinct Bento KPI cards (`readout`/scan `segments:16`, `track`, independent speed `sparkline`) ->
-///   VU trend `bars` (single Signal Orange peak + average anchor) -> collapsible Top-6 compact models ->
-///   click-to-focus compact tools.
+///   3 distinct Bento KPI cards (`readout`/scan `segments:16` + `state`, `track`, independent speed `sparkline`) ->
+///   VU trend `bars` (equal 60m rolling 24h buckets, single Signal Orange peak + average anchor) ->
+///   collapsible Top-6 compact models (closed tail accounting >20) -> click-to-focus Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.2.1"
+    public static let pluginVersion = "1.2.2"
 
     /// Host v1.3.0+ renders native 24pt indented tree rows with a 6pt dot when `indentLevel >= 1`.
     public static func supportsHierarchicalListRows(hostVersion: String?) -> Bool {
@@ -143,6 +150,42 @@ public enum UsageDeclarativePresenter {
         if rounded > 0 { return "+\(rounded)%" }
         if rounded < 0 { return "\(rounded)%" }
         return "0%"
+    }
+
+    /// Truncates a label by visual column width (ASCII = 1 unit, CJK/wide = 2 units) so narrow badges
+    /// in 380pt popovers never crush the card title on the left.
+    public static func truncateDisplayWidth(_ text: String, maxUnits: Int) -> String {
+        guard maxUnits > 0 else { return "" }
+        var totalUnits = 0
+        for ch in text {
+            totalUnits += ch.unicodeScalars.allSatisfy(\.isASCII) ? 1 : 2
+        }
+        guard totalUnits > maxUnits else { return text }
+        var used = 0
+        var out = ""
+        for ch in text {
+            let w = ch.unicodeScalars.allSatisfy(\.isASCII) ? 1 : 2
+            if used + w > maxUnits { break }
+            out.append(ch)
+            used += w
+        }
+        return "\(out)…"
+    }
+
+    /// Deterministic deduplication signature for `host.menubar.push` so unchanged payloads never wake the status bar.
+    public static func menuBarSignature(for payload: [String: Any]) -> String {
+        let quantizedGauge = (payload["gaugeFraction"] as? Double).map { Int(($0 * 100.0).rounded()) } ?? -1
+        return [
+            payload["pluginName"] as? String ?? "",
+            payload["symbol"] as? String ?? "",
+            payload["compactText"] as? String ?? "",
+            payload["standardText"] as? String ?? "",
+            payload["detailedText"] as? String ?? "",
+            payload["tone"] as? String ?? "",
+            String(quantizedGauge),
+            String(payload["needsAttention"] as? Bool ?? false),
+            payload["tooltip"] as? String ?? "",
+        ].joined(separator: "|")
     }
 
     /// Shortens long model slugs for notch-safe menu bar rendering (e.g. `claude-opus-4-5-20251101` -> `opus-4-5`).
@@ -483,6 +526,53 @@ public enum UsageDeclarativePresenter {
         }
     }
 
+    private static func buildProjectSummaryRows(
+        projects: [UsageProjectSummaryRow],
+        grandTotal: Int64,
+        locale: String
+    ) -> [[String: Any]] {
+        let maxProjectTotal = projects.first?.tokens.total ?? 1
+        let visible = Array(projects.prefix(12))
+        var rows: [[String: Any]] = visible.enumerated().map { idx, item in
+            var subParts: [String] = []
+            if item.requests > 0 {
+                subParts.append(t(
+                    "\(formatInteger(item.requests)) 请求",
+                    pluralInt64(item.requests, singular: "req", plural: "reqs"),
+                    locale: locale
+                ))
+            }
+            if let rate = item.tokens.cacheHitRate {
+                subParts.append(t("缓存 \(formatPercent(rate))", "Cache \(formatPercent(rate))", locale: locale))
+            }
+            var row: [String: Any] = [
+                "id": "project-summary-\(idx)-\(item.project)",
+                "title": item.project,
+                "symbol": "folder",
+                "secondaryValue": formatShare(item.tokens.total, of: grandTotal),
+                "value": formatCompactTokens(item.tokens.total),
+                "badgeTone": rankTone(idx),
+                "progress": relativeProgress(item.tokens.total, maxTotal: maxProjectTotal),
+            ]
+            if !subParts.isEmpty {
+                row["subtitle"] = subParts.joined(separator: " · ")
+            }
+            return row
+        }
+        let hiddenCount = projects.count - visible.count
+        if hiddenCount > 0 {
+            let hiddenTokens = projects.dropFirst(visible.count).reduce(Int64(0)) { $0 &+ $1.tokens.total }
+            rows.append([
+                "id": "projects-tail-overflow",
+                "title": t("其余 \(hiddenCount) 个项目", "\(hiddenCount) more projects", locale: locale),
+                "secondaryValue": formatShare(hiddenTokens, of: grandTotal),
+                "value": formatCompactTokens(hiddenTokens),
+                "badgeTone": "neutral",
+            ])
+        }
+        return rows
+    }
+
     // MARK: - Pure 3-Way Period Switcher Block
 
     private static func periodActionsBlock(
@@ -515,13 +605,15 @@ public enum UsageDeclarativePresenter {
         // Tier 1: Measured decode speed available
         if let speed = summary.overallSpeed, let tps = speed.tokensPerSecond {
             let rounded = max(1, Int(tps.rounded()))
-            let badge: String
+            let rawBadge: String
             if let ttft = speed.averageTTFTSeconds, ttft > 0 {
                 let sec = String(format: "%.1f", ttft)
-                badge = t("首字 \(sec)s", "TTFT \(sec)s", locale: locale)
+                rawBadge = t("首字 \(sec)s", "TTFT \(sec)s", locale: locale)
             } else {
-                badge = t("\(formatInteger(speed.samples)) 次", "\(formatInteger(speed.samples)) timed", locale: locale)
+                let countStr = compact ? formatCompactTokens(speed.samples) : formatInteger(speed.samples)
+                rawBadge = t("\(countStr) 次", compact ? "\(countStr)r" : "\(countStr) timed", locale: locale)
             }
+            let badge = compact ? truncateDisplayWidth(rawBadge, maxUnits: 10) : rawBadge
             var card: [String: Any] = [
                 "id": id,
                 "symbol": "gauge.with.needle",
@@ -532,7 +624,9 @@ public enum UsageDeclarativePresenter {
                 "badgeTone": "neutral",
                 "tone": "neutral",
             ]
-            if let spark = speedSparklineSeries(summary.speedTrend) {
+            // In 380pt popovers, `pop-hero` is the sole sparkline so `pop-kpis` stays ~80pt
+            // (keeping core 3 blocks < 272pt preview and total content <= 460pt per v2.7.1 §5.1).
+            if !compact, let spark = speedSparklineSeries(summary.speedTrend) {
                 card["sparkline"] = spark
             } else {
                 card["visual"] = ["form": "readout"]
@@ -554,12 +648,13 @@ public enum UsageDeclarativePresenter {
             let ratio = summary.totalTokens.output > 0
                 ? min(1.0, max(0.0, Double(reasoning) / Double(summary.totalTokens.output)))
                 : 0.0
+            let rawBadge = compact ? t("占输出 \(share)", "\(share) out", locale: locale) : t("占输出 \(share)", "\(share) of output", locale: locale)
             var card: [String: Any] = [
                 "id": id,
                 "symbol": "brain",
                 "label": t("推理输出", "Reasoning", locale: locale),
                 "value": pair.value,
-                "badge": compact ? t("占输出 \(share)", "\(share) out", locale: locale) : t("占输出 \(share)", "\(share) of output", locale: locale),
+                "badge": compact ? truncateDisplayWidth(rawBadge, maxUnits: 10) : rawBadge,
                 "badgeTone": "neutral",
                 "progress": ratio,
                 "visual": ["form": "track"],
@@ -583,13 +678,14 @@ public enum UsageDeclarativePresenter {
         if compact {
             let toolCount = summary.tools.count
             let toolUnit = isEnglish(locale) ? (toolCount == 1 ? "tool" : "tools") : "工具"
+            let rawBadge = t("\(summary.models.count) 模型", plural(summary.models.count, singular: "model", plural: "models"), locale: locale)
             return [
                 "id": id,
                 "symbol": "square.stack.3d.up",
                 "label": t("活跃范围", "Active", locale: locale),
                 "value": "\(toolCount) \(toolUnit)",
                 "unit": toolUnit,
-                "badge": t("\(summary.models.count) 模型", plural(summary.models.count, singular: "model", plural: "models"), locale: locale),
+                "badge": truncateDisplayWidth(rawBadge, maxUnits: 10),
                 "badgeTone": "neutral",
                 "visual": ["form": "readout"],
                 "tone": "neutral",
@@ -630,8 +726,9 @@ public enum UsageDeclarativePresenter {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let effectiveScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: false, locale: locale)
 
-        // Live scanning feedback in menu bar while actively refreshing/syncing
-        if case let .scanning(progress, currentSource, _, _) = effectiveScan {
+        // Live scanning / brief completion confirmation feedback in menu bar
+        switch effectiveScan {
+        case let .scanning(progress, currentSource, _, _):
             let clamped = min(0.96, max(0.08, progress))
             let pct = Int((clamped * 100.0).rounded())
             let srcHint = currentSource ?? t("本地日志", "local logs", locale: locale)
@@ -647,6 +744,31 @@ public enum UsageDeclarativePresenter {
                 "tooltip": t("\(name)：正在扫描 \(srcHint)（\(pct)%）", "\(name): Scanning \(srcHint) (\(pct)%)", locale: locale),
                 "needsAttention": false,
             ]
+
+        case let .completed(addedTokens, totalSources):
+            let addedText = formatCompactTokens(addedTokens)
+            return [
+                "pluginID": pluginID,
+                "pluginName": name,
+                "symbol": "checkmark.circle",
+                "compactText": addedTokens > 0 ? "+\(addedText)" : t("已最新", "Sync", locale: locale),
+                "standardText": addedTokens > 0
+                    ? t("新增 \(addedText)", "+\(addedText)", locale: locale)
+                    : t("已最新", "Synced", locale: locale),
+                "detailedText": addedTokens > 0
+                    ? t("同步完成 · 新增 \(addedText)", "Synced · +\(addedText)", locale: locale)
+                    : t("同步完成 · 已核验 \(totalSources) 个来源", "Synced · \(totalSources) sources verified", locale: locale),
+                "gaugeFraction": 1.0,
+                // Protocol §3.0: always emit canonical "healthy" for full compatibility across v2.2.0–v2.7.1+.
+                "tone": "healthy",
+                "tooltip": addedTokens > 0
+                    ? t("\(name)：同步完成，新增 \(addedText) Token", "\(name): Synced (+\(addedText) tokens)", locale: locale)
+                    : t("\(name)：同步完成，\(totalSources) 个来源已最新", "\(name): Synced (\(totalSources) sources up to date)", locale: locale),
+                "needsAttention": false,
+            ]
+
+        case .idle:
+            break
         }
 
         let total = summary.totalTokens.total
@@ -776,7 +898,8 @@ public enum UsageDeclarativePresenter {
                 cacheCard["visual"] = ["form": "readout"]
             }
             if summary.totalTokens.cacheRead > 0 {
-                cacheCard["badge"] = t("读 \(formatCompactTokens(summary.totalTokens.cacheRead))", "Read \(formatCompactTokens(summary.totalTokens.cacheRead))", locale: locale)
+                let rawRead = t("读 \(formatCompactTokens(summary.totalTokens.cacheRead))", "Read \(formatCompactTokens(summary.totalTokens.cacheRead))", locale: locale)
+                cacheCard["badge"] = truncateDisplayWidth(rawRead, maxUnits: 10)
                 cacheCard["badgeTone"] = "neutral"
             }
 
@@ -826,6 +949,7 @@ public enum UsageDeclarativePresenter {
             return [
                 "type": "hero",
                 "id": "pop-hero",
+                "state": "running",
                 "title": t("正在扫描本地日志 · 增量同步中", "Scanning Local Logs · Syncing", locale: locale),
                 "value": "\(pct)%",
                 "unit": "%",
@@ -847,6 +971,7 @@ public enum UsageDeclarativePresenter {
             var hero: [String: Any] = [
                 "type": "hero",
                 "id": "pop-hero",
+                "state": "done",
                 "title": titleText,
                 "value": totalPair.value,
                 "subtitle": t(
@@ -912,6 +1037,7 @@ public enum UsageDeclarativePresenter {
         supportsBarsBlock: Bool = true,
         isRefreshing: Bool = false,
         modelsExpanded: Bool = false,
+        distributionMode: UsageDistributionMode = .tools,
         scanState: UsageScanVisualState = .idle
     ) -> [String: Any] {
         let name = t("AI 用量", "AI Usage", locale: locale)
@@ -923,11 +1049,13 @@ public enum UsageDeclarativePresenter {
         if resolvedScan.isScanning {
             subtitle = t("正在扫描本机 AI 工具日志…", "Scanning local AI tool logs…", locale: locale)
         } else {
-            var parts = [
-                windowLongLabel(summary.window, locale: locale),
-                t("\(summary.tools.count) 工具", plural(summary.tools.count, singular: "tool", plural: "tools"), locale: locale),
-                t("\(summary.models.count) 模型", plural(summary.models.count, singular: "model", plural: "models"), locale: locale),
-            ]
+            var parts: [String] = [windowLongLabel(summary.window, locale: locale)]
+            if let focused = summary.sourceFilter {
+                parts.append(localizedSourceTitle(focused, locale: locale))
+            } else {
+                parts.append(t("\(summary.tools.count) 工具", plural(summary.tools.count, singular: "tool", plural: "tools"), locale: locale))
+            }
+            parts.append(t("\(summary.models.count) 模型", plural(summary.models.count, singular: "model", plural: "models"), locale: locale))
             if let checked = summary.lastCheckedAt {
                 parts.append(t("\(formatClockTime(checked)) 更新", "Updated \(formatClockTime(checked))", locale: locale))
             }
@@ -939,6 +1067,7 @@ public enum UsageDeclarativePresenter {
             locale: locale,
             supportsBarsBlock: supportsBarsBlock,
             modelsExpanded: modelsExpanded,
+            distributionMode: distributionMode,
             scanState: resolvedScan
         )
 
@@ -956,6 +1085,7 @@ public enum UsageDeclarativePresenter {
         locale: String,
         supportsBarsBlock: Bool,
         modelsExpanded: Bool,
+        distributionMode: UsageDistributionMode,
         scanState: UsageScanVisualState
     ) -> [[String: Any]] {
         var blocks: [[String: Any]] = []
@@ -1121,12 +1251,29 @@ public enum UsageDeclarativePresenter {
             }
             if summary.models.count > 6 {
                 let totalVisibleLimit = min(20, summary.models.count)
+                if modelsExpanded, summary.models.count > 20 {
+                    let hiddenCount = summary.models.count - 20
+                    let hiddenTokens = summary.models.dropFirst(20).reduce(Int64(0)) { $0 &+ $1.tokens.total }
+                    modelRows.append([
+                        "id": "models-tail-overflow",
+                        "title": t("其余 \(hiddenCount) 个模型", "\(hiddenCount) more models", locale: locale),
+                        "secondaryValue": formatShare(hiddenTokens, of: total),
+                        "value": formatCompactTokens(hiddenTokens),
+                        "badgeTone": "neutral",
+                    ])
+                }
+                let expandLabel: String
+                if modelsExpanded {
+                    expandLabel = t("收起模型列表", "Collapse Models", locale: locale)
+                } else if summary.models.count > 20 {
+                    expandLabel = t("展开前 20 个（共 \(summary.models.count) 个）", "Show Top 20 of \(summary.models.count)", locale: locale)
+                } else {
+                    expandLabel = t("展开全部 \(totalVisibleLimit) 个模型", "Show All \(totalVisibleLimit) Models", locale: locale)
+                }
                 modelRows.append([
                     "id": "models-toggle-expand",
                     "symbol": modelsExpanded ? "chevron.up" : "chevron.down",
-                    "title": modelsExpanded
-                        ? t("收起模型列表", "Collapse Models", locale: locale)
-                        : t("展开全部 \(totalVisibleLimit) 个模型", "Show All \(totalVisibleLimit) Models", locale: locale),
+                    "title": expandLabel,
                     "badgeTone": "neutral",
                     "action": [
                         "id": "models.toggleExpand",
@@ -1144,19 +1291,59 @@ public enum UsageDeclarativePresenter {
             ])
         }
 
-        // Block 5: Tool Distribution (1 crisp row per tool, click-to-focus drill-down)
-        if !summary.tools.isEmpty {
+        // Block 5: Tool / Project Distribution (same stable block ID, zero extra blocks or primary buttons)
+        if distributionMode == .projects && !summary.projects.isEmpty {
+            var projectRows = buildProjectSummaryRows(
+                projects: summary.projects,
+                grandTotal: total,
+                locale: locale
+            )
+            projectRows.append([
+                "id": "distribution-switch",
+                "symbol": "square.stack.3d.up",
+                "title": t("返回工具分布", "Back to Tools", locale: locale),
+                "badgeTone": "neutral",
+                "action": [
+                    "id": "distribution.tools",
+                    "title": t("按工具", "Tools", locale: locale),
+                    "style": "quiet",
+                ],
+            ])
+            let baseProjTitle = t("项目分布 · \(summary.projects.count) 个项目", "Projects · \(summary.projects.count)", locale: locale)
+            let projTitle = summary.sourceFilter.map { "\(baseProjTitle) · \(localizedSourceTitle($0, locale: locale))" } ?? baseProjTitle
+            blocks.append([
+                "type": "list",
+                "id": "page-tools-hierarchy",
+                "title": projTitle,
+                "layout": "compact",
+                "rows": projectRows,
+            ])
+        } else if !summary.tools.isEmpty {
+            var toolRows = buildToolSummaryRows(
+                tools: summary.tools,
+                grandTotal: max(summary.allToolsGrandTotal, total),
+                focusedSource: summary.sourceFilter,
+                locale: locale
+            )
+            if summary.hasProjects {
+                toolRows.append([
+                    "id": "distribution-switch",
+                    "symbol": "folder",
+                    "title": t("切换按项目分布", "View by Project", locale: locale),
+                    "badgeTone": "neutral",
+                    "action": [
+                        "id": "distribution.projects",
+                        "title": t("按项目", "Projects", locale: locale),
+                        "style": "quiet",
+                    ],
+                ])
+            }
             blocks.append([
                 "type": "list",
                 "id": "page-tools-hierarchy",
                 "title": t("工具分布 · \(summary.tools.count) 个活跃工具", "Tools · \(summary.tools.count) active", locale: locale),
                 "layout": "compact",
-                "rows": buildToolSummaryRows(
-                    tools: summary.tools,
-                    grandTotal: max(summary.allToolsGrandTotal, total),
-                    focusedSource: summary.sourceFilter,
-                    locale: locale
-                ),
+                "rows": toolRows,
             ])
         }
 
@@ -1177,6 +1364,7 @@ public enum UsageDeclarativePresenter {
             return [
                 "id": "card-total",
                 "symbol": "chart.bar",
+                "state": "running",
                 "label": t("Token 总量", "Total Tokens", locale: locale),
                 "value": "\(pct)%",
                 "unit": "%",
@@ -1194,6 +1382,7 @@ public enum UsageDeclarativePresenter {
             var card: [String: Any] = [
                 "id": "card-total",
                 "symbol": "chart.bar",
+                "state": "done",
                 "label": t("Token 总量", "Total Tokens", locale: locale),
                 "value": totalPair.value,
                 "badge": badge,

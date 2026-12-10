@@ -1071,4 +1071,167 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
 
         await monitor.stopDiscovery()
     }
+
+    // MARK: - v1.2.2 Host v2.7.1 Alignment (ui.activityState, Equal 60m Buckets, Index, Projects & Tail Accounting)
+
+    func testHostV271ActivityStatePopoverBudgetEqual60mBucketsSpeedIndexAndProjects() async throws {
+        let root = try makeTempRoot("v122-v271"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let codexDir = home.appendingPathComponent(".codex/sessions/2026/12/10", isDirectory: true)
+        let piDir = home.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+
+        // Pick a timestamp at :05 past the hour to prove rolling 24h uses equal 60m slices (no bar #0 >60m inflation).
+        let baseNow = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970 / 3_600.0) * 3_600.0 + 300.0)
+        let iso = ISO8601DateFormatter()
+        let tOldestEdge = iso.string(from: baseNow.addingTimeInterval(-23 * 3_600 - 3_000)) // 23h50m ago -> must land in bucket 0
+        let tRecentEdge = iso.string(from: baseNow.addingTimeInterval(-120))              // 2m ago -> must land in bucket 23
+        let tMid = iso.string(from: baseNow.addingTimeInterval(-4 * 3_600))               // 4h ago -> timed speed sample
+
+        // Codex sessions in project "AIBro"
+        try Data("""
+            {"timestamp":"\(tOldestEdge)","type":"session_meta","payload":{"id":"cx-edge","cwd":"/Users/dev/work/AIBro"}}
+            {"timestamp":"\(tOldestEdge)","type":"turn_context","payload":{"model":"gpt-5.3-codex"}}
+            {"timestamp":"\(tOldestEdge)","type":"token_usage_record","payload":{"response_id":"r-edge-0","turn_id":"t-edge-0","usage":{"input_tokens":120000,"cached_input_tokens":100000,"output_tokens":1000,"reasoning_output_tokens":200}}}
+            {"timestamp":"\(tOldestEdge)","type":"event_msg","payload":{"type":"task_complete","turn_id":"t-edge-0","duration_ms":25000,"time_to_first_token_ms":5000}}
+            {"timestamp":"\(tMid)","type":"token_usage_record","payload":{"response_id":"r-mid","turn_id":"t-mid","usage":{"input_tokens":80000,"cached_input_tokens":60000,"output_tokens":2000,"reasoning_output_tokens":300}}}
+            {"timestamp":"\(tMid)","type":"event_msg","payload":{"type":"task_complete","turn_id":"t-mid","duration_ms":35000,"time_to_first_token_ms":5000}}
+            {"timestamp":"\(tRecentEdge)","type":"token_usage_record","payload":{"response_id":"r-edge-23","turn_id":"t-edge-23","usage":{"input_tokens":50000,"cached_input_tokens":40000,"output_tokens":500,"reasoning_output_tokens":100}}}
+            """.utf8 + Data([10])).write(to: codexDir.appendingPathComponent("rollout-v122.jsonl"))
+
+        // Pi sessions in a second project "OmniLab" with 22 distinct models (total 23 models > 20)
+        for i in 0..<22 {
+            try Data("""
+                {"type":"session","id":"pi-many-\(i)","cwd":"/Users/dev/work/OmniLab"}
+                {"type":"message","id":"pm-many-\(i)","timestamp":"\(tRecentEdge)","message":{"role":"assistant","model":"bench-model-\(String(format: "%02d", i))","usage":{"input":2000,"output":500,"cacheRead":1000,"cacheWrite":0},"duration":5000,"ttft":1000}}
+                """.utf8 + Data([10])).write(to: piDir.appendingPathComponent("pi-many-\(i).jsonl"))
+        }
+
+        let dbURL = root.appendingPathComponent("usage.sqlite3")
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home, environment: [:])
+        for src in UsageSource.allCases where src != .codex && src != .pi {
+            _ = try await monitor.setEnabled(false, source: src)
+        }
+        _ = try await monitor.collect()
+
+        // 1. Verify `usage_speed_time` SQLite index exists on usage_speed(ts)
+        var rawDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &rawDB, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(rawDB) }
+        var idxStmt: OpaquePointer?
+        XCTAssertEqual(
+            sqlite3_prepare_v2(rawDB, "SELECT name FROM sqlite_master WHERE type='index' AND name='usage_speed_time'", -1, &idxStmt, nil),
+            SQLITE_OK
+        )
+        defer { sqlite3_finalize(idxStmt) }
+        XCTAssertEqual(sqlite3_step(idxStmt), SQLITE_ROW, "usage_speed_time index must be created automatically")
+
+        // 2. Verify equal 60-minute rolling 24h buckets & exact sum conservation
+        let summaryDefault = try await monitor.dashboardSummary(window: .hours24, includeProjects: false, now: baseNow)
+        XCTAssertTrue(summaryDefault.projects.isEmpty, "includeProjects: false must skip project breakdown query")
+        XCTAssertTrue(summaryDefault.hasProjects, "O(1) project attribution probe must detect recorded projects")
+        XCTAssertEqual(summaryDefault.trendBuckets.count, 24)
+        for idx in 0..<23 {
+            let gap = summaryDefault.trendBuckets[idx + 1].start.timeIntervalSince(summaryDefault.trendBuckets[idx].start)
+            XCTAssertEqual(gap, 3_600, accuracy: 0.001, "All 24 rolling buckets must be equal 60-minute windows")
+        }
+        XCTAssertGreaterThan(summaryDefault.trendBuckets[0].totalTokens, 0, "Event 23h50m ago must land in bucket 0")
+        XCTAssertGreaterThan(summaryDefault.trendBuckets[23].totalTokens, 0, "Event 2m ago must land in bucket 23")
+        XCTAssertEqual(
+            summaryDefault.trendBuckets.reduce(0) { $0 + $1.totalTokens },
+            summaryDefault.totalTokens.total,
+            "24 rolling buckets must conserve total tokens strictly"
+        )
+        XCTAssertNotNil(summaryDefault.overallSpeed)
+        XCTAssertGreaterThanOrEqual(summaryDefault.speedTrend.count, 2)
+
+        // 3. Verify Host v2.7.1 `ui.activityState` (`state: running / done`), popover height-budget readout card, & menuBar `.completed` healthy tone
+        let scanState = UsageScanVisualState.scanning(progress: 0.55, currentSource: "Codex", completedSources: 12, totalSources: 30)
+        let doneState = UsageScanVisualState.completed(addedTokens: 18_000, totalSources: 30)
+
+        let popIdle = UsageDeclarativePresenter.popoverDocument(summary: summaryDefault, locale: "zh-Hans")
+        let popIdleBlocks = try XCTUnwrap(popIdle["blocks"] as? [[String: Any]])
+        let popIdleHero = try XCTUnwrap(popIdleBlocks.first { ($0["id"] as? String) == "pop-hero" })
+        XCTAssertNil(popIdleHero["state"], "Idle hero omits state for zero host overhead")
+        let popIdleCards = try XCTUnwrap(popIdleBlocks.first { ($0["id"] as? String) == "pop-kpis" }?["items"] as? [[String: Any]])
+        let popSpeedCard = try XCTUnwrap(popIdleCards.first { ($0["id"] as? String) == "pop-speed" })
+        XCTAssertNil(popSpeedCard["sparkline"], "380pt popover speed card must omit sparkline to fit v2.7.1 §5.1 one-screen budget")
+        XCTAssertEqual((popSpeedCard["visual"] as? [String: Any])?["form"] as? String, "readout")
+
+        let popScan = UsageDeclarativePresenter.popoverDocument(summary: summaryDefault, locale: "zh-Hans", scanState: scanState)
+        let popScanHero = try XCTUnwrap((popScan["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+        XCTAssertEqual(popScanHero["state"] as? String, "running")
+
+        let popDone = UsageDeclarativePresenter.popoverDocument(summary: summaryDefault, locale: "zh-Hans", scanState: doneState)
+        let popDoneHero = try XCTUnwrap((popDone["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+        XCTAssertEqual(popDoneHero["state"] as? String, "done")
+
+        let pageScan = UsageDeclarativePresenter.pageDocument(summary: summaryDefault, locale: "zh-Hans", scanState: scanState)
+        let pageScanCard = try XCTUnwrap(
+            ((pageScan["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])?.first
+        )
+        XCTAssertEqual(pageScanCard["state"] as? String, "running")
+
+        let pageDone = UsageDeclarativePresenter.pageDocument(summary: summaryDefault, locale: "zh-Hans", scanState: doneState)
+        let pageDoneCard = try XCTUnwrap(
+            ((pageDone["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])?.first
+        )
+        XCTAssertEqual(pageDoneCard["state"] as? String, "done")
+
+        let doneMenu = UsageDeclarativePresenter.menuBarPayload(summary: summaryDefault, options: LocalUsageOptions(), locale: "zh-Hans", scanState: doneState)
+        XCTAssertEqual(doneMenu["symbol"] as? String, "checkmark.circle")
+        XCTAssertEqual(doneMenu["tone"] as? String, "healthy", "Must emit canonical v1 'healthy' for v2.2.0–v2.7.1+ compatibility")
+        XCTAssertEqual(doneMenu["gaugeFraction"] as? Double, 1.0)
+        let idleMenuA = UsageDeclarativePresenter.menuBarPayload(summary: summaryDefault, options: LocalUsageOptions(), locale: "zh-Hans")
+        let idleMenuB = UsageDeclarativePresenter.menuBarPayload(summary: summaryDefault, options: LocalUsageOptions(), locale: "zh-Hans")
+        XCTAssertEqual(UsageDeclarativePresenter.menuBarSignature(for: idleMenuA), UsageDeclarativePresenter.menuBarSignature(for: idleMenuB))
+        XCTAssertNotEqual(UsageDeclarativePresenter.menuBarSignature(for: idleMenuA), UsageDeclarativePresenter.menuBarSignature(for: doneMenu))
+
+        // 4. Verify honest >20 models expand copy & closed-accounting overflow row
+        XCTAssertEqual(summaryDefault.models.count, 23)
+        let pageCollapsed = UsageDeclarativePresenter.pageDocument(summary: summaryDefault, locale: "zh-Hans", modelsExpanded: false)
+        let collapsedRows = try XCTUnwrap((pageCollapsed["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
+        XCTAssertEqual(collapsedRows.count, 7)
+        let expandTitle = try XCTUnwrap(collapsedRows.last?["title"] as? String)
+        XCTAssertTrue(expandTitle.contains("20") && expandTitle.contains("23"), "Expand copy must disclose Top-20 cap when >20 models: got '\(expandTitle)'")
+
+        let pageExpanded = UsageDeclarativePresenter.pageDocument(summary: summaryDefault, locale: "zh-Hans", modelsExpanded: true)
+        let expandedRows = try XCTUnwrap((pageExpanded["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
+        XCTAssertEqual(expandedRows.count, 22, "20 visible models + 1 tail-overflow accounting row + 1 collapse toggle row")
+        XCTAssertEqual(expandedRows[20]["id"] as? String, "models-tail-overflow")
+        XCTAssertEqual(expandedRows[21]["id"] as? String, "models-toggle-expand")
+
+        // 5. Verify focused-tool main page subtitle does not mix global tool count with filtered model count
+        let codexSummary = try await monitor.dashboardSummary(window: .hours24, source: .codex, includeProjects: false, now: baseNow)
+        let focusedPage = UsageDeclarativePresenter.pageDocument(summary: codexSummary, locale: "en")
+        let focusedSubtitle = try XCTUnwrap(focusedPage["subtitle"] as? String)
+        XCTAssertTrue(focusedSubtitle.contains("Codex"), "Focused subtitle must name active tool: '\(focusedSubtitle)'")
+        XCTAssertFalse(focusedSubtitle.contains("2 tools"), "Focused subtitle must not mix global tool count with focused models")
+
+        // 6. Verify lightweight Projects distribution switch inside stable `page-tools-hierarchy` block
+        let pageToolsMode = UsageDeclarativePresenter.pageDocument(summary: summaryDefault, locale: "zh-Hans", distributionMode: .tools)
+        let toolsBlock = try XCTUnwrap((pageToolsMode["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-tools-hierarchy" })
+        let toolsRows = try XCTUnwrap(toolsBlock["rows"] as? [[String: Any]])
+        let toProjectsSwitch = try XCTUnwrap(toolsRows.first { ($0["id"] as? String) == "distribution-switch" })
+        XCTAssertEqual((toProjectsSwitch["action"] as? [String: Any])?["id"] as? String, "distribution.projects")
+        XCTAssertEqual((toProjectsSwitch["action"] as? [String: Any])?["style"] as? String, "quiet")
+
+        let summaryWithProjects = try await monitor.dashboardSummary(window: .hours24, includeProjects: true, now: baseNow)
+        XCTAssertEqual(summaryWithProjects.projects.count, 2)
+        let pageProjectsMode = UsageDeclarativePresenter.pageDocument(summary: summaryWithProjects, locale: "zh-Hans", distributionMode: .projects)
+        let projectsBlock = try XCTUnwrap((pageProjectsMode["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-tools-hierarchy" })
+        let projectRows = try XCTUnwrap(projectsBlock["rows"] as? [[String: Any]])
+        XCTAssertTrue(projectRows.contains { ($0["title"] as? String)?.hasPrefix("AIBro") == true })
+        XCTAssertTrue(projectRows.contains { ($0["title"] as? String)?.hasPrefix("OmniLab") == true })
+        let toToolsSwitch = try XCTUnwrap(projectRows.first { ($0["id"] as? String) == "distribution-switch" })
+        XCTAssertEqual((toToolsSwitch["action"] as? [String: Any])?["id"] as? String, "distribution.tools")
+        XCTAssertEqual((toToolsSwitch["action"] as? [String: Any])?["style"] as? String, "quiet")
+
+        // 7. Verify visual width truncation helper protects narrow popover badges
+        XCTAssertEqual(UsageDeclarativePresenter.truncateDisplayWidth("读 12.4M", maxUnits: 10), "读 12.4M")
+        XCTAssertTrue(UsageDeclarativePresenter.truncateDisplayWidth("读取 123.4M 缓存", maxUnits: 10).hasSuffix("…"))
+
+        await monitor.stopDiscovery()
+    }
 }
