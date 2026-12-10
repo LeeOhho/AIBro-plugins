@@ -103,6 +103,7 @@ func main() {
 	engine := service.NewEngine(rpcClient, codexReader, probeSvc)
 	engine.SetLocalScanner(localsubs.NewDefaultScanner())
 	engine.SetLocalAPIScanner(localsubs.NewDefaultAPIScanner())
+	engine.SetFactoryActiveReader(localsubs.DefaultFactoryActiveReader)
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer func() {

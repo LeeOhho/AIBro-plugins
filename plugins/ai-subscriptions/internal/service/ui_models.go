@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.7.0"
+	PluginVersion = "1.7.1"
 )
 
 func tr(en bool, zh, enStr string) string {

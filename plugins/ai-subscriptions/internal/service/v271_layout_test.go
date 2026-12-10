@@ -432,22 +432,25 @@ func TestPopoverLayoutSymmetryOverflowListAndFactoryUXFixes(t *testing.T) {
 			{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 0},
 		},
 	}
-	card := factorySummary(snapZeroExtra, true, true, false)
+	card := factorySummary(snapZeroExtra, true, true, false, false)
 	if card.Value != "12%" || card.Badge != "告急" || card.BadgeTone != "critical" {
 		t.Fatalf("expected $0 extra balance not to override 12%% rolling quota + critical badge, got %+v", card)
 	}
 	if len(card.Rings) != 3 || card.Rings[0].Tone != "critical" || card.Rings[1].Tone != "success" || card.Rings[2].Tone != "neutral" {
 		t.Fatalf("expected semantic Factory ring tones [critical, success, neutral], got %+v", card.Rings)
 	}
-	if len([]rune(card.Label)) > 15 {
-		t.Fatalf("expected compact Factory card label truncated cleanly, got %q", card.Label)
+	if card.Label != "Factory" {
+		t.Fatalf("expected long/email Factory label to simplify to 'Factory' on Bento card, got %q", card.Label)
 	}
-	mb := factoryMenuBar(snapZeroExtra, false)
-	if len([]rune(mb.StandardText)) > 20 || strings.HasSuffix(mb.DetailedText, "· ") {
-		t.Fatalf("expected truncated Factory menu bar text without trailing separator, got %+v", mb)
+	if card.Rings[0].Label != "5H" || card.Rings[1].Label != "周" || card.Rings[2].Label != "月" {
+		t.Fatalf("expected compact unified Factory ring labels [5H, 周, 月], got %+v", card.Rings)
+	}
+	mb := factoryMenuBar(snapZeroExtra, true, false)
+	if mb.StandardText != "Factory 12%" || len([]rune(mb.DetailedText)) > 28 || !strings.Contains(mb.Tooltip, "本机使用中") {
+		t.Fatalf("expected crisp Factory menu bar without long account name dump, got %+v", mb)
 	}
 	invalidSnap := store.LocalSubSnapshot{ID: store.FactoryLocalID, Name: "Factory · Work", Symbol: "cpu", Status: "invalid_key"}
-	if invMB := factoryMenuBar(invalidSnap, false); invMB.Tone != "critical" {
+	if invMB := factoryMenuBar(invalidSnap, false, false); invMB.Tone != "critical" {
 		t.Fatalf("expected invalid_key Factory menu bar tone critical, got %+v", invMB)
 	}
 

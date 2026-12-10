@@ -131,6 +131,10 @@ func (e *Engine) displayStateLocked() store.State {
 // MARK: - Declarative Main Page (`page.render`) — 100% Pure Card Components (Zero Hero, Zero Lists)
 
 func (e *Engine) RenderPage() PageDocument {
+	if e.refreshFactoryLocalActive(false) {
+		e.pushMenuBarIfChanged()
+		e.pushBadgeIfChanged()
+	}
 	e.mu.RLock()
 	st := e.displayStateLocked()
 	opts := e.options
@@ -275,14 +279,21 @@ func buildSubscriptionCards(
 		}
 		metricCards = append(metricCards, codexCards...)
 	}
-	_, selectedFactory := factoryAccountViews(st, opts, en)
+	factoryView := resolveFactoryView(st, opts, en)
 	for _, ls := range visibleLocalSubscriptions(st, opts, en) {
 		if ls.ID == store.FactoryLocalID {
-			card := factorySummary(ls, supportsRings, compact, en)
+			card := factorySummary(ls, supportsRings, compact, factoryView.FollowingActive, en)
 			if st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID {
 				card.Badge, card.BadgeTone = tr(en, "盯盘", "Pinned"), "accent"
+				if factoryView.FollowingActive && !strings.Contains(card.Detail, tr(en, "使用中", "Active")) {
+					if card.Detail != "" {
+						card.Detail = tr(en, "使用中 · ", "Active · ") + card.Detail
+					} else {
+						card.Detail = tr(en, "使用中", "Active")
+					}
+				}
 			}
-			card.State = activity.factoryAccountState(selectedFactory.ID)
+			card.State = activity.factoryAccountState(factoryView.Selected.ID)
 			metricCards = append(metricCards, card)
 			continue
 		}
@@ -369,14 +380,14 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 			primaryVal = formatPercent(*cx.FiveHourPercent)
 		}
 		var detailParts []string
-		if !compact && cx.MaskedEmail != "" {
-			detailParts = append(detailParts, cx.MaskedEmail)
-		}
 		if r := formatResetClockLocalized(cx.SevenDayResetAt, en); r != "" {
 			detailParts = append(detailParts, r)
 		} else if r := formatResetClockLocalized(cx.FiveHourResetAt, en); r != "" {
 			detailParts = append(detailParts, r)
 		}
+		// Keep Bento card footer strictly single-line (<= 16 chars): prefer reset clock;
+		// only fall back to masked email when no reset timestamp is available (email stays
+		// visible in the subscription directory and edit page).
 		if len(detailParts) == 0 && cx.MaskedEmail != "" {
 			detailParts = append(detailParts, cx.MaskedEmail)
 		}
@@ -1238,13 +1249,9 @@ func buildPageSubtitle(st store.State, opts Options, isRefreshing bool, en bool)
 	if opts.EnableCodex && isCodexVisible(st.Codex) {
 		localCount++
 	}
-	for _, ls := range st.LocalSubs {
-		if opts.EnableLocalAutoDetect && ls.ID != store.FactoryLocalID && isLocalSubVisible(ls) {
-			localCount++
-		}
-	}
-	if accounts, _ := factoryAccountViews(st, opts, en); len(accounts) > 0 {
-		parts = append(parts, tr(en, fmt.Sprintf("%d 个 Factory 账号", len(accounts)), fmt.Sprintf("Factory · %d", len(accounts))))
+	for _, ls := range visibleLocalSubscriptions(st, opts, en) {
+		_ = ls
+		localCount++
 	}
 	if localCount > 0 {
 		parts = append(parts, tr(en, fmt.Sprintf("%d 项本机订阅", localCount), fmt.Sprintf("%d local", localCount)))
@@ -1252,17 +1259,17 @@ func buildPageSubtitle(st store.State, opts Options, isRefreshing bool, en bool)
 	if len(st.Providers) > 0 {
 		totalKeys := st.TotalCredentialCount()
 		if en {
-			svcUnit := "services"
+			svcUnit := "APIs"
 			if len(st.Providers) == 1 {
-				svcUnit = "service"
+				svcUnit = "API"
 			}
 			keyUnit := "keys"
 			if totalKeys == 1 {
 				keyUnit = "key"
 			}
-			parts = append(parts, fmt.Sprintf("%d API %s · %d %s", len(st.Providers), svcUnit, totalKeys, keyUnit))
+			parts = append(parts, fmt.Sprintf("%d %s (%d %s)", len(st.Providers), svcUnit, totalKeys, keyUnit))
 		} else {
-			parts = append(parts, fmt.Sprintf("%d 个 API 服务 · %d 把 Key", len(st.Providers), totalKeys))
+			parts = append(parts, fmt.Sprintf("%d 个 API（%d 把 Key）", len(st.Providers), totalKeys))
 		}
 	}
 	_ = isRefreshing
@@ -1391,11 +1398,11 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, activity rende
 	}
 
 	foundFactory := false
-	_, selectedFactory := factoryAccountViews(st, opts, en)
+	factoryView := resolveFactoryView(st, opts, en)
 	for _, ls := range visibleLocalSubscriptions(st, opts, en) {
 		if ls.ID == store.FactoryLocalID {
 			isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
-			rows = append(rows, factoryDirectoryRow(ls, isFocused, activity.factoryAccountState(selectedFactory.ID), en))
+			rows = append(rows, factoryDirectoryRow(ls, isFocused, factoryView.FollowingActive, activity.factoryAccountState(factoryView.Selected.ID), en))
 			foundFactory = true
 			continue
 		}
@@ -2023,6 +2030,10 @@ func deleteProviderFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
 // MARK: - Declarative Menu Bar Popover (`popover.render`)
 
 func (e *Engine) RenderPopover() PopoverDocument {
+	if e.refreshFactoryLocalActive(false) {
+		e.pushMenuBarIfChanged()
+		e.pushBadgeIfChanged()
+	}
 	e.mu.RLock()
 	st := e.displayStateLocked()
 	opts := e.options
@@ -2084,8 +2095,8 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Style:       "secondary",
 		})
 	}
-	if accounts, selected := factoryAccountViews(st, opts, en); len(accounts) > 1 {
-		quickActions = append(quickActions, factorySwitchAction(accounts, selected.ID, en))
+	if fView := resolveFactoryView(st, opts, en); len(fView.Accounts) > 1 {
+		quickActions = append(quickActions, factorySwitchAction(fView, en))
 	}
 	if len(quickActions) > 0 {
 		blocks = append(blocks, UIBlock{
@@ -2207,6 +2218,34 @@ func partitionPopoverMetricCards(cards []UIMetricItem, st store.State, limit int
 		}
 		items[j+1] = cur
 	}
+	// In a 2x2 popover grid, avoid pairing a tall ring card next to a short numeric card on
+	// the same horizontal row whenever both morphologies have >= 2 cards: place the top 2
+	// ring cards on Row 1 and the top 2 numeric cards on Row 2 for balanced height & centering.
+	if limit == 4 {
+		var ringRanked, otherRanked []ranked
+		for _, it := range items {
+			if len(it.item.Rings) > 0 {
+				ringRanked = append(ringRanked, it)
+			} else {
+				otherRanked = append(otherRanked, it)
+			}
+		}
+		if len(ringRanked) >= 2 && len(otherRanked) >= 2 {
+			selected := []UIMetricItem{
+				ringRanked[0].item, ringRanked[1].item,
+				otherRanked[0].item, otherRanked[1].item,
+			}
+			overflow := make([]UIMetricItem, 0, len(items)-4)
+			for _, it := range ringRanked[2:] {
+				overflow = append(overflow, it.item)
+			}
+			for _, it := range otherRanked[2:] {
+				overflow = append(overflow, it.item)
+			}
+			return selected, overflow
+		}
+	}
+
 	selected := make([]UIMetricItem, 0, limit)
 	for i := 0; i < limit; i++ {
 		selected = append(selected, items[i].item)
@@ -2235,6 +2274,7 @@ func countSwitchableFocusTargets(st store.State, opts Options) int {
 // MARK: - Menu Bar Payload (`menubar.render` & `host.menubar.push`)
 
 func (e *Engine) RenderMenuBar() MenuBarPayload {
+	e.refreshFactoryLocalActive(false)
 	e.mu.RLock()
 	st := e.displayStateLocked()
 	opts := e.options
@@ -2246,11 +2286,12 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 			return renderProviderMenuBar(*p, en)
 		}
 	}
+	fView := resolveFactoryView(st, opts, en)
 	locals := visibleLocalSubscriptions(st, opts, en)
 	if st.Focus.Kind == "local" {
 		for _, ls := range locals {
 			if ls.ID == st.Focus.LocalID {
-				return menuForSubscription(ls, en)
+				return menuForSubscription(ls, fView.FollowingActive, en)
 			}
 		}
 	}
@@ -2262,7 +2303,7 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 		return renderCodexMenuBar(st.Codex, en)
 	}
 	if len(locals) > 0 {
-		return menuForSubscription(locals[0], en)
+		return menuForSubscription(locals[0], fView.FollowingActive, en)
 	}
 	for _, p := range st.Providers {
 		if providerHasEnabledCredential(p) {
@@ -2333,9 +2374,9 @@ func renderCodexMenuBar(cx store.CodexSnapshot, en bool) MenuBarPayload {
 	}
 }
 
-func menuForSubscription(ls store.LocalSubSnapshot, en bool) MenuBarPayload {
+func menuForSubscription(ls store.LocalSubSnapshot, factoryActive bool, en bool) MenuBarPayload {
 	if ls.ID == store.FactoryLocalID {
-		return factoryMenuBar(ls, en)
+		return factoryMenuBar(ls, factoryActive, en)
 	}
 	return renderLocalSubMenuBar(ls, en)
 }
@@ -2590,4 +2631,38 @@ func truncateRunes(s string, maxLen int) string {
 		return s
 	}
 	return string(r[:maxLen]) + "…"
+}
+
+func runeDisplayWidth(r rune) int {
+	if r <= 0x7f || r == '·' || r == '•' || r == '…' || r == '°' {
+		return 1
+	}
+	return 2
+}
+
+// truncateDisplayWidth truncates by visual column width (ASCII/middle-dot = 1 unit, CJK/wide = 2 units)
+// matching plugin-visual-spec §4.2 (<= 8 CJK / <= 16 ASCII) so narrow popover cards avoid
+// unnecessary truncation of concise ASCII names while still protecting against overflow.
+func truncateDisplayWidth(s string, maxUnits int) string {
+	if maxUnits <= 0 {
+		return ""
+	}
+	total := 0
+	for _, r := range s {
+		total += runeDisplayWidth(r)
+	}
+	if total <= maxUnits {
+		return s
+	}
+	used := 0
+	var b strings.Builder
+	for _, r := range s {
+		w := runeDisplayWidth(r)
+		if used+w > maxUnits {
+			break
+		}
+		b.WriteRune(r)
+		used += w
+	}
+	return b.String() + "…"
 }

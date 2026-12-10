@@ -15,6 +15,7 @@ func (e *Engine) commitFactory(ctx context.Context, next store.FactoryState) boo
 		return false
 	}
 	e.mu.Lock()
+	next.LocalActive = e.state.Factory.LocalActive
 	e.state.Factory = next
 	e.mu.Unlock()
 	return true
@@ -43,20 +44,39 @@ func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actio
 	case "factory.add":
 		e.addFactory(ctx, p.Values)
 	case "factory.select":
+		e.refreshFactoryLocalActive(true)
 		e.factoryMu.Lock()
 		e.mu.RLock()
-		list, _ := factoryAccountViews(e.state, e.options, isEnglishLocale(e.locale))
+		view := resolveFactoryView(e.state, e.options, isEnglishLocale(e.locale))
 		e.mu.RUnlock()
-		for _, a := range list {
-			if a.ID == id {
-				next := e.factoryCopy()
-				next.Selected = id
-				if e.commitFactory(ctx, next) {
-					e.setBanner(nil)
-				} else {
-					e.factoryNotice("未能保存账号选择。", "Could not save the account selection.")
+		if id == store.FactorySelectAuto {
+			next := e.factoryCopy()
+			next.FollowMode = store.FactoryFollowAuto
+			if view.ActiveAccountID != "" {
+				next.Selected = view.ActiveAccountID
+			}
+			if e.commitFactory(ctx, next) {
+				e.setBanner(nil)
+			} else {
+				e.factoryNotice("未能保存账号选择。", "Could not save the account selection.")
+			}
+		} else {
+			for _, a := range view.Accounts {
+				if a.ID == id {
+					next := e.factoryCopy()
+					next.Selected = id
+					if view.ActiveAccountID != "" && id == view.ActiveAccountID {
+						next.FollowMode = store.FactoryFollowAuto
+					} else {
+						next.FollowMode = store.FactoryFollowManual
+					}
+					if e.commitFactory(ctx, next) {
+						e.setBanner(nil)
+					} else {
+						e.factoryNotice("未能保存账号选择。", "Could not save the account selection.")
+					}
+					break
 				}
-				break
 			}
 		}
 		e.factoryMu.Unlock()
@@ -65,6 +85,7 @@ func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actio
 			e.removeFactory(ctx, id)
 		}
 	case "factory.refresh":
+		e.refreshFactoryLocalActive(true)
 		if id == store.FactoryLocalID {
 			e.launchBackground(func(bg context.Context) { e.RefreshSingleLocalSub(bg, store.FactoryLocalID) })
 		} else if id != "" {
@@ -119,6 +140,8 @@ func (e *Engine) addFactory(ctx context.Context, values map[string]any) {
 	next.Accounts = append(next.Accounts, a)
 	if next.Selected == "" {
 		next.Selected = a.ID
+	} else if next.FollowMode != store.FactoryFollowManual && next.LocalActive != nil && matchFactoryAccountID(next.Accounts, next.LocalActive.Identity) == a.ID {
+		next.Selected = a.ID
 	}
 	if !e.commitFactory(ctx, next) {
 		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
@@ -153,6 +176,7 @@ func (e *Engine) removeFactory(ctx context.Context, id string) {
 	next.Accounts = append(next.Accounts[:i], next.Accounts[i+1:]...)
 	if next.Selected == id {
 		next.Selected = ""
+		next.FollowMode = store.FactoryFollowAuto
 		if len(next.Accounts) > 0 {
 			next.Selected = next.Accounts[0].ID
 		}

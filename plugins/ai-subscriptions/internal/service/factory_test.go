@@ -322,3 +322,123 @@ func TestFactoryStorageFailuresAndInvalidCredentials(t *testing.T) {
 		t.Fatal("failed remove did not restore both account and credential")
 	}
 }
+
+func TestFactoryModeAAutoFollowActiveAccountAndManualOverride(t *testing.T) {
+	host := newFakeHost()
+	api := newFactoryFixture(t)
+	e := api.engine(host)
+	clock := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	e.now = func() time.Time { return clock }
+
+	var activeMu sync.Mutex
+	active := &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "person-B", OrgID: "same-org"},
+		Tier:     "team_annual",
+		Source:   "feature_flags",
+	}
+	e.SetFactoryActiveReader(func() *store.FactoryActiveSession {
+		activeMu.Lock()
+		defer activeMu.Unlock()
+		if active == nil {
+			return nil
+		}
+		cp := *active
+		return &cp
+	})
+	e.ApplyOptions(map[string]any{"enableLocalAutoDetect": true})
+
+	// Add Studio (person-A) first, then Work (person-B).
+	factoryAdd(t, e, keyA, "Studio", "global")
+	page := factoryAdd(t, e, keyB, "Work", "eu")
+	accs := e.factoryCopy().Accounts
+	idA, idB := accs[0].ID, accs[1].ID
+
+	// Mode A: even though Studio was added first, local active is person-B -> auto-follows Work!
+	if mb := e.RenderMenuBar(); mb.CompactText != "80%" || mb.StandardText != "Factory 80%" || !strings.Contains(mb.DetailedText, "Work") || !strings.Contains(mb.Tooltip, "本机使用中") {
+		t.Fatalf("expected Mode A auto-follow Work on menu bar, got %+v", mb)
+	}
+	if !strings.Contains(page.Subtitle, "自动跟随本机当前使用账号") || !strings.Contains(page.Subtitle, "Team") {
+		t.Fatalf("expected Factory detail subtitle to show auto-follow + Team tier, got %q", page.Subtitle)
+	}
+	acctRows := factoryBlock(t, page, "factory-accounts").Rows
+	if acctRows[1].Badge != "使用中" || acctRows[1].Value != "正在查看" || acctRows[0].Badge != "" {
+		t.Fatalf("expected Work row badged '使用中' and viewing, got %+v", acctRows)
+	}
+
+	// Main page card & directory show Factory · Work with active indicator.
+	mainPage := factoryAction(t, e, "edit.close", nil)
+	jsonContainsAll(t, mainPage, []string{"Factory · Work", "使用中", "Work · 使用中"})
+
+	// User switches active account locally in Factory/Droid to person-A!
+	// Advance clock past 2s TTL and simply render popover -> must auto-follow to Studio immediately!
+	activeMu.Lock()
+	active = &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "person-A", OrgID: "same-org"},
+		Tier:     "pro_monthly",
+		Source:   "feature_flags",
+	}
+	activeMu.Unlock()
+	clock = clock.Add(5 * time.Second)
+
+	pop := e.RenderPopover()
+	jsonContainsAll(t, pop, []string{"Factory · Studio", "使用中", "自动跟随本机账号（Studio）"})
+	if mb := e.RenderMenuBar(); mb.CompactText != "30%" || !strings.Contains(mb.DetailedText, "Studio") {
+		t.Fatalf("expected auto-follow switch to Studio on menu bar, got %+v", mb)
+	}
+
+	// User manually switches to peek at Work -> enters manual override while Studio keeps '使用中'.
+	factoryAction(t, e, "edit.open", map[string]any{"focusKind": "local", "localId": store.FactoryLocalID})
+	manualPage := factoryAction(t, e, "factory.select", map[string]any{"accountId": idB})
+	if e.factoryCopy().FollowMode != store.FactoryFollowManual {
+		t.Fatalf("expected FollowMode=manual after selecting non-active account, got %q", e.factoryCopy().FollowMode)
+	}
+	if mb := e.RenderMenuBar(); mb.CompactText != "80%" || strings.Contains(mb.Tooltip, "本机使用中") {
+		t.Fatalf("expected manual override to show Work without active tag, got %+v", mb)
+	}
+	jsonContainsAll(t, manualPage, []string{"跟随使用中账号", `"accountId":"auto"`})
+
+	// Clicking "auto" snaps right back to active Studio and re-enables auto-follow!
+	autoPage := factoryAction(t, e, "factory.select", map[string]any{"accountId": store.FactorySelectAuto})
+	if e.factoryCopy().FollowMode != store.FactoryFollowAuto || e.RenderMenuBar().CompactText != "30%" {
+		t.Fatalf("expected auto selection to snap back to active Studio, followMode=%q mb=%+v", e.factoryCopy().FollowMode, e.RenderMenuBar())
+	}
+	_ = autoPage
+
+	// Safe UserID-unique fallback when local cache uses Firestore orgId format while whoami used another orgId.
+	activeMu.Lock()
+	active = &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "person-B", OrgID: "firestore-20char-id"},
+		Source:   "feature_flags",
+	}
+	activeMu.Unlock()
+	clock = clock.Add(5 * time.Second)
+	if mb := e.RenderMenuBar(); mb.CompactText != "80%" || !strings.Contains(mb.DetailedText, "Work") {
+		t.Fatalf("expected unique UserID fallback to match Work, got %+v", mb)
+	}
+
+	// Ambiguous same-UserID across 2 orgs must NOT guess when OrgID does not match either!
+	ambiguous := []store.FactoryAccount{
+		{ID: "x1", Identity: store.FactoryIdentity{UserID: "person-X", OrgID: "org-1"}},
+		{ID: "x2", Identity: store.FactoryIdentity{UserID: "person-X", OrgID: "org-2"}},
+	}
+	if got := matchFactoryAccountID(ambiguous, store.FactoryIdentity{UserID: "person-X", OrgID: "unknown-org"}); got != "" {
+		t.Fatalf("ambiguous same-UserID match must return empty, got %q", got)
+	}
+	if got := matchFactoryAccountID(ambiguous, store.FactoryIdentity{UserID: "person-X", OrgID: "org-2"}); got != "x2" {
+		t.Fatalf("exact (UserID, OrgID) must match x2, got %q", got)
+	}
+
+	// Unmatched local active account (user logged into a 3rd Factory account not yet added):
+	// Factory detail page shows helpful non-intrusive notice!
+	activeMu.Lock()
+	active = &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "person-C", OrgID: "other-org"},
+		Tier:     "enterprise",
+		Source:   "org_settings",
+	}
+	activeMu.Unlock()
+	clock = clock.Add(5 * time.Second)
+	unmatchedPage := e.RenderPage()
+	jsonContainsAll(t, unmatchedPage, []string{"factory-local-unmatched", "检测到本机当前使用其他 Factory 账号（Enterprise）"})
+	_ = idA
+}

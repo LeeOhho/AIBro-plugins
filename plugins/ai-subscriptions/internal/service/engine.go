@@ -87,10 +87,12 @@ type Engine struct {
 	prober          APIProber
 	localScanner    LocalSubsScanner
 	localAPIScanner LocalAPIScanner
-	factoryClient   localsubs.FactoryClient
-	factoryMu       sync.Mutex // serialize Factory vault and metadata commits, never network probes
-	busyFactory     map[string]bool
-	now             func() time.Time
+	factoryClient       localsubs.FactoryClient
+	factoryActiveReader localsubs.FactoryActiveReader
+	factoryMu           sync.Mutex // serialize Factory vault and metadata commits, never network probes
+	busyFactory         map[string]bool
+	factoryActiveAt     time.Time
+	now                 func() time.Time
 
 	mu                   sync.RWMutex
 	state                store.State
@@ -160,6 +162,62 @@ func (e *Engine) SetLocalAPIScanner(scanner LocalAPIScanner) {
 	e.mu.Lock()
 	e.localAPIScanner = scanner
 	e.mu.Unlock()
+}
+
+// SetFactoryActiveReader attaches a strictly read-only, non-Keychain reader that identifies
+// which Factory account is currently active on this Mac.
+func (e *Engine) SetFactoryActiveReader(reader localsubs.FactoryActiveReader) {
+	e.mu.Lock()
+	e.factoryActiveReader = reader
+	e.factoryActiveAt = time.Time{}
+	e.mu.Unlock()
+}
+
+const factoryActiveRefreshTTL = 2 * time.Second
+
+// refreshFactoryLocalActive updates the ephemeral local active Factory identity from
+// non-secret ~/.factory metadata caches without ever touching macOS Keychain.
+func (e *Engine) refreshFactoryLocalActive(force bool) bool {
+	now := e.now()
+	e.mu.RLock()
+	enabled := e.options.EnableLocalAutoDetect
+	reader := e.factoryActiveReader
+	lastAt := e.factoryActiveAt
+	prev := e.state.Factory.LocalActive
+	e.mu.RUnlock()
+
+	if !enabled || reader == nil {
+		if prev == nil {
+			return false
+		}
+		e.mu.Lock()
+		e.state.Factory.LocalActive = nil
+		e.factoryActiveAt = now
+		e.mu.Unlock()
+		return true
+	}
+
+	if !force && !lastAt.IsZero() && now.Sub(lastAt) < factoryActiveRefreshTTL {
+		return false
+	}
+
+	next := reader()
+	e.mu.Lock()
+	changed := !sameFactoryActiveSession(e.state.Factory.LocalActive, next)
+	e.state.Factory.LocalActive = next
+	e.factoryActiveAt = now
+	e.mu.Unlock()
+	return changed
+}
+
+func sameFactoryActiveSession(a, b *store.FactoryActiveSession) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Identity == b.Identity && a.Tier == b.Tier && a.Source == b.Source
 }
 
 // SetLocale switches the active UI locale ("zh-Hans" or "en") and pushes live invalidation.
@@ -241,6 +299,7 @@ func (e *Engine) ApplyOptions(raw map[string]any) {
 		}
 	}
 	e.mu.Unlock()
+	e.refreshFactoryLocalActive(true)
 
 	select {
 	case e.optionsCh <- struct{}{}:
@@ -564,13 +623,16 @@ func (e *Engine) loadInitialState(ctx context.Context) {
 	st, err := store.LoadState(ctx, e.host)
 	if err == nil {
 		e.mu.Lock()
+		prevLocalActive := e.state.Factory.LocalActive
 		e.state = st
+		e.state.Factory.LocalActive = prevLocalActive
 		if e.lastUpdated.IsZero() {
 			if t := newestStateRefreshTime(st); !t.IsZero() {
 				e.lastUpdated = t
 			}
 		}
 		e.mu.Unlock()
+		e.refreshFactoryLocalActive(true)
 		e.loadedFlag.Store(true)
 		e.markLoaded()
 	} else if e.host != nil {
@@ -957,6 +1019,7 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 	if notifyRunning {
 		e.invalidateUI("all", true)
 	}
+	e.refreshFactoryLocalActive(true)
 
 	defer func() {
 		now := e.now()
@@ -1033,6 +1096,7 @@ func (e *Engine) RefreshLocalSubs(ctx context.Context) {
 	defer cancel()
 
 	found := scanner.ScanAll(qCtx)
+	e.refreshFactoryLocalActive(true)
 	e.mu.Lock()
 	e.state.LocalSubs = found
 	e.localBusy = false
@@ -1104,6 +1168,7 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 	if notifyRunning {
 		e.invalidateUI("all", true)
 	}
+	e.refreshFactoryLocalActive(true)
 
 	defer func() {
 		e.mu.Lock()
