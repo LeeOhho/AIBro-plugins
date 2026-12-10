@@ -286,7 +286,9 @@ extension UsageDatabase {
 
         // Prepare chronological trend buckets (24 equal 60-minute rolling windows or 7 / 30 local days)
         var buckets: [UsageTrendBucket] = []
-        var bucketIndexByKey: [Int64: Int] = [:]
+        var dayStarts: [Double] = []
+        var dayKeys: [String] = []
+        var nextDayBoundary: Double = 0
         let rolling24StartTs = bounds.start.timeIntervalSince1970
 
         switch window {
@@ -311,17 +313,21 @@ extension UsageDatabase {
             let dayCount = window == .days7 ? 7 : 30
             let today = calendar.startOfDay(for: now)
             buckets.reserveCapacity(dayCount)
+            dayStarts.reserveCapacity(dayCount)
+            dayKeys.reserveCapacity(dayCount)
             for offset in stride(from: dayCount - 1, through: 0, by: -1) {
                 let day = calendar.date(byAdding: .day, value: -offset, to: today) ?? today
-                let comps = calendar.dateComponents([.month, .day], from: day)
+                let comps = calendar.dateComponents([.year, .month, .day], from: day)
+                let y = comps.year ?? 1970
                 let m = comps.month ?? 1
                 let d = comps.day ?? 1
                 let label = dayCount <= 7 ? String(format: "%d/%d", m, d) : String(format: "%02d", d)
                 let tip = String(format: "%02d-%02d", m, d)
-                let idx = buckets.count
                 buckets.append(UsageTrendBucket(start: day, label: label, tooltipPrefix: tip))
-                bucketIndexByKey[Int64(day.timeIntervalSince1970)] = idx
+                dayStarts.append(day.timeIntervalSince1970)
+                dayKeys.append(String(format: "%04d-%02d-%02d", y, m, d))
             }
+            nextDayBoundary = (calendar.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86_400)).timeIntervalSince1970
         }
 
         // Execute exact SQL aggregation
@@ -405,15 +411,11 @@ extension UsageDatabase {
                     buckets[idx].outputTokens &+= posOutput
                     buckets[idx].requests &+= max(0, count)
                 }
-            } else {
-                let dayStart = calendar.startOfDay(for: Date(timeIntervalSince1970: bucketColumn))
-                let targetKey = Int64(dayStart.timeIntervalSince1970)
-                if let idx = bucketIndexByKey[targetKey] {
-                    buckets[idx].totalTokens &+= total
-                    buckets[idx].inputTokens &+= posInput
-                    buckets[idx].outputTokens &+= posOutput
-                    buckets[idx].requests &+= max(0, count)
-                }
+            } else if let idx = Self.localDayIndex(for: bucketColumn, dayStarts: dayStarts, upperBound: nextDayBoundary) {
+                buckets[idx].totalTokens &+= total
+                buckets[idx].inputTokens &+= posInput
+                buckets[idx].outputTokens &+= posOutput
+                buckets[idx].requests &+= max(0, count)
             }
         }
 
@@ -423,7 +425,10 @@ extension UsageDatabase {
             sourceFilter: sourceFilter,
             startTs: startTs,
             endTs: endTs,
-            rolling24StartTs: rolling24StartTs
+            rolling24StartTs: rolling24StartTs,
+            dayStarts: dayStarts,
+            dayKeys: dayKeys,
+            nextDayBoundary: nextDayBoundary
         )
         let speedBySourceModel = speedTelemetry.bySourceModel
         let speedByModel = speedTelemetry.byModel
@@ -536,6 +541,23 @@ extension UsageDatabase {
         )
     }
 
+    /// DST-safe binary search over precomputed local-day boundaries (7 or 30 elements) — zero `Calendar` calls inside SQL loops.
+    @inline(__always)
+    private static func localDayIndex(for timestamp: Double, dayStarts: [Double], upperBound: Double) -> Int? {
+        guard !dayStarts.isEmpty, timestamp >= dayStarts[0], timestamp < upperBound else { return nil }
+        var lo = 0
+        var hi = dayStarts.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1
+            if dayStarts[mid] <= timestamp {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return lo
+    }
+
     private struct DashboardSpeedTelemetry {
         var bySourceModel: [String: UsageSpeedMetric] = [:]
         var byModel: [String: UsageSpeedMetric] = [:]
@@ -550,7 +572,10 @@ extension UsageDatabase {
         sourceFilter: UsageSource?,
         startTs: Double,
         endTs: Double,
-        rolling24StartTs: Double
+        rolling24StartTs: Double,
+        dayStarts: [Double],
+        dayKeys: [String],
+        nextDayBoundary: Double
     ) throws -> DashboardSpeedTelemetry {
         struct SpeedBucket {
             var output: Int64 = 0
@@ -564,6 +589,7 @@ extension UsageDatabase {
         var result = DashboardSpeedTelemetry()
         var trendBuckets: [String: SpeedBucket] = [:]
         var sampleSpeeds: [Double] = []
+        var dayCursor = 0
 
         func accumulateSummary(
             source: String,
@@ -634,6 +660,12 @@ extension UsageDatabase {
             if window == .hours24 {
                 let idx = min(23, max(0, Int(floor((ts - rolling24StartTs) / 3_600.0))))
                 key = String(format: "%02d", idx)
+            } else if !dayStarts.isEmpty && ts >= dayStarts[0] && ts < nextDayBoundary {
+                // Rows arrive in `ts ASC` order via `usage_speed_time`; advance cursor in O(1) amortized.
+                while dayCursor + 1 < dayStarts.count && ts >= dayStarts[dayCursor + 1] {
+                    dayCursor += 1
+                }
+                key = dayKeys[dayCursor]
             } else {
                 key = Self.speedDayKey(Date(timeIntervalSince1970: ts))
             }
@@ -844,5 +876,40 @@ extension UsageMonitor {
         now: Date = Date()
     ) throws -> UsageDashboardSummary {
         try database.dashboardSummary(window: window, sourceFilter: source, includeProjects: includeProjects, now: now)
+    }
+}
+
+/// Dedicated WAL read-only actor backed by an independent `SQLITE_OPEN_READONLY` connection.
+/// Completely decouples interactive UI reads (`24h` / `7d` / `30d`, tool filters, project views)
+/// from `UsageMonitor.collect()` disk scanning and SQLite WAL commits.
+public actor UsageDashboardReader {
+    private let database: UsageDatabase
+
+    public init(storageURL: URL, clock: @escaping @Sendable () -> Date = { .now }) throws {
+        self.database = try UsageDatabase(readOnlyURL: storageURL, clock: clock)
+    }
+
+    public func dashboardSummary(
+        window: UsageDashboardWindow = .hours24,
+        source: UsageSource? = nil,
+        includeProjects: Bool = false,
+        now: Date = Date()
+    ) throws -> UsageDashboardSummary {
+        // Single read-only transaction guarantees one consistent WAL snapshot across all sub-queries
+        // and immediately releases the WAL read-mark on commit.
+        try database.execute("BEGIN")
+        do {
+            let summary = try database.dashboardSummary(
+                window: window,
+                sourceFilter: source,
+                includeProjects: includeProjects,
+                now: now
+            )
+            try? database.execute("COMMIT")
+            return summary
+        } catch {
+            try? database.execute("ROLLBACK")
+            throw error
+        }
     }
 }

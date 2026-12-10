@@ -132,6 +132,32 @@ final class UsageDatabase {
             try ensureSpeedSchema()
         } catch { try? execute("ROLLBACK"); closed = true; sqlite3_close(db); throw error }
     }
+
+    /// Opens a dedicated WAL read-only SQLite connection (`SQLITE_OPEN_READONLY` + `PRAGMA query_only=ON`)
+    /// so UI dashboard queries execute concurrently without ever queueing behind `UsageMonitor.collect()`.
+    init(readOnlyURL url: URL, clock: @escaping () -> Date = { .now }) throws {
+        self.clock = clock
+        self.isRebuilding = false
+        self.url = url
+        try Self.checkPath(url, allowMissing: false)
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_URI, nil) == SQLITE_OK,
+              let db else {
+            if let db { sqlite3_close(db) }
+            throw UsageReadError.storage
+        }
+        connection = db
+        do {
+            try execute("PRAGMA query_only=ON")
+            try execute("PRAGMA temp_store=MEMORY")
+            try execute("PRAGMA cache_size=-16000")
+            try execute("PRAGMA busy_timeout=1000")
+        } catch {
+            closed = true
+            sqlite3_close(db)
+            throw error
+        }
+    }
     deinit { if !closed { sqlite3_close(connection) } }
 
     func selectCodexCopy(copies: [URL], selected: URL) throws {

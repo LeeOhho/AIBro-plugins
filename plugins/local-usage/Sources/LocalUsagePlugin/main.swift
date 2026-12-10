@@ -142,6 +142,7 @@ private struct SummaryCacheKey: Hashable {
 private actor LocalUsageCoordinator {
     private let writer: StdoutLineWriter
     private var monitor: UsageMonitor?
+    private var dashboardReader: UsageDashboardReader?
     private var locale: String = "zh-Hans"
     private var hostVersion: String?
     private var hostCapabilities: Set<String> = []
@@ -157,8 +158,10 @@ private actor LocalUsageCoordinator {
     private var isRefreshing = false
     private var scanState: UsageScanVisualState = .idle
     private var completedLockTask: Task<Void, Never>?
+    private var prewarmTask: Task<Void, Never>?
     private var usesHostSchedule = false
     private var lastCollectedAt: Date = .distantPast
+    private var lastUserInteractionAt: Date = .distantPast
     private var lastPushedRevision: Int64 = -1
     private var lastMenuBarSignature: String?
     private var lastInvalidateAt: Date = .distantPast
@@ -169,6 +172,7 @@ private actor LocalUsageCoordinator {
     private var nextHostRequestSeq: Int64 = 0
     private var pendingHostResponses: [String: CheckedContinuation<SendableJSONBox?, Never>] = [:]
     private var summaryCache: [SummaryCacheKey: (summary: UsageDashboardSummary, cachedAt: Date)] = [:]
+    private var cacheEpoch: Int64 = 0
     private let summaryCacheTTL: TimeInterval = 15
 
     init(writer: StdoutLineWriter) {
@@ -190,6 +194,9 @@ private actor LocalUsageCoordinator {
         )
         await created.useDemandDrivenQueries()
         monitor = created
+        // Open independent WAL read-only connection after schema/WAL initialization so UI reads
+        // never wait behind `UsageMonitor.collect()`.
+        dashboardReader = try? UsageDashboardReader(storageURL: dbURL)
         return created
     }
 
@@ -197,14 +204,15 @@ private actor LocalUsageCoordinator {
         hostCapabilities.isEmpty || hostCapabilities.contains("ui.bars")
     }
 
-    /// Persists the period the user last picked in the page switcher so it
-    /// survives restarts without an optionsSchema "default period" entry.
+    /// Persists the period the user last picked asynchronously so tab switches never block on atomic fsync.
     private func persistActiveWindow() {
         guard let url = preferencesURL else { return }
         let payload: [String: Any] = ["activeWindow": activeWindow.rawValue]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
-        try? data.write(to: url, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        Task.detached(priority: .utility) {
+            try? data.write(to: url, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
     }
 
     /// Reads back the remembered period; anything unreadable falls back to the
@@ -221,6 +229,7 @@ private actor LocalUsageCoordinator {
     }
 
     private func invalidateSummaryCache() {
+        cacheEpoch &+= 1
         summaryCache.removeAll(keepingCapacity: true)
     }
 
@@ -238,14 +247,64 @@ private actor LocalUsageCoordinator {
            now.timeIntervalSince(cached.cachedAt) < summaryCacheTTL {
             return cached.summary
         }
-        let fresh = try await monitor.dashboardSummary(
-            window: window,
-            source: source,
-            includeProjects: includeProjects,
-            now: now
-        )
-        summaryCache[key] = (fresh, now)
+        let readEpoch = cacheEpoch
+        let fresh: UsageDashboardSummary
+        if let reader = dashboardReader {
+            fresh = try await reader.dashboardSummary(
+                window: window,
+                source: source,
+                includeProjects: includeProjects,
+                now: now
+            )
+        } else {
+            fresh = try await monitor.dashboardSummary(
+                window: window,
+                source: source,
+                includeProjects: includeProjects,
+                now: now
+            )
+        }
+        if readEpoch == cacheEpoch {
+            summaryCache[key] = (fresh, Date.now)
+        }
         return fresh
+    }
+
+    /// Pre-warms the other 2 time windows (`24h` / `7d` / `30d`) on the WAL read-only connection so
+    /// switching periods in the popover or main page hits in-memory cache immediately (~0.01ms).
+    private func scheduleSiblingWindowPrewarm() {
+        guard !isShuttingDown, let reader = dashboardReader else { return }
+        prewarmTask?.cancel()
+        let targets = UsageDashboardWindow.allCases.filter { $0 != activeWindow }
+        let readEpoch = cacheEpoch
+        prewarmTask = Task(priority: .utility) { [weak self] in
+            for window in targets {
+                if Task.isCancelled { return }
+                guard let self else { return }
+                let alreadyWarm = await self.isSummaryCached(window: window)
+                if alreadyWarm { continue }
+                if let summary = try? await reader.dashboardSummary(
+                    window: window,
+                    source: nil,
+                    includeProjects: false,
+                    now: Date.now
+                ) {
+                    await self.storePrewarmedSummary(summary, for: window, epoch: readEpoch)
+                }
+            }
+        }
+    }
+
+    private func isSummaryCached(window: UsageDashboardWindow) -> Bool {
+        let key = SummaryCacheKey(window: window, source: nil, includeProjects: false)
+        guard let cached = summaryCache[key] else { return false }
+        return Date.now.timeIntervalSince(cached.cachedAt) < summaryCacheTTL
+    }
+
+    private func storePrewarmedSummary(_ summary: UsageDashboardSummary, for window: UsageDashboardWindow, epoch: Int64) {
+        guard !isShuttingDown, epoch == cacheEpoch else { return }
+        let key = SummaryCacheKey(window: window, source: nil, includeProjects: false)
+        summaryCache[key] = (summary, Date.now)
     }
 
     private func responseIDString(from raw: Any?) -> String? {
@@ -347,8 +406,10 @@ private actor LocalUsageCoordinator {
 
         // Legacy host (< v2.0.0) fallback: self-managed 180s loop.
         backgroundLoop = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(1_200))
             guard !Task.isCancelled, let self else { return }
+            await self.waitForInteractionQuietWindow()
+            guard !Task.isCancelled else { return }
             await self.runBackgroundCollection(force: true)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(180))
@@ -358,13 +419,27 @@ private actor LocalUsageCoordinator {
         }
     }
 
+    /// Gives the user a short quiet window right after waking `on-demand` so heavy disk crawling does not
+    /// compete for CPU/SSD I/O during initial popover inspection and period switching (capped at 3s).
+    private func waitForInteractionQuietWindow() async {
+        let deadline = Date.now.addingTimeInterval(3.0)
+        while !Task.isCancelled && !isShuttingDown {
+            let sinceInteraction = Date.now.timeIntervalSince(lastUserInteractionAt)
+            if sinceInteraction >= 0.9 || Date.now >= deadline {
+                return
+            }
+            let waitMs = max(120, min(600, Int((0.9 - sinceInteraction) * 1_000.0)))
+            try? await Task.sleep(for: .milliseconds(waitMs))
+        }
+    }
+
     private func reconcileHostScheduleAndWarmCollect() async {
         guard !isShuttingDown else { return }
         let scheduleID = "usage-periodic-collect"
         var existingFound = false
         var missedSlots = 0
 
-        // Host v2.7.1+: query `host.schedule.list` BEFORE calling `host.schedule.set` so an
+        // Phase 1 (at +350ms, pure IPC): query `host.schedule.list` BEFORE `host.schedule.set` so an
         // already-registered schedule preserves its `lastFiredAt` and `missedSlots` bookkeeping.
         if let listResult = await sendHostRequest(method: "host.schedule.list", params: [:]),
            let items = listResult["items"] as? [[String: Any]],
@@ -392,6 +467,10 @@ private actor LocalUsageCoordinator {
         let hasPending = summary?.sources.contains(where: { $0.enabled && $0.pending == true }) ?? false
 
         if missedSlots > 0 || !isFresh || hasPending {
+            // Phase 2: defer heavy disk scanning past the initial interaction window (~1.2s total).
+            try? await Task.sleep(for: .milliseconds(850))
+            await waitForInteractionQuietWindow()
+            guard !Task.isCancelled, !isShuttingDown else { return }
             let rounds: Int
             if checkedAt == nil || hasPending {
                 rounds = 6
@@ -462,6 +541,7 @@ private actor LocalUsageCoordinator {
             target: returningPageDocument ? "popover" : "all",
             summary: afterSummary
         )
+        scheduleSiblingWindowPrewarm()
 
         completedLockTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(2_500))
@@ -507,12 +587,15 @@ private actor LocalUsageCoordinator {
             let drainedPending = wasPending && !nowPending
             if !hasPushedInitial || revChanged || drainedPending {
                 pushMenuBarAndInvalidate(target: "all", summary: summary)
+                scheduleSiblingWindowPrewarm()
             }
         }
     }
 
     func shutdown() async {
         isShuttingDown = true
+        prewarmTask?.cancel()
+        prewarmTask = nil
         completedLockTask?.cancel()
         completedLockTask = nil
         backgroundLoop?.cancel()
@@ -522,6 +605,7 @@ private actor LocalUsageCoordinator {
         for (_, continuation) in pending {
             continuation.resume(returning: nil)
         }
+        dashboardReader = nil
         await monitor?.stopDiscovery()
     }
 
@@ -612,6 +696,7 @@ private actor LocalUsageCoordinator {
                 if let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil) {
                     pushMenuBarAndInvalidate(target: "all", summary: summary, forceMenuBar: true)
                 }
+                scheduleSiblingWindowPrewarm()
                 startSchedulerOrFallbackLoop()
 
             case "plugin.health":
@@ -630,6 +715,7 @@ private actor LocalUsageCoordinator {
                 writer.writeResponse(id: id, result: payload)
 
             case "popover.render":
+                lastUserInteractionAt = .now
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let summary = try await cachedSummary(monitor: owner, window: activeWindow, source: nil)
                 let doc = UsageDeclarativePresenter.popoverDocument(
@@ -642,6 +728,7 @@ private actor LocalUsageCoordinator {
                 writer.writeResponse(id: id, result: doc)
 
             case "page.render":
+                lastUserInteractionAt = .now
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let forceRefresh = (params["forceRefresh"] as? Bool) == true
                 if forceRefresh {
@@ -665,6 +752,7 @@ private actor LocalUsageCoordinator {
                 writer.writeResponse(id: id, result: doc)
 
             case "page.action":
+                lastUserInteractionAt = .now
                 let actionID = params["actionId"] as? String ?? ""
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let updatedDoc = try await handlePageAction(actionID: actionID, monitor: owner)

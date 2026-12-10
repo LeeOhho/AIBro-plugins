@@ -54,7 +54,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   collapsible Top-6 compact models (closed tail accounting >20) -> click-to-focus Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.2.2"
+    public static let pluginVersion = "1.2.3"
 
     /// Host v1.3.0+ renders native 24pt indented tree rows with a 6pt dot when `indentLevel >= 1`.
     public static func supportsHierarchicalListRows(hostVersion: String?) -> Bool {

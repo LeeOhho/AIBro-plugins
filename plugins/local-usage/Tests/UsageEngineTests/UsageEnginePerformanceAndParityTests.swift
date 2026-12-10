@@ -1234,4 +1234,86 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
 
         await monitor.stopDiscovery()
     }
+
+    // MARK: - v1.2.3 WAL Read-Only Non-Blocking Reader & Fast 30d Bucketing
+
+    func testWALReadOnlyReaderStaysNonBlockingDuringHeavyCollectAndParity30d() async throws {
+        let root = try makeTempRoot("wal-reader-30d"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let codexDir = home.appendingPathComponent(".codex/sessions/2026/12/10", isDirectory: true)
+        let piDir = home.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+
+        let now = Date.now
+        let iso = ISO8601DateFormatter()
+
+        // Seed initial Pi sessions spanning 25 days (both recent detail and multi-day rollup + speed rows)
+        for dayOffset in [0, 3, 10, 18, 25] {
+            let ts = iso.string(from: now.addingTimeInterval(-Double(dayOffset) * 86_400 - 1_800))
+            var lines = "{\"type\":\"session\",\"id\":\"pi-d\(dayOffset)\",\"cwd\":\"/Users/dev/work/AIBro\"}\n"
+            for seq in 0..<20 {
+                lines += "{\"type\":\"message\",\"id\":\"m-\(dayOffset)-\(seq)\",\"timestamp\":\"\(ts)\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input\":5000,\"output\":1000,\"cacheRead\":3000,\"cacheWrite\":0},\"duration\":12000,\"ttft\":2000}}\n"
+            }
+            try Data(lines.utf8).write(to: piDir.appendingPathComponent("pi-d\(dayOffset).jsonl"))
+        }
+
+        let dbURL = root.appendingPathComponent("usage.sqlite3")
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home, environment: [:])
+        for src in UsageSource.allCases where src != .codex && src != .pi {
+            _ = try await monitor.setEnabled(false, source: src)
+        }
+        _ = try await monitor.collect()
+
+        // Open independent WAL read-only reader on the same DB
+        let reader = try UsageDashboardReader(storageURL: dbURL)
+
+        // Verify exact bit-for-bit parity between UsageMonitor and UsageDashboardReader across all 3 windows
+        for win in UsageDashboardWindow.allCases {
+            let fromMonitor = try await monitor.dashboardSummary(window: win, includeProjects: true, now: now)
+            let fromReader = try await reader.dashboardSummary(window: win, includeProjects: true, now: now)
+            XCTAssertEqual(fromReader.totalTokens, fromMonitor.totalTokens, "Parity mismatch on \(win.rawValue)")
+            XCTAssertEqual(fromReader.trendBuckets, fromMonitor.trendBuckets, "Bucket parity mismatch on \(win.rawValue)")
+            XCTAssertEqual(fromReader.models, fromMonitor.models, "Model parity mismatch on \(win.rawValue)")
+            XCTAssertEqual(fromReader.tools, fromMonitor.tools, "Tool parity mismatch on \(win.rawValue)")
+            XCTAssertEqual(fromReader.projects, fromMonitor.projects, "Project parity mismatch on \(win.rawValue)")
+            XCTAssertEqual(fromReader.overallSpeed, fromMonitor.overallSpeed, "Speed parity mismatch on \(win.rawValue)")
+            XCTAssertEqual(fromReader.speedTrend, fromMonitor.speedTrend, "SpeedTrend parity mismatch on \(win.rawValue)")
+            XCTAssertEqual(fromReader.previousPeriodTotalTokens, fromMonitor.previousPeriodTotalTokens)
+        }
+
+        // Now drop 6 heavy noisy Codex files (~24 MB) on disk so `monitor.collect()` actively scans & writes WAL,
+        // and concurrently hammer `reader.dashboardSummary(window: .days30)` to prove zero SQLITE_BUSY / blocking!
+        let nowISO = iso.string(from: now.addingTimeInterval(-300))
+        let noisyLine = Data("{\"timestamp\":\"\(nowISO)\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"\(String(repeating: "B", count: 4096))\"}}\n".utf8)
+        for f in 0..<6 {
+            var buf = Data()
+            buf.reserveCapacity(4_200_000)
+            buf.append(Data("{\"timestamp\":\"\(nowISO)\",\"type\":\"session_meta\",\"payload\":{\"id\":\"wal-cx-\(f)\",\"cwd\":\"/Users/dev/work/AIBro\"}}\n".utf8))
+            buf.append(Data("{\"timestamp\":\"\(nowISO)\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.3-codex\"}}\n".utf8))
+            for _ in 0..<950 { buf.append(noisyLine) }
+            buf.append(Data("{\"timestamp\":\"\(nowISO)\",\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"wr-\(f)\",\"usage\":{\"input_tokens\":50000,\"cached_input_tokens\":40000,\"output_tokens\":2000,\"reasoning_output_tokens\":300}}}\n".utf8))
+            try buf.write(to: codexDir.appendingPathComponent("rollout-wal-\(f).jsonl"))
+        }
+
+        let collectTask = Task { try await monitor.collect(scheduled: false) }
+        var maxReadMs: Double = 0
+        for _ in 0..<6 {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let summary30 = try await reader.dashboardSummary(window: .days30, now: now)
+            let readMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            maxReadMs = max(maxReadMs, readMs)
+            XCTAssertGreaterThan(summary30.totalTokens.total, 0)
+            XCTAssertEqual(summary30.trendBuckets.count, 30)
+            XCTAssertEqual(summary30.trendBuckets.reduce(0) { $0 + $1.totalTokens }, summary30.totalTokens.total)
+        }
+        _ = try await collectTask.value
+        XCTAssertLessThan(maxReadMs, 150.0, "WAL read-only 30d query during concurrent collect must stay fast (max=\(maxReadMs)ms)")
+
+        // Post-collect read on the SAME read-only connection must immediately see the committed Codex tokens!
+        let postCollect30 = try await reader.dashboardSummary(window: .days30, now: now)
+        XCTAssertTrue(postCollect30.tools.contains { $0.source == .codex }, "WAL reader must immediately see newly committed WAL writes")
+
+        await monitor.stopDiscovery()
+    }
 }
