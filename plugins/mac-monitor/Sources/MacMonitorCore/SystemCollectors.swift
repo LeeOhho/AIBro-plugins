@@ -108,6 +108,11 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private var lastSPBluetoothFetch: Date = .distantPast
     private var isFetchingSPBluetooth = false
 
+    // Slow async cache: Local Ollama loaded models via loopback `127.0.0.1:11434/api/ps` (15s TTL, only when `ollama` is running)
+    private var cachedOllamaModels: [LocalAIModelSnapshot] = []
+    private var lastOllamaFetch: Date = .distantPast
+    private var isFetchingOllama = false
+
     public init() {
         scStore = SCDynamicStoreCreate(nil, "com.aibro.plugin.mac-monitor" as CFString, nil, nil)
         interfaceDisplayNames = Self.readNetworkInterfaceDisplayNames()
@@ -198,15 +203,34 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             systemPowerWatts: power.systemPowerWatts
         )
 
-        let (topProcs, procTime, alerts, zombieCount, zombieParents) = lock.withLock {
+        let (allProcs, topProcs, procTime, alerts, zombieCount, zombieParents, ollamaModels) = lock.withLock {
             (
+                cachedAllProcesses,
                 Self.sortTopProcesses(cachedAllProcesses, sortBy: processSort, limit: 8),
                 cachedProcessCollectedAt,
                 cachedProcessAlerts,
                 cachedZombieCount,
-                cachedZombieParents
+                cachedZombieParents,
+                cachedOllamaModels
             )
         }
+
+        let hasOllamaRunning = allProcs.contains { proc in
+            let lowerName = proc.name.lowercased()
+            let lowerCmd = proc.command.lowercased()
+            return lowerName == "ollama" || lowerCmd.contains("/ollama.app/") || lowerCmd.hasSuffix("/ollama")
+        }
+        if hasOllamaRunning {
+            triggerOllamaPSRefreshIfNeeded(force: false)
+        } else if !ollamaModels.isEmpty {
+            lock.withLock { cachedOllamaModels = [] }
+        }
+        let effectiveOllamaModels = hasOllamaRunning ? ollamaModels : []
+        let localAIRuntimes = TelemetryAlgorithms.detectLocalAIRuntimes(
+            from: allProcs,
+            ollamaModels: effectiveOllamaModels
+        )
+        let aiProcessFootprint = TelemetryAlgorithms.computeAIProcessFootprint(from: allProcs)
 
         return MacSystemSnapshot(
             timestamp: now,
@@ -225,7 +249,9 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             processAlerts: alerts,
             zombieCount: zombieCount,
             zombieParents: zombieParents,
-            history: history
+            history: history,
+            localAIRuntimes: localAIRuntimes,
+            aiProcessFootprint: aiProcessFootprint
         )
     }
 
@@ -1289,6 +1315,49 @@ public final class MacTelemetryCollector: @unchecked Sendable {
 
     private static func sortTopProcesses(_ list: [ProcessSnapshot], sortBy: String, limit: Int) -> [ProcessSnapshot] {
         TelemetryAlgorithms.aggregateProcessesByApp(list, sortBy: sortBy, limit: limit)
+    }
+
+    private func triggerOllamaPSRefreshIfNeeded(force: Bool) {
+        let shouldStart = lock.withLock { () -> Bool in
+            if isFetchingOllama { return false }
+            if !force && Date.now.timeIntervalSince(lastOllamaFetch) < 15.0 { return false }
+            isFetchingOllama = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var parsed: [LocalAIModelSnapshot] = []
+            if let url = URL(string: "http://127.0.0.1:11434/api/ps") {
+                var request = URLRequest(url: url)
+                request.httpMethod = "GET"
+                request.timeoutInterval = 0.6
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 0.6
+                cfg.timeoutIntervalForResource = 1.0
+                cfg.connectionProxyDictionary = [:] // Strictly loopback, never route 127.0.0.1 through system proxy
+                let session = URLSession(configuration: cfg)
+                let sem = DispatchSemaphore(value: 0)
+                final class Box: @unchecked Sendable { var data: Data? }
+                let box = Box()
+                session.dataTask(with: request) { data, response, _ in
+                    if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                        box.data = data
+                    }
+                    sem.signal()
+                }.resume()
+                _ = sem.wait(timeout: .now() + 0.8)
+                session.invalidateAndCancel()
+                if let data = box.data {
+                    parsed = TelemetryAlgorithms.parseOllamaPSResponse(data)
+                }
+            }
+            self?.lock.withLock {
+                self?.cachedOllamaModels = parsed
+                self?.lastOllamaFetch = Date.now
+                self?.isFetchingOllama = false
+            }
+        }
     }
 
     // MARK: - Sysctl Helpers

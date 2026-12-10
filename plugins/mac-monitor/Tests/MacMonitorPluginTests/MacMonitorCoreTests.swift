@@ -420,8 +420,8 @@ func serverAvoidsDoubleCollectionAndConformsToHostSchema() throws {
     #expect(jsonText.contains("Apple M6"))
     #expect(jsonText.contains("Swap"))
     #expect(jsonText.contains("SMART 正常"))
-    #expect(jsonText.contains("代理 SOCKS"))
-    #expect(jsonText.contains("127.0.0.1:17890"))
+    #expect(jsonText.contains("SOCKS :17890"))
+    #expect(jsonText.contains("192.168.31.10"))
 
     // Verify every block uses only host-supported PluginUIBlock types and valid tones
     let allowedBlockTypes: Set<String> = ["hero", "metrics", "bars", "list", "callout", "actions", "empty"]
@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.7")
+    #expect(obj["version"] as? String == "2.2.8")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -4305,4 +4305,207 @@ func hostV271ActivityStateAndPolishInvariants() throws {
     #expect(advGroup["value"] as? String == "512 MB", "advisory group must stay visible even when top-5 are all cleanable")
     let cleaningRow = try #require(storageRows.first { ($0["id"] as? String) == "ai-storage-clean-1" })
     #expect(cleaningRow["state"] as? String == "running")
+}
+
+@Test("Holistic v2.2.8 upgrade: 4-layer main page order, single idle header action, local AI runtimes, AI footprint, adaptive popover 4th card, AC battery drain alert, ModelScope advisory, and silent piggyback update check")
+func holisticLayoutLocalAIAndAdaptivePopoverInvariants() throws {
+    let t0 = Date(timeIntervalSince1970: 9_600_000)
+    let base = makeFixtureSnapshot(now: t0)
+    let opts = MonitorOptions()
+
+    // 1. Ollama `/api/ps` parsing + local AI runtime detection + AI process footprint
+    let ollamaJSON = Data(#"{"models":[{"name":"qwen2.5:14b","size":9000000000,"size_vram":9000000000},{"name":"nomic-embed-text","size":274000000,"size_vram":274000000}]}"#.utf8)
+    let parsedModels = TelemetryAlgorithms.parseOllamaPSResponse(ollamaJSON)
+    #expect(parsedModels.count == 2)
+    #expect(parsedModels[0].name == "qwen2.5:14b")
+    #expect(parsedModels[0].vramBytes == 9_000_000_000)
+
+    let sampleProcs: [ProcessSnapshot] = [
+        ProcessSnapshot(pid: 10, ppid: 1, state: "S", name: "ollama", command: "/opt/homebrew/bin/ollama", cpuPercent: 12.0, memoryPercent: 2.0, rssBytes: 400_000_000),
+        ProcessSnapshot(pid: 11, ppid: 1, state: "S", name: "Cursor", command: "/Applications/Cursor.app/Contents/MacOS/Cursor", cpuPercent: 18.0, memoryPercent: 8.0, rssBytes: 1_500_000_000),
+        ProcessSnapshot(pid: 12, ppid: 11, state: "S", name: "Cursor Helper (Renderer)", command: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Renderer).app/Contents/MacOS/Cursor Helper (Renderer)", cpuPercent: 24.0, memoryPercent: 12.0, rssBytes: 2_500_000_000),
+        ProcessSnapshot(pid: 13, ppid: 1, state: "S", name: "LM Studio", command: "/Applications/LM Studio.app/Contents/MacOS/LM Studio", cpuPercent: 3.0, memoryPercent: 5.0, rssBytes: 1_200_000_000),
+        ProcessSnapshot(pid: 14, ppid: 1, state: "S", name: "OrbStack", command: "/Applications/OrbStack.app/Contents/MacOS/OrbStack", cpuPercent: 4.0, memoryPercent: 10.0, rssBytes: 3_000_000_000),
+        ProcessSnapshot(pid: 15, ppid: 1, state: "S", name: "Safari", command: "/Applications/Safari.app/Contents/MacOS/Safari", cpuPercent: 5.0, memoryPercent: 4.0, rssBytes: 800_000_000),
+    ]
+    let runtimes = TelemetryAlgorithms.detectLocalAIRuntimes(from: sampleProcs, ollamaModels: parsedModels)
+    #expect(runtimes.map(\.id) == ["ollama", "orbstack", "lm-studio"])
+    #expect(runtimes[0].loadedModels.count == 2)
+    #expect(runtimes[0].effectiveMemoryBytes == 9_274_000_000)
+
+    let footprint = TelemetryAlgorithms.computeAIProcessFootprint(from: sampleProcs)
+    // Ollama + Cursor (aggregated) + LM Studio = 3 AI tools (Safari & OrbStack excluded from AI tools total)
+    #expect(footprint.appCount == 3)
+    #expect(footprint.totalRSSBytes == 5_600_000_000)
+    #expect(abs(footprint.totalCPUPercent - 57.0) < 0.01)
+
+    // 2. Plugged-in battery drain detection + Layer 1 alert + 4-layer main page ordering
+    let drainingLaptopPower = PowerSnapshot(
+        hasBattery: true, batteryPercent: 62, isCharging: false, isPluggedIn: true,
+        timeRemainingMinutes: nil, cycleCount: 80, healthPercent: 96, condition: "正常",
+        batteryTempCelsius: 36.0, adapterWatts: 30, systemPowerWatts: 46.0, batteryPowerWatts: 16.0
+    )
+    #expect(drainingLaptopPower.isPluggedInDraining == true)
+    #expect(abs((drainingLaptopPower.pluggedInDrainWatts ?? 0) - 16.0) < 0.01)
+
+    let highMemSnapshot = MemorySnapshot(
+        usedBytes: 14_000_000_000, totalBytes: 16_000_000_000, usedFraction: 0.875,
+        swapUsedBytes: 2_000_000_000, swapTotalBytes: 4_000_000_000,
+        pressureLabel: "偏高", pressureLevel: 2
+    )
+    let richSnap = MacSystemSnapshot(
+        timestamp: t0,
+        hardware: base.hardware,
+        cpu: base.cpu,
+        memory: highMemSnapshot,
+        gpu: base.gpu,
+        network: base.network,
+        diskIO: base.diskIO,
+        disks: base.disks,
+        power: drainingLaptopPower,
+        sensors: base.sensors,
+        bluetoothDevices: base.bluetoothDevices,
+        topProcesses: TelemetryAlgorithms.aggregateProcessesByApp(sampleProcs, sortBy: "cpu", limit: 6),
+        processCollectedAt: t0,
+        processAlerts: [],
+        zombieCount: 0,
+        zombieParents: [],
+        history: base.history,
+        localAIRuntimes: runtimes,
+        aiProcessFootprint: footprint
+    )
+
+    let primaryAlert = try #require(MacMonitorPresenter.evaluatePrimaryAlert(snapshot: richSnap, options: opts, locale: .zhHans))
+    #expect(primaryAlert.id == "alert-power-drain")
+
+    let storageState = AIStorageGovernanceUIState(items: [
+        AIStorageGovernanceItem(
+            id: "codex-sessions", category: .codexSessions, titleZh: "Codex 会话", titleEn: "Codex Sessions",
+            detailZh: "10 个文件", detailEn: "10 files", symbol: "doc.text",
+            bytes: 1_073_741_824, itemCount: 10, rootPath: "/tmp/codex", actionMode: .cleanableWithAgeFilter
+        ),
+    ])
+    let page = MacMonitorPresenter.pageDocument(
+        snapshot: richSnap,
+        options: opts,
+        supportsBarsBlock: true,
+        locale: .zhHans,
+        updates: .empty,
+        aiStorage: storageState,
+        now: t0
+    )
+
+    // Steady-state headerActions has ONLY 1 primary button (`optimize-now`), no parked `check-updates`
+    let headerActions = try #require(page["headerActions"] as? [[String: Any]])
+    #expect(headerActions.count == 1)
+    #expect(headerActions[0]["id"] as? String == "optimize-now")
+    #expect(headerActions[0]["style"] as? String == "primary")
+
+    // Verify strict 4-layer progressive block order:
+    // Layer 1 (alerts -> quick controls) -> Layer 2 (metrics -> local-ai -> processes) -> Layer 3 (ai-storage -> updates) -> Layer 4 (cpu-cores -> peripherals)
+    let blockIDs = try #require(page["blocks"] as? [[String: Any]]).compactMap { $0["id"] as? String }
+    let idxAlert = try #require(blockIDs.firstIndex(of: "alert-power-drain"))
+    let idxQuick = try #require(blockIDs.firstIndex(of: "page-quick-controls"))
+    let idxMetrics = try #require(blockIDs.firstIndex(of: "page-metrics"))
+    let idxLocalAI = try #require(blockIDs.firstIndex(of: "page-local-ai"))
+    let idxProcs = try #require(blockIDs.firstIndex(of: "page-processes"))
+    let idxStorage = try #require(blockIDs.firstIndex(of: "page-ai-storage"))
+    let idxUpdates = try #require(blockIDs.firstIndex(of: "page-updates"))
+    let idxBars = try #require(blockIDs.firstIndex(of: "page-cpu-cores"))
+    let idxPeriph = try #require(blockIDs.firstIndex(of: "page-peripherals"))
+    #expect(idxAlert < idxQuick)
+    #expect(idxQuick < idxMetrics)
+    #expect(idxMetrics < idxLocalAI)
+    #expect(idxLocalAI < idxProcs)
+    #expect(idxProcs < idxStorage)
+    #expect(idxStorage < idxUpdates)
+    #expect(idxUpdates < idxBars)
+    #expect(idxBars < idxPeriph)
+
+    // Processes title includes AI tools total footprint & sort button nudges memory sort on pressure >= 2
+    let procsBlock = try #require((page["blocks"] as? [[String: Any]])?[idxProcs])
+    #expect((procsBlock["title"] as? String)?.contains("AI 工具") == true)
+    let sortCtrl = try #require((page["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-processes-controls" })
+    let sortBtn = try #require((sortCtrl["items"] as? [[String: Any]])?.first)
+    #expect(sortBtn["style"] as? String == "secondary")
+    #expect((sortBtn["title"] as? String)?.contains("内存") == true)
+
+    // Unchecked updates row lives in Layer 3 with direct `check-updates` entry
+    let updBlock = try #require((page["blocks"] as? [[String: Any]])?[idxUpdates])
+    let updFirstRow = try #require((updBlock["rows"] as? [[String: Any]])?.first)
+    #expect(updFirstRow["id"] as? String == "env-summary-unchecked")
+    #expect((updFirstRow["action"] as? [String: Any])?["id"] as? String == "check-updates")
+
+    // Laptop m-power card reflects plugged-in draining state
+    let metricItems = try #require(((page["blocks"] as? [[String: Any]])?[idxMetrics])?["items"] as? [[String: Any]])
+    let powerCard = try #require(metricItems.first { ($0["id"] as? String) == "m-power" })
+    #expect(powerCard["badge"] as? String == "耗电中")
+    #expect(powerCard["badgeTone"] as? String == "warning")
+
+    // 3. Adaptive 380pt popover 4th Bento card across laptop, urgent low BT, and zero-BT desktop
+    let popLaptop = MacMonitorPresenter.popoverDocument(snapshot: richSnap, options: opts, locale: .zhHans, now: t0)
+    let popLaptopMetrics = try #require((popLaptop["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-metrics" }?["items"] as? [[String: Any]])
+    #expect(popLaptopMetrics[3]["id"] as? String == "pm-power")
+    #expect(popLaptopMetrics[3]["badge"] as? String == "耗电中")
+
+    let lowBTLaptop = MacSystemSnapshot(
+        timestamp: t0, hardware: base.hardware, cpu: base.cpu, memory: base.memory, gpu: base.gpu,
+        network: base.network, diskIO: base.diskIO, disks: base.disks, power: drainingLaptopPower,
+        sensors: base.sensors,
+        bluetoothDevices: [BluetoothDeviceSnapshot(name: "AirPods Pro", typeLabel: "耳机", batteryPercent: 18, batteryDetail: nil, rssi: -60)],
+        topProcesses: base.topProcesses, history: base.history
+    )
+    let popLowBT = MacMonitorPresenter.popoverDocument(snapshot: lowBTLaptop, options: opts, locale: .zhHans, now: t0)
+    let popLowBTMetrics = try #require((popLowBT["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-metrics" }?["items"] as? [[String: Any]])
+    #expect(popLowBTMetrics[3]["id"] as? String == "pm-bt", "urgent <=25% Bluetooth battery must override laptop battery card")
+
+    let zeroBTDesktop = MacSystemSnapshot(
+        timestamp: t0, hardware: base.hardware, cpu: base.cpu, memory: base.memory, gpu: base.gpu,
+        network: base.network, diskIO: base.diskIO, disks: base.disks, power: base.power,
+        sensors: base.sensors, bluetoothDevices: [], topProcesses: base.topProcesses, history: base.history
+    )
+    let popZeroBT = MacMonitorPresenter.popoverDocument(snapshot: zeroBTDesktop, options: opts, locale: .zhHans, now: t0)
+    let popZeroBTMetrics = try #require((popZeroBT["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-metrics" }?["items"] as? [[String: Any]])
+    #expect(popZeroBTMetrics[3]["id"] as? String == "pm-power", "desktop with 0 BT devices shows live watts instead of '蓝牙 0 台'")
+    #expect(popZeroBTMetrics[3]["value"] as? String == "4.8 W")
+
+    // 4. ModelScope local model cache scanned as strictly read-only advisory
+    let tmpHome = FileManager.default.temporaryDirectory.appendingPathComponent("mac-monitor-ms-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpHome) }
+    let msDir = tmpHome.appendingPathComponent(".cache/modelscope/hub/Qwen", isDirectory: true)
+    try FileManager.default.createDirectory(at: msDir, withIntermediateDirectories: true)
+    try Data(count: 256 * 1024).write(to: msDir.appendingPathComponent("model.safetensors"))
+    let msItems = AIStorageScanner.scan(homeDirectory: tmpHome, now: t0, minItemBytes: 1024, minModelBytes: 64 * 1024)
+    let msItem = try #require(msItems.first { $0.id == "modelscope-models-store" })
+    #expect(msItem.actionMode == .revealOnly)
+
+    // 5. Silent background piggyback update check updates items without switching phase to `.checking`
+    final class StubScanner: EnvironmentScanning, @unchecked Sendable {
+        var calls = 0
+        var itemsToReturn: [EnvironmentSoftwareItem] = [
+            EnvironmentSoftwareItem(id: "claude", name: "Claude", kind: .aiApp, sourceLabel: "AI 应用", installedVersion: "1.0", latestVersion: "1.1", status: .updateAvailable),
+        ]
+        func scanEnvironment(onProgress: @escaping @Sendable (Double, String) -> Void) -> [EnvironmentSoftwareItem] {
+            calls += 1
+            onProgress(0.5, "checking")
+            return itemsToReturn
+        }
+    }
+    let stubScanner = StubScanner()
+    let coord = EnvironmentUpdateCoordinator(scanner: stubScanner, minStepDurationSeconds: 0)
+    let sem = DispatchSemaphore(value: 0)
+    final class StateBox: @unchecked Sendable { var state: EnvironmentUpdateUIState? }
+    let box = StateBox()
+    let started = coord.triggerSilentBackgroundCheck(now: t0, minAgeSeconds: 1800) { st in
+        box.state = st
+        sem.signal()
+    }
+    #expect(started == true)
+    #expect(coord.currentState(now: t0).phase == .idle, "silent piggyback check must NOT enter `.checking` phase")
+    #expect(sem.wait(timeout: .now() + 2.0) == .success)
+    #expect(box.state?.pendingUpdateCount == 1)
+    #expect(coord.currentState(now: t0).phase == .idle)
+    // Immediate repeat within minAgeSeconds is rejected
+    let skipped = coord.triggerSilentBackgroundCheck(now: Date.now, minAgeSeconds: 1800) { _ in }
+    #expect(skipped == false)
 }

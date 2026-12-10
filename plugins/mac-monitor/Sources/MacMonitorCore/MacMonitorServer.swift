@@ -534,6 +534,17 @@ public final class MacMonitorServer: @unchecked Sendable {
                                 self.requestUIInvalidate(target: "page")
                             }
                         }
+                        let piggybackUpdateCheck = DispatchWorkItem { [weak self] in
+                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                            let hadItemsBefore = !self.updater.currentState(now: .now).items.isEmpty
+                            _ = self.updater.triggerSilentBackgroundCheck(now: .now, minAgeSeconds: 30 * 60) { [weak self] updState in
+                                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                                // Only redraw UI when newly discovered updates or first-time inventory should appear.
+                                if updState.pendingUpdateCount > 0 || !hadItemsBefore {
+                                    self.requestUIInvalidate(target: "all")
+                                }
+                            }
+                        }
                         let refreshPulse = DispatchWorkItem { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
@@ -546,8 +557,9 @@ public final class MacMonitorServer: @unchecked Sendable {
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.requestUIInvalidate(target: "page")
                         }
-                        self.replaceOptimizationUIWorkItems([rescanStorage, refreshPulse, clearPopover, clearPage])
+                        self.replaceOptimizationUIWorkItems([rescanStorage, piggybackUpdateCheck, refreshPulse, clearPopover, clearPage])
                         self.workQueue.asyncAfter(deadline: .now() + 1.4, execute: rescanStorage)
+                        self.workQueue.asyncAfter(deadline: .now() + 1.8, execute: piggybackUpdateCheck)
                         self.workQueue.asyncAfter(deadline: .now() + 3.4, execute: refreshPulse)
                         self.workQueue.asyncAfter(deadline: .now() + 10.3, execute: clearPopover)
                         self.workQueue.asyncAfter(deadline: .now() + 25.3, execute: clearPage)

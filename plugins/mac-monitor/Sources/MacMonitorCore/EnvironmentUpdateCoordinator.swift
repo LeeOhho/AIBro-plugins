@@ -1652,8 +1652,24 @@ public protocol EnvironmentUpdating: AnyObject, Sendable {
         onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
     ) -> Bool
     func shouldRunScheduledCheck(now: Date, intervalHours: Double) -> Bool
+    func triggerSilentBackgroundCheck(
+        now: Date,
+        minAgeSeconds: TimeInterval,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateUIState) -> Void
+    ) -> Bool
     func dismissBanner()
     func cancel()
+}
+
+public extension EnvironmentUpdating {
+    @discardableResult
+    func triggerSilentBackgroundCheck(
+        now: Date,
+        minAgeSeconds: TimeInterval,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateUIState) -> Void
+    ) -> Bool {
+        false
+    }
 }
 
 public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked Sendable {
@@ -1670,6 +1686,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
     private var history = EnvironmentUpdateHistoryRecord()
     private var historyFileURL: URL?
     private var isCancelled = false
+    private var isBackgroundChecking = false
 
     public init(
         scanner: (any EnvironmentScanning)? = nil,
@@ -1745,6 +1762,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
         onSilentCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
     ) -> Bool {
         let accepted: Bool = lock.withLock {
+            if isBackgroundChecking { return false }
             switch phase {
             case .checking, .updating: return false
             default:
@@ -1802,6 +1820,60 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
                     )
                 }
             }
+        }
+        return true
+    }
+
+    /// Runs a quiet, read-only update check in the background without transitioning `phase` to `.checking`,
+    /// so an active "Optimization Finished" completion card is never interrupted.
+    /// Ideal for piggybacking on `optimize-now` when the last check is older than `minAgeSeconds` (default 30 min).
+    @discardableResult
+    public func triggerSilentBackgroundCheck(
+        now: Date = .now,
+        minAgeSeconds: TimeInterval = 30 * 60,
+        onCompleted: @escaping @Sendable (EnvironmentUpdateUIState) -> Void
+    ) -> Bool {
+        let accepted: Bool = lock.withLock {
+            if isBackgroundChecking { return false }
+            switch phase {
+            case .checking, .updating: return false
+            default: break
+            }
+            if let last = history.lastCheckedAt, now.timeIntervalSince(last) < max(0, minAgeSeconds) {
+                return false
+            }
+            isCancelled = false
+            cancellation.reset()
+            isBackgroundChecking = true
+            return true
+        }
+        guard accepted else { return false }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let scanned = self.scanner.scanEnvironment { _, _ in }
+            let cancelled = self.lock.withLock { () -> Bool in
+                self.isBackgroundChecking = false
+                return self.isCancelled
+            }
+            guard !cancelled else { return }
+            // Avoid overwriting cached software inventory or timestamp when offline/failed scan yields empty results.
+            guard !scanned.isEmpty else { return }
+
+            let checkedAt = Date.now
+            self.lock.withLock {
+                let recentlyUpdatedIDs = Set(self.items.filter { $0.status == .updated }.map(\.id))
+                self.items = EnvironmentUpdateAlgorithms.sortItems(scanned.map { item in
+                    var copy = item
+                    if copy.status == .upToDate && recentlyUpdatedIDs.contains(copy.id) {
+                        copy.status = .updated
+                    }
+                    return copy
+                })
+                self.history.lastCheckedAt = checkedAt
+            }
+            self.persistHistory()
+            onCompleted(self.currentState(now: checkedAt))
         }
         return true
     }

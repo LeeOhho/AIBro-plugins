@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.2.7"
+    public static let pluginVersion = "2.2.8"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
@@ -251,6 +251,7 @@ public enum MacMonitorPresenter {
     public static func localizedBatteryState(_ power: PowerSnapshot, _ locale: MonitorLocale) -> String {
         guard power.hasBattery else { return locale.text("外接电源", "AC Power") }
         if power.isCharging { return locale.text("充电中", "Charging") }
+        if power.isPluggedInDraining { return locale.text("耗电中", "Draining") }
         if power.isPluggedIn {
             return (power.batteryPercent ?? 0) >= 99
                 ? locale.text("已充满", "Full")
@@ -277,6 +278,26 @@ public enum MacMonitorPresenter {
         return proxy.host.isEmpty
             ? locale.text("代理 \(proxy.kind)", "Proxy \(proxy.kind)")
             : locale.text("代理 \(proxy.kind) \(proxy.host)", "\(proxy.kind) \(proxy.host)")
+    }
+
+    /// Concise proxy tag that preserves port visibility while leaving room for LAN IP co-display
+    /// (e.g. `127.0.0.1:7897` -> `SOCKS :7897`, `utun4` -> `VPN`).
+    public static func localizedProxyCompact(_ proxy: ProxySnapshot, _ locale: MonitorLocale) -> String {
+        guard proxy.enabled else { return locale.text("直连", "Direct") }
+        if proxy.isTunnel {
+            return "VPN"
+        }
+        let host = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return proxy.kind }
+        for loopbackPrefix in ["127.0.0.1:", "localhost:", "[::1]:", "0.0.0.0:"] {
+            if host.lowercased().hasPrefix(loopbackPrefix) {
+                let port = String(host.dropFirst(loopbackPrefix.count))
+                if !port.isEmpty {
+                    return "\(proxy.kind) :\(port)"
+                }
+            }
+        }
+        return "\(proxy.kind) \(host)"
     }
 
     public static func localizedSmart(_ status: DiskSmartStatus, _ locale: MonitorLocale) -> String? {
@@ -968,7 +989,38 @@ public enum MacMonitorPresenter {
         expanded: Bool,
         locale: MonitorLocale
     ) -> (aboveFold: Bool, blocks: [[String: Any]]) {
-        guard !state.items.isEmpty else { return (false, []) }
+        let autoTag = options.silentAutoUpdate
+            ? locale.text("静默更新开", "Auto On")
+            : locale.text("手动更新", "Manual")
+
+        // Case 0: Inventory not yet checked (startup or offline) -> quiet 1-row card with direct Check entry
+        // so manual re-checking always lives inside the AI Apps & CLIs section instead of cluttering headerActions.
+        if state.items.isEmpty {
+            var emptyRow: [String: Any] = [
+                "id": "env-summary-unchecked",
+                "symbol": state.isBusy ? "arrow.triangle.2.circlepath" : "arrow.down.circle",
+                "title": locale.text("AI 软件与 CLI 更新", "AI Apps & CLI Updates"),
+                "subtitle": state.isBusy
+                    ? locale.text("正在检查已安装 AI 应用与 CLI…", "Checking installed AI apps & CLIs…")
+                    : locale.text("后台定期自动检查 · \(autoTag)", "Periodic background checks · \(autoTag)"),
+            ]
+            if state.isBusy {
+                emptyRow["state"] = "running"
+            } else {
+                emptyRow["action"] = [
+                    "id": "check-updates",
+                    "title": locale.text("检查更新", "Check"),
+                    "style": "quiet",
+                ]
+            }
+            return (false, [[
+                "type": "list",
+                "id": "page-updates",
+                "layout": "compact",
+                "rows": [emptyRow],
+            ]])
+        }
+
         let sorted = EnvironmentUpdateAlgorithms.sortItems(state.items)
         let actionable = sorted.filter { item in
             switch item.status {
@@ -979,11 +1031,8 @@ public enum MacMonitorPresenter {
             }
         }
         let hasActionable = !actionable.isEmpty
-        let autoTag = options.silentAutoUpdate
-            ? locale.text("静默更新开", "Auto On")
-            : locale.text("手动更新", "Manual")
 
-        // Case 1: Collapsed + actionable updates -> single compact callout (~52pt tall) so ALL telemetry stays visible!
+        // Case 1: Collapsed + actionable updates -> single compact callout (~52pt tall) in Layer 3 maintenance section
         if hasActionable && !expanded {
             let previewNames = actionable.prefix(4).map(\.name).joined(separator: locale.text("、", ", "))
             let more = actionable.count > 4 ? locale.text(" 等", "…") : ""
@@ -1005,11 +1054,11 @@ public enum MacMonitorPresenter {
             return (true, [callout])
         }
 
-        // Case 2: Collapsed + all up to date -> ultra-compact 1-row footer card at bottom (~48pt tall)
+        // Case 2: Collapsed + all up to date -> ultra-compact 1-row card in Layer 3 (~48pt tall)
         if !hasActionable && !expanded {
-            let summaryRow: [String: Any] = [
+            var summaryRow: [String: Any] = [
                 "id": "env-summary-all-latest",
-                "symbol": "checkmark.circle",
+                "symbol": state.isBusy ? "arrow.triangle.2.circlepath" : "checkmark.circle",
                 "title": locale.text("AI 软件与 CLI · 全部最新", "AI Apps & CLIs · All Up to Date"),
                 "subtitle": locale.text(
                     "\(state.aiAppCount) 个 AI 应用 · \(state.cliCount) 个 CLI · \(autoTag)",
@@ -1021,6 +1070,9 @@ public enum MacMonitorPresenter {
                     "style": "quiet",
                 ],
             ]
+            if state.isBusy {
+                summaryRow["state"] = "running"
+            }
             return (false, [[
                 "type": "list",
                 "id": "page-updates",
@@ -1278,6 +1330,23 @@ public enum MacMonitorPresenter {
                 tone: "critical",
                 badgeText: locale.text("过热", "Hot"),
                 dedupeKey: "thermal-critical",
+                cooldownSeconds: 1800
+            )
+        }
+
+        if options.lowBatteryAlert, snapshot.power.isPluggedInDraining {
+            let drainWatts = snapshot.power.pluggedInDrainWatts.map { formatWatts($0) }
+            let drainPhrase = drainWatts.map { locale.text("（电池净耗 \($0)）", " (net -\($0) from battery)") } ?? ""
+            return ActiveAlert(
+                id: "alert-power-drain",
+                title: locale.text("插电仍在使用电池", "Battery Draining on AC"),
+                message: locale.text(
+                    "当前整机功耗高于充电器输出\(drainPhrase)，建议换用更高功率电源适配器。",
+                    "System draw exceeds adapter output\(drainPhrase); consider a higher-wattage charger."
+                ),
+                tone: "warning",
+                badgeText: locale.text("耗电", "Drain"),
+                dedupeKey: "power-drain",
                 cooldownSeconds: 1800
             )
         }
@@ -1712,7 +1781,7 @@ public enum MacMonitorPresenter {
         let rxFormatted = formatRateWithUnit(snapshot.network.rxBytesPerSec)
         var netDetailParts = ["↑ \(formatRate(snapshot.network.txBytesPerSec, compact: true))"]
         if snapshot.network.proxy.enabled {
-            netDetailParts.append(snapshot.network.proxy.isTunnel ? "VPN" : snapshot.network.proxy.kind)
+            netDetailParts.append(localizedProxyCompact(snapshot.network.proxy, locale))
         }
         var popHero: [String: Any] = [
             "type": "hero",
@@ -1868,34 +1937,10 @@ public enum MacMonitorPresenter {
             popDiskCard.removeValue(forKey: "progress")
         }
 
-        // Bluetooth card: lowest-battery peripheral with native device icon + continuous track, or clean readout count.
-        let batteryDevices = snapshot.bluetoothDevices.filter { $0.batteryPercent != nil }
-        let lowestBattery = batteryDevices.min { ($0.batteryPercent ?? 100) < ($1.batteryPercent ?? 100) }
-        var popBTCard: [String: Any] = [
-            "id": "pm-bt",
-            "label": locale.text("蓝牙", "Bluetooth"),
-            "symbol": lowestBattery.map { bluetoothSymbol(typeLabel: $0.typeLabel, name: $0.name) } ?? "dot.radiowaves.left.and.right",
-        ]
-        if let dev = lowestBattery, let pct = dev.batteryPercent {
-            let shortName = truncateDisplayWidth(dev.name, maxUnits: 12)
-            popBTCard["badge"] = batteryDevices.count > 1
-                ? "\(shortName) +\(batteryDevices.count - 1)"
-                : shortName
-            popBTCard["badgeTone"] = batteryTone(percent: pct)
-            popBTCard["value"] = "\(pct)%"
-            popBTCard["unit"] = "%"
-            popBTCard["progress"] = Double(pct) / 100.0
-            popBTCard["visual"] = ["form": "track"]
-            popBTCard["tone"] = "neutral"
-        } else {
-            let devUnit = locale.text("台", "dev")
-            popBTCard["value"] = "\(snapshot.bluetoothDevices.count) \(devUnit)"
-            popBTCard["unit"] = devUnit
-            popBTCard["tone"] = "neutral"
-            popBTCard["visual"] = ["form": "readout"]
-        }
+        // Adaptive 4th Bento card: urgent low BT (<=25%) > laptop battery > desktop BT battery > desktop watts > fallback
+        let popFourthCard = popoverFourthCard(snapshot: snapshot, locale: locale)
 
-        let metricItems: [[String: Any]] = [popCPUCard, popMemCard, popDiskCard, popBTCard]
+        let metricItems: [[String: Any]] = [popCPUCard, popMemCard, popDiskCard, popFourthCard]
 
         blocks.append([
             "type": "metrics",
@@ -2051,7 +2096,86 @@ public enum MacMonitorPresenter {
 
         var blocks: [[String: Any]] = []
 
-        // Live Update or Optimization LED progress / completion hero panel (strictly <= 1 `hero` per page)
+        // ━━━ Layer 1: Urgent Objective Alerts, Active Operations & Quick Controls ━━━
+        // 1a. Objective Alert Callouts ALWAYS come first so critical anomalies are never buried below controls.
+        for failing in snapshot.disks where failing.smartStatus == .failing {
+            blocks.append([
+                "type": "callout",
+                "id": "alert-smart-\(failing.mountPath)",
+                "title": locale.text("磁盘 SMART 异常", "Disk SMART Failure"),
+                "message": locale.text(
+                    "\(failing.name)（\(failing.mountPath)）检测到 SMART 故障，请立即备份重要文件。",
+                    "\(failing.name) (\(failing.mountPath)) detected a SMART failure. Back up important data now."
+                ),
+                "tone": "critical",
+            ])
+        }
+        if let rootDisk = snapshot.disks.first, rootDisk.isCriticalLowSpace {
+            let usedPct = Int((rootDisk.usedFraction * 100).rounded())
+            blocks.append([
+                "type": "callout",
+                "id": "alert-disk",
+                "title": locale.text("系统盘剩余空间不足", "Low Disk Space"),
+                "message": locale.text(
+                    "\(rootDisk.name) 仅剩 \(formatDiskBytes(rootDisk.availableBytes))（已用 \(usedPct)%）。",
+                    "\(rootDisk.name) has only \(formatDiskBytes(rootDisk.availableBytes)) free (\(usedPct)% used)."
+                ),
+                "tone": "critical",
+            ])
+        }
+        if options.runawayProcessAlert, let runaway = snapshot.processAlerts.first {
+            blocks.append([
+                "type": "callout",
+                "id": "alert-runaway-\(runaway.pid)",
+                "title": locale.text("检测到持续高 CPU 进程", "Sustained High CPU Process"),
+                "message": locale.text(
+                    String(format: "%@ (PID %d) 已连续 %d 秒保持 %.0f%% CPU 占用。", runaway.name, runaway.pid, runaway.sustainedSeconds, runaway.cpuPercent),
+                    String(format: "%@ (PID %d) held %.0f%% CPU for %ds.", runaway.name, runaway.pid, runaway.cpuPercent, runaway.sustainedSeconds)
+                ),
+                "tone": "warning",
+            ])
+        }
+        if snapshot.cpu.thermalState == .serious || snapshot.cpu.thermalState == .critical {
+            blocks.append([
+                "type": "callout",
+                "id": "alert-thermal",
+                "title": locale.text("系统热压力：\(thermalStr)", "Thermal Pressure: \(thermalStr)"),
+                "message": snapshot.cpu.thermalState == .critical
+                    ? locale.text("当前处于过热限频状态，建议排查高占用进程或改善散热。", "Thermal throttling active; check high-CPU apps or cooling.")
+                    : locale.text("系统发热偏高，持续高负载可能触发降频。", "Elevated thermals; sustained load may throttle performance."),
+                "tone": snapshot.cpu.thermalState == .critical ? "critical" : "warning",
+            ])
+        }
+        if options.lowBatteryAlert, snapshot.power.isPluggedInDraining {
+            let drainText = snapshot.power.pluggedInDrainWatts.map { formatWatts($0) }
+            let drainPhrase = drainText.map { locale.text("（电池净耗 \($0)）", " (net -\($0))") } ?? ""
+            blocks.append([
+                "type": "callout",
+                "id": "alert-power-drain",
+                "title": locale.text("插电仍在使用电池", "Battery Draining on AC"),
+                "message": locale.text(
+                    "当前整机功耗高于充电器输出\(drainPhrase)，建议换用更高功率电源适配器。",
+                    "System draw exceeds adapter power\(drainPhrase); consider a higher-wattage charger."
+                ),
+                "tone": "warning",
+            ])
+        }
+        if let lowBT = snapshot.bluetoothDevices.first(where: { ($0.batteryPercent ?? 100) <= 15 }),
+           let pct = lowBT.batteryPercent {
+            let btType = localizedBluetoothType(lowBT.typeLabel, locale)
+            blocks.append([
+                "type": "callout",
+                "id": "alert-bt",
+                "title": locale.text("蓝牙设备电量过低", "Low Bluetooth Battery"),
+                "message": locale.text(
+                    "\(lowBT.name)（\(btType)）当前电量仅剩 \(pct)%，请及时充电。",
+                    "\(lowBT.name) (\(btType)) is down to \(pct)% battery."
+                ),
+                "tone": "warning",
+            ])
+        }
+
+        // 1b. Live Update or Optimization status strip (strictly <= 1 `hero` per page) + external display recovery callout
         if let updBanner = updateBannerBlock(state: updates, now: now, compact: false, locale: locale) {
             blocks.append(updBanner)
         } else if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: false, locale: locale) {
@@ -2075,7 +2199,7 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        // Compact Single-Line Hardware Quick Controls (strictly <= 3 concise buttons, <= 340pt inside 514pt min-width!)
+        // 1c. Compact Single-Line Hardware Quick Controls (strictly <= 2 concise buttons)
         var quickControls: [[String: Any]] = []
         let pageAwakeTitle: String
         let pageAwakeSymbol: String
@@ -2132,78 +2256,16 @@ public enum MacMonitorPresenter {
             "items": quickControls,
         ])
 
-        // Objective Alert Callouts (only when real warning/critical thresholds are breached)
-        for failing in snapshot.disks where failing.smartStatus == .failing {
-            blocks.append([
-                "type": "callout",
-                "id": "alert-smart-\(failing.mountPath)",
-                "title": locale.text("磁盘 SMART 异常", "Disk SMART Failure"),
-                "message": locale.text(
-                    "\(failing.name)（\(failing.mountPath)）检测到 SMART 故障，请立即备份重要文件。",
-                    "\(failing.name) (\(failing.mountPath)) detected a SMART failure. Back up important data now."
-                ),
-                "tone": "critical",
-            ])
-        }
-        if let rootDisk = snapshot.disks.first, rootDisk.isCriticalLowSpace {
-            let usedPct = Int((rootDisk.usedFraction * 100).rounded())
-            blocks.append([
-                "type": "callout",
-                "id": "alert-disk",
-                "title": locale.text("系统盘剩余空间不足", "Low Disk Space"),
-                "message": locale.text(
-                    "\(rootDisk.name) 仅剩 \(formatDiskBytes(rootDisk.availableBytes))（已用 \(usedPct)%）。",
-                    "\(rootDisk.name) has only \(formatDiskBytes(rootDisk.availableBytes)) free (\(usedPct)% used)."
-                ),
-                "tone": "critical",
-            ])
-        }
-        if options.runawayProcessAlert, let runaway = snapshot.processAlerts.first {
-            blocks.append([
-                "type": "callout",
-                "id": "alert-runaway-\(runaway.pid)",
-                "title": locale.text("检测到持续高 CPU 进程", "Sustained High CPU Process"),
-                "message": locale.text(
-                    String(format: "%@ (PID %d) 已连续 %d 秒保持 %.0f%% CPU 占用。", runaway.name, runaway.pid, runaway.sustainedSeconds, runaway.cpuPercent),
-                    String(format: "%@ (PID %d) held %.0f%% CPU for %ds.", runaway.name, runaway.pid, runaway.cpuPercent, runaway.sustainedSeconds)
-                ),
-                "tone": "warning",
-            ])
-        }
-        if snapshot.cpu.thermalState == .serious || snapshot.cpu.thermalState == .critical {
-            blocks.append([
-                "type": "callout",
-                "id": "alert-thermal",
-                "title": locale.text("系统热压力：\(thermalStr)", "Thermal Pressure: \(thermalStr)"),
-                "message": snapshot.cpu.thermalState == .critical
-                    ? locale.text("当前处于过热限频状态，建议排查高占用进程或改善散热。", "Thermal throttling active; check high-CPU apps or cooling.")
-                    : locale.text("系统发热偏高，持续高负载可能触发降频。", "Elevated thermals; sustained load may throttle performance."),
-                "tone": snapshot.cpu.thermalState == .critical ? "critical" : "warning",
-            ])
-        }
-        if let lowBT = snapshot.bluetoothDevices.first(where: { ($0.batteryPercent ?? 100) <= 15 }),
-           let pct = lowBT.batteryPercent {
-            let btType = localizedBluetoothType(lowBT.typeLabel, locale)
-            blocks.append([
-                "type": "callout",
-                "id": "alert-bt",
-                "title": locale.text("蓝牙设备电量过低", "Low Bluetooth Battery"),
-                "message": locale.text(
-                    "\(lowBT.name)（\(btType)）当前电量仅剩 \(pct)%，请及时充电。",
-                    "\(lowBT.name) (\(btType)) is down to \(pct)% battery."
-                ),
-                "tone": "warning",
-            ])
-        }
-
-        // Block 1: Streamlined 3x2 Primary Bento Cockpit (6 distinct cards — zero redundant secondary grid bloat)
+        // ━━━ Layer 2: Live Compute & Process Cockpit ━━━
+        // 2a. Streamlined 3x2 Primary Bento Cockpit (co-displays compact proxy port + LAN IP)
         let pageRxFormatted = formatRateWithUnit(snapshot.network.rxBytesPerSec)
-        var netDetailParts = ["↑ \(formatRate(snapshot.network.txBytesPerSec))"]
+        var netDetailParts = ["↑ \(formatRate(snapshot.network.txBytesPerSec, compact: true))"]
         if snapshot.network.proxy.enabled {
-            netDetailParts.append(localizedProxyShort(snapshot.network.proxy, locale))
-        } else if let ip = snapshot.network.ipAddress, !ip.isEmpty {
+            netDetailParts.append(localizedProxyCompact(snapshot.network.proxy, locale))
+        }
+        if let ip = snapshot.network.ipAddress, !ip.isEmpty {
             netDetailParts.append(ip)
-        } else {
+        } else if !snapshot.network.proxy.enabled {
             netDetailParts.append(locale.text("直连", "Direct"))
         }
         var netCard: [String: Any] = [
@@ -2371,48 +2433,12 @@ public enum MacMonitorPresenter {
             "items": primaryCards,
         ])
 
-        // Compact actionable-only updates card (<= 4 rows by default, zero "up-to-date" noise) so core telemetry stays above the fold.
-        if updatesSection.aboveFold && !updatesSection.blocks.isEmpty {
-            blocks.append(contentsOf: updatesSection.blocks)
+        // 2b. Conditional Local AI Runtimes (Ollama loaded models / LM Studio / llama.cpp / MLX / Docker / OrbStack)
+        if let localAIBlock = localAIRuntimesBlock(snapshot: snapshot, locale: locale) {
+            blocks.append(localAIBlock)
         }
 
-        // Block 2: Per-Core CPU Utilization Matrix (AI Bro v1.2.2+ `type: "bars"`)
-        if supportsBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
-            let coreItems: [[String: Any]] = snapshot.cpu.perCoreUsage.prefix(32).enumerated().map { idx, pct in
-                let rounded = Int(pct.rounded())
-                return [
-                    "id": "core-\(idx)",
-                    "label": "C\(idx + 1)",
-                    "fraction": min(1.0, max(0.0, pct / 100.0)),
-                    "valueText": "\(rounded)%",
-                    "tone": loadTone(percent: pct),
-                ]
-            }
-            blocks.append([
-                "type": "bars",
-                "id": "page-cpu-cores",
-                "title": locale.text("CPU 各核心负载", "Per-Core CPU Load"),
-                "subtitle": locale.text(
-                    "\(localizedTopology(snapshot.cpu, locale)) · 平均 \(cpuInt)%",
-                    "\(localizedTopology(snapshot.cpu, locale)) · Avg \(cpuInt)%"
-                ),
-                "items": coreItems,
-            ])
-        }
-
-        // Block 3: Tier-2 AI Storage Governance (Tree-Grouped User-Decided Cleanup & Read-Only Bloat Advisories)
-        let aiStorageBlocks = aiStorageGovernanceBlocks(
-            state: aiStorage,
-            expanded: aiStorageExpanded,
-            supportsFormAction: supportsFormAction,
-            locale: locale,
-            now: now
-        )
-        if !aiStorageBlocks.isEmpty {
-            blocks.append(contentsOf: aiStorageBlocks)
-        }
-
-        // Block 4: Compact App-Grouped High-Usage Processes List (smart SF Symbols + inline 2pt relative load tracks)
+        // 2c. Compact App-Grouped High-Usage Processes List immediately below telemetry cockpit for direct diagnosis
         let runawayByPID = Dictionary(uniqueKeysWithValues: snapshot.processAlerts.map { ($0.pid, $0) })
         let topPageProcs = Array(snapshot.topProcesses.prefix(6))
         let pagePeakCPU = max(100.0, topPageProcs.map(\.cpuPercent).max() ?? 100.0)
@@ -2464,39 +2490,96 @@ public enum MacMonitorPresenter {
             ])
         }
 
-        let procTitleBase = options.processSort == "memory"
-            ? locale.text("高占用应用（按内存）", "Top Apps (Memory)")
-            : locale.text("高占用应用（按 CPU）", "Top Apps (CPU)")
-        let procTitle = snapshot.zombieCount > 0
-            ? "\(procTitleBase) · \(localizedZombieCount(snapshot.zombieCount, locale))"
-            : procTitleBase
+        var procTitleParts = [
+            options.processSort == "memory"
+                ? locale.text("高占用应用（按内存）", "Top Apps (Memory)")
+                : locale.text("高占用应用（按 CPU）", "Top Apps (CPU)"),
+        ]
+        let aiFP = snapshot.aiProcessFootprint
+        if aiFP.appCount > 0 && (aiFP.totalRSSBytes >= 50 * 1_048_576 || aiFP.totalCPUPercent >= 1.0) {
+            if aiFP.totalCPUPercent >= 10.0 && options.processSort != "memory" {
+                procTitleParts.append(locale.text(
+                    "AI 工具 \(Int(aiFP.totalCPUPercent.rounded()))% / \(formatBytes(aiFP.totalRSSBytes))",
+                    "AI Tools \(Int(aiFP.totalCPUPercent.rounded()))% / \(formatBytes(aiFP.totalRSSBytes))"
+                ))
+            } else {
+                procTitleParts.append(locale.text(
+                    "AI 工具合占 \(formatBytes(aiFP.totalRSSBytes))",
+                    "AI Tools \(formatBytes(aiFP.totalRSSBytes))"
+                ))
+            }
+        }
+        if snapshot.zombieCount > 0 {
+            procTitleParts.append(localizedZombieCount(snapshot.zombieCount, locale))
+        }
         blocks.append([
             "type": "list",
             "id": "page-processes",
-            "title": procTitle,
+            "title": procTitleParts.joined(separator: " · "),
             "layout": "compact",
             "rows": procRows,
         ])
+        let nudgeMemorySort = options.processSort != "memory" && snapshot.memory.pressureLevel >= 2
+        let sortButtonTitle: String = if options.processSort == "memory" {
+            locale.text("切换按 CPU 排序", "Sort by CPU")
+        } else if nudgeMemorySort {
+            locale.text("内存压力偏高 · 切按内存排序", "High Mem · Sort by Memory")
+        } else {
+            locale.text("切换按内存排序", "Sort by Memory")
+        }
         blocks.append([
             "type": "actions",
             "id": "page-processes-controls",
             "items": [[
                 "id": "toggle-sort",
-                "title": options.processSort == "memory"
-                    ? locale.text("切换按 CPU 排序", "Sort by CPU")
-                    : locale.text("切换按内存排序", "Sort by Memory"),
+                "title": sortButtonTitle,
                 "systemImage": "arrow.up.arrow.down",
-                "style": "quiet",
+                "style": nudgeMemorySort ? "secondary" : "quiet",
             ]],
         ])
 
-        // Block 5: Compact Peripherals & Additional Volumes List (only when extra disks or Bluetooth devices exist)
-        if let peripheralsBlock = peripheralsListBlock(snapshot: snapshot, locale: locale) {
-            blocks.append(peripheralsBlock)
+        // ━━━ Layer 3: AI Environment Maintenance & Governance (Storage + AI Software & CLIs) ━━━
+        let aiStorageBlocks = aiStorageGovernanceBlocks(
+            state: aiStorage,
+            expanded: aiStorageExpanded,
+            supportsFormAction: supportsFormAction,
+            locale: locale,
+            now: now
+        )
+        if !aiStorageBlocks.isEmpty {
+            blocks.append(contentsOf: aiStorageBlocks)
         }
 
-        if !updatesSection.aboveFold && !updatesSection.blocks.isEmpty {
+        if !updatesSection.blocks.isEmpty {
             blocks.append(contentsOf: updatesSection.blocks)
+        }
+
+        // ━━━ Layer 4: Deep Hardware Micro-View & Peripherals (Per-Core VU Matrix + Extra Volumes / BT) ━━━
+        if supportsBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
+            let coreItems: [[String: Any]] = snapshot.cpu.perCoreUsage.prefix(32).enumerated().map { idx, pct in
+                let rounded = Int(pct.rounded())
+                return [
+                    "id": "core-\(idx)",
+                    "label": "C\(idx + 1)",
+                    "fraction": min(1.0, max(0.0, pct / 100.0)),
+                    "valueText": "\(rounded)%",
+                    "tone": loadTone(percent: pct),
+                ]
+            }
+            blocks.append([
+                "type": "bars",
+                "id": "page-cpu-cores",
+                "title": locale.text("CPU 各核心负载", "Per-Core CPU Load"),
+                "subtitle": locale.text(
+                    "\(localizedTopology(snapshot.cpu, locale)) · 平均 \(cpuInt)%",
+                    "\(localizedTopology(snapshot.cpu, locale)) · Avg \(cpuInt)%"
+                ),
+                "items": coreItems,
+            ])
+        }
+
+        if let peripheralsBlock = peripheralsListBlock(snapshot: snapshot, locale: locale) {
+            blocks.append(peripheralsBlock)
         }
 
         // Concise Hardware Subtitle (max 4 scannable facts + live keep-awake indicator)
@@ -2518,7 +2601,8 @@ public enum MacMonitorPresenter {
             ))
         }
 
-        // Strictly <= 2 concise headerActions & max 1 `primary` per page (per Contracts/plugin-visual-spec.md)
+        // Steady state keeps ONLY 1 clean primary action (`一键优化`); `[一键更新 (N)]` surfaces dynamically when updates exist.
+        // Manual re-checking lives directly inside the Layer 3 AI Apps & CLIs block, and `optimize-now` silently refreshes updates >30m old.
         var headerActions: [[String: Any]] = []
         if updates.pendingUpdateCount > 0 || updates.isUpdating {
             headerActions.append([
@@ -2545,14 +2629,6 @@ public enum MacMonitorPresenter {
                     : locale.text("一键优化", "Optimize"),
                 "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
                 "style": optimization.isRunning ? "secondary" : "primary",
-            ])
-            headerActions.append([
-                "id": "check-updates",
-                "title": updates.isBusy
-                    ? locale.text("检查中…", "Checking…")
-                    : locale.text("检查更新", "Check Updates"),
-                "systemImage": updates.isBusy ? "arrow.triangle.2.circlepath" : "arrow.down.circle",
-                "style": "secondary",
             ])
         }
 
@@ -2582,7 +2658,9 @@ public enum MacMonitorPresenter {
             if let watts = p.systemPowerWatts {
                 details.append(locale.text("整机 \(formatWatts(watts))", "Sys \(formatWatts(watts))"))
             }
-            if let rem = p.timeRemainingMinutes {
+            if let drainW = p.pluggedInDrainWatts {
+                details.append(locale.text("净耗 \(formatWatts(drainW))", "Net -\(formatWatts(drainW))"))
+            } else if let rem = p.timeRemainingMinutes {
                 let dur = localizedDurationMinutes(rem, locale)
                 details.append(p.isCharging
                     ? locale.text("\(dur)充满", "\(dur) to full")
@@ -2593,12 +2671,19 @@ public enum MacMonitorPresenter {
             if details.isEmpty {
                 details.append(locale.text("温控\(thermalStr)", "Thermal \(thermalStr)"))
             }
+            let badgeTone: String = if p.isPluggedInDraining {
+                "warning"
+            } else if p.isCharging {
+                "success"
+            } else {
+                batteryTone(percent: pct)
+            }
             return [
                 "id": "m-power",
                 "label": locale.text("电池", "Battery"),
                 "symbol": batterySymbol(percent: pct, isCharging: p.isCharging),
                 "badge": batState,
-                "badgeTone": p.isCharging ? "success" : batteryTone(percent: pct),
+                "badgeTone": badgeTone,
                 "value": "\(pct)%",
                 "unit": "%",
                 "progress": Double(pct) / 100.0,
@@ -2678,6 +2763,188 @@ public enum MacMonitorPresenter {
                 String(format: "AC Power · Load %.2f / %.2f", snapshot.cpu.load1, snapshot.cpu.load5)
             ),
             "tone": snapshot.cpu.thermalState == .nominal ? "neutral" : snapshot.cpu.thermalState.tone,
+        ]
+    }
+
+    /// Adaptive 4th Bento card for the 380pt menu bar popover (strictly 3-row card, zero `detail`):
+    /// 1. Urgent low-battery Bluetooth device (<= 25%) always surfaces immediately
+    /// 2. Laptop (`hasBattery`): Mac battery percentage + live state / remaining time / wattage
+    /// 3. Desktop with battery-reporting Bluetooth device: lowest-battery peripheral with CJK-truncated badge
+    /// 4. Desktop with live power watts: total system power (`W`) + fan RPM badge (avoids useless "蓝牙 0 台")
+    /// 5. Fallback: connected Bluetooth device count if any, else thermal readout
+    private static func popoverFourthCard(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any] {
+        let batteryDevices = snapshot.bluetoothDevices.filter { $0.batteryPercent != nil }
+        let lowestBattery = batteryDevices.min { ($0.batteryPercent ?? 100) < ($1.batteryPercent ?? 100) }
+
+        func makeBTBatteryCard(_ dev: BluetoothDeviceSnapshot, pct: Int) -> [String: Any] {
+            let shortName = truncateDisplayWidth(dev.name, maxUnits: 12)
+            return [
+                "id": "pm-bt",
+                "label": locale.text("蓝牙", "Bluetooth"),
+                "symbol": bluetoothSymbol(typeLabel: dev.typeLabel, name: dev.name),
+                "badge": batteryDevices.count > 1 ? "\(shortName) +\(batteryDevices.count - 1)" : shortName,
+                "badgeTone": batteryTone(percent: pct),
+                "value": "\(pct)%",
+                "unit": "%",
+                "progress": Double(pct) / 100.0,
+                "visual": ["form": "track"],
+                "tone": pct <= 15 ? "critical" : "neutral",
+            ]
+        }
+
+        // 1. Urgent low Bluetooth battery (<= 25%) takes priority on both laptop and desktop
+        if let dev = lowestBattery, let pct = dev.batteryPercent, pct <= 25 {
+            return makeBTBatteryCard(dev, pct: pct)
+        }
+
+        // 2. Laptop: show Mac battery level & charging/draining/remaining badge
+        let p = snapshot.power
+        if p.hasBattery, let pct = p.batteryPercent {
+            let badgeText: String
+            let badgeTone: String
+            if p.isPluggedInDraining {
+                badgeText = locale.text("耗电中", "Draining")
+                badgeTone = "warning"
+            } else if p.isCharging {
+                badgeText = locale.text("充电中", "Charging")
+                badgeTone = "success"
+            } else if let rem = p.timeRemainingMinutes, !p.isPluggedIn {
+                let dur = localizedDurationMinutes(rem, locale)
+                badgeText = locale.text("余 \(dur)", "\(dur) left")
+                badgeTone = batteryTone(percent: pct)
+            } else if let watts = p.systemPowerWatts {
+                badgeText = formatWatts(watts)
+                badgeTone = "neutral"
+            } else {
+                badgeText = localizedBatteryState(p, locale)
+                badgeTone = batteryTone(percent: pct)
+            }
+            return [
+                "id": "pm-power",
+                "label": locale.text("电池", "Battery"),
+                "symbol": batterySymbol(percent: pct, isCharging: p.isCharging),
+                "badge": badgeText,
+                "badgeTone": badgeTone,
+                "value": "\(pct)%",
+                "unit": "%",
+                "progress": Double(pct) / 100.0,
+                "visual": ["form": "track"],
+                "tone": (pct <= 15 && !p.isCharging) ? "critical" : "neutral",
+            ]
+        }
+
+        // 3. Desktop with battery-reporting Bluetooth device
+        if let dev = lowestBattery, let pct = dev.batteryPercent {
+            return makeBTBatteryCard(dev, pct: pct)
+        }
+
+        // 4. Desktop without battery-reporting Bluetooth: show live System Power (W)
+        if let watts = p.systemPowerWatts {
+            let w = formatWattsWithUnit(watts)
+            var card: [String: Any] = [
+                "id": "pm-power",
+                "label": locale.text("整机功耗", "Power"),
+                "symbol": "bolt",
+                "value": w.value,
+                "visual": ["form": "readout"],
+                "tone": snapshot.cpu.thermalState == .nominal ? "neutral" : snapshot.cpu.thermalState.tone,
+            ]
+            if !w.unit.isEmpty {
+                card["unit"] = w.unit
+            }
+            if let fan = snapshot.sensors.fans.first {
+                card["badge"] = "\(formatRPM(fan.actualRPM)) RPM"
+                card["badgeTone"] = fan.speedPercent >= 75 ? "warning" : "neutral"
+            } else if snapshot.cpu.thermalState != .nominal {
+                card["badge"] = localizedThermal(snapshot.cpu.thermalState, locale)
+                card["badgeTone"] = snapshot.cpu.thermalState.tone
+            }
+            return card
+        }
+
+        // 5. Fallback: connected Bluetooth count if present, otherwise thermal readout
+        if !snapshot.bluetoothDevices.isEmpty {
+            let devUnit = locale.text("台", "dev")
+            return [
+                "id": "pm-bt",
+                "label": locale.text("蓝牙", "Bluetooth"),
+                "symbol": "dot.radiowaves.left.and.right",
+                "value": "\(snapshot.bluetoothDevices.count) \(devUnit)",
+                "unit": devUnit,
+                "tone": "neutral",
+                "visual": ["form": "readout"],
+            ]
+        }
+
+        return [
+            "id": "pm-power",
+            "label": locale.text("温控", "Thermal"),
+            "symbol": "thermometer.medium",
+            "value": localizedThermal(snapshot.cpu.thermalState, locale),
+            "tone": snapshot.cpu.thermalState == .nominal ? "neutral" : snapshot.cpu.thermalState.tone,
+            "visual": ["form": "readout"],
+        ]
+    }
+
+    /// Conditional Layer 2 list showing running local AI inference runtimes & dev container engines
+    /// (Ollama loaded models/VRAM, LM Studio, llama.cpp, MLX, vLLM, ComfyUI, OrbStack, Docker).
+    /// Returns `nil` when none are running so idle pages stay completely noise-free.
+    private static func localAIRuntimesBlock(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any]? {
+        guard !snapshot.localAIRuntimes.isEmpty else { return nil }
+        let visible = Array(snapshot.localAIRuntimes.prefix(6))
+        let totalMem = snapshot.localAIRuntimes.reduce(UInt64(0)) { $0 &+ $1.effectiveMemoryBytes }
+        let totalRAM = max(UInt64(1), snapshot.memory.totalBytes)
+
+        let rows: [[String: Any]] = visible.map { rt in
+            let memBytes = rt.effectiveMemoryBytes
+            let fraction = min(1.0, max(0.03, Double(memBytes) / Double(totalRAM)))
+            let subtitle: String
+            if !rt.loadedModels.isEmpty {
+                let modelPreview = rt.loadedModels.prefix(2).map { model -> String in
+                    let mBytes = model.vramBytes > 0 ? model.vramBytes : model.sizeBytes
+                    return mBytes >= 1_048_576 ? "\(model.name) (\(formatBytes(mBytes)))" : model.name
+                }.joined(separator: " · ")
+                let more = rt.loadedModels.count > 2 ? locale.text(" 等", "…") : ""
+                subtitle = locale.text("已加载 \(modelPreview)\(more)", "Loaded \(modelPreview)\(more)")
+            } else if rt.id == "ollama" {
+                subtitle = locale.text("服务运行中 · 未加载模型", "Service ready · no model loaded")
+            } else if rt.processCount > 1 {
+                subtitle = locale.text("\(rt.processCount) 个进程", "\(rt.processCount) procs")
+            } else {
+                subtitle = locale.text("运行中", "Running")
+            }
+
+            var row: [String: Any] = [
+                "id": "local-ai-\(rt.id)",
+                "symbol": rt.symbol,
+                "title": rt.name,
+                "subtitle": subtitle,
+                "value": formatBytes(memBytes),
+                "progress": fraction,
+                "visual": ["form": "track"],
+            ]
+            if rt.cpuPercent >= 1.0 {
+                row["secondaryValue"] = String(format: "%.1f%%", rt.cpuPercent)
+            }
+            if !rt.loadedModels.isEmpty {
+                row["badge"] = locale.text("\(rt.loadedModels.count) 模型", "\(rt.loadedModels.count) loaded")
+                row["badgeTone"] = "accent"
+            } else if let port = rt.port {
+                row["badge"] = ":\(port)"
+                row["badgeTone"] = "neutral"
+            }
+            return row
+        }
+
+        let title = totalMem >= 1_048_576
+            ? locale.text("本地 AI 运行时 · 共占 \(formatBytes(totalMem))", "Local AI Runtimes · \(formatBytes(totalMem))")
+            : locale.text("本地 AI 运行时", "Local AI Runtimes")
+        return [
+            "type": "list",
+            "id": "page-local-ai",
+            "title": title,
+            "layout": "compact",
+            "rows": rows,
         ]
     }
 

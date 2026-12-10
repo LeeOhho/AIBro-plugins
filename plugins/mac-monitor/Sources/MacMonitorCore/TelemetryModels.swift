@@ -431,11 +431,37 @@ public struct PowerSnapshot: Sendable, Equatable {
     public var batteryStateLabel: String {
         guard hasBattery else { return "外接电源" }
         if isCharging { return "充电中" }
+        if isPluggedInDraining { return "耗电中" }
         if isPluggedIn {
             if let pct = batteryPercent, pct >= 99 { return "已充满" }
             return "电源供电"
         }
         return "使用电池"
+    }
+
+    /// True when a laptop is connected to AC power yet still draining the battery under heavy load
+    /// (e.g. an under-wattage charger while running local LLMs or builds).
+    public var isPluggedInDraining: Bool {
+        guard hasBattery, isPluggedIn, !isCharging else { return false }
+        if let bp = batteryPowerWatts, bp >= 3.0 {
+            return true
+        }
+        if let sys = systemPowerWatts, let adapter = adapterWatts, adapter > 0, sys >= adapter + 3.0 {
+            return true
+        }
+        return false
+    }
+
+    /// Net battery discharge rate in watts while plugged into an insufficient adapter.
+    public var pluggedInDrainWatts: Double? {
+        guard isPluggedInDraining else { return nil }
+        if let bp = batteryPowerWatts, bp >= 3.0 {
+            return bp
+        }
+        if let sys = systemPowerWatts, let adapter = adapterWatts, adapter > 0, sys > adapter {
+            return sys - adapter
+        }
+        return nil
     }
 }
 
@@ -577,6 +603,69 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
     }
 }
 
+public struct LocalAIModelSnapshot: Sendable, Equatable {
+    public let name: String
+    public let sizeBytes: UInt64
+    public let vramBytes: UInt64
+
+    public init(name: String, sizeBytes: UInt64, vramBytes: UInt64) {
+        self.name = name
+        self.sizeBytes = sizeBytes
+        self.vramBytes = vramBytes
+    }
+}
+
+public struct LocalAIRuntimeSnapshot: Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let symbol: String
+    public let port: Int?
+    public let rssBytes: UInt64
+    public let cpuPercent: Double
+    public let processCount: Int
+    public let loadedModels: [LocalAIModelSnapshot]
+
+    public init(
+        id: String,
+        name: String,
+        symbol: String,
+        port: Int? = nil,
+        rssBytes: UInt64,
+        cpuPercent: Double = 0,
+        processCount: Int = 1,
+        loadedModels: [LocalAIModelSnapshot] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.symbol = symbol
+        self.port = port
+        self.rssBytes = rssBytes
+        self.cpuPercent = cpuPercent
+        self.processCount = max(1, processCount)
+        self.loadedModels = loadedModels
+    }
+
+    /// Total resident footprint accounting for VRAM reported by Ollama `/api/ps` when higher than host daemon RSS.
+    public var effectiveMemoryBytes: UInt64 {
+        let modelVRAM = loadedModels.reduce(UInt64(0)) { $0 &+ ($1.vramBytes > 0 ? $1.vramBytes : $1.sizeBytes) }
+        return max(rssBytes, modelVRAM)
+    }
+}
+
+public struct AIProcessFootprint: Sendable, Equatable {
+    public let appCount: Int
+    public let totalRSSBytes: UInt64
+    public let totalCPUPercent: Double
+
+    public static let empty = AIProcessFootprint(appCount: 0, totalRSSBytes: 0, totalCPUPercent: 0)
+
+    public init(appCount: Int, totalRSSBytes: UInt64, totalCPUPercent: Double) {
+        self.appCount = appCount
+        self.totalRSSBytes = totalRSSBytes
+        self.totalCPUPercent = totalCPUPercent
+    }
+}
+
 public struct MacSystemSnapshot: Sendable, Equatable {
     public let timestamp: Date
     public let hardware: HardwareSnapshot
@@ -595,6 +684,8 @@ public struct MacSystemSnapshot: Sendable, Equatable {
     public let zombieCount: Int
     public let zombieParents: [ZombieParentSnapshot]
     public let history: TelemetryHistorySnapshot
+    public let localAIRuntimes: [LocalAIRuntimeSnapshot]
+    public let aiProcessFootprint: AIProcessFootprint
 
     public init(
         timestamp: Date,
@@ -613,7 +704,9 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         processAlerts: [ProcessAlertSnapshot] = [],
         zombieCount: Int = 0,
         zombieParents: [ZombieParentSnapshot] = [],
-        history: TelemetryHistorySnapshot = .empty
+        history: TelemetryHistorySnapshot = .empty,
+        localAIRuntimes: [LocalAIRuntimeSnapshot] = [],
+        aiProcessFootprint: AIProcessFootprint = .empty
     ) {
         self.timestamp = timestamp
         self.hardware = hardware
@@ -632,5 +725,7 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         self.zombieCount = zombieCount
         self.zombieParents = zombieParents
         self.history = history
+        self.localAIRuntimes = localAIRuntimes
+        self.aiProcessFootprint = aiProcessFootprint
     }
 }

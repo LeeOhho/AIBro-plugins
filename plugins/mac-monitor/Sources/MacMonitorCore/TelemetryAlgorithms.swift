@@ -819,6 +819,173 @@ public enum TelemetryAlgorithms {
         if minor != 2 { return minor > 2 }
         return patch >= 2
     }
+
+    // MARK: 9. Local AI Runtimes & AI Tool Process Footprint
+
+    /// Parses JSON response from Ollama's local loopback `GET http://127.0.0.1:11434/api/ps`.
+    public static func parseOllamaPSResponse(_ data: Data) -> [LocalAIModelSnapshot] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = root["models"] as? [[String: Any]] else {
+            return []
+        }
+        var out: [LocalAIModelSnapshot] = []
+        out.reserveCapacity(models.count)
+        for item in models {
+            guard let rawName = (item["name"] as? String) ?? (item["model"] as? String) else { continue }
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+            let size = (item["size"] as? NSNumber)?.uint64Value ?? 0
+            let vram = (item["size_vram"] as? NSNumber)?.uint64Value ?? 0
+            out.append(LocalAIModelSnapshot(name: name, sizeBytes: size, vramBytes: vram))
+        }
+        return out.sorted { lhs, rhs in
+            let lMem = lhs.vramBytes > 0 ? lhs.vramBytes : lhs.sizeBytes
+            let rMem = rhs.vramBytes > 0 ? rhs.vramBytes : rhs.sizeBytes
+            if lMem != rMem { return lMem > rMem }
+            return lhs.name < rhs.name
+        }
+    }
+
+    /// Detects running local AI inference runtimes and dev container engines from the process table.
+    /// Aggregates helper/worker processes per runtime and returns an empty list when none are active.
+    public static func detectLocalAIRuntimes(
+        from processes: [ProcessSnapshot],
+        ollamaModels: [LocalAIModelSnapshot] = []
+    ) -> [LocalAIRuntimeSnapshot] {
+        struct RuntimeMeta {
+            let id: String
+            let name: String
+            let symbol: String
+            let port: Int?
+        }
+        struct Acc {
+            let meta: RuntimeMeta
+            var rssBytes: UInt64 = 0
+            var cpuPercent: Double = 0
+            var processCount: Int = 0
+        }
+
+        var buckets: [String: Acc] = [:]
+
+        func classify(_ proc: ProcessSnapshot) -> RuntimeMeta? {
+            let lowerName = proc.name.lowercased()
+            let lowerCmd = proc.command.lowercased()
+            let appName = extractAppBundleName(fromCommand: proc.command)?.lowercased()
+
+            if lowerName == "ollama" || appName == "ollama" || lowerCmd.hasSuffix("/ollama") {
+                return RuntimeMeta(id: "ollama", name: "Ollama", symbol: "cpu", port: 11434)
+            }
+            if lowerName == "lm studio" || lowerName == "lms" || appName == "lm studio" {
+                return RuntimeMeta(id: "lm-studio", name: "LM Studio", symbol: "cpu", port: 1234)
+            }
+            if lowerName == "llama-server" || lowerName == "llama-cli" || lowerName == "llama-mtmd-cli" {
+                return RuntimeMeta(id: "llama-cpp", name: "llama.cpp", symbol: "terminal", port: 8080)
+            }
+            if lowerName.contains("mlx_lm") || lowerName.contains("mlx-lm") || lowerName.contains("mlx_vlm") || lowerCmd.contains("mlx_lm") {
+                return RuntimeMeta(id: "mlx-server", name: "MLX Server", symbol: "sparkles", port: 8080)
+            }
+            if lowerName == "vllm" || lowerName == "sglang" || lowerCmd.hasSuffix("/vllm") || lowerCmd.hasSuffix("/sglang") {
+                return RuntimeMeta(id: "vllm", name: lowerName == "sglang" ? "SGLang" : "vLLM", symbol: "bolt.horizontal.circle", port: 8000)
+            }
+            if lowerName == "comfyui" || appName == "comfyui" || lowerCmd.contains("/comfyui.app/") {
+                return RuntimeMeta(id: "comfyui", name: "ComfyUI", symbol: "photo.on.rectangle", port: 8188)
+            }
+            if lowerName == "orbstack" || lowerName.hasPrefix("orbstack-") || appName == "orbstack" {
+                return RuntimeMeta(id: "orbstack", name: "OrbStack", symbol: "shippingbox", port: nil)
+            }
+            if lowerName == "com.docker.backend" || lowerName == "com.docker.virtualization"
+                || lowerName == "docker desktop" || lowerName == "dockerd" || lowerName == "colima"
+                || appName == "docker" || appName == "docker desktop" {
+                return RuntimeMeta(id: "docker", name: "Docker", symbol: "shippingbox", port: nil)
+            }
+            return nil
+        }
+
+        for proc in processes {
+            guard let meta = classify(proc) else { continue }
+            var acc = buckets[meta.id] ?? Acc(meta: meta)
+            acc.rssBytes &+= proc.rssBytes
+            acc.cpuPercent += proc.cpuPercent
+            acc.processCount += max(1, proc.processCount)
+            buckets[meta.id] = acc
+        }
+
+        return buckets.values.map { acc in
+            LocalAIRuntimeSnapshot(
+                id: acc.meta.id,
+                name: acc.meta.name,
+                symbol: acc.meta.symbol,
+                port: acc.meta.port,
+                rssBytes: acc.rssBytes,
+                cpuPercent: acc.cpuPercent,
+                processCount: acc.processCount,
+                loadedModels: acc.meta.id == "ollama" ? ollamaModels : []
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.loadedModels.isEmpty != rhs.loadedModels.isEmpty {
+                return !lhs.loadedModels.isEmpty
+            }
+            if lhs.effectiveMemoryBytes != rhs.effectiveMemoryBytes {
+                return lhs.effectiveMemoryBytes > rhs.effectiveMemoryBytes
+            }
+            return lhs.name < rhs.name
+        }
+    }
+
+    private static let knownAIToolNames: Set<String> = {
+        var names: Set<String> = [
+            "claude", "codex", "gemini", "ollama", "llama-server", "llama-cli",
+            "aider", "goose", "opencode", "lms", "vllm", "sglang",
+            "mlx_lm", "mlx-lm", "comfyui", "kiro-cli", "qodercli",
+            "cursor-agent", "amp", "cline", "antigravity", "cursor",
+            "windsurf", "chatgpt", "chatgpt classic", "lm studio", "cherry studio",
+            "zcode", "codebuddy", "codebuddy ide", "doubao", "豆包",
+            "perplexity", "msty", "anythingllm", "chatwise", "jan",
+            "trae", "trae cn", "kiro", "qoder", "minimax inside code",
+            "minimax agent", "ego lite",
+        ]
+        for desc in AIDesktopAppCatalog.descriptors {
+            names.insert(desc.displayName.lowercased())
+            for appName in desc.appNames {
+                names.insert(appName.lowercased())
+            }
+        }
+        return names
+    }()
+
+    /// Returns true if an aggregated or standalone process belongs to a curated AI desktop app, CLI, or local LLM runtime.
+    public static func isAIToolProcess(name: String, command: String) -> Bool {
+        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if knownAIToolNames.contains(lowerName) {
+            return true
+        }
+        if let appName = extractAppBundleName(fromCommand: command)?.lowercased(),
+           knownAIToolNames.contains(appName) {
+            return true
+        }
+        let base = (command.split(separator: "/").last.map(String.init) ?? "").lowercased()
+        return !base.isEmpty && knownAIToolNames.contains(base)
+    }
+
+    /// Computes total memory and CPU footprint of all running AI desktop apps, CLIs, and local LLM servers.
+    public static func computeAIProcessFootprint(from processes: [ProcessSnapshot]) -> AIProcessFootprint {
+        guard !processes.isEmpty else { return .empty }
+        let aggregated = aggregateProcessesByApp(processes, sortBy: "memory", limit: processes.count)
+        var appCount = 0
+        var totalRSS: UInt64 = 0
+        var totalCPU: Double = 0
+        for proc in aggregated where isAIToolProcess(name: proc.name, command: proc.command) {
+            appCount += 1
+            totalRSS &+= proc.rssBytes
+            totalCPU += proc.cpuPercent
+        }
+        return AIProcessFootprint(
+            appCount: appCount,
+            totalRSSBytes: totalRSS,
+            totalCPUPercent: totalCPU
+        )
+    }
 }
 
 // MARK: - Fixed-Capacity Chronological Ring Buffer

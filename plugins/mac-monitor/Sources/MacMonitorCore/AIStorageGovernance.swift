@@ -1001,8 +1001,10 @@ public enum AIStorageScanner {
 
         // (c) Ollama models (`~/.ollama/models/blobs` -> read-only advisory to avoid breaking shared content-addressed blobs)
         let ollamaBlobs = homeDirectory.appendingPathComponent(".ollama/models/blobs", isDirectory: true)
-        if let canonicalBlobs = SafeDirectorySweeper.verifiedCanonicalDirectory(ollamaBlobs) {
-            let stats = collectRegularFileStats(in: canonicalBlobs, now: now, isCancelled: isCancelled)
+        let ollamaRoot = homeDirectory.appendingPathComponent(".ollama/models", isDirectory: true)
+        if let canonicalOllama = SafeDirectorySweeper.verifiedCanonicalDirectory(ollamaBlobs)
+            ?? SafeDirectorySweeper.verifiedCanonicalDirectory(ollamaRoot) {
+            let stats = collectRegularFileStats(in: canonicalOllama, now: now, isCancelled: isCancelled)
             if stats.totalBytes >= minModelBytes {
                 items.append(AIStorageGovernanceItem(
                     id: "ollama-models-store",
@@ -1014,7 +1016,29 @@ public enum AIStorageScanner {
                     symbol: "cpu",
                     bytes: stats.totalBytes,
                     itemCount: stats.fileCount,
-                    rootPath: canonicalBlobs.path,
+                    rootPath: canonicalOllama.path,
+                    actionMode: .revealOnly,
+                    newestModifiedAt: stats.newestModifiedAt
+                ))
+            }
+        }
+
+        // (d) ModelScope Hub cache (`~/.cache/modelscope/hub` -> read-only advisory so downloaded weights are never auto-removed)
+        let modelScopeHub = homeDirectory.appendingPathComponent(".cache/modelscope/hub", isDirectory: true)
+        if let canonicalMS = SafeDirectorySweeper.verifiedCanonicalDirectory(modelScopeHub) {
+            let stats = collectRegularFileStats(in: canonicalMS, now: now, isCancelled: isCancelled)
+            if stats.totalBytes >= minModelBytes {
+                items.append(AIStorageGovernanceItem(
+                    id: "modelscope-models-store",
+                    category: .localModel,
+                    titleZh: "ModelScope 本地模型缓存",
+                    titleEn: "ModelScope Model Cache",
+                    detailZh: "\(stats.fileCount) 个权重文件 · 建议在访达按需清理",
+                    detailEn: "\(stats.fileCount) model files · inspect in Finder before removing",
+                    symbol: "cube.box",
+                    bytes: stats.totalBytes,
+                    itemCount: stats.fileCount,
+                    rootPath: canonicalMS.path,
                     actionMode: .revealOnly,
                     newestModifiedAt: stats.newestModifiedAt
                 ))
