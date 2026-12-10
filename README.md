@@ -16,7 +16,7 @@ AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 | `com.aibro.plugin.wifi-schedule` | 定时断网 | Swift 常驻陪伴插件 | 按自定义工作日、自定义时间与限定 Wi-Fi 名单自动关闭/开启本机 Wi-Fi（支持当前 Wi-Fi 一键加入名单、从本机已保存 Wi-Fi 快速添加，非名单 Wi-Fi 定时不生效），支持跨夜次日恢复、多时段自动合并、断网前 1 分钟预警、延后 30 分钟、跳过今日、休眠唤醒补开与手动接管防回弹保护（需 AI Bro v1.2.4+，自动识别当前 Wi-Fi 名称需宿主开放 `host.wifi` 并主动授予定位服务） |
 | `com.aibro.plugin.market-trends` | 投资趋势 | Swift 常驻陪伴插件 | 免 API Key 实时查看纳指 100、标普 500、国际现货黄金（XAU）与国内上金所金价（AU9999）、上证指数、恒生指数的分时 / 5 日 / 30 日示波走势与昨收基准线，支持搜索添加 A 股 / 港股 / 美股自选并钉选顶部菜单栏（需 AI Bro v1.2.4+） |
 | `com.aibro.plugin.custom-triggers` | 自定义触发 | Swift 常驻陪伴插件 | 支持通过原生访达或新建表单统一触发本地脚本（`.sh` / `.zsh` / `.py` / `.js` / `.command` / `.scpt` / `.workflow` 等）、macOS `.app` 应用、任意文档/文件夹（支持指定应用打开或访达定位）、自定义 Shell 命令、网址/URL Scheme 与 Apple 快捷指令（不移动或删除原文件），支持后台静默运行、模拟双击的终端窗口交互运行、自定义工作目录与环境变量、防误触二次确认、进程组同步回收，以及间隔 / 每天 / 工作日 / 每周 / 每月 / 一次性 / Cron / 休眠唤醒 / 启动 / 文件变更自动触发（需 AI Bro v1.2.4+，一键呼出访达需宿主开放 `ui.filePicker`） |
-| `com.aibro.plugin.google-translate` | 谷歌翻译 | 零进程 WebApp 微应用 | 无框沉浸菜单栏与侧栏谷歌翻译，完整接入基座 16 套浅/深色主题与 Direction A 独立闭合模块排版，裁剪冗余网页杂项，支持置顶浮窗、自由缩放与独立隔离会话（需 AI Bro v2.1.0+） |
+| `com.aibro.plugin.google-translate` | 谷歌翻译 | 零进程 WebApp 微应用 | 无框沉浸菜单栏与侧栏谷歌翻译，支持 `⌘⇧V` / 划词一键送译、中英双语入口实时联动、全量 19 变量深度主题（含动态圆角/字体/描边与毛玻璃半透明融合）、展开词典与二级释义深色适配及独立隔离会话（需 AI Bro v2.1.0+，划词送译与双语/承载感知需 v2.7.2+） |
 
 > 注：旧版独立插件 `com.aibro.plugin.codex-quota` 与 `com.aibro.plugin.api-quota` 已合并至 `com.aibro.plugin.ai-subscriptions`（通过 `manifest.replaces` 在安装后自动停用旧版并迁移菜单栏绑定，保留旧版目录数据）。旧版源码归档于 `_archive/<slug>/`，只能按显式 slug 构建。
 
