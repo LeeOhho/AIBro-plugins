@@ -9,8 +9,10 @@ let package = Package(
         .executable(name: "aibro-plugin-attendance", targets: ["AttendancePlugin"]),
     ],
     targets: [
+        .target(name: "AttendanceArchiveReader"),
         .target(
             name: "AttendanceCore",
+            dependencies: ["AttendanceArchiveReader"],
             linkerSettings: [
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreWLAN"),
@@ -21,9 +23,14 @@ let package = Package(
             name: "AttendancePlugin",
             dependencies: ["AttendanceCore"]
         ),
+        .executableTarget(
+            name: "AttendanceArchiveTestProbe",
+            dependencies: ["AttendanceArchiveReader"],
+            path: "Tests/ArchiveProbe"
+        ),
         .testTarget(
             name: "AttendancePluginTests",
-            dependencies: ["AttendanceCore"]
+            dependencies: ["AttendanceCore", "AttendanceArchiveTestProbe"]
         ),
     ],
     swiftLanguageModes: [.v6]

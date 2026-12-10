@@ -408,7 +408,11 @@ public final class AttendanceStore {
         var clockOutMinutes: Int?
 
         if useScreenTimes {
-            guard let screen = dailyScreenSummary(for: dateKey, now: now) else {
+            // Prefer office-scoped screen summary; for single-day manual edits on WFH days when office
+            // screen data is absent, fall back to all-location local screen summary if available.
+            let screen = dailyScreenSummary(for: dateKey, now: now)
+                ?? (isOfficeWifiScoped ? dailyScreenSummary(for: dateKey, intervals: ledger.screenIntervals, now: now) : nil)
+            guard let screen, screen.totalSeconds > 0 else {
                 return .failure(.noScreenDataAvailable)
             }
             let firstMins = AttendanceTime.minutesOfDay(for: screen.firstOnDate, calendar: calendar)
@@ -717,7 +721,9 @@ public final class AttendanceStore {
         let retentionCutoff = nowTS - Double(Self.retentionDays) * 86_400
         let added = ScreenOnInterval(start: startTS, end: nowTS)
         var next = ledger.screenIntervals
-        if let last = next.last, added.start <= last.end + Self.intervalMergeGapSeconds {
+        if let last = next.last,
+           added.start <= last.end + Self.intervalMergeGapSeconds,
+           added.end >= last.start - Self.intervalMergeGapSeconds {
             next[next.count - 1] = ScreenOnInterval(start: min(last.start, added.start), end: max(last.end, added.end))
         } else {
             next.append(added)
@@ -749,7 +755,8 @@ public final class AttendanceStore {
             var nextWifi = ledger.wifiScreenIntervals
             if let last = nextWifi.last,
                last.ssid.lowercased() == ssid.lowercased(),
-               addedWifi.start <= last.end + Self.intervalMergeGapSeconds {
+               addedWifi.start <= last.end + Self.intervalMergeGapSeconds,
+               addedWifi.end >= last.start - Self.intervalMergeGapSeconds {
                 nextWifi[nextWifi.count - 1] = WifiScreenInterval(
                     start: min(last.start, addedWifi.start),
                     end: max(last.end, addedWifi.end),
@@ -892,6 +899,37 @@ public final class AttendanceStore {
             screenDirty = true
         }
         return changed
+    }
+
+    /// Incremental history can only add active time outside confirmed inactive spans. If their union
+    /// already covers the complete query (including its overlap), every possible archive result is a no-op.
+    func completeCoveredIncrement(since: Date, through now: Date) -> Bool {
+        let start = since.timeIntervalSince1970, end = now.timeIntervalSince1970
+        guard !needsBackfillUpgrade, let mark = lastBackfillTimestamp, mark <= end, start < end,
+              Self.covers(start: start, end: end, active: ledger.screenIntervals, inactive: ledger.liveInactiveIntervals)
+        else { return false }
+        // A nonempty archive merge can also trim expired history. If that side effect is possible,
+        // let the original merge decide whether to trim it.
+        if let oldest = ledger.screenIntervals.first,
+           oldest.end < end - Double(Self.retentionDays) * 86_400 { return false }
+        _ = mergeBackfillIntervals([], through: now)
+        return true
+    }
+
+    static func covers(start: TimeInterval, end: TimeInterval,
+                       active: [ScreenOnInterval], inactive: [ScreenOnInterval]) -> Bool {
+        // Both arrays are normalized and ordered. Walk only the tails overlapping the recent window.
+        var a = active.count, i = inactive.count, cursor = end
+        while cursor > start {
+            while a > 0 && active[a - 1].start >= cursor { a -= 1 }
+            while i > 0 && inactive[i - 1].start >= cursor { i -= 1 }
+            var next = cursor
+            if a > 0, active[a - 1].end >= cursor { next = min(next, active[a - 1].start) }
+            if i > 0, inactive[i - 1].end >= cursor { next = min(next, inactive[i - 1].start) }
+            guard next < cursor else { return false }
+            cursor = next
+        }
+        return true
     }
 
     /// Subtracts `cutouts` from `base` intervals, returning normalized remaining intervals.
@@ -1133,6 +1171,13 @@ public final class AttendanceStore {
         let isToday = (dateKey == todayKey)
         let record = ledger.records[dateKey]
         let screen = dailyScreenSummary(for: dateKey, intervals: intervals, now: now)
+        let fallbackScreen: DailyScreenSummary?
+        if isOfficeWifiScoped && (screen == nil || (screen?.totalSeconds ?? 0) <= 0) {
+            let local = dailyScreenSummary(for: dateKey, intervals: ledger.screenIntervals, now: now)
+            fallbackScreen = (local?.totalSeconds ?? 0) > 0 ? local : nil
+        } else {
+            fallbackScreen = nil
+        }
         let liveMinutes: Int?
         if isToday, let clockIn = record?.clockInMinutes {
             liveMinutes = max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - clockIn)
@@ -1145,6 +1190,7 @@ public final class AttendanceStore {
             isToday: isToday,
             record: record,
             screen: screen,
+            fallbackScreen: fallbackScreen,
             liveWorkMinutes: liveMinutes,
             keystrokes: ledger.dailyKeystrokes[dateKey]
         )

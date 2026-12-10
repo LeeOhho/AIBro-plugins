@@ -2,7 +2,27 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.2.0"
+    public static let pluginVersion = "1.3.0"
+
+    /// Truncates labels by visual column width (ASCII = 1 unit, CJK/wide = 2 units)
+    /// so long Wi-Fi SSIDs never overflow 172pt Bento cards inside the 380pt popover.
+    public static func truncateDisplayWidth(_ text: String, maxUnits: Int) -> String {
+        guard maxUnits > 0 else { return "" }
+        var totalUnits = 0
+        for ch in text {
+            totalUnits += ch.unicodeScalars.allSatisfy(\.isASCII) ? 1 : 2
+        }
+        guard totalUnits > maxUnits else { return text }
+        var used = 0
+        var out = ""
+        for ch in text {
+            let w = ch.unicodeScalars.allSatisfy(\.isASCII) ? 1 : 2
+            if used + w > maxUnits { break }
+            out.append(ch)
+            used += w
+        }
+        return "\(out)…"
+    }
 
     // MARK: - Menu Bar Payload
 
@@ -169,6 +189,7 @@ public enum AttendancePresenter {
         summary: MonthlyAttendanceSummary,
         wifiScope: AttendanceWifiScopeState = .unrestricted,
         banner: StatusBanner? = nil,
+        isBackfilling: Bool = false,
         locale: AttendanceLocale,
         calendar: Calendar = .current
     ) -> [String: Any] {
@@ -224,6 +245,17 @@ public enum AttendancePresenter {
             "systemImage": "clock.badge.checkmark",
             "style": "primary",
         ]
+        var heroActions: [[String: Any]] = [punchAction]
+        if summary.fillableMissingDaysCount > 0 {
+            let count = summary.fillableMissingDaysCount
+            heroActions.append([
+                "id": "auto-fill-missing",
+                "title": locale.t("补卡 (\(count))", "Fill (\(count))"),
+                "systemImage": "wand.and.stars",
+                "style": "secondary",
+                "payload": ["month": summary.month.id],
+            ])
+        }
 
         let heroBlock: [String: Any] = [
             "type": "hero",
@@ -232,13 +264,14 @@ public enum AttendancePresenter {
             "value": heroValue,
             "subtitle": heroSubtitle,
             "tone": heroTone,
-            "actions": [punchAction],
+            "actions": heroActions,
         ]
 
         let avgCard = monthlyAverageMetricCard(summary: summary, locale: locale, compact: true)
         let screenCard = todayScreenMetricCard(
             screen: today.screen,
             wifiScope: wifiScope,
+            isBackfilling: isBackfilling,
             locale: locale,
             calendar: calendar,
             compact: true
@@ -309,24 +342,9 @@ public enum AttendancePresenter {
             ])
         }
 
-        if summary.fillableMissingDaysCount > 0 {
-            let count = summary.fillableMissingDaysCount
-            blocks.append([
-                "type": "actions",
-                "id": "attendance-popover-autofill",
-                "items": [
-                    [
-                        "id": "auto-fill-missing",
-                        "title": locale.t("一键补考勤 (\(count))", "Auto-Fill (\(count))"),
-                        "systemImage": "wand.and.stars",
-                        "style": "secondary",
-                        "payload": ["month": summary.month.id],
-                    ],
-                ],
-            ])
-        }
-
-        let recentDays = Array(summary.listDays.prefix(4))
+        // Skip today (already covered by Hero + 3 KPI cards above) and cap at 3 past days
+        // so the 380pt popover comfortably stays inside Host v2.7.1's <=460pt one-screen budget.
+        let recentDays = Array(summary.listDays.filter { !$0.isToday }.prefix(3))
         if !recentDays.isEmpty {
             blocks.append([
                 "type": "list",
@@ -358,6 +376,7 @@ public enum AttendancePresenter {
         wifiScope: AttendanceWifiScopeState = .unrestricted,
         currentMonth: YearMonth,
         banner: StatusBanner?,
+        isBackfilling: Bool = false,
         locale: AttendanceLocale,
         now: Date,
         calendar: Calendar = .current
@@ -438,6 +457,7 @@ public enum AttendancePresenter {
                 todayScreenMetricCard(
                     screen: today.screen,
                     wifiScope: wifiScope,
+                    isBackfilling: isBackfilling,
                     locale: locale,
                     calendar: calendar,
                     compact: false
@@ -480,13 +500,13 @@ public enum AttendancePresenter {
             ])
         }
 
-        // Company Wi-Fi scope section (optional lock so home usage never stretches office screen-on / auto-fill to 23:59)
-        blocks.append(companyWifiSectionBlock(wifiScope: wifiScope, locale: locale))
-
-        // Daily bar chart for the selected month (work hours when punched, else screen-on hours)
+        // Daily bar chart for the selected month (kept above Wi-Fi settings so primary telemetry sits above the fold)
         if let barsBlock = dailyBarsBlock(summary: summary, locale: locale, calendar: calendar) {
             blocks.append(barsBlock)
         }
+
+        // Company Wi-Fi scope section (optional lock so home usage never stretches office screen-on / auto-fill to 23:59)
+        blocks.append(companyWifiSectionBlock(wifiScope: wifiScope, locale: locale))
 
         // Daily attendance + screen-on ledger
         if summary.listDays.isEmpty {
@@ -637,15 +657,25 @@ public enum AttendancePresenter {
     ) -> [String: Any] {
         let existingIn = day.record?.clockInMinutes.map { AttendanceTime.formatFormMinutes($0) } ?? ""
         let existingOut = day.record?.clockOutMinutes.map { AttendanceTime.formatFormMinutes($0) } ?? ""
-        let inPlaceholder = day.screen.map { AttendanceTime.formatClockDate($0.firstOnDate, calendar: calendar) } ?? "09:00"
-        let outPlaceholder = day.screen.map { AttendanceTime.formatClockDate($0.lastOnDate, calendar: calendar) } ?? "18:30"
+        let primaryScreen = (day.screen?.totalSeconds ?? 0) > 0 ? day.screen : nil
+        let refScreen = primaryScreen ?? ((day.fallbackScreen?.totalSeconds ?? 0) > 0 ? day.fallbackScreen : nil)
+        let isUsingFallback = (primaryScreen == nil && refScreen != nil)
+        let inPlaceholder = refScreen.map { AttendanceTime.formatClockDate($0.firstOnDate, calendar: calendar) } ?? "09:00"
+        let outPlaceholder = refScreen.map { AttendanceTime.formatClockDate($0.lastOnDate, calendar: calendar) } ?? "18:30"
 
         let subtitle: String
-        if let screen = day.screen, screen.totalSeconds > 0 {
+        if let screen = refScreen {
             let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
             let last = AttendanceTime.formatClockDate(screen.lastOnDate, calendar: calendar)
             let dur = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
-            let refLabel = isOfficeWifiScoped ? locale.t("在司亮屏参考", "Office screen ref") : locale.t("亮屏参考", "Screen ref")
+            let refLabel: String
+            if isUsingFallback {
+                refLabel = locale.t("本机亮屏参考（非公司 Wi-Fi）", "Local screen ref (outside office)")
+            } else if isOfficeWifiScoped {
+                refLabel = locale.t("在司亮屏参考", "Office screen ref")
+            } else {
+                refLabel = locale.t("亮屏参考", "Screen ref")
+            }
             subtitle = locale.t(
                 "\(refLabel)：首 \(first) · 末 \(last) · 共 \(dur)",
                 "\(refLabel): \(first) – \(last) · \(dur)"
@@ -676,12 +706,14 @@ public enum AttendancePresenter {
             ],
         ]
 
-        if let screen = day.screen, screen.totalSeconds > 0 {
+        if refScreen != nil {
             fields.append([
                 "key": "useScreenTimes",
-                "label": isOfficeWifiScoped
-                    ? locale.t("按在司首末亮屏填充", "Fill from Office Screen")
-                    : locale.t("按首末亮屏时间填充", "Fill from Screen On/Off"),
+                "label": isUsingFallback
+                    ? locale.t("按本机首末亮屏填充", "Fill from Local Screen")
+                    : (isOfficeWifiScoped
+                        ? locale.t("按在司首末亮屏填充", "Fill from Office Screen")
+                        : locale.t("按首末亮屏时间填充", "Fill from Screen On/Off")),
                 "kind": "toggle",
                 "defaultValue": false,
             ])
@@ -780,6 +812,7 @@ public enum AttendancePresenter {
 
         if let avg = summary.averageWorkMinutes {
             card["value"] = AttendanceTime.formatDecimalHours(minutes: avg)
+            card["unit"] = "h"
             let totalDec = AttendanceTime.formatDecimalHours(minutes: Double(summary.totalWorkMinutes))
             if compact {
                 card["detail"] = locale.t("\(summary.completedDays) 天 · 共 \(totalDec)", "\(summary.completedDays)d · \(totalDec) total")
@@ -812,6 +845,7 @@ public enum AttendancePresenter {
         ]
         if summary.completedDays > 0 {
             card["value"] = AttendanceTime.formatDecimalHours(minutes: Double(summary.totalWorkMinutes))
+            card["unit"] = "h"
             card["detail"] = locale.t(
                 "完整打卡 \(summary.completedDays) 天",
                 "\(summary.completedDays) completed days"
@@ -826,6 +860,7 @@ public enum AttendancePresenter {
     private static func todayScreenMetricCard(
         screen: DailyScreenSummary?,
         wifiScope: AttendanceWifiScopeState,
+        isBackfilling: Bool,
         locale: AttendanceLocale,
         calendar: Calendar,
         compact: Bool
@@ -850,20 +885,24 @@ public enum AttendancePresenter {
                 : locale.t("首次 \(first) · 最后 \(last)", "First \(first) · Last \(last)")
         } else {
             card["value"] = "—"
+            if isBackfilling && !wifiScope.isRestricted {
+                card["state"] = "running"
+            }
             if wifiScope.isRestricted {
                 switch wifiScope.matchStatus {
                 case let .matched(ssid):
+                    let shortSSID = compact ? truncateDisplayWidth(ssid, maxUnits: 12) : truncateDisplayWidth(ssid, maxUnits: 20)
                     card["detail"] = compact
-                        ? locale.t("已连 \(ssid)", "On \(ssid)")
-                        : locale.t("已连 \(ssid) · 正在采集", "On \(ssid) · Sampling")
+                        ? locale.t("已连 \(shortSSID)", "On \(shortSSID)")
+                        : locale.t("已连 \(shortSSID) · 采集中", "On \(shortSSID) · Sampling")
                 case .notMatched:
                     card["detail"] = compact
                         ? locale.t("未连公司 Wi-Fi", "Outside office")
-                        : locale.t("当前非公司 Wi-Fi · 不计入", "Outside office Wi-Fi · Paused")
+                        : locale.t("非公司 Wi-Fi · 不计入", "Outside office Wi-Fi")
                 case .unavailable:
                     card["detail"] = compact
                         ? locale.t("需授权读 Wi-Fi", "Wi-Fi auth needed")
-                        : locale.t("需授予定位以识别公司 Wi-Fi", "Authorize Location to match Wi-Fi")
+                        : locale.t("需授予定位以识别 Wi-Fi", "Authorize Location for Wi-Fi")
                 case .unrestricted:
                     card["detail"] = locale.t("正在采集亮屏记录", "Sampling display activity")
                 }
@@ -887,6 +926,9 @@ public enum AttendancePresenter {
         if let keys = summary.today.keystrokes {
             let formatted = AttendanceTime.formatCount(keys)
             card["value"] = locale.t("\(formatted) 次", formatted)
+            if !locale.isEnglish {
+                card["unit"] = "次"
+            }
             if summary.totalKeystrokes > 0 {
                 let totalFmt = AttendanceTime.formatCount(summary.totalKeystrokes)
                 card["detail"] = compact
@@ -921,6 +963,9 @@ public enum AttendancePresenter {
         if let avg = summary.averageDailyKeystrokes, summary.keystrokeDays > 0 {
             let avgFmt = AttendanceTime.formatCount(Int(avg.rounded()))
             card["value"] = locale.t("\(avgFmt) 次", avgFmt)
+            if !locale.isEnglish {
+                card["unit"] = "次"
+            }
             if let peak = summary.peakDailyKeystrokes {
                 let peakFmt = AttendanceTime.formatCount(peak)
                 card["detail"] = compact
@@ -952,6 +997,9 @@ public enum AttendancePresenter {
         if summary.totalKeystrokes > 0 {
             let totalFmt = AttendanceTime.formatCount(summary.totalKeystrokes)
             card["value"] = locale.t("\(totalFmt) 次", totalFmt)
+            if !locale.isEnglish {
+                card["unit"] = "次"
+            }
             card["detail"] = locale.t("共 \(summary.keystrokeDays) 天有记录", "\(summary.keystrokeDays) recorded days")
         } else {
             card["value"] = "—"
@@ -1019,8 +1067,8 @@ public enum AttendancePresenter {
             switch wifiScope.matchStatus {
             case .unrestricted:
                 currentSubtitle = locale.t(
-                    "未限定（记录全部亮屏）· 锁定后仅记录公司 Wi-Fi 下的亮屏首末与一键补考勤",
-                    "All screen time tracked · Lock this Wi-Fi so home usage won't skew auto-fill"
+                    "未限定 · 锁定后仅记录在司亮屏与补卡",
+                    "All screen time · Lock to track office only"
                 )
                 currentAction = [
                     "id": "add-current-wifi",
@@ -1031,8 +1079,8 @@ public enum AttendancePresenter {
                 ]
             case .matched:
                 currentSubtitle = locale.t(
-                    "已命中公司名单 · 正在记录在司首末亮屏，带回家连其他 Wi-Fi 不计入",
-                    "Matched office Wi-Fi · Tracking office screen hours; home Wi-Fi excluded"
+                    "已命中 · 正在记录在司首末亮屏",
+                    "Matched · Tracking office screen hours"
                 )
                 currentBadge = locale.t("在公司", "Office")
                 currentBadgeTone = "accent"
@@ -1044,8 +1092,8 @@ public enum AttendancePresenter {
                 ]
             case .notMatched:
                 currentSubtitle = locale.t(
-                    "非公司 Wi-Fi · 当前亮屏不计入在司统计与一键补考勤（手动打卡不受限）",
-                    "Outside office list · Screen time excluded from auto-fill (manual punch works anytime)"
+                    "非公司网络 · 回家亮屏不计入补卡",
+                    "Outside office · Excluded from auto-fill"
                 )
                 currentBadge = locale.t("非公司", "Other")
                 currentAction = [
@@ -1056,7 +1104,7 @@ public enum AttendancePresenter {
                     "payload": ["ssid": ssid],
                 ]
             case .unavailable:
-                currentSubtitle = locale.t("需要授权读取当前 Wi-Fi 名称", "Authorization needed to read Wi-Fi SSID")
+                currentSubtitle = locale.t("需授权读取当前 Wi-Fi 名称", "Authorization needed for Wi-Fi SSID")
                 currentAction = [
                     "id": "request-wifi-auth",
                     "title": locale.t("授权读取", "Authorize"),
@@ -1066,8 +1114,8 @@ public enum AttendancePresenter {
         } else if hardware.locationAuthStatus == .authorized {
             currentTitle = locale.t("当前 Wi-Fi：未连接网络", "Current Wi-Fi: Not Connected")
             currentSubtitle = wifiScope.isRestricted
-                ? locale.t("未连接公司 Wi-Fi · 在司亮屏记录暂不计入", "Not connected to office Wi-Fi · Tracking paused")
-                : locale.t("连接公司 Wi-Fi 后可一键锁定，避免带回家亮屏污染补卡", "Join office Wi-Fi to lock it in 1 click")
+                ? locale.t("未连接公司 Wi-Fi · 暂不计入在司亮屏", "Not on office Wi-Fi · Tracking paused")
+                : locale.t("连接公司 Wi-Fi 后可一键锁定", "Join office Wi-Fi to lock it in 1 click")
             currentAction = [
                 "id": "refresh-wifi",
                 "title": locale.t("重新检测", "Refresh"),
@@ -1080,8 +1128,8 @@ public enum AttendancePresenter {
             switch hardware.locationAuthStatus {
             case .notDetermined:
                 currentSubtitle = locale.t(
-                    "macOS 14+ 读取 Wi-Fi 名称需授予定位服务（仅匹配公司 Wi-Fi，不上传位置）",
-                    "macOS 14+ requires Location Services to read Wi-Fi SSID (never uploads location)"
+                    "需授予定位服务以读取 Wi-Fi 名称（不上传位置）",
+                    "Location Services needed to read Wi-Fi SSID"
                 )
                 currentAction = [
                     "id": "request-wifi-auth",
@@ -1091,8 +1139,8 @@ public enum AttendancePresenter {
                 ]
             case .denied, .restricted, .disabled:
                 currentSubtitle = locale.t(
-                    "请在「系统设置 → 隐私与安全性 → 定位服务」开启 AI Bro 后重试",
-                    "Enable AI Bro in System Settings → Privacy & Security → Location Services"
+                    "请在「系统设置 → 定位服务」开启 AI Bro",
+                    "Enable AI Bro in System Settings → Location Services"
                 )
                 currentAction = [
                     "id": "request-wifi-auth",
@@ -1102,8 +1150,8 @@ public enum AttendancePresenter {
                 ]
             case .hostUpgradeRequired:
                 currentSubtitle = locale.t(
-                    "需升级 AI Bro 基座（v1.3.5+）以自动识别当前 Wi-Fi；下方可先管理名单",
-                    "Upgrade AI Bro Host (v1.3.5+) to detect current SSID; you can edit the list below"
+                    "升级 AI Bro 基座（v1.3.5+）以自动识别 Wi-Fi",
+                    "Upgrade AI Bro Host (v1.3.5+) to detect SSID"
                 )
                 currentAction = [
                     "id": "refresh-wifi",
@@ -1137,8 +1185,8 @@ public enum AttendancePresenter {
             : locale.t("公司 Wi-Fi 名单（\(wifiScope.companySSIDs.count) 个）", "Office Wi-Fi List (\(wifiScope.companySSIDs.count))")
         let listSubtitle = wifiScope.companySSIDs.isEmpty
             ? locale.t(
-                "锁定后仅在连接公司 Wi-Fi 时记录在司亮屏首末，回家使用不再补到 23:59",
-                "Lock office Wi-Fi so only in-office screen usage counts toward auto-fill"
+                "锁定后回家亮屏不再拉长至 23:59",
+                "Lock office Wi-Fi so home usage won't skew auto-fill"
             )
             : formatCompanySSIDSummary(wifiScope.companySSIDs, locale: locale)
 

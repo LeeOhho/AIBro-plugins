@@ -1,0 +1,4 @@
+module AttendanceArchiveReader {
+    header "AttendanceArchiveReader.h"
+    export *
+}

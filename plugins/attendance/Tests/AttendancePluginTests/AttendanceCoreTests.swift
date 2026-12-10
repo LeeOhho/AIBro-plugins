@@ -293,6 +293,176 @@ struct AttendanceCoreTests {
         #expect(AttendanceTime.formatClockDate(dec7!.lastOnDate, calendar: cal) == "11:00")
     }
 
+    @Test("Chunked pmset retains inclusive window, ignores oversized lines and flushes final partial line")
+    func chunkedPmsetWindow() {
+        let cal = makeShanghaiCalendar()
+        let since = makeDate(2026, 12, 7, 9, 0, cal: cal)
+        let until = since.addingTimeInterval(60)
+        let text = [
+            "2026-12-07 08:59:59 +0800 Display is turned on",
+            String(repeating: "x", count: 70000),
+            "2026-12-07 09:00:00 +0800 显示 Display is turned on",
+            "2026-12-07 09:01:00 +0800 Entering Sleep",
+            "2026-12-07 09:01:01 +0800 Display is turned on"
+        ].joined(separator: "\n")
+        let bytes = Array(text.utf8)
+        var parser = PmsetWindowParser(since: since, until: until, calendar: cal)
+        for i in stride(from: 0, to: bytes.count, by: 13) {
+            parser.append(bytes[i..<min(i+13, bytes.count)])
+        }
+        parser.finish()
+        #expect(parser.events == [.init(date: since, signal: .powerDisplay(on: true)),
+                                 .init(date: until, signal: .powerDisplay(on: false))])
+    }
+
+    @Test("Restart resumes a completed ledger and failed scans keep the watermark for retry")
+    func resumesCompletedLedger() throws {
+        final class FailureProbe: ScreenLogBackfilling, @unchecked Sendable {
+            let called = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var requested: Date?
+            func collectIntervals(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval] { [] }
+            func completedScan(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval]? {
+                lock.withLock { requested = since }
+                called.signal()
+                return nil
+            }
+        }
+        let probe = FailureProbe(), now = Date()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mark = now.timeIntervalSince1970 - 900
+        let ledger = root.appendingPathComponent("attendance.v1.json")
+        try JSONEncoder().encode(AttendanceLedgerFile(lastBackfillTimestamp: mark)).write(to: ledger)
+        let server = AttendanceServer(screenProbe: StubScreenProbe(false), keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: StubWifiProbe(), logBackfiller: probe, writer: { _ in }, now: now)
+        server.handleMessageSync(["id": "1", "method": "plugin.handshake", "params": ["dataDirectory": root.path]], now: now)
+        #expect(probe.called.wait(timeout: .now() + 3) == .success)
+        #expect(probe.lock.withLock { probe.requested?.timeIntervalSince1970 } == mark - 120)
+        server.runBackfillSync(now: now)
+        server.handleMessageSync(["method": "plugin.shutdown"], now: now)
+        let saved = try JSONDecoder().decode(AttendanceLedgerFile.self, from: Data(contentsOf: ledger))
+        #expect(saved.lastBackfillTimestamp == mark)
+    }
+
+    @Test("Short archive queries keep the source, signal and message eligibility of the full query")
+    func archiveQueryEligibility() {
+        typealias Scan = MacOSScreenLogBackfiller
+        #expect(Scan.ArchiveFilter(duration: 17 * 60) == .categories)
+        #expect(Scan.ArchiveFilter(duration: 20 * 60) == .categories)
+        #expect(Scan.ArchiveFilter(duration: 20 * 60 + 1) == .sources)
+        let date = Date(timeIntervalSince1970: 1234)
+        var reads = 0
+        func unexpectedBody() -> String { reads += 1; return "Display is turned on" }
+        for (process, category) in [("anotherApp","Standard"), ("other","systemLoad"), ("powerd","Standard"),
+                                    ("WindowServer","displayState"), ("loginwindow","sleepWake")] {
+            #expect(Scan.archiveEvent(date: date, process: process, category: category, message: unexpectedBody()) == nil)
+        }
+        #expect(reads == 0)
+        for (process, category, msg, expected): (String, String, String, ScreenLogSignal?) in [
+            ("powerd", "displayState", "DesktopMode set 0 with battery 0", .desktopExternalDisplay(on: false)),
+            ("powerd", "systemLoad", "displayOff:0", .systemDisplayOff(off: false)),
+            ("powerd", "sleepWake", "Entering Sleep", .powerDisplay(on: false)),
+            ("powerd", "sleepWake", "Wake from Normal Sleep", .powerDisplay(on: true)),
+            ("powerd", "sleepWake", "DarkWake from Normal Sleep", nil),
+            ("WindowServer", "DisplayState", "IOMFBDisplay::set_display_state display_id=17 target_state=on", .physicalDisplay(displayID: 17, on: true)),
+            ("WindowServer", "DisplayState", "VirtualDisplay::set_display_state display_id=17 target_state=on", nil),
+            ("loginwindow", "Standard", "sendDistributedNotification: com.apple.screenIsLocked", .screenLock(locked: true)),
+            ("loginwindow", "Standard", "setNotifySharedSpace: com.apple.sessionagent.screenIsLocked, to value:0", .screenLock(locked: false)),
+            ("loginwindow", "Standard", "sendDistributedNotification: com.apple.screensaver.didstart", .screenSaver(active: true)),
+            ("loginwindow", "Standard", "sendDistributedNotification: com.apple.screensaver.didstop", .screenSaver(active: false)),
+            ("loginwindow", "Standard", "irrelevant com.apple.screenIsLocked", nil)
+        ] {
+            #expect(Scan.archiveEvent(date: date, process: process, category: category, message: msg)
+                == expected.map { ScreenLogEvent(date: date, signal: $0) })
+        }
+    }
+
+    @Test("Incremental coverage requires every instant including the overlap, with no gap tolerance")
+    func incrementalCoverage() {
+        func span(_ s: Double, _ e: Double) -> ScreenOnInterval { .init(start: s, end: e) }
+        func covered(_ active: [ScreenOnInterval], _ inactive: [ScreenOnInterval]) -> Bool {
+            AttendanceStore.covers(start: 0, end: 900, active: active, inactive: inactive)
+        }
+        #expect(covered([span(-120, 901)], []))
+        #expect(covered([], [span(0, 900)]))
+        #expect(covered([span(-1, 400), span(800, 910)], [span(399, 800)]))
+        #expect(!covered([span(0, 400), span(800, 910)], [span(400.001, 800)]))
+        #expect(!covered([span(0.001, 900)], []))
+        #expect(!covered([], [span(-1, 899.999), span(900, 905)]))
+        #expect(!covered([span(-1000, -1), span(900, 950)], []))
+        #expect(!covered([], []))
+    }
+
+    @Test("A covered increment leaves the original merge in charge at the retention boundary")
+    func coveredIncrementAtRetentionBoundary() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(), t = now.timeIntervalSince1970
+        let cutoff = t - Double(AttendanceStore.retentionDays) * 86_400
+        let ledger = AttendanceLedgerFile(screenIntervals: [.init(start: cutoff - 30, end: cutoff - 1),
+                                                           .init(start: t - 1020, end: t)],
+                                         lastBackfillTimestamp: t - 900)
+        try JSONEncoder().encode(ledger).write(to: root.appendingPathComponent(AttendanceStore.ledgerFilename))
+        let store = AttendanceStore()
+        _ = store.configure(dataDirectory: root.path, now: now.addingTimeInterval(-60))
+        #expect(!store.completeCoveredIncrement(since: now.addingTimeInterval(-1020), through: now))
+        #expect(store.lastBackfillTimestamp == t - 900)
+    }
+
+    @Test("Skipping a covered increment preserves daily totals, protected intervals and Wi-Fi facts; force and upgrade still scan")
+    func coveredIncrementMatchesArchive() throws {
+        final class Archive: ScreenLogBackfilling, @unchecked Sendable {
+            let lock = NSLock()
+            var calls = 0
+            func collectIntervals(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval] {
+                lock.withLock { calls += 1 }
+                return [.init(start: since.timeIntervalSince1970, end: until.timeIntervalSince1970)]
+            }
+        }
+        let cal = makeShanghaiCalendar(), now = makeDate(2026, 12, 7, 14, 0, cal: cal)
+        let t = now.timeIntervalSince1970, start = t - 1020
+        let active = [ScreenOnInterval(start: start, end: t - 650), .init(start: t - 450, end: t)]
+        let inactive = [ScreenOnInterval(start: t - 650, end: t - 450)]
+        for mode in ["covered", "full", "upgrade", "gap"] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let file = root.appendingPathComponent(AttendanceStore.ledgerFilename)
+            let cut = mode == "gap" ? [ScreenOnInterval(start: t - 649, end: t - 450)] : inactive
+            let wifi = [WifiScreenInterval(start: t - 350, end: t - 60, ssid: "Office")]
+            let seed = AttendanceLedgerFile(screenIntervals: active, liveInactiveIntervals: cut,
+                lastBackfillTimestamp: t - 900, backfillVersion: mode == "upgrade" ? 1 : 2,
+                companySSIDs: ["Office"], wifiScreenIntervals: wifi)
+            try JSONEncoder().encode(seed).write(to: file)
+            let reference = AttendanceStore(calendar: cal)
+            _ = reference.configure(dataDirectory: root.path, now: now)
+            if mode == "covered" {
+                _ = reference.mergeBackfillIntervals([.init(start: start, end: t)], through: now)
+            }
+            let archive = Archive()
+            let server = AttendanceServer(calendar: cal, screenProbe: StubScreenProbe(true),
+                keyboardProbe: StubKeyboardProbe(nil), wifiProbe: StubWifiProbe(), logBackfiller: archive,
+                writer: { _ in }, enableTimers: false, now: now)
+            server.handleMessageSync(["method": "plugin.handshake", "params": ["dataDirectory": root.path]], now: now)
+            server.runBackfillSync(now: now, fullLookback: mode == "full")
+            server.handleMessageSync(["method": "plugin.shutdown"], now: now)
+            #expect(archive.lock.withLock { archive.calls } == (mode == "covered" ? 0 : 1))
+            let stored = AttendanceStore(calendar: cal)
+            _ = stored.configure(dataDirectory: root.path, now: now)
+            #expect(stored.lastBackfillTimestamp == t)
+            #expect(stored.wifiScreenIntervals == wifi)
+            if mode == "gap" { #expect(stored.screenIntervals.first?.end == t - 649) }
+            if mode == "covered" {
+                #expect(stored.screenIntervals == reference.screenIntervals)
+                #expect(stored.liveInactiveIntervals == reference.liveInactiveIntervals)
+                #expect(stored.dailyScreenSummary(for: "2026-12-07", now: now) == reference.dailyScreenSummary(for: "2026-12-07", now: now))
+            }
+        }
+    }
+
     @Test("Pmset fallback parser handles Display on/off, Sleep, Wake, and ignores DarkWake")
     func pmsetLogParser() {
         let cal = makeShanghaiCalendar()
@@ -373,7 +543,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.2.0")
+        #expect(hs["pluginVersion"] as? String == "1.3.0")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -397,10 +567,12 @@ struct AttendanceCoreTests {
         let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
         let popHero = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-today-hero" })
         let popHeroActions = try #require(popHero["actions"] as? [[String: Any]])
-        #expect(popHeroActions.count == 1)
+        #expect(popHeroActions.count == 2) // Punch (primary) + Auto-Fill (secondary) inside Hero
         #expect(popHeroActions[0]["id"] as? String == "punch")
         #expect(popHeroActions[0]["title"] as? String == "打卡")
         #expect(popHeroActions[0]["style"] as? String == "primary")
+        #expect(popHeroActions[1]["id"] as? String == "auto-fill-missing")
+        #expect(popHeroActions[1]["style"] as? String == "secondary")
         #expect(!popJSON.contains("\"form\""))
         #expect(countPrimaryActions(in: pop) <= 1)
 
@@ -500,7 +672,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.2.0")
+        #expect(manifest["version"] as? String == "1.3.0")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let permissions = try #require(manifest["permissions"] as? [[String: Any]])
         let permKinds = permissions.compactMap { $0["kind"] as? String }
@@ -679,11 +851,12 @@ struct AttendanceCoreTests {
             "params": ["actionId": "edit-day-2026-12-06", "payload": ["date": "2026-12-06", "values": ["clockIn": "10:00", "clockOut": "16:00"]]],
         ], now: now)
 
-        // Verify popover shows auto-fill action for ONLY the 3 fillable weekdays (Dec 2, Dec 3, Dec 7) — Sat Dec 5 excluded!
+        // Verify popover shows auto-fill action inside Hero actions for ONLY the 3 fillable weekdays (Dec 2, Dec 3, Dec 7) — Sat Dec 5 excluded!
         server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "popover.render", "params": [:]], now: now)
         let popBefore = try #require(recorder.response(for: 4))
         let popJSON = String(decoding: try JSONSerialization.data(withJSONObject: popBefore), as: UTF8.self)
-        #expect(popJSON.contains("一键补考勤 (3)"))
+        #expect(popJSON.contains("补卡 (3)"))
+        #expect(!popJSON.contains("attendance-popover-autofill"))
         #expect(!popJSON.contains("\"form\""))
 
         // Trigger one-click auto-fill!
@@ -1341,7 +1514,7 @@ struct AttendanceCoreTests {
         let popAfter = try #require(recorder.response(for: 4))
         let popAfterJSON = String(decoding: try JSONSerialization.data(withJSONObject: popAfter), as: UTF8.self)
         #expect(popAfterJSON.contains("undo-auto-fill"))
-        #expect(!popAfterJSON.contains("一键补考勤 ("))
+        #expect(!popAfterJSON.contains("补卡 ("))
         #expect(!popAfterJSON.contains("\"form\""))
     }
 
@@ -1582,6 +1755,281 @@ struct AttendanceCoreTests {
         ], now: now.addingTimeInterval(70))
         #expect(hostWifi.methods().contains("host.wifi.requestAuthorization"))
     }
+
+    @Test("Host v2.7.1 UI: popover fits <=460pt budget, deduplicates today, declares optical units, activityState, truncation, and WFH single-day reference")
+    func host271PopoverBudgetUnitsActivityStateAndWFHReference() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 10, 14, 30, cal: cal) // Thursday
+        let store = AttendanceStore(calendar: cal)
+        store.setInstalledDateKey("2026-12-01")
+
+        // Seed 4 past weekdays + today
+        for day in [4, 7, 8, 9] {
+            _ = store.editDay(
+                dateRaw: String(format: "2026-12-%02d", day),
+                clockInRaw: "09:00",
+                clockOutRaw: "18:30",
+                now: now
+            )
+        }
+        // Dec 10 (today): punched in at 09:00 + 2nd punch at 11:00
+        _ = store.punch(now: makeDate(2026, 12, 10, 9, 0, cal: cal))
+        _ = store.punch(now: makeDate(2026, 12, 10, 11, 0, cal: cal))
+
+        // Add an eligible past blank workday (Dec 3) with office screen time so Hero shows 2nd action "补卡 (1)"
+        for m in 0...540 {
+            store.recordLiveScreenSample(
+                isScreenOn: true,
+                wifiSSID: "VeryLongEnterpriseOfficeWiFi-5GHz",
+                at: makeDate(2026, 12, 3, 9, 0, cal: cal).addingTimeInterval(TimeInterval(m * 60))
+            )
+        }
+        // Add a WFH weekday (Dec 2) with ONLY Home-5G screen time (09:30–18:20)
+        for m in 0...530 {
+            store.recordLiveScreenSample(
+                isScreenOn: true,
+                wifiSSID: "Home-5G",
+                at: makeDate(2026, 12, 2, 9, 30, cal: cal).addingTimeInterval(TimeInterval(m * 60))
+            )
+        }
+        _ = store.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 10_000, bootTimeSeconds: 100), at: now.addingTimeInterval(-60))
+        _ = store.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 12_345, bootTimeSeconds: 100), at: now)
+
+        store.addCompanySSID("VeryLongEnterpriseOfficeWiFi-5GHz")
+
+        let summary = store.monthlySummary(for: YearMonth(year: 2026, month: 12), now: now)
+        #expect(summary.fillableMissingDaysCount == 1) // Only Dec 3 (office), NOT Dec 2 (WFH Home-5G)!
+
+        let wifiMatched = AttendanceWifiScopeState(
+            companySSIDs: store.companySSIDs,
+            hardware: AttendanceWifiStatus(
+                interfaceName: "en0",
+                isPowerOn: true,
+                currentSSID: "VeryLongEnterpriseOfficeWiFi-5GHz",
+                savedSSIDs: ["VeryLongEnterpriseOfficeWiFi-5GHz"],
+                locationAuthStatus: .authorized
+            )
+        )
+
+        // 1. Popover height budget & Hero 2-action & recent deduplication
+        let pop = AttendancePresenter.popoverDocument(
+            summary: summary,
+            wifiScope: wifiMatched,
+            banner: nil,
+            isBackfilling: false,
+            locale: .zhHans,
+            calendar: cal
+        )
+        let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
+        #expect(popBlocks.count == 3) // hero + 2x2 bento + recent (NO orphan autofill block!)
+        let hero = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-today-hero" })
+        let heroActions = try #require(hero["actions"] as? [[String: Any]])
+        #expect(heroActions.count == 2)
+        #expect(heroActions[0]["id"] as? String == "punch")
+        #expect(heroActions[1]["id"] as? String == "auto-fill-missing")
+        #expect(heroActions[1]["title"] as? String == "补卡 (1)")
+
+        let recentBlock = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-popover-recent" })
+        let recentRows = try #require(recentBlock["rows"] as? [[String: Any]])
+        #expect(recentRows.count == 3)
+        #expect(!recentRows.contains { ($0["id"] as? String) == "day-2026-12-10" }) // Today NOT duplicated!
+        #expect(estimatePopoverHeightPt(popBlocks) <= 460)
+
+        // Even worst-case with Wi-Fi auth strip + undo banner stays <= 516pt zero-scroll limit!
+        let wifiDenied = AttendanceWifiScopeState(
+            companySSIDs: store.companySSIDs,
+            hardware: AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: nil, savedSSIDs: [], locationAuthStatus: .denied)
+        )
+        let popAuth = AttendancePresenter.popoverDocument(
+            summary: summary,
+            wifiScope: wifiDenied,
+            banner: nil,
+            locale: .zhHans,
+            calendar: cal
+        )
+        let popAuthBlocks = try #require(popAuth["blocks"] as? [[String: Any]])
+        #expect(estimatePopoverHeightPt(popAuthBlocks) <= 516)
+
+        // 2. Optical `unit` on hours & Chinese keystrokes, plus long SSID display-width truncation
+        let kpiBlock = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })
+        let kpiItems = try #require(kpiBlock["items"] as? [[String: Any]])
+        let avgCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-monthly-avg" })
+        let screenCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-today-screen" })
+        let keysCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-today-keystrokes" })
+        #expect(avgCard["unit"] as? String == "h")
+        #expect(keysCard["unit"] as? String == "次")
+        #expect((screenCard["detail"] as? String)?.contains("…") == true) // Long SSID cleanly truncated!
+        #expect(AttendancePresenter.truncateDisplayWidth("Corp-5G", maxUnits: 12) == "Corp-5G")
+        #expect(AttendancePresenter.truncateDisplayWidth("超长公司无线网络名称测试", maxUnits: 10) == "超长公司无…")
+
+        // 3. `ui.activityState`: "running" during unrestricted backfill when screen data not yet ready
+        let emptyStore = AttendanceStore(calendar: cal)
+        let emptySummary = emptyStore.monthlySummary(for: YearMonth(year: 2026, month: 12), now: now)
+        let popBackfilling = AttendancePresenter.popoverDocument(
+            summary: emptySummary,
+            wifiScope: .unrestricted,
+            isBackfilling: true,
+            locale: .zhHans,
+            calendar: cal
+        )
+        let bfBlocks = try #require(popBackfilling["blocks"] as? [[String: Any]])
+        let bfKPIs = try #require(bfBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })
+        let bfItems = try #require(bfKPIs["items"] as? [[String: Any]])
+        let bfScreen = try #require(bfItems.first { ($0["id"] as? String) == "kpi-today-screen" })
+        #expect(bfScreen["state"] as? String == "running")
+
+        // 4. Main page places Daily Bars BEFORE Office Wi-Fi Scope, and exposes WFH local screen reference in single-day edit
+        let page = AttendancePresenter.pageDocument(
+            summary: summary,
+            wifiScope: wifiMatched,
+            currentMonth: YearMonth(year: 2026, month: 12),
+            banner: nil,
+            locale: .zhHans,
+            now: now,
+            calendar: cal
+        )
+        let pageBlocks = try #require(page["blocks"] as? [[String: Any]])
+        let barsIdx = try #require(pageBlocks.firstIndex { ($0["id"] as? String) == "attendance-daily-bars" })
+        let wifiIdx = try #require(pageBlocks.firstIndex { ($0["id"] as? String) == "attendance-company-wifi" })
+        #expect(barsIdx < wifiIdx)
+
+        // Single-day WFH fallback reference on Dec 2 (Home-5G) works while batch auto-fill still ignores it
+        let wfhFill = store.editDay(dateRaw: "2026-12-02", clockInRaw: "", clockOutRaw: "", useScreenTimes: true, now: now)
+        let wfhRec = try #require(try? wfhFill.get())
+        #expect(wfhRec.clockInMinutes == 9 * 60 + 30)
+        #expect(wfhRec.clockOutMinutes == 18 * 60 + 20)
+    }
+
+    @Test("Server v2.7.1 optimizations: Wi-Fi TTL cache, menu bar push deduplication, and host.schedule midnight rollover")
+    func serverWifiCacheMenuBarDedupAndHostSchedule() throws {
+        let cal = makeShanghaiCalendar()
+        let startNow = makeDate(2026, 12, 9, 9, 0, cal: cal)
+        let recorder = MessageRecorder()
+
+        final class HostMock: @unchecked Sendable {
+            private let lock = NSLock()
+            var wifiStatusCalls = 0
+            var scheduleSetParams: [[String: Any]] = []
+
+            func call(_ method: String, _ params: [String: Any]) -> [String: Any]? {
+                lock.withLock {
+                    if method == "host.wifi.status" {
+                        wifiStatusCalls += 1
+                        return [
+                            "authorizationStatus": "authorized",
+                            "interfaceName": "en0",
+                            "powerOn": true,
+                            "ssid": "Corp-5G",
+                            "savedSSIDs": ["Corp-5G"],
+                        ]
+                    }
+                    if method == "host.schedule.set" {
+                        scheduleSetParams.append(params)
+                        return ["id": params["id"] as? String ?? "", "nextFireAt": "2026-12-10T00:01:00+08:00"]
+                    }
+                    return nil
+                }
+            }
+
+            func counts() -> (wifi: Int, schedules: [[String: Any]]) {
+                lock.withLock { (wifiStatusCalls, scheduleSetParams) }
+            }
+        }
+
+        let host = HostMock()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: StubWifiProbe(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: nil, savedSSIDs: [], locationAuthStatus: .notDetermined)),
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            hostCaller: { host.call($0, $1) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: startNow
+        )
+
+        // 1. Handshake with host.wifi + host.schedule registers daily 00:01 midnight rollover schedule
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": ["host.wifi", "host.schedule"]],
+        ], now: startNow)
+        let afterHS = host.counts()
+        #expect(afterHS.wifi == 1)
+        #expect(afterHS.schedules.count == 1)
+        #expect(afterHS.schedules.first?["id"] as? String == "midnight-rollover")
+        #expect(afterHS.schedules.first?["kind"] as? String == "daily")
+        #expect(afterHS.schedules.first?["hour"] as? Int == 0)
+        #expect(afterHS.schedules.first?["minute"] as? Int == 1)
+
+        // 2. Back-to-back renders within 8s TTL MUST reuse cached Wi-Fi status without extra host.wifi.status RPCs!
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: startNow.addingTimeInterval(1))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "popover.render", "params": [:]], now: startNow.addingTimeInterval(2))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "menubar.render", "params": [:]], now: startNow.addingTimeInterval(3))
+        #expect(host.counts().wifi == 1)
+
+        // forceRefresh bypasses cache immediately
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "page.render", "params": ["forceRefresh": true]], now: startNow.addingTimeInterval(4))
+        #expect(host.counts().wifi == 2)
+
+        // 3. Menu bar push deduplication: identical state does not emit duplicate host.menubar.push
+        recorder.clear()
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "page.render", "params": ["forceRefresh": true]], now: startNow.addingTimeInterval(5))
+        let dupPushes = recorder.all().filter { ($0["method"] as? String) == "host.menubar.push" }
+        #expect(dupPushes.isEmpty)
+
+        // 4. Punch twice on Dec 9 (09:00 and 18:30), then receive host.schedule's `plugin.scheduleFired` on Dec 10 08:30 ->
+        //    settles Dec 9 (9.5h) into monthly average and pushes fresh menu bar immediately!
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.action", "params": ["actionId": "punch"]], now: makeDate(2026, 12, 9, 9, 0, cal: cal))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "page.action", "params": ["actionId": "punch"]], now: makeDate(2026, 12, 9, 18, 30, cal: cal))
+
+        recorder.clear()
+        let nextMorning = makeDate(2026, 12, 10, 8, 30, cal: cal)
+        server.handleMessageSync([
+            "jsonrpc": "2.0",
+            "method": "plugin.scheduleFired",
+            "params": ["id": "midnight-rollover", "scheduledFor": "2026-12-10T00:01:00+08:00", "lateBySeconds": 30540, "missedSlots": 1, "coalesced": false],
+        ], now: nextMorning)
+        let rolloverPushes = recorder.all().filter { ($0["method"] as? String) == "host.menubar.push" }
+        #expect(rolloverPushes.count == 1)
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "page.render", "params": [:]], now: nextMorning)
+        let pageNextDay = try #require(recorder.response(for: 9))
+        let pageBlocks = try #require(pageNextDay["blocks"] as? [[String: Any]])
+        let kpis = try #require(pageBlocks.first { ($0["id"] as? String) == "attendance-kpis" })
+        let items = try #require(kpis["items"] as? [[String: Any]])
+        let avgCard = try #require(items.first { ($0["id"] as? String) == "kpi-monthly-avg" })
+        #expect(avgCard["value"] as? String == "9.5h")
+    }
+}
+
+/// Conservative v2.7.1 §5.1 380pt popover height estimator matching `plugin-visual-spec.md`.
+private func estimatePopoverHeightPt(_ blocks: [[String: Any]]) -> Int {
+    guard !blocks.isEmpty else { return 0 }
+    var total = 0
+    for block in blocks {
+        let type = block["type"] as? String ?? ""
+        switch type {
+        case "hero":
+            total += 90
+        case "metrics":
+            let count = (block["items"] as? [[String: Any]])?.count ?? 0
+            let rows = max(1, (count + 1) / 2)
+            total += rows * 76 + max(0, rows - 1) * 6
+        case "actions":
+            total += 28
+        case "callout", "empty":
+            total += 68
+        case "list":
+            let hasTitle = (block["title"] as? String)?.isEmpty == false
+            let rows = (block["rows"] as? [[String: Any]])?.count ?? 0
+            total += 20 + (hasTitle ? 22 : 0) + min(rows, 9) * 40
+        default:
+            total += 60
+        }
+    }
+    return total + max(0, blocks.count - 1) * 8
 }
 
 private func countPrimaryActions(in document: [String: Any]) -> Int {

@@ -12,6 +12,11 @@ public final class AttendanceServer: @unchecked Sendable {
     public typealias LineWriter = @Sendable ([String: Any]) -> Void
     public typealias HostCaller = @Sendable (String, [String: Any]) -> [String: Any]?
 
+    private static let wifiCacheTTLSeconds: TimeInterval = 8.0
+    private static let activeSampleIntervalSeconds: TimeInterval = 15.0
+    private static let idleSampleIntervalSeconds: TimeInterval = 30.0
+    private static let midnightScheduleID = "midnight-rollover"
+
     private let writeLock = NSLock()
     private let stateLock = NSLock()
     private let hostCallLock = NSLock()
@@ -32,11 +37,16 @@ public final class AttendanceServer: @unchecked Sendable {
     private var lastObservedDateKey: String
     private var lastObservedMonth: YearMonth
     private var hostSupportsWifiRPC = false
+    private var hostSupportsScheduleRPC = false
     private var wifiHardwareStatus: AttendanceWifiStatus
+    private var lastWifiRefreshAt: Date = .distantPast
+    private var lastMenuBarSignature: String?
+    private var pendingKeystrokePush = false
     private var banner: StatusBanner?
     private var lastAutoFillUndo: [String: DailyAttendanceRecord?]?
     private var lastQuickAddedCompanySSID: String?
     private var sampleTimer: DispatchSourceTimer?
+    private var currentTimerIntervalSeconds: TimeInterval = 0
     private var backfillInFlight = false
     private var lastBackfillAttemptAt: Date = .distantPast
     private var lastMinuteBucket: Int = -1
@@ -108,10 +118,11 @@ public final class AttendanceServer: @unchecked Sendable {
 
     /// Runs a synchronous historical screen-on backfill (used by tests or explicit sync).
     public func runBackfillSync(now: Date = .now, fullLookback: Bool = false) {
-        let isOn = screenProbe.isScreenActivelyOn()
         let needsUpgrade = stateLock.withLock { store.needsBackfillUpgrade }
         let since = computeBackfillStart(now: now, fullLookback: fullLookback || needsUpgrade)
-        let intervals = logBackfiller.collectIntervals(since: since, until: now, isCurrentlyOn: isOn)
+        if !fullLookback, stateLock.withLock({ store.completeCoveredIncrement(since: since, through: now) }) { return }
+        let isOn = screenProbe.isScreenActivelyOn()
+        guard let intervals = logBackfiller.completedScan(since: since, until: now, isCurrentlyOn: isOn) else { return }
         let changed = stateLock.withLock {
             store.mergeBackfillIntervals(
                 intervals,
@@ -152,11 +163,15 @@ public final class AttendanceServer: @unchecked Sendable {
             let dataDirectory = params["dataDirectory"] as? String
             let hostCaps = params["hostCapabilities"] as? [String] ?? []
             let supportsHostWifi = hostCaps.contains("host.wifi")
+            let supportsHostSchedule = hostCaps.contains("host.schedule")
             let baseWifi = wifiProbe.currentStatus()
             let loadWarning: String? = stateLock.withLock {
                 locale = incomingLocale
                 hostSupportsWifiRPC = supportsHostWifi
+                hostSupportsScheduleRPC = supportsHostSchedule
                 wifiHardwareStatus = applyHostWifiCapabilityFallback(baseWifi, supportsHostWifi: supportsHostWifi)
+                lastWifiRefreshAt = .distantPast
+                lastMenuBarSignature = nil
                 let currentMonth = YearMonth(date: now, calendar: store.calendar)
                 selectedMonth = currentMonth
                 lastObservedMonth = currentMonth
@@ -164,7 +179,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 return store.configure(dataDirectory: dataDirectory, now: now)
             }
 
-            // Reply to handshake immediately before issuing any outbound Host RPC (`host.wifi.status`).
+            // Reply to handshake immediately before issuing any outbound Host RPC (`host.wifi.status` / `host.schedule.set`).
             sendResponse(id: requestID, result: [
                 "protocolVersion": 1,
                 "pluginID": AttendancePresenter.pluginID,
@@ -173,19 +188,23 @@ public final class AttendanceServer: @unchecked Sendable {
             ])
 
             if supportsHostWifi {
-                refreshWifiStatus(requestAuthorization: false)
+                refreshWifiStatus(requestAuthorization: false, force: true, now: now)
+            }
+            if supportsHostSchedule {
+                registerMidnightSchedule()
             }
 
             // Record an immediate live display + Wi-Fi + anonymous keyboard counter sample.
             let isOn = screenProbe.isScreenActivelyOn()
             let keyReading = keyboardProbe.currentReading()
-            stateLock.withLock {
+            let isOfficeScoped: Bool = stateLock.withLock {
                 let currentSSID = wifiHardwareStatus.isPowerOn ? wifiHardwareStatus.currentSSID : nil
                 _ = store.recordLiveScreenSample(isScreenOn: isOn, wifiSSID: currentSSID, at: now)
                 if let keyReading {
                     _ = store.recordKeyboardSample(keyReading, at: now)
                 }
                 lastMinuteBucket = Int(now.timeIntervalSince1970 / 60)
+                return store.isOfficeWifiScoped
             }
 
             if let loadWarning {
@@ -198,26 +217,33 @@ public final class AttendanceServer: @unchecked Sendable {
                     "Attendance v\(AttendancePresenter.pluginVersion) ready"
                 )
             )
-            pushUpdates(now: now, target: "all")
+            pushUpdates(now: now, target: "all", forceMenuBar: true)
 
             if enableTimers {
                 wifiProbe.startMonitoring { [weak self] in
                     guard let self else { return }
                     self.workQueue.async {
-                        self.sampleLiveScreen(now: .now, shouldPush: true, refreshWifi: true)
+                        self.sampleLiveScreen(now: .now, shouldPush: true, refreshWifi: true, forceWifiRefresh: true)
                     }
                 }
-                triggerAsyncBackfill(now: now, fullLookback: true)
-                startTimer()
+                if !isOfficeScoped {
+                    triggerAsyncBackfill(now: now, fullLookback: false)
+                }
+                scheduleTimer(active: isOn)
             }
 
         case "plugin.localeChanged":
             let incomingLocale = AttendanceLocale(raw: params["locale"] as? String)
             stateLock.withLock { locale = incomingLocale }
-            pushUpdates(now: now, target: "all")
+            pushUpdates(now: now, target: "all", forceMenuBar: true)
 
         case "plugin.optionsChanged":
-            pushUpdates(now: now, target: "all")
+            pushUpdates(now: now, target: "all", forceMenuBar: true)
+
+        case "plugin.scheduleFired":
+            // Host v2.0+/v2.7.1 sleep-aware midnight rollover trigger (coalesced after overnight sleep).
+            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: false)
+            pushUpdates(now: now, target: "all", forceMenuBar: true)
 
         case "menubar.render":
             sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true)
@@ -244,6 +270,7 @@ public final class AttendanceServer: @unchecked Sendable {
                     summary: summary,
                     wifiScope: wifiScope,
                     banner: banner,
+                    isBackfilling: backfillInFlight,
                     locale: locale,
                     calendar: store.calendar
                 )
@@ -252,7 +279,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
         case "page.render":
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
-            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true)
+            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true, forceWifiRefresh: forceRefresh)
             if forceRefresh {
                 if enableTimers {
                     triggerAsyncBackfill(now: now, fullLookback: true)
@@ -485,7 +512,7 @@ public final class AttendanceServer: @unchecked Sendable {
             handleRequestWifiAuth(requestID: requestID, now: now)
 
         case "refresh-wifi":
-            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true)
+            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true, forceWifiRefresh: true)
             pushUpdates(now: now, target: "popover")
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
@@ -561,7 +588,7 @@ public final class AttendanceServer: @unchecked Sendable {
     // MARK: - Company Wi-Fi Scope Actions
 
     private func handleAddCurrentCompanyWifi(requestID: Any?, payload: [String: Any], now: Date) {
-        refreshWifiStatus(requestAuthorization: false)
+        refreshWifiStatus(requestAuthorization: false, force: true, now: now)
         let explicitSSID = AttendanceWifiSSIDMatcher.normalize(payload["ssid"] as? String)
 
         let (addedInfo, loc) = stateLock.withLock { () -> ((ssid: String, alreadyPresent: Bool)?, AttendanceLocale) in
@@ -616,13 +643,14 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func handleRemoveCurrentCompanyWifi(requestID: Any?, payload: [String: Any], now: Date) {
         let explicitSSID = AttendanceWifiSSIDMatcher.normalize(payload["ssid"] as? String)
-        let (removed, loc) = stateLock.withLock { () -> (String?, AttendanceLocale) in
+        let (removed, loc, becameUnrestricted) = stateLock.withLock { () -> (String?, AttendanceLocale, Bool) in
             syncCalendarRolloverLocked(now: now)
             lastAutoFillUndo = nil
             lastQuickAddedCompanySSID = nil
+            let wasScoped = store.isOfficeWifiScoped
             let target = explicitSSID ?? wifiHardwareStatus.currentSSID
             guard let target, store.removeCompanySSID(target) else {
-                return (nil, locale)
+                return (nil, locale, false)
             }
             banner = StatusBanner(
                 title: locale.t("已移出公司 Wi-Fi「\(target)」", "Removed \"\(target)\""),
@@ -631,45 +659,53 @@ public final class AttendanceServer: @unchecked Sendable {
                     : locale.t("「\(target)」已移出名单，连接该 Wi-Fi 时不再计入在司亮屏。", "\"\(target)\" removed; screen time on it won't count as office time."),
                 tone: "neutral"
             )
-            return (target, locale)
+            return (target, locale, wasScoped && !store.isOfficeWifiScoped)
         }
         if let removed {
             sendLog(level: "info", message: loc.t("已移出公司 Wi-Fi：\(removed)", "Removed office Wi-Fi: \(removed)"))
+        }
+        if becameUnrestricted && enableTimers {
+            triggerAsyncBackfill(now: now, fullLookback: false)
         }
         pushUpdates(now: now, target: "all")
         sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
     }
 
     private func handleUndoAddCompanyWifi(requestID: Any?, now: Date) {
-        let (removed, loc) = stateLock.withLock { () -> (String?, AttendanceLocale) in
+        let (removed, loc, becameUnrestricted) = stateLock.withLock { () -> (String?, AttendanceLocale, Bool) in
             guard let target = lastQuickAddedCompanySSID else {
                 banner = nil
-                return (nil, locale)
+                return (nil, locale, false)
             }
+            let wasScoped = store.isOfficeWifiScoped
             _ = store.removeCompanySSID(target)
             lastQuickAddedCompanySSID = nil
             banner = nil
-            return (target, locale)
+            return (target, locale, wasScoped && !store.isOfficeWifiScoped)
         }
         if let removed {
             sendLog(level: "info", message: loc.t("已撤销添加公司 Wi-Fi：\(removed)", "Undid adding office Wi-Fi: \(removed)"))
+        }
+        if becameUnrestricted && enableTimers {
+            triggerAsyncBackfill(now: now, fullLookback: false)
         }
         pushUpdates(now: now, target: "all")
         sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
     }
 
     private func handleEditCompanyWifis(requestID: Any?, payload: [String: Any], now: Date) {
-        refreshWifiStatus(requestAuthorization: false)
+        refreshWifiStatus(requestAuthorization: false, force: true, now: now)
         let values = payload["values"] as? [String: Any] ?? payload
         let rawText = (values["companySSIDs"] as? String) ?? ""
         let addCurrent = boolValue(values["addCurrentWifi"])
         let pickSaved = (values["pickSavedWifi"] as? String) ?? ""
         let clearAll = boolValue(values["clearCompanyWifis"])
 
-        let (updated, loc) = stateLock.withLock { () -> ([String], AttendanceLocale) in
+        let (updated, loc, becameUnrestricted) = stateLock.withLock { () -> ([String], AttendanceLocale, Bool) in
             syncCalendarRolloverLocked(now: now)
             lastAutoFillUndo = nil
             lastQuickAddedCompanySSID = nil
+            let wasScoped = store.isOfficeWifiScoped
             let next = store.updateCompanySSIDs(
                 rawText: rawText,
                 addCurrentSSID: addCurrent,
@@ -696,18 +732,21 @@ public final class AttendanceServer: @unchecked Sendable {
                     tone: "success"
                 )
             }
-            return (next, locale)
+            return (next, locale, wasScoped && next.isEmpty)
         }
 
         let desc = updated.isEmpty ? loc.t("清空（全部亮屏）", "cleared (all screen time)") : updated.joined(separator: ", ")
         sendLog(level: "info", message: loc.t("公司 Wi-Fi 名单已更新：\(desc)", "Updated office Wi-Fi list: \(desc)"))
         sampleLiveScreen(now: now, shouldPush: false, refreshWifi: false)
+        if becameUnrestricted && enableTimers {
+            triggerAsyncBackfill(now: now, fullLookback: false)
+        }
         pushUpdates(now: now, target: "all")
         sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
     }
 
     private func handleRequestWifiAuth(requestID: Any?, now: Date) {
-        refreshWifiStatus(requestAuthorization: true)
+        refreshWifiStatus(requestAuthorization: true, force: true, now: now)
         let loc = stateLock.withLock { () -> AttendanceLocale in
             syncCalendarRolloverLocked(now: now)
             lastAutoFillUndo = nil
@@ -763,12 +802,29 @@ public final class AttendanceServer: @unchecked Sendable {
         sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
     }
 
-    // MARK: - Background Sampling, Wi-Fi Refresh & Backfill
+    // MARK: - Background Sampling, Wi-Fi Refresh, Host Schedule & Backfill
 
-    private func refreshWifiStatus(requestAuthorization: Bool) {
+    private func registerMidnightSchedule() {
+        _ = callHostSync(
+            method: "host.schedule.set",
+            params: [
+                "id": Self.midnightScheduleID,
+                "kind": "daily",
+                "hour": 0,
+                "minute": 1,
+            ]
+        )
+    }
+
+    private func refreshWifiStatus(requestAuthorization: Bool, force: Bool = false, now: Date = .now) {
+        let (supportsHost, isFresh): (Bool, Bool) = stateLock.withLock {
+            let elapsed = now.timeIntervalSince(lastWifiRefreshAt)
+            let fresh = !requestAuthorization && !force && elapsed >= 0 && elapsed < Self.wifiCacheTTLSeconds
+            return (hostSupportsWifiRPC, fresh)
+        }
+        guard !isFresh else { return }
+
         let base = wifiProbe.currentStatus()
-        let supportsHost = stateLock.withLock { hostSupportsWifiRPC }
-
         let merged: AttendanceWifiStatus
         if supportsHost,
            let hostResult = callHostSync(
@@ -794,6 +850,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
         stateLock.withLock {
             wifiHardwareStatus = merged
+            lastWifiRefreshAt = now
         }
     }
 
@@ -820,27 +877,44 @@ public final class AttendanceServer: @unchecked Sendable {
         )
     }
 
-    private func sampleLiveScreen(now: Date, shouldPush: Bool, refreshWifi: Bool = true) {
+    private func sampleLiveScreen(
+        now: Date,
+        shouldPush: Bool,
+        refreshWifi: Bool = true,
+        forceWifiRefresh: Bool = false
+    ) {
         if refreshWifi {
-            refreshWifiStatus(requestAuthorization: false)
+            refreshWifiStatus(requestAuthorization: false, force: forceWifiRefresh, now: now)
         }
         let isOn = screenProbe.isScreenActivelyOn()
         let keyReading = keyboardProbe.currentReading()
-        let (dateChanged, stateTransitioned, keystrokeDelta, minuteChanged, isWorking) = stateLock.withLock { () -> (Bool, Bool, Int, Bool, Bool) in
+        let (dateChanged, stateTransitioned, minuteChanged, isWorking, hadPendingKeystrokes) = stateLock.withLock {
+            () -> (Bool, Bool, Bool, Bool, Bool) in
             let rolledOver = syncCalendarRolloverLocked(now: now)
             let currentSSID = wifiHardwareStatus.isPowerOn ? wifiHardwareStatus.currentSSID : nil
             let transitioned = store.recordLiveScreenSample(isScreenOn: isOn, wifiSSID: currentSSID, at: now)
             let delta = keyReading.map { store.recordKeyboardSample($0, at: now) } ?? 0
+            if delta > 0 {
+                pendingKeystrokePush = true
+            }
             store.flushIfDirty(now: now, minInterval: 60)
             let bucket = Int(now.timeIntervalSince1970 / 60)
             let minuteChanged = bucket != lastMinuteBucket
+            let hadKeys = pendingKeystrokePush
             if shouldPush {
                 lastMinuteBucket = bucket
             }
             let working = store.hasActiveLiveShift(at: now)
-            return (rolledOver, transitioned, delta, minuteChanged, working)
+            return (rolledOver, transitioned, minuteChanged, working, hadKeys)
         }
-        if shouldPush && (dateChanged || stateTransitioned || keystrokeDelta > 0 || (minuteChanged && (isWorking || isOn))) {
+        if enableTimers {
+            scheduleTimer(active: isOn)
+        }
+        // Avoid spamming host.ui.invalidate every 15s on keystroke deltas alone:
+        // push immediately on calendar rollover or screen/Wi-Fi transitions, and coalesce keystroke/elapsed updates to 1/min.
+        let needsPush = dateChanged || stateTransitioned || (minuteChanged && (isWorking || isOn || hadPendingKeystrokes))
+        if shouldPush && needsPush {
+            stateLock.withLock { pendingKeystrokePush = false }
             pushUpdates(now: now, target: "all")
         }
     }
@@ -865,7 +939,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func computeBackfillStart(now: Date, fullLookback: Bool) -> Date {
         let (lastWatermark, calendar) = stateLock.withLock { (store.lastBackfillTimestamp, store.calendar) }
-        if !fullLookback, let lastWatermark {
+        if !fullLookback, let lastWatermark, lastWatermark <= now.timeIntervalSince1970 {
             return Date(timeIntervalSince1970: max(0, lastWatermark - 120))
         }
         // Look back to at least 2 days before the start of the current month (capped at 35 days)
@@ -886,13 +960,18 @@ public final class AttendanceServer: @unchecked Sendable {
         guard shouldRun else { return }
 
         let since = computeBackfillStart(now: now, fullLookback: fullLookback || needsUpgrade)
+        if !fullLookback, stateLock.withLock({
+            guard store.completeCoveredIncrement(since: since, through: now) else { return false }
+            backfillInFlight = false
+            return true
+        }) { return }
         backfillQueue.async { [weak self] in
             guard let self else { return }
             let isOn = self.screenProbe.isScreenActivelyOn()
-            let intervals = self.logBackfiller.collectIntervals(since: since, until: now, isCurrentlyOn: isOn)
+            let intervals = self.logBackfiller.completedScan(since: since, until: now, isCurrentlyOn: isOn)
             let (changed, shutdown) = self.stateLock.withLock { () -> (Bool, Bool) in
                 self.backfillInFlight = false
-                guard !self.isShuttingDown else { return (false, true) }
+                guard !self.isShuttingDown, let intervals else { return (false, true) }
                 let didChange = self.store.mergeBackfillIntervals(
                     intervals,
                     windowStart: since,
@@ -901,28 +980,45 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
                 return (didChange, false)
             }
-            if !shutdown && changed {
-                self.pushUpdates(now: .now, target: "all")
+            if !shutdown {
+                // Always invalidate UI when backfill completes so any `state: "running"` indicator clears promptly.
+                self.pushUpdates(now: .now, target: "all", forceMenuBar: changed)
             }
         }
     }
 
-    private func startTimer() {
+    private func scheduleTimer(active: Bool) {
+        let interval = active ? Self.activeSampleIntervalSeconds : Self.idleSampleIntervalSeconds
+        let leeway: DispatchTimeInterval = active ? .seconds(2) : .seconds(5)
+        let shouldRebuild = stateLock.withLock { () -> Bool in
+            guard !isShuttingDown else { return false }
+            if sampleTimer != nil && currentTimerIntervalSeconds == interval {
+                return false
+            }
+            return true
+        }
+        guard shouldRebuild else { return }
+
         stopTimer()
         let source = DispatchSource.makeTimerSource(queue: workQueue)
-        source.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(1))
+        source.schedule(wallDeadline: .now() + interval, repeating: interval, leeway: leeway)
         source.setEventHandler { [weak self] in
             guard let self else { return }
             let now = Date()
             self.sampleLiveScreen(now: now, shouldPush: true)
             let shouldPeriodicBackfill = self.stateLock.withLock {
-                !self.isShuttingDown && now.timeIntervalSince(self.lastBackfillAttemptAt) >= 15 * 60
+                !self.isShuttingDown
+                    && !self.store.isOfficeWifiScoped
+                    && now.timeIntervalSince(self.lastBackfillAttemptAt) >= 15 * 60
             }
             if shouldPeriodicBackfill {
                 self.triggerAsyncBackfill(now: now, fullLookback: false)
             }
         }
-        stateLock.withLock { sampleTimer = source }
+        stateLock.withLock {
+            sampleTimer = source
+            currentTimerIntervalSeconds = interval
+        }
         source.resume()
     }
 
@@ -930,6 +1026,7 @@ public final class AttendanceServer: @unchecked Sendable {
         let existing = stateLock.withLock { () -> DispatchSourceTimer? in
             let current = sampleTimer
             sampleTimer = nil
+            currentTimerIntervalSeconds = 0
             return current
         }
         existing?.cancel()
@@ -948,6 +1045,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 wifiScope: wifiScope,
                 currentMonth: currentMonth,
                 banner: banner,
+                isBackfilling: backfillInFlight,
                 locale: locale,
                 now: now,
                 calendar: store.calendar
@@ -955,20 +1053,40 @@ public final class AttendanceServer: @unchecked Sendable {
         }
     }
 
-    private func pushUpdates(now: Date, target: String) {
-        let payload: [String: Any] = stateLock.withLock {
+    private func pushUpdates(now: Date, target: String, forceMenuBar: Bool = false) {
+        let (payload, shouldPushMenuBar): ([String: Any], Bool) = stateLock.withLock {
             syncCalendarRolloverLocked(now: now)
             let summary = store.monthlySummary(for: YearMonth(date: now, calendar: store.calendar), now: now)
             let wifiScope = currentWifiScopeLocked()
-            return AttendancePresenter.menuBarPayload(
+            let built = AttendancePresenter.menuBarPayload(
                 summary: summary,
                 wifiScope: wifiScope,
                 locale: locale,
                 calendar: store.calendar
             )
+            let signature = menuBarSignature(for: built)
+            let changed = forceMenuBar || signature != lastMenuBarSignature
+            if changed {
+                lastMenuBarSignature = signature
+            }
+            return (built, changed)
         }
-        sendNotification(method: "host.menubar.push", params: payload)
+        if shouldPushMenuBar {
+            sendNotification(method: "host.menubar.push", params: payload)
+        }
         sendNotification(method: "host.ui.invalidate", params: ["target": target])
+    }
+
+    private func menuBarSignature(for payload: [String: Any]) -> String {
+        let sym = payload["symbol"] as? String ?? ""
+        let compact = payload["compactText"] as? String ?? ""
+        let standard = payload["standardText"] as? String ?? ""
+        let detailed = payload["detailedText"] as? String ?? ""
+        let tone = payload["tone"] as? String ?? ""
+        let attention = (payload["needsAttention"] as? Bool) == true ? "1" : "0"
+        let gauge: String = (payload["gaugeFraction"] as? Double).map { String(Int(($0 * 100.0).rounded())) } ?? "-"
+        let tooltip = payload["tooltip"] as? String ?? ""
+        return "\(sym)|\(compact)|\(standard)|\(detailed)|\(tone)|\(attention)|\(gauge)|\(tooltip)"
     }
 
     // MARK: - Bidirectional Plugin -> Host RPC

@@ -232,6 +232,10 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
     public let isToday: Bool
     public let record: DailyAttendanceRecord?
     public let screen: DailyScreenSummary?
+    /// All-location screen summary exposed ONLY as an optional reference in single-day manual editing
+    /// when company Wi-Fi lock is active and the day has no office-Wi-Fi screen activity (e.g. WFH days).
+    /// Batch one-click auto-fill strictly ignores this field.
+    public let fallbackScreen: DailyScreenSummary?
     /// Live elapsed minutes since clock-in while today's workday is active.
     /// Under Plan A (continuous live tracking with midnight settlement), repeated punches on today
     /// record the latest punch without stopping live duration tracking.
@@ -245,6 +249,7 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
         isToday: Bool,
         record: DailyAttendanceRecord?,
         screen: DailyScreenSummary?,
+        fallbackScreen: DailyScreenSummary? = nil,
         liveWorkMinutes: Int?,
         keystrokes: Int? = nil
     ) {
@@ -253,6 +258,7 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
         self.isToday = isToday
         self.record = record
         self.screen = screen
+        self.fallbackScreen = fallbackScreen
         self.liveWorkMinutes = liveWorkMinutes
         self.keystrokes = keystrokes
     }

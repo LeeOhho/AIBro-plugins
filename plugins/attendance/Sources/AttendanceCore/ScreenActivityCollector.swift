@@ -1,3 +1,4 @@
+import AttendanceArchiveReader
 import CoreGraphics
 import Darwin
 import Foundation
@@ -142,7 +143,7 @@ public struct CoreGraphicsScreenProbe: ScreenStateProbing {
     }
 }
 
-public enum ScreenLogSignal: Equatable, Sendable {
+public enum ScreenLogSignal: Codable, Equatable, Sendable {
     /// Desktop Mac (no battery / no built-in screen) external monitor connection/power state.
     case desktopExternalDisplay(on: Bool)
     /// Physical framebuffer display state (`WindowServer[DisplayState]` `IOMFBDisplay`).
@@ -157,7 +158,7 @@ public enum ScreenLogSignal: Equatable, Sendable {
     case screenSaver(active: Bool)
 }
 
-public struct ScreenLogEvent: Equatable, Sendable {
+public struct ScreenLogEvent: Codable, Equatable, Sendable {
     public let date: Date
     public let signal: ScreenLogSignal
 
@@ -170,21 +171,36 @@ public struct ScreenLogEvent: Equatable, Sendable {
 /// Recovers historical screen-on intervals from macOS unified logs (`OSLogStore`) with optional `pmset` fallback.
 public protocol ScreenLogBackfilling: Sendable {
     func collectIntervals(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval]
+    /// nil means a required log source failed. Leave the ledger and watermark untouched for retry.
+    func completedScan(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval]?
+}
+
+public extension ScreenLogBackfilling {
+    func completedScan(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval]? {
+        collectIntervals(since: since, until: until, isCurrentlyOn: isCurrentlyOn)
+    }
 }
 
 public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
-    public init() {}
+    private let workerExecutable: URL?
+    public init(workerExecutable: URL? = nil) { self.workerExecutable = workerExecutable }
 
     public func collectIntervals(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval] {
+        completedScan(since: since, until: until, isCurrentlyOn: isCurrentlyOn) ?? []
+    }
+
+    private static let diagnostics = Logger(subsystem: "com.aibro.plugin.attendance", category: "backfill")
+    public func completedScan(since: Date, until: Date, isCurrentlyOn: Bool) -> [ScreenOnInterval]? {
         guard until > since else { return [] }
         var events = readOSLogEvents(since: since, until: until)
         if events.isEmpty {
-            events = readPmsetFallbackEvents(since: since, until: until)
+            guard let fallback = readPmsetFallbackEvents(since: since, until: until) else { return nil }
+            events = fallback
         } else if let earliest = events.map(\.date).min(),
                   earliest.timeIntervalSince(since) > 6 * 3600 {
             // OSLogStore retention is often shorter than pmset's log window; supplement only the earlier gap
             // while preserving high-precision OSLog lock/screensaver transitions for recent days.
-            let olderPmset = readPmsetFallbackEvents(since: since, until: earliest.addingTimeInterval(-1))
+            guard let olderPmset = readPmsetFallbackEvents(since: since, until: earliest.addingTimeInterval(-1)) else { return nil }
             if !olderPmset.isEmpty {
                 events = olderPmset + events
             }
@@ -197,71 +213,130 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
         )
     }
 
-    private func readOSLogEvents(since: Date, until: Date) -> [ScreenLogEvent] {
-        do {
-            let store = try OSLogStore.local()
-            let position = store.position(date: since)
-            let predicate = NSPredicate(
-                format: "(process == %@ AND (category == %@ OR category == %@ OR category == %@)) OR (process == %@ AND category == %@) OR (process == %@ AND category == %@ AND (composedMessage CONTAINS %@ OR composedMessage CONTAINS %@))",
-                "powerd", "displayState", "systemLoad", "sleepWake",
-                "WindowServer", "DisplayState",
-                "loginwindow", "Standard", "sendDistributedNotification:", "setNotifySharedSpace:"
-            )
-            let entries = try store.getEntries(at: position, matching: predicate)
-            var parsed: [ScreenLogEvent] = []
-            for case let entry as OSLogEntryLog in entries {
-                if entry.date > until { break }
-                if let event = Self.parseOSLogEntry(
-                    date: entry.date,
-                    process: entry.process,
-                    category: entry.category,
-                    message: entry.composedMessage
-                ) {
-                    parsed.append(event)
-                }
+    enum ArchiveFilter {
+        case categories, sources
+
+        static let categoryNames = ["displayState", "systemLoad", "sleepWake", "DisplayState", "Standard"]
+
+        init(duration: TimeInterval) {
+            // A normal increment is 15 minutes plus a two-minute overlap. Avoid enumerating
+            // broad categories in Swift during a long outage or an initial full-history scan.
+            self = duration <= 20 * 60 ? .categories : .sources
+        }
+
+        var predicate: NSPredicate {
+            switch self {
+            case .categories:
+                return NSPredicate(format: "category IN %@", Self.categoryNames)
+            case .sources:
+                return NSPredicate(
+                    format: "(process == %@ AND (category == %@ OR category == %@ OR category == %@)) OR (process == %@ AND category == %@) OR (process == %@ AND category == %@ AND (composedMessage CONTAINS %@ OR composedMessage CONTAINS %@))",
+                    "powerd", "displayState", "systemLoad", "sleepWake",
+                    "WindowServer", "DisplayState",
+                    "loginwindow", "Standard", "sendDistributedNotification:", "setNotifySharedSpace:"
+                )
             }
-            return parsed
-        } catch {
-            return []
         }
     }
 
-    private func readPmsetFallbackEvents(since: Date, until: Date) -> [ScreenLogEvent] {
+    // Keep the identical source and message rules in both plans. Read message text only for an
+    // allowed process/category pair, even if another process uses one of the same category names.
+    static func archiveEvent(date: Date, process: String, category: String,
+                             message: @autoclosure () -> String) -> ScreenLogEvent? {
+        switch (process, category) {
+        case ("powerd", "displayState"), ("powerd", "systemLoad"), ("powerd", "sleepWake"),
+             ("WindowServer", "DisplayState"):
+            return parseOSLogEntry(date: date, process: process, category: category, message: message())
+        case ("loginwindow", "Standard"):
+            let text = message()
+            guard text.contains("sendDistributedNotification:") || text.contains("setNotifySharedSpace:")
+            else { return nil }
+            return parseOSLogEntry(date: date, process: process, category: category, message: text)
+        default:
+            return nil
+        }
+    }
+
+    func readOSLogEvents(since: Date, until: Date, filter: ArchiveFilter? = nil) -> [ScreenLogEvent] {
+        let plan = filter ?? ArchiveFilter(duration: until.timeIntervalSince(since))
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result: ArchiveScan?
+        if plan == .categories, let workerExecutable, AttendanceArchiveReaderAvailable(),
+           let indexed = ShortArchiveWorker.collect(executable: workerExecutable, since: since, until: until) {
+            result = indexed
+        } else {
+            result = try? Self.scanArchive(since: since, until: until, plan: plan)
+        }
+        let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        Self.diagnostics.info("OSLog ms=\(elapsed) entries=\(result?.examined ?? 0) matches=\(result?.events.count ?? 0) success=\(result != nil) indexed=\(result?.indexed ?? false)")
+        return result?.events ?? []
+    }
+
+    static func scanArchive(since: Date, until: Date, plan: ArchiveFilter) throws -> ArchiveScan {
+        let store = try OSLogStore.local()
+        let position = store.position(date: since)
+        let entries: AnySequence<OSLogEntry>
+        do {
+            entries = try store.getEntries(at: position, matching: plan.predicate)
+        } catch where plan == .categories {
+            entries = try store.getEntries(at: position, matching: ArchiveFilter.sources.predicate)
+        }
+        var result = ArchiveScan(examined: 0, events: [], indexed: false)
+        for case let entry as OSLogEntryLog in entries {
+            let date = entry.date
+            if date > until { break }
+            guard date >= since else { continue }
+            result.examined += 1
+            if let event = archiveEvent(date: date, process: entry.process, category: entry.category,
+                                        message: entry.composedMessage) {
+                result.events.append(event)
+            }
+        }
+        return result
+    }
+
+    private func readPmsetFallbackEvents(since: Date, until: Date) -> [ScreenLogEvent]? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         process.arguments = ["-g", "log"]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-
-        do {
-            try process.run()
-        } catch {
-            return []
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        let start = DispatchTime.now()
+        let deadline = start + .seconds(3)
+        var bytesRead = 0
+        var success = false
+        var parser = PmsetWindowParser(since: since, until: until)
+        defer {
+            let elapsed = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+            Self.diagnostics.info("pmset ms=\(elapsed) stdoutBytes=\(bytesRead) matches=\(parser.events.count) success=\(success)")
+            if !success && process.isRunning { process.terminate() }
         }
-
-        // Drain stdout concurrently before waiting so large `pmset -g log` output (>64KB) never deadlocks the pipe.
-        let handle = pipe.fileHandleForReading
-        let buffer = LockedDataBuffer()
-        let readDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            buffer.set(handle.readDataToEndOfFile())
-            readDone.signal()
+        do { try process.run() } catch { return nil }
+        try? pipe.fileHandleForWriting.close()
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var bytes = [UInt8](repeating: 0, count: 32 * 1024)
+        while true {
+            let now = DispatchTime.now()
+            guard now < deadline else { return nil }
+            let milliseconds = Int32((deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1)
+            let ready = poll(&descriptor, 1, milliseconds)
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0 else { return nil }
+            let n = Darwin.read(fd, &bytes, bytes.count)
+            if n < 0 && errno == EINTR { continue }
+            guard n >= 0 else { return nil }
+            if n == 0 { break }
+            bytesRead += n
+            parser.append(bytes[..<n])
         }
-
-        if readDone.wait(timeout: .now() + 3.0) == .timedOut {
-            if process.isRunning {
-                process.terminate()
-            }
-            return []
-        }
-        process.waitUntilExit()
-
-        let output = buffer.get()
-        guard let text = String(data: output, encoding: .utf8), !text.isEmpty else {
-            return []
-        }
-        return Self.parsePmsetLog(text, calendar: .current).filter { $0.date >= since && $0.date <= until }
+        guard exited.wait(timeout: deadline) == .success, process.terminationStatus == 0 else { return nil }
+        parser.finish()
+        success = true
+        return parser.events
     }
 
     // MARK: - Pure Log Parsers (Unit Testable)
@@ -346,27 +421,10 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
     }
 
     public static func parsePmsetLog(_ output: String, calendar: Calendar = .current) -> [ScreenLogEvent] {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
-
-        var events: [ScreenLogEvent] = []
-        for line in output.split(separator: "\n") {
-            let s = String(line)
-            guard s.count >= 25 else { continue }
-            let prefix = String(s.prefix(25))
-            guard let date = formatter.date(from: prefix) else { continue }
-
-            if s.contains("Display is turned on") {
-                events.append(ScreenLogEvent(date: date, signal: .powerDisplay(on: true)))
-            } else if s.contains("Display is turned off") || s.contains("Entering Sleep") {
-                events.append(ScreenLogEvent(date: date, signal: .powerDisplay(on: false)))
-            } else if s.contains("Wake from") && !s.contains("DarkWake") {
-                events.append(ScreenLogEvent(date: date, signal: .powerDisplay(on: true)))
-            }
-        }
-        return events
+        var parser = PmsetWindowParser(since: .distantPast, until: .distantFuture, calendar: calendar)
+        parser.append(Array(output.utf8)[...])
+        parser.finish()
+        return parser.events
     }
 
     /// Reconstructs active screen-on intervals from macOS display, power, lock-screen, and screensaver events.
@@ -490,15 +548,45 @@ public struct MacOSScreenLogBackfiller: ScreenLogBackfilling {
     }
 }
 
-private final class LockedDataBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var data = Data()
-
-    func set(_ value: Data) {
-        lock.withLock { data = value }
+/// Keep only the in-window events and one bounded line. Chunk boundaries can divide even a UTF-8 scalar.
+struct PmsetWindowParser {
+    let since: Date, until: Date
+    private let formatter: DateFormatter
+    private var line = [UInt8]()
+    private var skipRemainder = false
+    private(set) var events = [ScreenLogEvent]()
+    init(since: Date, until: Date, calendar: Calendar = .current) {
+        self.since = since
+        self.until = until
+        formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
     }
-
-    func get() -> Data {
-        lock.withLock { data }
+    mutating func append(_ chunk: ArraySlice<UInt8>) {
+        var rest = chunk
+        while !rest.isEmpty {
+            let end = rest.firstIndex(of: 10) ?? rest.endIndex
+            if !skipRemainder {
+                if line.count + (end - rest.startIndex) <= 64 * 1024 { line.append(contentsOf: rest[..<end]) }
+                else { skipRemainder = true; line.removeAll(keepingCapacity: true) }
+            }
+            guard end != rest.endIndex else { return }
+            finish()
+            rest = rest[(end + 1)...]
+        }
+    }
+    mutating func finish() {
+        defer { line.removeAll(keepingCapacity: true); skipRemainder = false }
+        guard !skipRemainder, line.count >= 25 else { return }
+        let s = String(decoding: line, as: UTF8.self)
+        let on: Bool
+        if s.contains("Display is turned on") { on = true }
+        else if s.contains("Display is turned off") || s.contains("Entering Sleep") { on = false }
+        else if s.contains("Wake from") && !s.contains("DarkWake") { on = true }
+        else { return }
+        guard let date = formatter.date(from: String(decoding: line.prefix(25), as: UTF8.self)),
+              date >= since, date <= until else { return }
+        events.append(ScreenLogEvent(date: date, signal: .powerDisplay(on: on)))
     }
 }

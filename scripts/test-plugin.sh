@@ -51,7 +51,14 @@ test_plugin() {
       # Test scratch data stays in the isolated cache: /var is a symlink and UsageEngine rejects
       # symlinked path components, and the plugin sources must not accumulate build artifacts.
       AIBRO_TEST_SCRATCH_ROOT="${cache}/test-scratch" \
-        swift test --package-path "${source_dir}" --scratch-path "${cache}/swift"
+        swift test --package-path "${source_dir}" --scratch-path "${cache}/swift" || return $?
+      if [[ "${slug}" == "attendance" ]]; then
+        # Verify the optional system reader as an ordinary plugin executable. The SwiftPM
+        # runner also tests the public fallback under its own additional restrictions.
+        local test_bin_dir
+        test_bin_dir="$(swift build --package-path "${source_dir}" --scratch-path "${cache}/swift" --show-bin-path)" || return $?
+        "${test_bin_dir}/AttendanceArchiveTestProbe" || return $?
+      fi
     else
       swift build --package-path "${source_dir}" --scratch-path "${cache}/swift"
     fi
