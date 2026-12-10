@@ -756,6 +756,34 @@ public enum TelemetryAlgorithms {
         return (normP, normS)
     }
 
+    /// Log-compressed shared-scale normalization for multi-decade throughput (e.g. KB/s ↔ MB/s network RX/TX):
+    /// preserves a visible calm baseline for low traffic (never flattened to zero AND never falsely stretched
+    /// to 1.0 full height during idle 3 KB/s noise) while keeping RX and TX on the exact same vertical scale.
+    public static func normalizeLogRatePair(
+        primary: [Double],
+        secondary: [Double],
+        floor: Double = 65_536.0,
+        unitDivisor: Double = 1_024.0
+    ) -> (primary: [Double], secondary: [Double]) {
+        let div = max(1.0, unitDivisor)
+        let peakPrimary = primary.filter { $0.isFinite && $0 > 0 }.max() ?? 0
+        let peakSecondary = secondary.filter { $0.isFinite && $0 > 0 }.max() ?? 0
+        let refPeak = max(floor, max(peakPrimary, peakSecondary))
+        let denom = log1p(refPeak / div)
+        guard denom > 0 else {
+            return (primary.map { _ in 0 }, secondary.map { _ in 0 })
+        }
+        let normP = primary.map { v -> Double in
+            guard v.isFinite && v > 0 else { return 0 }
+            return min(1.0, max(0.0, log1p(v / div) / denom))
+        }
+        let normS = secondary.map { v -> Double in
+            guard v.isFinite && v > 0 else { return 0 }
+            return min(1.0, max(0.0, log1p(v / div) / denom))
+        }
+        return (normP, normS)
+    }
+
     /// Normalizes a single unbounded metric series (e.g. system wattage) against its peak with a floor.
     public static func normalizePeakSeries(_ values: [Double], floor: Double) -> [Double] {
         let peak = values.filter(\.isFinite).max() ?? 0

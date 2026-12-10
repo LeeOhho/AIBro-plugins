@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.6")
+    #expect(obj["version"] as? String == "2.2.7")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -3671,11 +3671,11 @@ func popoverOneScreenRules() throws {
     #expect(awakeActions.filter { ($0["style"] as? String) == "primary" }.count == 1,
             "常亮已占用 primary 时优化必须降级，否则一页出现两个主按钮")
 
-    // 示波线必须归一化到 0...1：宿主按传入值线性归一，直接喂字节速率会把闲时压成贴轴直线。
+    // 示波线必须归一化到 0...1 且保留共享对数刻度（不再把 0.4 的闲时曲线强拉到 1.0 满格）。
     let hero = try #require(blocks.first { $0["id"] as? String == "pop-hero" })
     if let trace = hero["sparkline"] as? [Double] {
         #expect(trace.allSatisfy { $0 >= 0 && $0 <= 1 })
-        #expect((trace.max() ?? 0) == 1.0)
+        #expect(trace == snapshot.history.netRx)
     }
 }
 
@@ -3987,4 +3987,322 @@ func hostScheduleRegistrationAndDispatchWithLegacyFallback() throws {
         ],
     ], now: t0)
     #expect(legacyCaptured.all().contains { ($0["method"] as? String) == "host.schedule.set" } == false)
+}
+
+// MARK: - Host v2.7.0 CancellationError Protection (Invalidate Coalescing & Quantized Menu Bar Dedupe)
+
+private final class BurstSpyOptimizer: SystemOptimizing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: OptimizationUIState = .idle
+    private var savedOnStateChange: (@Sendable (OptimizationUIState) -> Void)?
+    private var savedOnCompleted: (@Sendable (OptimizationSummary) -> Void)?
+
+    func configureDataDirectory(_ path: String?) {}
+    func currentState(now: Date) -> OptimizationUIState { lock.withLock { state } }
+    func dismissBanner() { lock.withLock { state = .idle } }
+    func cancel() {}
+
+    func startIfEligible(
+        now: Date,
+        locale: MonitorLocale,
+        onStateChange: @escaping @Sendable (OptimizationUIState) -> Void,
+        onCompleted: @escaping @Sendable (OptimizationSummary) -> Void
+    ) -> OptimizationStartOutcome {
+        lock.withLock {
+            state = OptimizationUIState(
+                phase: .running(
+                    stepIndex: 1, totalSteps: 6, currentStep: .aiUpdaterResiduals,
+                    progressFraction: 0.08, reclaimedBytesSoFar: 0, removedItemsSoFar: 0, startedAt: now
+                )
+            )
+            savedOnStateChange = onStateChange
+            savedOnCompleted = onCompleted
+        }
+        return .started
+    }
+
+    func fireProgressBurst(count: Int, now: Date) {
+        let cb = lock.withLock { savedOnStateChange }
+        for i in 1...count {
+            let frac = min(0.95, 0.10 + Double(i) * 0.04)
+            let s = OptimizationUIState(
+                phase: .running(
+                    stepIndex: min(6, 1 + i / 4), totalSteps: 6, currentStep: .aiToolArtifacts,
+                    progressFraction: frac, reclaimedBytesSoFar: UInt64(i) * 2_000_000,
+                    removedItemsSoFar: i, startedAt: now
+                )
+            )
+            lock.withLock { state = s }
+            cb?(s)
+        }
+    }
+
+    func finishBurst(now: Date) {
+        let (cb, done) = lock.withLock { (savedOnStateChange, savedOnCompleted) }
+        let summary = OptimizationSummary(
+            completedAt: now, succeededSteps: 6, totalSteps: 6,
+            reclaimedBytes: 40_000_000, removedItems: 20, durationSeconds: 0.5,
+            totalRuns: 1, lifetimeReclaimedBytes: 40_000_000
+        )
+        let finalState = OptimizationUIState(phase: .finished(summary: summary, dismissed: false))
+        lock.withLock { state = finalState }
+        cb?(finalState)
+        done?(summary)
+    }
+}
+
+private final class ScanningPhaseAIStorageSpy: AIStorageGoverning, @unchecked Sendable {
+    func currentState(now: Date) -> AIStorageGovernanceUIState { .empty }
+    func refreshIfNeeded(
+        now: Date,
+        force: Bool,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    ) {
+        // Simulates real coordinator: emits `isScanning: true` first, then final `!isScanning` result
+        onStateChange(AIStorageGovernanceUIState(items: [], isScanning: true))
+        onStateChange(AIStorageGovernanceUIState(items: [], isScanning: false, lastScannedAt: now))
+    }
+    func cleanItem(itemID: String, retention: AIStorageRetentionPolicy, deleteMode: AIStorageDeleteMode, now: Date, onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void) {}
+    func revealItem(itemID: String, now: Date, onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void) {}
+    func dismissNotice() {}
+    func cancel() {}
+}
+
+@Test("Server coalesces rapid optimize-now invalidation bursts, skips scanning-start empty redraws, and avoids render stalls")
+func coalescesInvalidateStormDuringOptimizationAndAvoidsRenderStalls() throws {
+    let t0 = Date(timeIntervalSince1970: 9_300_000)
+    let snapshot = makeFixtureSnapshot(now: t0)
+    let collector = MockCollector(snapshot: snapshot)
+    let burstOptimizer = BurstSpyOptimizer()
+    let storageSpy = ScanningPhaseAIStorageSpy()
+    let captured = CapturedMessages()
+
+    final class TimestampRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stamps: [Date] = []
+        func record() { lock.withLock { stamps.append(.now) } }
+        func count() -> Int { lock.withLock { stamps.count } }
+        func slice(from idx: Int) -> [Date] { lock.withLock { Array(stamps.dropFirst(idx)) } }
+    }
+    let invStamps = TimestampRecorder()
+
+    let server = MacMonitorServer(
+        collector: collector,
+        optimizer: burstOptimizer,
+        displayPower: MockDisplayPowerController(state: .initial),
+        aiStorage: storageSpy,
+        writer: { msg in
+            captured.append(msg)
+            if (msg["method"] as? String) == "host.ui.invalidate" {
+                invStamps.record()
+            }
+        },
+        enableTimer: false,
+        coalesceInvalidates: true,
+        minUIInvalidateSpacing: 0.20
+    )
+
+    server.handleMessageSync([
+        "id": "hs",
+        "method": "plugin.handshake",
+        "params": ["hostVersion": "2.7.0", "hostCapabilities": ["ui.bars", "ui.form", "ui.visual", "host.schedule"]],
+    ], now: t0)
+    Thread.sleep(forTimeInterval: 0.05)
+
+    // 1. Trigger optimize-now: page.action replies immediately, and 20 rapid progress callbacks coalesce instead of bursting 20 invalidates!
+    let invStartIndex = invStamps.count()
+    server.handleMessageSync(["id": "act1", "method": "page.action", "params": ["actionId": "optimize-now"]], now: t0)
+
+    // While running, `page.render` MUST reuse cache even when processAge is stale (zero `/bin/ps` stall!)
+    collector.simulatedProcessAge = 15.0
+    let procBefore = collector.processCount
+    let fastBefore = collector.fastCount
+    server.handleMessageSync(["id": "pr-run", "method": "page.render", "params": [:]], now: t0.addingTimeInterval(0.05))
+    #expect(collector.processCount == procBefore)
+    #expect(collector.fastCount == fastBefore)
+
+    // Fire 20 rapid progress callbacks + immediate completion burst back-to-back
+    burstOptimizer.fireProgressBurst(count: 20, now: t0.addingTimeInterval(0.06))
+    burstOptimizer.finishBurst(now: t0.addingTimeInterval(0.08))
+
+    // Wait for trailing coalesced flush (spacing is 200ms)
+    Thread.sleep(forTimeInterval: 0.35)
+    let actionInvalidates = invStamps.slice(from: invStartIndex)
+    #expect(actionInvalidates.count >= 1, "final coalesced invalidation must still be delivered")
+    #expect(actionInvalidates.count <= 2, "20 rapid callbacks + completion must coalesce instead of flooding Host v2.7.0 (got \(actionInvalidates.count))")
+    for idx in 1..<actionInvalidates.count {
+        let gap = actionInvalidates[idx].timeIntervalSince(actionInvalidates[idx - 1])
+        #expect(gap >= 0.15, "back-to-back invalidates (\(gap)s) would trigger Swift.CancellationError on Host v2.7.0")
+    }
+
+    // 2. `aiStorage.refreshIfNeeded` emitting `isScanning: true` then `false` must only trigger ONE page invalidate
+    let syncCaptured = CapturedMessages()
+    let syncServer = MacMonitorServer(
+        collector: MockCollector(snapshot: snapshot),
+        displayPower: MockDisplayPowerController(state: .initial),
+        aiStorage: storageSpy,
+        writer: { syncCaptured.append($0) },
+        enableTimer: false,
+        coalesceInvalidates: false
+    )
+    let beforeScan = syncCaptured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }.count
+    syncServer.handleMessageSync([
+        "method": "plugin.scheduleFired",
+        "params": ["id": "ai-storage-rescan"],
+    ], now: t0)
+    let afterScan = syncCaptured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }.count
+    #expect(afterScan - beforeScan == 1, "isScanning=true must not trigger a phantom duplicate page invalidate")
+}
+
+@Test("Menu bar deduplication quantizes gaugeFraction jitter while pushing immediately on locale change")
+func menuBarDedupeQuantizesGaugeAndSyncsLocale() throws {
+    let t0 = Date(timeIntervalSince1970: 9_400_000)
+    let base = makeFixtureSnapshot(now: t0)
+    func snapshotWithCPU(_ cpuPct: Double) -> MacSystemSnapshot {
+        let cpu = CPUSnapshot(
+            usagePercent: cpuPct,
+            perCoreUsage: base.cpu.perCoreUsage,
+            load1: base.cpu.load1,
+            load5: base.cpu.load5,
+            load15: base.cpu.load15,
+            logicalCores: base.cpu.logicalCores,
+            tiers: base.cpu.tiers,
+            thermalState: base.cpu.thermalState
+        )
+        return MacSystemSnapshot(
+            timestamp: t0, hardware: base.hardware, cpu: cpu, memory: base.memory, gpu: base.gpu,
+            network: base.network, diskIO: base.diskIO, disks: base.disks, power: base.power,
+            sensors: base.sensors, bluetoothDevices: base.bluetoothDevices, topProcesses: base.topProcesses,
+            processCollectedAt: t0, processAlerts: [], zombieCount: 0, zombieParents: [], history: base.history
+        )
+    }
+
+    let collector = MockCollector(snapshot: snapshotWithCPU(12.11))
+    let captured = CapturedMessages()
+    let server = MacMonitorServer(
+        collector: collector,
+        displayPower: MockDisplayPowerController(state: .initial),
+        writer: { captured.append($0) },
+        enableTimer: false
+    )
+
+    server.handleMessageSync(["id": "h1", "method": "plugin.handshake", "params": ["locale": "zh-Hans"]], now: t0)
+    let pushesAfterHandshake = captured.all().filter { ($0["method"] as? String) == "host.menubar.push" }.count
+    #expect(pushesAfterHandshake == 1)
+
+    // Tiny float jitter (12.11% -> 12.39%) rounds to same 12% -> MUST NOT re-push menu bar!
+    collector.snapshotTemplate = snapshotWithCPU(12.39)
+    server.refreshAndPush(now: t0.addingTimeInterval(3.0), forceProcesses: false, forceInvalidate: false)
+    let pushesAfterJitter = captured.all().filter { ($0["method"] as? String) == "host.menubar.push" }.count
+    #expect(pushesAfterJitter == pushesAfterHandshake, "sub-percent float jitter should be deduplicated")
+
+    // Real 1%+ change (12.39% -> 15.2%) -> MUST push!
+    collector.snapshotTemplate = snapshotWithCPU(15.2)
+    server.refreshAndPush(now: t0.addingTimeInterval(6.0), forceProcesses: false, forceInvalidate: false)
+    let pushesAfterDelta = captured.all().filter { ($0["method"] as? String) == "host.menubar.push" }.count
+    #expect(pushesAfterDelta == pushesAfterHandshake + 1)
+
+    // Locale switch -> MUST force push & update signature
+    server.handleMessageSync(["method": "plugin.localeChanged", "params": ["locale": "en"]], now: t0.addingTimeInterval(7.0))
+    let pushesAfterLocale = captured.all().filter { ($0["method"] as? String) == "host.menubar.push" }.count
+    #expect(pushesAfterLocale == pushesAfterDelta + 1)
+}
+
+@Test("Host v2.7.1 upgrades: ui.activityState running/done, shared log sparklines, honest single-display sleep label, CJK badge width, and exact AI storage group totals")
+func hostV271ActivityStateAndPolishInvariants() throws {
+    let t0 = Date(timeIntervalSince1970: 9_500_000)
+    let snapshot = makeFixtureSnapshot(now: t0)
+    let opts = MonitorOptions()
+
+    // 1. Native v2.7.1 `state: "running" | "done"` on optimization row, popover hero, update hero, storage row, and update rows
+    let runOpt = OptimizationUIState(
+        phase: .running(stepIndex: 2, totalSteps: 6, currentStep: .aiToolArtifacts, progressFraction: 0.4, reclaimedBytesSoFar: 4_000_000, removedItemsSoFar: 3, startedAt: t0)
+    )
+    let doneOpt = OptimizationUIState(
+        phase: .finished(summary: OptimizationSummary(
+            completedAt: t0, succeededSteps: 6, totalSteps: 6, reclaimedBytes: 25_000_000,
+            removedItems: 12, durationSeconds: 1.1, totalRuns: 2, lifetimeReclaimedBytes: 50_000_000
+        ), dismissed: false)
+    )
+    let runOptBlock = try #require(MacMonitorPresenter.optimizationCalloutBlock(state: runOpt, now: t0, compact: false, locale: .zhHans))
+    #expect(((runOptBlock["rows"] as? [[String: Any]])?.first)?["state"] as? String == "running")
+    let doneOptBlock = try #require(MacMonitorPresenter.optimizationCalloutBlock(state: doneOpt, now: t0, compact: false, locale: .zhHans))
+    #expect(((doneOptBlock["rows"] as? [[String: Any]])?.first)?["state"] as? String == "done")
+
+    let runPop = MacMonitorPresenter.popoverDocument(snapshot: snapshot, options: opts, locale: .zhHans, optimization: runOpt, now: t0)
+    let runPopHero = try #require((runPop["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+    #expect(runPopHero["state"] as? String == "running")
+    let donePop = MacMonitorPresenter.popoverDocument(snapshot: snapshot, options: opts, locale: .zhHans, optimization: doneOpt, now: t0)
+    let donePopHero = try #require((donePop["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+    #expect(donePopHero["state"] as? String == "done")
+
+    let updChecking = EnvironmentUpdateUIState(phase: .checking(progressFraction: 0.35, detail: "npm"), items: [], lastCheckedAt: nil)
+    let updBanner = try #require(MacMonitorPresenter.updateBannerBlock(state: updChecking, now: t0, compact: false, locale: .zhHans))
+    #expect(updBanner["state"] as? String == "running")
+    let updDoneState = EnvironmentUpdateUIState(
+        phase: .finished(summary: EnvironmentUpdateSummary(
+            completedAt: t0, updatedCount: 1, deferredCount: 0, failedCount: 0, totalAttempted: 1,
+            durationSeconds: 1.0, wasSilent: false, updatedNames: ["Cursor"]
+        ), dismissed: false),
+        items: [
+            EnvironmentSoftwareItem(id: "cursor", name: "Cursor", kind: .aiApp, sourceLabel: "AI 应用", installedVersion: "2.0", latestVersion: "2.0", status: .updated),
+            EnvironmentSoftwareItem(id: "codex", name: "codex", kind: .cli, sourceLabel: "npm", installedVersion: "1.0", latestVersion: "1.1", status: .updating),
+        ],
+        lastCheckedAt: t0
+    )
+    let updDoneBanner = try #require(MacMonitorPresenter.updateBannerBlock(state: updDoneState, now: t0, compact: false, locale: .zhHans))
+    #expect(updDoneBanner["state"] as? String == "done")
+    let expandedUpd = MacMonitorPresenter.environmentUpdatesBlocks(state: updDoneState, options: opts, expanded: true, locale: .zhHans)
+    let updListBlock = try #require(expandedUpd.blocks.first { ($0["id"] as? String) == "page-updates" })
+    let updRows = try #require(updListBlock["rows"] as? [[String: Any]])
+    #expect(updRows.first { ($0["id"] as? String) == "env-cursor" }?["state"] as? String == "done")
+    #expect(updRows.first { ($0["id"] as? String) == "env-codex" }?["state"] as? String == "running")
+
+    // 2. Shared log rate normalization: idle 3 KB/s stays calm (<0.5), 10 MB/s hits 1.0, RX & TX share scale
+    let idlePair = TelemetryAlgorithms.normalizeLogRatePair(primary: [3_072, 2_048, 4_096], secondary: [1_024, 2_048, 1_536], floor: 65_536)
+    #expect((idlePair.primary.max() ?? 1.0) < 0.50, "idle 3-4 KB/s must not stretch to 1.0 full height")
+    #expect((idlePair.primary.max() ?? 0.0) > 0.25, "idle 3-4 KB/s should still remain visibly above zero")
+    #expect((idlePair.secondary.max() ?? 1.0) < (idlePair.primary.max() ?? 0.0))
+
+    let activePair = TelemetryAlgorithms.normalizeLogRatePair(primary: [51_200, 10_485_760], secondary: [51_200, 102_400], floor: 65_536)
+    #expect(abs(activePair.primary[1] - 1.0) < 0.001)
+    #expect(activePair.primary[0] > 0.35 && activePair.primary[0] < 0.55)
+    #expect(activePair.secondary[1] < activePair.primary[1])
+
+    // 3. Single-display desktop (no built-in display, 1 external monitor) labels sleep action honestly as "息屏" / "关闭屏幕"
+    let singleDesktop = DisplayPowerState(hasBuiltinDisplay: false, activeExternalDisplayCount: 1, externalDisplayNames: ["Studio Display"])
+    let popDesktop = MacMonitorPresenter.popoverDocument(snapshot: snapshot, options: opts, locale: .zhHans, displayPower: singleDesktop, now: t0)
+    let popDesktopAct = try #require((popDesktop["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-actions" }?["items"] as? [[String: Any]])
+    #expect(popDesktopAct.first { ($0["id"] as? String) == "toggle-external-display" }?["title"] as? String == "息屏")
+    let pageDesktop = MacMonitorPresenter.pageDocument(snapshot: snapshot, options: opts, locale: .zhHans, displayPower: singleDesktop, now: t0)
+    let pageDesktopAct = try #require((pageDesktop["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-quick-controls" }?["items"] as? [[String: Any]])
+    #expect(pageDesktopAct.first { ($0["id"] as? String) == "toggle-external-display" }?["title"] as? String == "关闭屏幕")
+
+    // 4. CJK-aware display-width truncation prevents wide Chinese BT names from crushing the card label
+    #expect(MacMonitorPresenter.truncateDisplayWidth("小米蓝牙语音遥控器", maxUnits: 12) == "小米蓝牙语音…")
+    #expect(MacMonitorPresenter.truncateDisplayWidth("AirPods Pro", maxUnits: 12) == "AirPods Pro")
+
+    // 5. Collapsed AI storage governance shows full group totals reconciling with section total, plus `state: "running"` while cleaning
+    let manyStorageItems: [AIStorageGovernanceItem] = (1...6).map { i in
+        AIStorageGovernanceItem(
+            id: "clean-\(i)", category: .codexSessions, titleZh: "可清 \(i)", titleEn: "Clean \(i)",
+            detailZh: "详情", detailEn: "Detail", symbol: "doc.text",
+            bytes: 1_073_741_824, itemCount: 1, rootPath: "/tmp/c\(i)", actionMode: .cleanableWithAgeFilter
+        )
+    } + [
+        AIStorageGovernanceItem(
+            id: "adv-1", category: .databaseBloat, titleZh: "只读库", titleEn: "Advisory DB",
+            detailZh: "只读", detailEn: "Read-only", symbol: "cylinder.split.1x2",
+            bytes: 536_870_912, itemCount: 1, rootPath: "/tmp/a1", actionMode: .revealOnly
+        ),
+    ]
+    let storageState = AIStorageGovernanceUIState(items: manyStorageItems, isCleaningItemID: "clean-1")
+    let storageBlocks = MacMonitorPresenter.aiStorageGovernanceBlocks(state: storageState, expanded: false, supportsFormAction: true, locale: .zhHans, now: t0)
+    let storageRows = try #require((storageBlocks.first { ($0["id"] as? String) == "page-ai-storage" })?["rows"] as? [[String: Any]])
+    let cleanGroup = try #require(storageRows.first { ($0["id"] as? String) == "ai-storage-group-cleanable" })
+    let advGroup = try #require(storageRows.first { ($0["id"] as? String) == "ai-storage-group-advisory" })
+    #expect(cleanGroup["value"] as? String == "6.00 GB", "collapsed group header must show full 6 GB cleanable total")
+    #expect(advGroup["value"] as? String == "512 MB", "advisory group must stay visible even when top-5 are all cleanable")
+    let cleaningRow = try #require(storageRows.first { ($0["id"] as? String) == "ai-storage-clean-1" })
+    #expect(cleaningRow["state"] as? String == "running")
 }

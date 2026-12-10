@@ -253,10 +253,10 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 lastHistoryRecordedAt = now
             }
 
-            let netPair = TelemetryAlgorithms.normalizeRatePair(
+            let netPair = TelemetryAlgorithms.normalizeLogRatePair(
                 primary: netRxHistory.values(),
                 secondary: netTxHistory.values(),
-                floor: 65_536.0 // 64 KB/s floor prevents tiny background pings from spiking full-height
+                floor: 65_536.0 // 64 KB/s log floor: calm idle baseline without stretching 3 KB/s noise to 1.0
             )
             let diskPair = TelemetryAlgorithms.normalizeRatePair(
                 primary: diskReadHistory.values(),

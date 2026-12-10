@@ -43,6 +43,8 @@ public final class MacMonitorServer: @unchecked Sendable {
     private let aiStorage: any AIStorageGoverning
     private let customWriter: LineWriter?
     private let enableTimer: Bool
+    private let coalesceInvalidates: Bool
+    private let minUIInvalidateSpacing: TimeInterval
 
     private var options = MonitorOptions()
     private var locale: MonitorLocale = .zhHans
@@ -58,6 +60,11 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var lastBadgeSignature: String?
     private var lastDynamicStateSignature: String?
     private var lastMenuBarSignature: String?
+    private var lastUIInvalidateAt: Date = .distantPast
+    private var suppressPageInvalidateUntil: Date = .distantPast
+    private var pendingUIInvalidateTarget: String?
+    private var pendingUIInvalidateFireAt: Date?
+    private var pendingUIInvalidateWorkItem: DispatchWorkItem?
     private var requestSequence: Int = 0
     private var lastScheduledUpdateCheckSeconds: Int?
     private var timer: DispatchSourceTimer?
@@ -71,7 +78,9 @@ public final class MacMonitorServer: @unchecked Sendable {
         displayPower: (any DisplayPowerControlling)? = nil,
         aiStorage: (any AIStorageGoverning)? = nil,
         writer: LineWriter? = nil,
-        enableTimer: Bool = true
+        enableTimer: Bool = true,
+        coalesceInvalidates: Bool? = nil,
+        minUIInvalidateSpacing: TimeInterval = 0.70
     ) {
         let resolvedCollector = collector ?? MacTelemetryCollector()
         self.collector = resolvedCollector
@@ -81,6 +90,8 @@ public final class MacMonitorServer: @unchecked Sendable {
         self.aiStorage = aiStorage ?? AIStorageGovernanceCoordinator()
         self.customWriter = writer
         self.enableTimer = enableTimer
+        self.coalesceInvalidates = coalesceInvalidates ?? enableTimer
+        self.minUIInvalidateSpacing = max(0.05, minUIInvalidateSpacing)
         self.latestSnapshot = resolvedCollector.collect(mode: .fast, processSort: "cpu")
         self.latestSnapshotAt = self.latestSnapshot.timestamp
     }
@@ -114,13 +125,18 @@ public final class MacMonitorServer: @unchecked Sendable {
     }
 
     private func beginShutdown() {
-        let items = stateLock.withLock { () -> [DispatchWorkItem] in
+        let (items, pendingInv) = stateLock.withLock { () -> ([DispatchWorkItem], DispatchWorkItem?) in
             isShuttingDown = true
             let pending = optimizationUIWorkItems
             optimizationUIWorkItems.removeAll()
-            return pending
+            let inv = pendingUIInvalidateWorkItem
+            pendingUIInvalidateWorkItem = nil
+            pendingUIInvalidateTarget = nil
+            pendingUIInvalidateFireAt = nil
+            return (pending, inv)
         }
         for item in items { item.cancel() }
+        pendingInv?.cancel()
         optimizer.cancel()
         updater.cancel()
         aiStorage.cancel()
@@ -211,9 +227,9 @@ public final class MacMonitorServer: @unchecked Sendable {
                 // Deferred Tier-2 AI storage governance scan 2.5s after startup (cached 10 min, off telemetry path)
                 workQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                    self.aiStorage.refreshIfNeeded(now: .now, force: false) { [weak self] _ in
-                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                        self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                    self.aiStorage.refreshIfNeeded(now: .now, force: false) { [weak self] state in
+                        guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        self.requestUIInvalidate(target: "page")
                     }
                 }
                 ensureTimerCadence(interval: opts.refreshSeconds)
@@ -224,22 +240,21 @@ public final class MacMonitorServer: @unchecked Sendable {
             stateLock.withLock {
                 locale = incomingLocale
                 lastBadgeSignature = nil
+                lastMenuBarSignature = nil
             }
             let snap = currentSnapshot()
             let opts = currentOptions()
-            sendNotification(
-                method: "host.menubar.push",
-                params: MacMonitorPresenter.menuBarPayload(
-                    snapshot: snap,
-                    options: opts,
-                    locale: incomingLocale,
-                    optimization: optimizer.currentState(now: now),
-                    updates: updater.currentState(now: now),
-                    displayPower: displayPower.currentState(now: now),
-                    now: now
-                )
+            pushMenuBarIfChanged(
+                snapshot: snap,
+                options: opts,
+                locale: incomingLocale,
+                optimization: optimizer.currentState(now: now),
+                updates: updater.currentState(now: now),
+                displayPower: displayPower.currentState(now: now),
+                now: now,
+                force: true
             )
-            sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+            requestUIInvalidate(target: "all", minSpacing: 0.10, bypassSuppression: true)
 
         case "plugin.optionsChanged":
             stateLock.withLock { options.apply(raw: params) }
@@ -305,9 +320,9 @@ public final class MacMonitorServer: @unchecked Sendable {
                 collector.triggerSlowCacheRefresh()
             }
             if enableTimer {
-                aiStorage.refreshIfNeeded(now: now, force: forceRefresh) { [weak self] _ in
-                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                    self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                aiStorage.refreshIfNeeded(now: now, force: forceRefresh) { [weak self] state in
+                    guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.requestUIInvalidate(target: "page")
                 }
             }
             let snap = snapshotForUIRequest(now: now, options: opts, forceRefresh: forceRefresh)
@@ -389,9 +404,9 @@ public final class MacMonitorServer: @unchecked Sendable {
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "rescan-ai-storage":
-            aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] _ in
-                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+            aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
+                guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.requestUIInvalidate(target: "page")
             }
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
@@ -470,19 +485,21 @@ public final class MacMonitorServer: @unchecked Sendable {
                     let snap = self.currentSnapshot()
                     let opts = self.currentOptions()
                     let currentLoc = self.currentLocale()
-                    self.sendNotification(
-                        method: "host.menubar.push",
-                        params: MacMonitorPresenter.menuBarPayload(
-                            snapshot: snap,
-                            options: opts,
-                            locale: currentLoc,
-                            optimization: optState,
-                            updates: self.updater.currentState(now: .now),
-                            displayPower: self.displayPower.currentState(now: .now),
-                            now: .now
-                        )
+                    self.pushMenuBarIfChanged(
+                        snapshot: snap,
+                        options: opts,
+                        locale: currentLoc,
+                        optimization: optState,
+                        updates: self.updater.currentState(now: .now),
+                        displayPower: self.displayPower.currentState(now: .now),
+                        now: .now,
+                        force: false
                     )
-                    self.sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+                    // Let `onCompleted` emit the single final invalidation after refreshing post-cleanup disk space
+                    // so Host v2.7.0 never receives back-to-back invalidates that cancel the final `page.render`.
+                    if case .running = optState.phase {
+                        self.requestUIInvalidate(target: "all")
+                    }
                 },
                 onCompleted: { [weak self] summary in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
@@ -510,26 +527,28 @@ public final class MacMonitorServer: @unchecked Sendable {
                         self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
                     }
                     if self.enableTimer {
-                        self.aiStorage.refreshIfNeeded(now: .now, force: true) { [weak self] _ in
+                        let rescanStorage = DispatchWorkItem { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                            self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                            self.aiStorage.refreshIfNeeded(now: .now, force: true) { [weak self] state in
+                                guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                                self.requestUIInvalidate(target: "page")
+                            }
                         }
-                    }
-                    if self.enableTimer {
                         let refreshPulse = DispatchWorkItem { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
                         }
                         let clearPopover = DispatchWorkItem { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                            self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+                            self.requestUIInvalidate(target: "popover")
                         }
                         let clearPage = DispatchWorkItem { [weak self] in
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                            self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                            self.requestUIInvalidate(target: "page")
                         }
-                        self.replaceOptimizationUIWorkItems([refreshPulse, clearPopover, clearPage])
-                        self.workQueue.asyncAfter(deadline: .now() + 3.2, execute: refreshPulse)
+                        self.replaceOptimizationUIWorkItems([rescanStorage, refreshPulse, clearPopover, clearPage])
+                        self.workQueue.asyncAfter(deadline: .now() + 1.4, execute: rescanStorage)
+                        self.workQueue.asyncAfter(deadline: .now() + 3.4, execute: refreshPulse)
                         self.workQueue.asyncAfter(deadline: .now() + 10.3, execute: clearPopover)
                         self.workQueue.asyncAfter(deadline: .now() + 25.3, execute: clearPage)
                     }
@@ -553,7 +572,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 if enableTimer {
                     let clearCooldownNotice = DispatchWorkItem { [weak self] in
                         guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                        self.sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+                        self.requestUIInvalidate(target: "all")
                     }
                     replaceOptimizationUIWorkItems([clearCooldownNotice])
                     workQueue.asyncAfter(deadline: .now() + min(3.6, Double(remaining) + 0.15), execute: clearCooldownNotice)
@@ -591,7 +610,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 let itemID = String(actionID.dropFirst("ai-storage-reveal::".count))
                 aiStorage.revealItem(itemID: itemID, now: now) { [weak self] _ in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                    self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                    self.requestUIInvalidate(target: "page")
                 }
                 replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
                 return
@@ -666,6 +685,12 @@ public final class MacMonitorServer: @unchecked Sendable {
                 now: now
             )
         )
+        // The host just received the fresh `PluginPageDocument` in this `page.action` response:
+        // suppress competing `page`/`all` invalidations briefly so background tasks never cancel
+        // the host's in-flight action/render transition (avoiding `Swift.CancellationError` on Host v2.7.0).
+        stateLock.withLock {
+            suppressPageInvalidateUntil = Date.now.addingTimeInterval(minUIInvalidateSpacing)
+        }
         pushMenuBarIfChanged(
             snapshot: snap,
             options: opts,
@@ -676,7 +701,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             now: now,
             force: true
         )
-        sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+        requestUIInvalidate(target: "popover", minSpacing: 0.12, bypassSuppression: true)
     }
 
     private func pushUpdateUIState(now: Date) {
@@ -695,9 +720,9 @@ public final class MacMonitorServer: @unchecked Sendable {
             updates: updState,
             displayPower: dispState,
             now: now,
-            force: true
+            force: false
         )
-        sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+        requestUIInvalidate(target: "all")
         pushBadgeIfNeeded(snapshot: snap, options: opts, locale: loc, updates: updState)
     }
 
@@ -737,11 +762,11 @@ public final class MacMonitorServer: @unchecked Sendable {
             }
             workQueue.asyncAfter(deadline: .now() + 10.3) { [weak self] in
                 guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+                self.requestUIInvalidate(target: "popover")
             }
             workQueue.asyncAfter(deadline: .now() + 25.3) { [weak self] in
                 guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+                self.requestUIInvalidate(target: "page")
             }
         }
     }
@@ -780,6 +805,11 @@ public final class MacMonitorServer: @unchecked Sendable {
         let processAge = collector.processSnapshotAge(now: now)
         let freshWindow = min(2.0, max(1.0, options.refreshSeconds * 0.7))
         let processFreshWindow = max(6.0, options.refreshSeconds * 2.0)
+
+        let busyTask = optimizer.currentState(now: now).isRunning || updater.currentState(now: now).isBusy
+        if !forceRefresh && busyTask && collector.hasLiveDeltaSample {
+            return cached
+        }
 
         if !forceRefresh && snapshotAge <= freshWindow && processAge <= processFreshWindow && collector.hasLiveDeltaSample {
             return cached
@@ -889,7 +919,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             return changed
         }
         if forceInvalidate || uiRecentlyViewed || optState.isRunning || updState.isBusy || stateChanged {
-            sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
+            requestUIInvalidate(target: "all")
         }
 
         if let alert = primaryAlert {
@@ -902,6 +932,115 @@ public final class MacMonitorServer: @unchecked Sendable {
             ])
         }
         pushBadgeIfNeeded(snapshot: snap, options: opts, locale: loc, updates: updState)
+    }
+
+    private static func mergeInvalidateTarget(_ existing: String?, _ incoming: String) -> String {
+        guard let existing else { return incoming }
+        if existing == incoming { return existing }
+        return "all"
+    }
+
+    /// Serializes and rate-limits `host.ui.invalidate` onto `workQueue` with trailing-edge coalescing
+    /// so rapid progress/completion callbacks never burst faster than a host `page.render` roundtrip
+    /// (preventing in-flight `Task` cancellation / `Swift.CancellationError` on AppKit Host v2.7.0).
+    private func requestUIInvalidate(
+        target: String,
+        minSpacing: TimeInterval? = nil,
+        bypassSuppression: Bool = false
+    ) {
+        guard !stateLock.withLock({ isShuttingDown }) else { return }
+        if !coalesceInvalidates {
+            sendNotification(method: "host.ui.invalidate", params: ["target": target])
+            return
+        }
+        workQueue.async { [weak self] in
+            self?.enqueueCoalescedInvalidateOnWorkQueue(
+                target: target,
+                minSpacing: minSpacing,
+                bypassSuppression: bypassSuppression
+            )
+        }
+    }
+
+    private func enqueueCoalescedInvalidateOnWorkQueue(
+        target: String,
+        minSpacing: TimeInterval?,
+        bypassSuppression: Bool
+    ) {
+        let now = Date.now
+        let spacing = minSpacing ?? minUIInvalidateSpacing
+
+        enum Action {
+            case ignore
+            case emitNow(target: String, cancelOld: DispatchWorkItem?)
+            case schedule(delay: TimeInterval, fireAt: Date, cancelOld: DispatchWorkItem?)
+        }
+
+        let action: Action = stateLock.withLock {
+            if isShuttingDown { return .ignore }
+
+            let merged = Self.mergeInvalidateTarget(pendingUIInvalidateTarget, target)
+            var earliest = lastUIInvalidateAt.addingTimeInterval(spacing)
+            if !bypassSuppression && merged != "popover" {
+                earliest = max(earliest, suppressPageInvalidateUntil)
+            }
+
+            if now >= earliest {
+                let old = pendingUIInvalidateWorkItem
+                pendingUIInvalidateWorkItem = nil
+                pendingUIInvalidateTarget = nil
+                pendingUIInvalidateFireAt = nil
+                lastUIInvalidateAt = now
+                return .emitNow(target: merged, cancelOld: old)
+            }
+
+            pendingUIInvalidateTarget = merged
+            if let existingFireAt = pendingUIInvalidateFireAt,
+               pendingUIInvalidateWorkItem != nil,
+               abs(existingFireAt.timeIntervalSince(earliest)) <= 0.02 || (existingFireAt >= suppressPageInvalidateUntil && existingFireAt < earliest) {
+                return .ignore
+            }
+            let old = pendingUIInvalidateWorkItem
+            pendingUIInvalidateWorkItem = nil
+            pendingUIInvalidateFireAt = earliest
+            return .schedule(delay: max(0.02, earliest.timeIntervalSince(now)), fireAt: earliest, cancelOld: old)
+        }
+
+        switch action {
+        case .ignore:
+            return
+        case let .emitNow(emitTarget, cancelOld):
+            cancelOld?.cancel()
+            sendNotification(method: "host.ui.invalidate", params: ["target": emitTarget])
+        case let .schedule(delay, fireAt, cancelOld):
+            cancelOld?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let emitTarget: String? = self.stateLock.withLock {
+                    guard !self.isShuttingDown, let pending = self.pendingUIInvalidateTarget else {
+                        self.pendingUIInvalidateWorkItem = nil
+                        self.pendingUIInvalidateFireAt = nil
+                        return nil
+                    }
+                    self.pendingUIInvalidateTarget = nil
+                    self.pendingUIInvalidateWorkItem = nil
+                    self.pendingUIInvalidateFireAt = nil
+                    self.lastUIInvalidateAt = .now
+                    return pending
+                }
+                if let emitTarget {
+                    self.sendNotification(method: "host.ui.invalidate", params: ["target": emitTarget])
+                }
+            }
+            let shouldSchedule: Bool = stateLock.withLock {
+                guard !isShuttingDown, pendingUIInvalidateFireAt == fireAt else { return false }
+                pendingUIInvalidateWorkItem = item
+                return true
+            }
+            if shouldSchedule {
+                workQueue.asyncAfter(deadline: .now() + delay, execute: item)
+            }
+        }
     }
 
     private func pushMenuBarIfChanged(
@@ -923,7 +1062,16 @@ public final class MacMonitorServer: @unchecked Sendable {
             displayPower: displayPower,
             now: now
         )
-        let menuBarSig = "\(menuBarPayload["compactText"] as? String ?? "")|\(menuBarPayload["standardText"] as? String ?? "")|\(menuBarPayload["tone"] as? String ?? "")|\(menuBarPayload["gaugeFraction"] as? Double ?? -1)|\(menuBarPayload["needsAttention"] as? Bool ?? false)"
+        let quantizedGauge = (menuBarPayload["gaugeFraction"] as? Double).map { Int(($0 * 100.0).rounded()) } ?? -1
+        let menuBarSig = [
+            menuBarPayload["symbol"] as? String ?? "",
+            menuBarPayload["compactText"] as? String ?? "",
+            menuBarPayload["standardText"] as? String ?? "",
+            menuBarPayload["detailedText"] as? String ?? "",
+            menuBarPayload["tone"] as? String ?? "",
+            String(quantizedGauge),
+            String(menuBarPayload["needsAttention"] as? Bool ?? false),
+        ].joined(separator: "|")
         let shouldPush: Bool = stateLock.withLock {
             if !force, lastMenuBarSignature == menuBarSig {
                 return false
@@ -1070,9 +1218,9 @@ public final class MacMonitorServer: @unchecked Sendable {
         case Self.updateCheckScheduleID:
             runScheduledUpdateCheckIfDue(now: now, forceInitialCheck: false)
         case Self.aiStorageRescanScheduleID:
-            aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] _ in
-                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.sendNotification(method: "host.ui.invalidate", params: ["target": "page"])
+            aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
+                guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.requestUIInvalidate(target: "page")
             }
         default:
             break

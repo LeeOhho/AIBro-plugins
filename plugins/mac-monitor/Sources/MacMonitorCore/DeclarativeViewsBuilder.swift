@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.2.6"
+    public static let pluginVersion = "2.2.7"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
@@ -383,6 +383,38 @@ public enum MacMonitorPresenter {
         return compressed.map { $0 / peak }
     }
 
+    /// Truncates a label by visual column width (ASCII = 1 unit, CJK/wide = 2 units) so narrow badges
+    /// in 380pt popovers never crush the card title on the left.
+    public static func truncateDisplayWidth(_ text: String, maxUnits: Int) -> String {
+        guard maxUnits > 0 else { return "" }
+        var totalUnits = 0
+        for ch in text {
+            totalUnits += ch.unicodeScalars.allSatisfy(\.isASCII) ? 1 : 2
+        }
+        guard totalUnits > maxUnits else { return text }
+        var used = 0
+        var out = ""
+        for ch in text {
+            let w = ch.unicodeScalars.allSatisfy(\.isASCII) ? 1 : 2
+            if used + w > maxUnits { break }
+            out.append(ch)
+            used += w
+        }
+        return "\(out)…"
+    }
+
+    /// Passes through already-normalized (`0...1`) shared-scale log traces from `SystemCollectors` without
+    /// re-stretching idle noise to `1.0`; if raw unnormalized byte rates (`> 1.0`) are passed directly,
+    /// applies `logScaledSparkline`.
+    public static func networkSparklineTrace(_ values: [Double], window: Int = 40) -> [Double] {
+        let recent = values.suffix(window).map { $0.isFinite ? max(0, $0) : 0 }
+        guard recent.count >= 2 else { return [] }
+        if (recent.max() ?? 0) > 1.0001 {
+            return logScaledSparkline(recent, window: window)
+        }
+        return recent.map { min(1.0, max(0.0, $0)) }
+    }
+
     public static func batteryTone(percent: Int) -> String {
         if percent <= 15 { return "critical" }
         if percent <= 30 { return "warning" }
@@ -436,6 +468,7 @@ public enum MacMonitorPresenter {
             var row: [String: Any] = [
                 "id": "\(blockID)-row",
                 "symbol": "arrow.triangle.2.circlepath",
+                "state": "running",
                 "title": opTitle,
                 "value": rightValue,
                 "badge": locale.text("优化中", "Running"),
@@ -557,6 +590,9 @@ public enum MacMonitorPresenter {
                 "badge": allOK ? locale.text("完成", "Done") : locale.text("部分跳过", "Partial"),
                 "badgeTone": allOK ? "success" : "warning",
             ]
+            if allOK {
+                row["state"] = "done"
+            }
             if !compact {
                 row["action"] = [
                     "id": "optimize-dismiss",
@@ -603,7 +639,25 @@ public enum MacMonitorPresenter {
             return blocks
         }
 
-        let visibleItems = expanded ? Array(state.items.prefix(20)) : Array(state.items.prefix(5))
+        let allCleanable = state.items.filter { $0.actionMode != .revealOnly }
+        let allAdvisory = state.items.filter { $0.actionMode == .revealOnly }
+        let useTreeGrouping = !allCleanable.isEmpty && !allAdvisory.isEmpty
+
+        let visibleItems: [AIStorageGovernanceItem]
+        if expanded {
+            visibleItems = Array(state.items.prefix(20))
+        } else if useTreeGrouping && state.items.count > 5 {
+            var top = Array(state.items.prefix(5))
+            // Guarantee both groups remain visible even when collapsed if top-5 happens to be single-category.
+            if !top.contains(where: { $0.actionMode != .revealOnly }), let firstClean = allCleanable.first {
+                top[top.count - 1] = firstClean
+            } else if !top.contains(where: { $0.actionMode == .revealOnly }), let firstAdv = allAdvisory.first {
+                top[top.count - 1] = firstAdv
+            }
+            visibleItems = top
+        } else {
+            visibleItems = Array(state.items.prefix(5))
+        }
         let totalReferenceBytes = max(UInt64(1), state.totalBytes)
 
         func makeStorageRow(_ item: AIStorageGovernanceItem, indentLevel: Int) -> [String: Any] {
@@ -622,6 +676,7 @@ public enum MacMonitorPresenter {
                 row["indentLevel"] = indentLevel
             }
             if isCleaning {
+                row["state"] = "running"
                 row["badge"] = locale.text("处理中", "Cleaning")
                 row["badgeTone"] = "accent"
             } else if item.bytes >= 1_073_741_824 {
@@ -655,29 +710,34 @@ public enum MacMonitorPresenter {
 
         let cleanableItems = visibleItems.filter { $0.actionMode != .revealOnly }
         let advisoryItems = visibleItems.filter { $0.actionMode == .revealOnly }
-        let useTreeGrouping = !cleanableItems.isEmpty && !advisoryItems.isEmpty
 
         var rows: [[String: Any]] = []
         if useTreeGrouping {
-            let cleanableBytes = cleanableItems.reduce(UInt64(0)) { $0 + $1.bytes }
+            let allCleanableBytes = allCleanable.reduce(UInt64(0)) { $0 + $1.bytes }
+            let cleanCountLabel = cleanableItems.count < allCleanable.count
+                ? locale.text("显示 \(cleanableItems.count)/\(allCleanable.count) 项", "\(cleanableItems.count)/\(allCleanable.count) shown")
+                : locale.text("\(allCleanable.count) 项", "\(allCleanable.count) items")
             rows.append([
                 "id": "ai-storage-group-cleanable",
                 "symbol": "trash",
                 "title": locale.text("可安全清理（默认废纸篓）", "Safe to Clean (Trash Default)"),
-                "secondaryValue": locale.text("\(cleanableItems.count) 项", "\(cleanableItems.count) items"),
-                "value": formatBytes(cleanableBytes),
+                "secondaryValue": cleanCountLabel,
+                "value": formatBytes(allCleanableBytes),
                 "indentLevel": 0,
                 "visual": ["form": "readout"],
             ])
             rows.append(contentsOf: cleanableItems.map { makeStorageRow($0, indentLevel: 1) })
 
-            let advisoryBytes = advisoryItems.reduce(UInt64(0)) { $0 + $1.bytes }
+            let allAdvisoryBytes = allAdvisory.reduce(UInt64(0)) { $0 + $1.bytes }
+            let advisoryCountLabel = advisoryItems.count < allAdvisory.count
+                ? locale.text("显示 \(advisoryItems.count)/\(allAdvisory.count) 项", "\(advisoryItems.count)/\(allAdvisory.count) shown")
+                : locale.text("\(allAdvisory.count) 项", "\(allAdvisory.count) items")
             rows.append([
                 "id": "ai-storage-group-advisory",
                 "symbol": "exclamationmark.triangle",
                 "title": locale.text("只读大库预警", "Read-Only Advisories"),
-                "secondaryValue": locale.text("\(advisoryItems.count) 项", "\(advisoryItems.count) items"),
-                "value": formatBytes(advisoryBytes),
+                "secondaryValue": advisoryCountLabel,
+                "value": formatBytes(allAdvisoryBytes),
                 "indentLevel": 0,
                 "visual": ["form": "readout"],
             ])
@@ -816,6 +876,7 @@ public enum MacMonitorPresenter {
                 "subtitle": EnvironmentUpdateAlgorithms.localizedCheckDetail(detail, locale: locale),
                 "progress": clamped,
                 "visual": ["form": "track"],
+                "state": "running",
                 "tone": "accent",
             ]
 
@@ -833,6 +894,7 @@ public enum MacMonitorPresenter {
                 "subtitle": locale.text("正在更新 \(currentName)…", "Updating \(currentName)…"),
                 "progress": clamped,
                 "visual": ["form": "track"],
+                "state": "running",
                 "tone": "accent",
             ]
             if updatedSoFar > 0 {
@@ -878,6 +940,9 @@ public enum MacMonitorPresenter {
                 "visual": ["form": "readout"],
                 "tone": allOK ? "success" : (summary.updatedCount > 0 ? "warning" : "critical"),
             ]
+            if allOK {
+                block["state"] = "done"
+            }
             if !compact {
                 block["actions"] = [
                     [
@@ -992,6 +1057,7 @@ public enum MacMonitorPresenter {
 
             switch item.status {
             case .updating:
+                row["state"] = "running"
                 row["secondaryValue"] = item.installedVersion
                 row["value"] = item.latestVersion.map { "→ \($0)" } ?? locale.text("更新中…", "Updating…")
                 row["badge"] = locale.text("更新中", "Updating")
@@ -1040,6 +1106,7 @@ public enum MacMonitorPresenter {
                 }
 
             case .updated:
+                row["state"] = "done"
                 row["value"] = item.installedVersion
                 row["badge"] = locale.text("已更新", "Updated")
                 row["badgeTone"] = "success"
@@ -1678,8 +1745,9 @@ public enum MacMonitorPresenter {
                     popHero["value"] = "\(pct)%"
                     popHero["unit"] = "%"
                 }
-                // Pure optical readout — zero long progress bar line during one-click optimization
+                // Pure optical readout + native Host v2.7.1 `state: "running"` spinner — zero long progress bar
                 popHero["visual"] = ["form": "readout"]
+                popHero["state"] = "running"
                 popHero["subtitle"] = currentStep.localizedTitle(locale)
                 popHero["tone"] = "accent"
 
@@ -1703,6 +1771,9 @@ public enum MacMonitorPresenter {
                     popHero.removeValue(forKey: "unit")
                 }
                 popHero["visual"] = ["form": "readout"]
+                if allOK {
+                    popHero["state"] = "done"
+                }
                 let categoryParts = summary.breakdowns
                     .filter { $0.reclaimedBytes >= 1_024 }
                     .sorted { $0.reclaimedBytes > $1.reclaimedBytes }
@@ -1732,10 +1803,10 @@ public enum MacMonitorPresenter {
                 break
             }
         } else {
-            let rxTrace = logScaledSparkline(snapshot.history.netRx)
+            let rxTrace = networkSparklineTrace(snapshot.history.netRx)
             if rxTrace.count >= 2 {
                 popHero["sparkline"] = rxTrace
-                let txTrace = logScaledSparkline(snapshot.history.netTx)
+                let txTrace = networkSparklineTrace(snapshot.history.netTx)
                 if txTrace.count >= 2 { popHero["sparklineSecondary"] = txTrace }
             }
         }
@@ -1806,7 +1877,7 @@ public enum MacMonitorPresenter {
             "symbol": lowestBattery.map { bluetoothSymbol(typeLabel: $0.typeLabel, name: $0.name) } ?? "dot.radiowaves.left.and.right",
         ]
         if let dev = lowestBattery, let pct = dev.batteryPercent {
-            let shortName = dev.name.count > 10 ? "\(dev.name.prefix(10))…" : dev.name
+            let shortName = truncateDisplayWidth(dev.name, maxUnits: 12)
             popBTCard["badge"] = batteryDevices.count > 1
                 ? "\(shortName) +\(batteryDevices.count - 1)"
                 : shortName
@@ -1909,11 +1980,16 @@ public enum MacMonitorPresenter {
 
         if hasRealExternal {
             let extDisabled = displayPower.externalDisplaySessionDisabled
+            let popExtTitle: String = if extDisabled {
+                locale.text("开外屏", "Display On")
+            } else if displayPower.supportsSessionExternalToggle {
+                locale.text("关外屏", "Display Off")
+            } else {
+                locale.text("息屏", "Sleep")
+            }
             popActions.append([
                 "id": "toggle-external-display",
-                "title": extDisabled
-                    ? locale.text("开外屏", "Display On")
-                    : locale.text("关外屏", "Display Off"),
+                "title": popExtTitle,
                 "systemImage": extDisabled ? "display" : (displayPower.supportsSessionExternalToggle ? "display" : "moon.zzz"),
                 "style": "secondary",
             ])
@@ -2035,11 +2111,16 @@ public enum MacMonitorPresenter {
 
         if displayPower.hasAnyExternalDisplay {
             let extDisabled = displayPower.externalDisplaySessionDisabled
+            let pageExtTitle: String = if extDisabled {
+                locale.text("开启外接屏", "Display On")
+            } else if displayPower.supportsSessionExternalToggle {
+                locale.text("关闭外接屏", "Display Off")
+            } else {
+                locale.text("关闭屏幕", "Sleep Display")
+            }
             quickControls.append([
                 "id": "toggle-external-display",
-                "title": extDisabled
-                    ? locale.text("开启外接屏", "Display On")
-                    : locale.text("关闭外接屏", "Display Off"),
+                "title": pageExtTitle,
                 "systemImage": extDisabled ? "display" : (displayPower.supportsSessionExternalToggle ? "display" : "moon.zzz"),
                 "style": "secondary",
             ])
@@ -2138,10 +2219,10 @@ public enum MacMonitorPresenter {
         if !pageRxFormatted.unit.isEmpty {
             netCard["unit"] = pageRxFormatted.unit
         }
-        let pageRxTrace = logScaledSparkline(snapshot.history.netRx)
+        let pageRxTrace = networkSparklineTrace(snapshot.history.netRx)
         if pageRxTrace.count >= 2 {
             netCard["sparkline"] = pageRxTrace
-            let pageTxTrace = logScaledSparkline(snapshot.history.netTx)
+            let pageTxTrace = networkSparklineTrace(snapshot.history.netTx)
             if pageTxTrace.count >= 2 {
                 netCard["sparklineSecondary"] = pageTxTrace
             }

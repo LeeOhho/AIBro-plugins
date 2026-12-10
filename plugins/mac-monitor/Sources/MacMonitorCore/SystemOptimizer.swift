@@ -2510,6 +2510,10 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
         var didCompactLaunchServices = false
         var launchServicesCompletedAt: Date?
         let totalCount = Double(steps.count)
+        // Coordinator-level progress throttle: emit immediately on step transitions and at most
+        // once every 0.55s during intra-step sweeps so rapid directory scans never flood JSON-RPC.
+        var lastPublishedStepIndex = 1
+        var lastPublishAt = wallStart
 
         // Inspect running GUI apps once up front and reuse across browser/desktop cache & saved-state steps.
         let runningBundleIDs = runningAppsProvider.activeBundleIdentifiers()
@@ -2525,6 +2529,8 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
             let stepStart = Date.now
 
             if index > 0 {
+                lastPublishedStepIndex = index + 1
+                lastPublishAt = stepStart
                 publishRunning(
                     stepIndex: index + 1,
                     totalSteps: steps.count,
@@ -2546,6 +2552,12 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
                 runningBundleIDs: runningBundleIDs,
                 onPartialProgress: { [weak self] stepRemoved, stepBytes, subFraction in
                     guard let self, !self.checkCancelled() else { return }
+                    let nowTick = Date.now
+                    guard index + 1 != lastPublishedStepIndex || nowTick.timeIntervalSince(lastPublishAt) >= 0.55 else {
+                        return
+                    }
+                    lastPublishedStepIndex = index + 1
+                    lastPublishAt = nowTick
                     let blended = stepStartFraction + (stepEndFraction - stepStartFraction) * min(1, max(0, subFraction))
                     self.publishRunning(
                         stepIndex: index + 1,
@@ -2589,16 +2601,20 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
             if minStepDurationSeconds > 0 {
                 let remaining = minStepDurationSeconds - Date.now.timeIntervalSince(stepStart)
                 if remaining > 0.01 && !checkCancelled() {
-                    publishRunning(
-                        stepIndex: index + 1,
-                        totalSteps: steps.count,
-                        currentStep: step,
-                        progressFraction: stepEndFraction,
-                        reclaimedBytes: totalDiskReclaimed,
-                        removedItems: totalRemoved,
-                        startedAt: startedAt,
-                        onStateChange: onStateChange
-                    )
+                    let nowTick = Date.now
+                    if nowTick.timeIntervalSince(lastPublishAt) >= 0.45 {
+                        lastPublishAt = nowTick
+                        publishRunning(
+                            stepIndex: index + 1,
+                            totalSteps: steps.count,
+                            currentStep: step,
+                            progressFraction: stepEndFraction,
+                            reclaimedBytes: totalDiskReclaimed,
+                            removedItems: totalRemoved,
+                            startedAt: startedAt,
+                            onStateChange: onStateChange
+                        )
+                    }
                     cancellableWait(remaining)
                 }
             }

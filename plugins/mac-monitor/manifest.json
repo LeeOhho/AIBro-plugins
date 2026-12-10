@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.mac-monitor",
   "name": "AI 环境",
   "nameEn": "AI Environment",
-  "version": "2.2.6",
+  "version": "2.2.7",
   "minHostVersion": "1.1.0",
   "summary": "Mac 硬件遥测、AI 软件与 CLI 更新、屏幕常亮/关外屏、一键清理 AI 垃圾及 AI 空间治理。",
   "summaryEn": "Real-time Mac telemetry with AI app & CLI updates, Keep Awake, external display control, one-click AI junk cleanup, and AI storage governance.",
@@ -54,7 +54,7 @@
     {
       "key": "silentAutoUpdate",
       "title": "静默自动更新",
-      "description": "后台静默更新未运行中的 AI 软件与 AI CLI（不自动升级通用系统工具，也不强退正在使用的应用）",
+      "description": "自动更新未运行的 AI 应用与 CLI，不强退活跃应用",
       "kind": "toggle",
       "defaultValue": false
     },
