@@ -5,13 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
 	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"aibro.plugins/ai-subscriptions/internal/localsubs"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
@@ -260,7 +261,11 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 
 	var discovered []localsubs.DiscoveredAPIURL
 	if scanner != nil {
-		discovered = scanner.ScanLocalAPIs(ctx)
+		for _, candidate := range scanner.ScanLocalAPIs(ctx) {
+			if _, err := endpoint.Parse(candidate.BaseURL); err == nil {
+				discovered = append(discovered, candidate)
+			}
+		}
 	}
 
 	// Build canonical URL index over user's existing configured providers.
@@ -441,9 +446,9 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 					return
 				}
 
-				parsedURL, err := url.Parse(t.baseURL)
+				parsedURL, err := endpoint.Parse(t.baseURL)
 				if err != nil {
-					e.applyScanProbeResult(sessionID, t.candidateID, t.keyID, nil, "服务地址无效")
+					e.applyScanProbeResult(sessionID, t.candidateID, t.keyID, nil, apiAddressMessage(err, e.isEnglish()))
 					return
 				}
 				src := config.Source{
@@ -471,7 +476,7 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 			e.scanSession.Probing = false
 		}
 		e.mu.Unlock()
-		e.pushLiveUpdates()
+		e.pushPageOnly()
 	}()
 
 	// Wait briefly so fast endpoints already show live quotas on the initial scan render,
@@ -501,6 +506,12 @@ func (e *Engine) applyScanProbeResult(
 	for i := range e.scanSession.Candidates {
 		if e.scanSession.Candidates[i].CandidateID != candidateID {
 			continue
+		}
+		if resp.GetErrorCode() == string(endpoint.Local) || resp.GetQuotaErrorCode() == string(endpoint.Local) {
+			// Resolution found a local peer after this candidate passed URL validation.
+			e.scanSession.Candidates = slices.Delete(e.scanSession.Candidates, i, i+1)
+			updated = true
+			break
 		}
 		for j := range e.scanSession.Candidates[i].Keys {
 			k := &e.scanSession.Candidates[i].Keys[j]
@@ -554,7 +565,7 @@ func (e *Engine) applyScanProbeResult(
 	e.mu.Unlock()
 
 	if updated {
-		e.pushLiveUpdates()
+		e.pushPageProgress()
 	}
 }
 
@@ -931,6 +942,7 @@ func (e *Engine) markScanCandidateImported(candidateID, providerID, providerName
 func renderScanResultsPage(
 	sess *scanSession,
 	bannerCopy *statusBanner,
+	supportsActivity bool,
 	en bool,
 ) PageDocument {
 	backAction := UIAction{
@@ -989,7 +1001,7 @@ func renderScanResultsPage(
 		if len(pending) > 0 {
 			rows := make([]UIRowItem, 0, len(pending)*3)
 			for _, c := range pending {
-				rows = append(rows, buildScanCandidateTreeRows(c, true, en)...)
+				rows = append(rows, buildScanCandidateTreeRows(c, true, supportsActivity, en)...)
 			}
 			blocks = append(blocks, UIBlock{
 				Type:   "list",
@@ -1002,7 +1014,7 @@ func renderScanResultsPage(
 		if len(imported) > 0 {
 			rows := make([]UIRowItem, 0, len(imported)*3)
 			for _, c := range imported {
-				rows = append(rows, buildScanCandidateTreeRows(c, false, en)...)
+				rows = append(rows, buildScanCandidateTreeRows(c, false, supportsActivity, en)...)
 			}
 			blocks = append(blocks, UIBlock{
 				Type:   "list",
@@ -1047,7 +1059,7 @@ func buildScanSubtitle(sess *scanSession, pendingCount, importedCount int, en bo
 	return strings.Join(parts, " · ")
 }
 
-func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) []UIRowItem {
+func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, supportsActivity bool, en bool) []UIRowItem {
 	rows := make([]UIRowItem, 0, 1+len(c.Keys))
 
 	quotaText, quotaTone := summarizeScanCandidateQuota(c, en)
@@ -1057,7 +1069,11 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 	hasSharedCovered := false
 	hasSharedDupInScan := false
 	hasDiffAccount := false
+	anyProbing := false
 	for _, k := range c.Keys {
+		if k.ProbeState == "probing" {
+			anyProbing = true
+		}
 		if k.SharedCoveredByExisting {
 			hasSharedCovered = true
 		}
@@ -1127,6 +1143,15 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 		action = buildScanImportAction(c, quotaText, en)
 	}
 
+	parentState := ""
+	if supportsActivity {
+		if anyProbing {
+			parentState = ActivityRunning
+		} else if !allowImport {
+			parentState = ActivityDone
+		}
+	}
+
 	rows = append(rows, UIRowItem{
 		ID:          "scan-url-" + c.CandidateID,
 		Symbol:      parentSym,
@@ -1137,6 +1162,7 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 		BadgeTone:   emptyFallback(parentBadgeTone, "neutral"),
 		Action:      action,
 		IndentLevel: intPtr(0),
+		State:       parentState,
 	})
 
 	for _, k := range c.Keys {
@@ -1173,6 +1199,15 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 			kBadge = tr(en, "不同余额", "Different")
 			kBadgeTone = "accent"
 		}
+		kState := ""
+		if supportsActivity {
+			switch {
+			case k.ProbeState == "probing":
+				kState = ActivityRunning
+			case k.AlreadyImported || k.SharedCoveredByExisting || (k.ProbeState == "done" && (len(k.Quotas) > 0 || k.Reachable)):
+				kState = ActivityDone
+			}
+		}
 		rows = append(rows, UIRowItem{
 			ID:          "scan-key-" + k.KeyID,
 			Title:       k.MaskedHint,
@@ -1181,6 +1216,7 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, en bool) [
 			Badge:       kBadge,
 			BadgeTone:   emptyFallback(kBadgeTone, "neutral"),
 			IndentLevel: intPtr(1),
+			State:       kState,
 		})
 	}
 

@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.6.2"
+	PluginVersion = "1.7.0"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -98,6 +98,12 @@ type UIVisual struct {
 	ShowsValue *bool  `json:"showsValue,omitempty"` // optional override for rings
 }
 
+const (
+	ActivityIdle    = "idle"
+	ActivityRunning = "running"
+	ActivityDone    = "done"
+)
+
 type UIMetricItem struct {
 	ID                 string       `json:"id"`
 	Label              string       `json:"label"`
@@ -114,6 +120,7 @@ type UIMetricItem struct {
 	BadgeTone          string       `json:"badgeTone,omitempty"`
 	MiniBars           []float64    `json:"miniBars,omitempty"`
 	Rings              []UIRingItem `json:"rings,omitempty"`
+	State              string       `json:"state,omitempty"` // idle | running | done (host v2.7.1 ui.activityState)
 }
 
 type UIRowItem struct {
@@ -129,6 +136,7 @@ type UIRowItem struct {
 	Visual         *UIVisual `json:"visual,omitempty"`
 	Action         *UIAction `json:"action,omitempty"`
 	IndentLevel    *int      `json:"indentLevel,omitempty"`
+	State          string    `json:"state,omitempty"` // idle | running | done (host v2.7.1 ui.activityState)
 }
 
 type UIBarItem struct {
@@ -153,6 +161,7 @@ type UIBlock struct {
 	Progress           *float64    `json:"progress,omitempty"`
 	Visual             *UIVisual   `json:"visual,omitempty"`
 	Tone               string      `json:"tone,omitempty"`
+	State              string      `json:"state,omitempty"` // hero: idle | running | done (host v2.7.1 ui.activityState)
 	Sparkline          []float64   `json:"sparkline,omitempty"`
 	SparklineSecondary []float64   `json:"sparklineSecondary,omitempty"`
 	Actions            []UIAction  `json:"actions,omitempty"`
@@ -570,7 +579,7 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		agg.Summary = formatQuotaListLocalized(withQuota[0].Quotas, en)
 		agg.Fraction = fractionFromQuota(withQuota[0].Quotas)
 		agg.CombinedQuotas = append([]store.QuotaItem(nil), withQuota[0].Quotas...)
-		if agg.Fraction != nil && *agg.Fraction < 0.30 {
+		if agg.Fraction != nil && *agg.Fraction < 0.20 {
 			agg.HasAttention = true
 		}
 		return agg
@@ -584,7 +593,7 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		agg.Summary = formatQuotaListLocalized(rep.Quotas, en)
 		agg.Fraction = fractionFromQuota(rep.Quotas)
 		agg.CombinedQuotas = append([]store.QuotaItem(nil), rep.Quotas...)
-		if agg.Fraction != nil && *agg.Fraction < 0.30 {
+		if agg.Fraction != nil && *agg.Fraction < 0.20 {
 			agg.HasAttention = true
 		}
 		return agg
@@ -649,11 +658,7 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 	})
 
 	combined := make([]store.QuotaItem, 0, len(firstKeys))
-	onlyPercent := true
 	for _, id := range firstKeys {
-		if id.kind != store.QuotaKindPercent {
-			onlyPercent = false
-		}
 		var val float64
 		if id.kind == store.QuotaKindPercent {
 			val = math.Inf(1)
@@ -675,14 +680,10 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 			Amount:   val,
 		})
 	}
-	prefix := tr(en, "合计 ", "Total ")
-	if onlyPercent {
-		prefix = tr(en, "最低 ", "Min ")
-	}
-	agg.Summary = prefix + formatQuotaListLocalized(combined, en)
+	agg.Summary = formatQuotaListLocalized(combined, en)
 	agg.Fraction = fractionFromQuota(combined)
 	agg.CombinedQuotas = combined
-	if agg.Fraction != nil && *agg.Fraction < 0.30 {
+	if agg.Fraction != nil && *agg.Fraction < 0.20 {
 		agg.HasAttention = true
 	}
 	return agg

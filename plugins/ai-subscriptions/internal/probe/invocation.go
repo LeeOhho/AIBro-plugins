@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
 	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 )
 
 // VerifyInvocation is never called by model/usage refresh. It sends only this
@@ -55,11 +57,18 @@ func (s *Service) VerifyInvocation(ctx context.Context, source config.Source) *g
 		r, err := diagnosticRequest(ctx, source, path, body)
 		if err != nil {
 			check.Result.Code = "invalid_endpoint"
+			var policy endpoint.Error
+			if errors.As(err, &policy) {
+				check.Result.Code = string(policy)
+			}
 			break
 		}
 		response, err := s.client.Do(r)
 		if err != nil {
 			check.Result.Code = "network_error"
+			if errors.Is(err, endpoint.Local) {
+				check.Result.Code = string(endpoint.Local)
+			}
 			break
 		}
 		check.Result.HttpStatus = uint32(response.StatusCode)
@@ -194,11 +203,11 @@ func validInvocationOutput(data []byte, path string) bool {
 }
 
 // Build only the fixed, explicit diagnostic. This is not a generic proxy adapter.
-func diagnosticRequest(ctx context.Context, source config.Source, endpoint string, openAIBody []byte) (*http.Request, error) {
-	target := *source.BaseURL
-	if err := guardEndpointScheme(&target); err != nil {
+func diagnosticRequest(ctx context.Context, source config.Source, endpointPath string, openAIBody []byte) (*http.Request, error) {
+	if err := endpoint.Validate(source.BaseURL); err != nil {
 		return nil, err
 	}
+	target := *source.BaseURL
 	body := openAIBody
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/json")
@@ -214,7 +223,7 @@ func diagnosticRequest(ctx context.Context, source config.Source, endpoint strin
 		body = []byte(`{"contents":[{"role":"user","parts":[{"text":"Reply only OK."}]}],"generationConfig":{"maxOutputTokens":32}}`)
 		headers.Set("x-goog-api-key", source.APIKey)
 	default:
-		target.Path = strings.TrimSuffix(target.Path, "/") + strings.TrimPrefix(endpoint, "/v1")
+		target.Path = strings.TrimSuffix(target.Path, "/") + strings.TrimPrefix(endpointPath, "/v1")
 		headers.Set("Authorization", "Bearer "+source.APIKey)
 	}
 	target.RawPath = ""

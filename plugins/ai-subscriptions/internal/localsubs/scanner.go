@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
@@ -72,9 +74,14 @@ func (e Env) httpClient() *http.Client {
 	return defaultNoCrossHostRedirectClient()
 }
 
+var subscriptionTransport = endpoint.Transport(http.DefaultTransport.(*http.Transport), net.Dialer{
+	Timeout: 30 * time.Second, KeepAlive: 30 * time.Second,
+})
+
 func defaultNoCrossHostRedirectClient() *http.Client {
 	return &http.Client{
-		Timeout: defaultProbeTimeout,
+		Timeout:   defaultProbeTimeout,
+		Transport: subscriptionTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
@@ -83,9 +90,7 @@ func defaultNoCrossHostRedirectClient() *http.Client {
 			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				return http.ErrUseLastResponse
 			}
-			// A redirect must never downgrade TLS: an https -> http hop on the same
-			// host would resend the local tool's OAuth bearer over cleartext.
-			if !strings.EqualFold(req.URL.Scheme, "https") && !isLoopbackTarget(req.URL.Hostname()) {
+			if endpoint.Validate(req.URL) != nil {
 				return http.ErrUseLastResponse
 			}
 			return nil
@@ -217,6 +222,9 @@ func absentSnapshot(p Prober) store.LocalSubSnapshot {
 }
 
 func doJSONRequest(ctx context.Context, client *http.Client, req *http.Request) (int, []byte, error) {
+	if err := endpoint.Validate(req.URL); err != nil {
+		return 0, nil, err
+	}
 	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
 		return 0, nil, err

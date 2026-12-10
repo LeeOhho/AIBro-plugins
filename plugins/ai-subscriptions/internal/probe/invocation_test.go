@@ -4,20 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
 
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
 	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/testhttp"
 )
 
 func TestInvocationRequiresRealOutputAndRecordsActualEndpoints(t *testing.T) {
 	for _, scenario := range []string{"responses only", "both", "empty", "revoked"} {
 		t.Run(scenario, func(t *testing.T) {
 			calls := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				switch scenario {
 				case "revoked":
@@ -67,7 +67,7 @@ func TestOrdinaryNativeAPIDiagnosticsWithoutProxyAdapters(t *testing.T) {
 	for _, protocol := range []config.Protocol{config.ProtocolAnthropic, config.ProtocolGemini} {
 		for _, valid := range []bool{true, false} {
 			calls := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				if r.Method != http.MethodPost || r.Header.Get("X-Workspace") != "fixture" {
 					t.Error("diagnostic method or custom header lost")

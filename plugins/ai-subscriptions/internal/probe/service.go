@@ -17,6 +17,7 @@ import (
 
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
 	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"aibro.plugins/ai-subscriptions/internal/opencode"
 )
 
@@ -30,14 +31,10 @@ type Service struct {
 func NewService() *Service {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialContext = (&net.Dialer{
-		Timeout:   8 * time.Second,
-		KeepAlive: 20 * time.Second,
-	}).DialContext
 	transport.ResponseHeaderTimeout = 10 * time.Second
 	transport.IdleConnTimeout = 30 * time.Second
 	return NewServiceWithClient(&http.Client{
-		Transport: transport,
+		Transport: endpoint.Transport(transport, net.Dialer{Timeout: 8 * time.Second, KeepAlive: 20 * time.Second}),
 		Timeout:   12 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -64,6 +61,14 @@ func (service *Service) ProbeWithQuotaHint(
 	hint *gatewayv1.QuotaProbeHint,
 ) *gatewayv1.ProbeSourceResponse {
 	started := service.now()
+	if err := endpoint.Validate(source.BaseURL); err != nil {
+		code, message := publicError(err)
+		result := &gatewayv1.ProbeSourceResponse{ErrorCode: code, ErrorMessage: message, ObservedUnixMs: started.UnixMilli()}
+		if includeQuota {
+			result.QuotaErrorCode, result.QuotaErrorMessage = code, message
+		}
+		return result
+	}
 	if opencode.IsGo(source.BaseURL) {
 		// One read-only probe owns both model and quota requests. Copy the headers
 		// so this transient identity never mutates the owner's stored configuration.
@@ -176,7 +181,7 @@ func (service *Service) getJSONWithStatus(
 	target *url.URL,
 	source config.Source,
 ) ([]byte, int, error) {
-	if err := guardEndpointScheme(target); err != nil {
+	if err := endpoint.Validate(target); err != nil {
 		return nil, 0, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
@@ -201,6 +206,9 @@ func (service *Service) getJSONWithStatus(
 	request.Header.Set("User-Agent", "AIBroGateway/1")
 	response, err := service.client.Do(request)
 	if err != nil {
+		if errors.Is(err, endpoint.Local) {
+			return nil, 0, endpoint.Local
+		}
 		return nil, 0, probeError{code: "network_unavailable"}
 	}
 	defer response.Body.Close()
@@ -379,13 +387,16 @@ func statusError(status int) error {
 }
 
 func publicError(err error) (string, string) {
+	var policy endpoint.Error
+	if errors.As(err, &policy) {
+		return string(policy), policy.Message(false)
+	}
 	var typed probeError
 	if !errors.As(err, &typed) {
 		return "probe_failed", "无法读取服务状态"
 	}
 	message := map[string]string{
 		"invalid_endpoint":       "API 地址无效",
-		"insecure_endpoint":      "远程地址必须使用 HTTPS；仅本机地址可用 HTTP",
 		"network_unavailable":    "无法连接 API 服务",
 		"authentication_failed":  "Key 验证失败",
 		"rate_limited":           "请求过于频繁，请稍后再试",

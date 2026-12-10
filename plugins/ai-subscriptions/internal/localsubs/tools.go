@@ -25,8 +25,8 @@ type DroidProber struct {
 	BaseURLOverride string
 }
 
-func (p *DroidProber) ID() string     { return "droid" }
-func (p *DroidProber) Name() string   { return "Droid" }
+func (p *DroidProber) ID() string     { return store.FactoryLocalID }
+func (p *DroidProber) Name() string   { return "Factory" }
 func (p *DroidProber) Symbol() string { return "cpu" }
 
 func (p *DroidProber) Probe(ctx context.Context, env Env) store.LocalSubSnapshot {
@@ -37,34 +37,19 @@ func (p *DroidProber) Probe(ctx context.Context, env Env) store.LocalSubSnapshot
 	if p.BaseURLOverride != "" {
 		baseURL = p.BaseURLOverride
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/billing/limits", nil)
-	if err != nil {
+	client := FactoryClient{Client: env.httpClient(), base: baseURL, org: orgID}
+	quotas, status := client.Limits(ctx, token, "")
+	if status != "available" {
 		return absentSnapshot(p)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-Factory-Client", "cli")
-	req.Header.Set("Accept", "application/json")
-	if orgID != "" {
-		req.Header.Set("X-Factory-Org-Id", orgID)
+	snap := store.LocalSubSnapshot{ID: p.ID(), Name: p.Name(), Symbol: p.Symbol(), Status: status,
+		Quotas: quotas, LastCheckedAt: env.now().UTC().Format(time.RFC3339)}
+	// Older local setups can read limits even when identity cannot be confirmed.
+	// They remain a clearly labelled local source and never match a saved account.
+	if identity, status := client.Identify(ctx, token, ""); status == "available" {
+		snap.FactoryIdentity = &identity
 	}
-
-	status, body, err := doJSONRequest(ctx, env.httpClient(), req)
-	if err != nil || status < 200 || status >= 300 {
-		return absentSnapshot(p)
-	}
-
-	quotas := parseDroidBillingLimits(body)
-	if len(quotas) == 0 {
-		return absentSnapshot(p)
-	}
-	return store.LocalSubSnapshot{
-		ID:            p.ID(),
-		Name:          p.Name(),
-		Symbol:        p.Symbol(),
-		Status:        "available",
-		Quotas:        sortQuotasCanonical(quotas),
-		LastCheckedAt: env.now().UTC().Format(time.RFC3339),
-	}
+	return snap
 }
 
 func loadDroidNonKeychainAuth(env Env) (token, orgID, baseURL string, ok bool) {
@@ -119,59 +104,6 @@ func loadDroidNonKeychainAuth(env Env) (token, orgID, baseURL string, ok bool) {
 		return tok, org, baseURL, true
 	}
 	return "", "", "", false
-}
-
-func parseDroidBillingLimits(body []byte) []store.QuotaItem {
-	type factoryWin struct {
-		UsedPercent *float64 `json:"usedPercent"`
-		WindowEnd   any      `json:"windowEnd"`
-	}
-	type factoryPool struct {
-		FiveHour *factoryWin `json:"fiveHour"`
-		Weekly   *factoryWin `json:"weekly"`
-		Monthly  *factoryWin `json:"monthly"`
-	}
-	var payload struct {
-		Limits struct {
-			Standard *factoryPool `json:"standard"`
-			Core     *factoryPool `json:"core"`
-		} `json:"limits"`
-		ExtraUsageBalanceCents *float64 `json:"extraUsageBalanceCents"`
-		ExtraUsageAllowed      bool     `json:"extraUsageAllowed"`
-	}
-	if json.Unmarshal(body, &payload) != nil {
-		return nil
-	}
-
-	pool := payload.Limits.Standard
-	if pool == nil {
-		pool = payload.Limits.Core
-	}
-	var out []store.QuotaItem
-	if pool != nil {
-		addWin := func(w *factoryWin, name string) {
-			if w == nil || w.UsedPercent == nil {
-				return
-			}
-			out = append(out, store.QuotaItem{
-				Kind:    store.QuotaKindPercent,
-				Window:  name,
-				Amount:  clampPercent(100.0 - *w.UsedPercent),
-				ResetAt: parseFlexibleTimeISO(w.WindowEnd),
-			})
-		}
-		addWin(pool.FiveHour, "fiveHour")
-		addWin(pool.Weekly, "sevenDay")
-		addWin(pool.Monthly, "monthly")
-	}
-	if payload.ExtraUsageAllowed && payload.ExtraUsageBalanceCents != nil && *payload.ExtraUsageBalanceCents > 0 {
-		out = append(out, store.QuotaItem{
-			Kind:     store.QuotaKindMoney,
-			Currency: "USD",
-			Amount:   *payload.ExtraUsageBalanceCents / 100.0,
-		})
-	}
-	return out
 }
 
 // MARK: - Grok Build (Strictly Read-Only ~/.grok/auth.json -> GET /v1/billing?format=credits)

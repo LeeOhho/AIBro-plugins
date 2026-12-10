@@ -290,8 +290,8 @@ func TestLocalAPIScanDedupLiveQuotaAndStrictPerURLNaming(t *testing.T) {
 		t.Fatalf("expected 2 deduplicated keys under existing relay (KeyA + KeyB), got %d (%+v)", len(relayProv.Credentials), relayProv.Credentials)
 	}
 	// Combined balance should immediately be $100 + $45.50 = $145.50!
-	if agg := AggregateProvider(relayProv); agg.Summary != "合计 $145.50" {
-		t.Fatalf("expected merged seeded balance '合计 $145.50', got %q", agg.Summary)
+	if agg := AggregateProvider(relayProv); agg.Summary != "$145.50" {
+		t.Fatalf("expected merged seeded balance '$145.50', got %q", agg.Summary)
 	}
 
 	// 5. Closing scan session wipes all ephemeral state and returns to main page.
@@ -521,8 +521,8 @@ func TestSharedAccountQuotaNeverDoublesAndEditPageCanOverride(t *testing.T) {
 			{ID: "c2", Enabled: true, QuotaScope: store.QuotaScopeKey, Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 50}}},
 		},
 	}
-	if a := AggregateProvider(tokenRelay); a.IsSharedQuota || a.Summary != "合计 $100" {
-		t.Fatalf("expected key-scoped relay sum '合计 $100', got shared=%v summary=%q", a.IsSharedQuota, a.Summary)
+	if a := AggregateProvider(tokenRelay); a.IsSharedQuota || a.Summary != "$100" {
+		t.Fatalf("expected key-scoped relay sum '$100', got shared=%v summary=%q", a.IsSharedQuota, a.Summary)
 	}
 
 	// User can see shared badge on Bento card & switch aggregation mode in Provider Edit Page.
@@ -570,8 +570,8 @@ func TestSharedAccountQuotaNeverDoublesAndEditPageCanOverride(t *testing.T) {
 
 	setSum, _ := json.Marshal(map[string]any{"providerId": "p-ds", "values": map[string]any{"mode": "sum"}})
 	_ = eng.HandleAction(ctx, "provider.setAggregation", setSum)
-	if a := AggregateProvider(eng.state.Providers[0]); a.IsSharedQuota || a.Summary != "合计 ¥31.50" {
-		t.Fatalf("expected explicit sum mode '合计 ¥31.50', got shared=%v summary=%q", a.IsSharedQuota, a.Summary)
+	if a := AggregateProvider(eng.state.Providers[0]); a.IsSharedQuota || a.Summary != "¥31.50" {
+		t.Fatalf("expected explicit sum mode '¥31.50', got shared=%v summary=%q", a.IsSharedQuota, a.Summary)
 	}
 }
 
@@ -744,8 +744,8 @@ func TestScanOptionADedupSharedAccountKeysAndDistinguishDifferentAccounts(t *tes
 	}
 	mergeDiff, _ := json.Marshal(map[string]any{"candidateId": dsDiffCandID, "values": map[string]any{"name": "DeepSeek"}})
 	_ = eng.HandleAction(ctx, "scan.importURL", mergeDiff)
-	if agg := AggregateProvider(eng.state.Providers[0]); agg.Summary != "合计 ¥215.76" {
-		t.Fatalf("expected merging distinct-balance DeepSeek account to switch to sum '合计 ¥215.76', got %q", agg.Summary)
+	if agg := AggregateProvider(eng.state.Providers[0]); agg.Summary != "¥215.76" {
+		t.Fatalf("expected merging distinct-balance DeepSeek account to switch to sum '¥215.76', got %q", agg.Summary)
 	}
 	eng.Stop()
 }

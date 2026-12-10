@@ -1,6 +1,9 @@
 package localsubs
 
 import (
+	"context"
+
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"net/http"
 	"net/url"
 	"testing"
@@ -43,16 +46,17 @@ func TestRedirectPolicyRejectsTLSDowngrade(t *testing.T) {
 	}
 }
 
-// Loopback targets may stay on cleartext HTTP (local model servers).
-func TestLoopbackTargetDetection(t *testing.T) {
-	for _, host := range []string{"localhost", "127.0.0.1", "::1", "app.localhost"} {
-		if !isLoopbackTarget(host) {
-			t.Errorf("%q should be treated as loopback", host)
+func TestSubscriptionRequestsRejectLocalOrigins(t *testing.T) {
+	for _, raw := range []string{"https://localhost/v1", "http://127.0.0.1/v1", "https://[::1]/v1"} {
+		req, err := http.NewRequest(http.MethodGet, raw, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	for _, host := range []string{"api.factory.ai", "10.0.0.5", ""} {
-		if isLoopbackTarget(host) {
-			t.Errorf("%q must not be treated as loopback", host)
+		if _, _, err := doJSONRequest(context.Background(), nil, req); err != endpoint.Local {
+			t.Fatalf("initial request %s: %v", raw, err)
+		}
+		if got := defaultNoCrossHostRedirectClient().CheckRedirect(req, []*http.Request{req}); got != http.ErrUseLastResponse {
+			t.Fatalf("local redirect %s: %v", raw, got)
 		}
 	}
 }

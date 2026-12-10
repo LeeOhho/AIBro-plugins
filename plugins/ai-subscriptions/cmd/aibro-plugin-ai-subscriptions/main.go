@@ -72,6 +72,8 @@ type scheduleFiredParams struct {
 	ID            string  `json:"id"`
 	ScheduledFor  string  `json:"scheduledFor,omitempty"`
 	LateBySeconds float64 `json:"lateBySeconds,omitempty"`
+	MissedSlots   int     `json:"missedSlots,omitempty"`
+	Coalesced     bool    `json:"coalesced,omitempty"`
 }
 
 type probeParams struct {
@@ -186,7 +188,13 @@ func main() {
 		case "plugin.scheduleFired":
 			var sp scheduleFiredParams
 			if json.Unmarshal(msg.Params, &sp) == nil && sp.ID != "" {
-				engine.HandleScheduleFired(rootCtx, sp.ID, sp.ScheduledFor, sp.LateBySeconds)
+				engine.HandleScheduleFiredEvent(rootCtx, service.ScheduleFiredEvent{
+					ID:            sp.ID,
+					ScheduledFor:  sp.ScheduledFor,
+					LateBySeconds: sp.LateBySeconds,
+					MissedSlots:   sp.MissedSlots,
+					Coalesced:     sp.Coalesced,
+				})
 			}
 
 		case "plugin.handshake":
@@ -243,8 +251,13 @@ func main() {
 			if reqID == "" {
 				continue
 			}
-			runAsync(reqID, 6*time.Second, func(ctx context.Context) {
+			rawParams := append([]byte(nil), msg.Params...)
+			runAsync(reqID, 16*time.Second, func(ctx context.Context) {
 				engine.EnsureLoaded(ctx)
+				var rp pageRenderParams
+				if len(rawParams) > 0 && json.Unmarshal(rawParams, &rp) == nil && rp.ForceRefresh {
+					engine.RefreshAll(ctx)
+				}
 				rpcClient.SendResponse(reqID, engine.RenderPopover(), nil)
 			})
 

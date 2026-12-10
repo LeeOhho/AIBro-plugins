@@ -7,24 +7,151 @@ import (
 	"time"
 
 	"aibro.plugins/ai-subscriptions/internal/codex"
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
+
+type renderActivity struct {
+	enabled     bool
+	codexBusy   bool
+	localBusy   bool
+	busyCredIDs map[string]bool
+	busyFactory map[string]bool
+}
+
+func (e *Engine) snapshotActivityLocked() renderActivity {
+	enabled := e.hostCapabilities["ui.activityState"]
+	if !enabled {
+		return renderActivity{}
+	}
+	creds := make(map[string]bool, len(e.busyCredIDs))
+	for id, busy := range e.busyCredIDs {
+		if busy {
+			creds[id] = true
+		}
+	}
+	factory := make(map[string]bool, len(e.busyFactory))
+	for id, busy := range e.busyFactory {
+		if busy {
+			factory[id] = true
+		}
+	}
+	return renderActivity{
+		enabled:     true,
+		codexBusy:   e.codexBusy,
+		localBusy:   e.localBusy,
+		busyCredIDs: creds,
+		busyFactory: factory,
+	}
+}
+
+func (a renderActivity) codexState() string {
+	if a.enabled && a.codexBusy {
+		return ActivityRunning
+	}
+	return ""
+}
+
+func (a renderActivity) localState() string {
+	if a.enabled && a.localBusy {
+		return ActivityRunning
+	}
+	return ""
+}
+
+func (a renderActivity) factoryAccountState(accountID string) string {
+	if !a.enabled || accountID == "" {
+		return ""
+	}
+	if accountID == store.FactoryLocalID {
+		if a.localBusy {
+			return ActivityRunning
+		}
+		return ""
+	}
+	if a.busyFactory[accountID] {
+		return ActivityRunning
+	}
+	return ""
+}
+
+func (a renderActivity) providerState(p store.ProviderRecord) string {
+	if !a.enabled {
+		return ""
+	}
+	for _, c := range p.Credentials {
+		if a.busyCredIDs[c.ID] {
+			return ActivityRunning
+		}
+	}
+	return ""
+}
+
+func (a renderActivity) credentialState(c store.CredentialRecord) string {
+	if !a.enabled {
+		return ""
+	}
+	if a.busyCredIDs[c.ID] {
+		return ActivityRunning
+	}
+	if c.InvocationState == "verified" {
+		return ActivityDone
+	}
+	return ""
+}
+
+// Hide obsolete readings for legacy local relays without deleting the user's
+// stored data. The service remains in the directory for editing or deletion.
+func (e *Engine) displayStateLocked() store.State {
+	st := cloneState(e.state)
+	for i := range st.Providers {
+		p := &st.Providers[i]
+		_, addrErr := endpoint.Parse(p.BaseURL)
+		for j := range p.Credentials {
+			c := &p.Credentials[j]
+			policy, blocked := addrErr.(endpoint.Error)
+			if !blocked {
+				if c.ConnectionErrorCode != string(endpoint.Local) && c.ConnectionError != endpoint.Local.Message(false) {
+					continue
+				}
+				policy = endpoint.Local // A remote hostname resolved to loopback on the last probe.
+			}
+			c.ConnectionState = "failed"
+			c.ConnectionErrorCode = string(policy)
+			c.ConnectionError = policy.Message(isEnglishLocale(e.locale))
+			c.Quotas, c.Models, c.History = nil, nil, nil
+			c.QuotaError = c.ConnectionError
+			c.QuotaUnsupported, c.QuotaNotEntitled = false, false
+			c.InvocationState, c.InvocationDetail = "", ""
+		}
+	}
+	return st
+}
 
 // MARK: - Declarative Main Page (`page.render`) — 100% Pure Card Components (Zero Hero, Zero Lists)
 
 func (e *Engine) RenderPage() PageDocument {
 	e.mu.RLock()
-	st := cloneState(e.state)
+	st := e.displayStateLocked()
 	opts := e.options
 	supportsRings := e.hostCapabilities["ui.rings"]
 	supportsVisual := e.hostCapabilities["ui.visual"]
+	activity := e.snapshotActivityLocked()
 	en := isEnglishLocale(e.locale)
 	var bannerCopy *statusBanner
 	if e.banner != nil {
 		b := *e.banner
+		if en {
+			if b.TitleEn != "" {
+				b.Title = b.TitleEn
+			}
+			if b.MessageEn != "" {
+				b.Message = b.MessageEn
+			}
+		}
 		bannerCopy = &b
 	}
-	isRefreshing := e.refreshing || e.codexBusy || len(e.busyCredIDs) > 0
+	isRefreshing := e.refreshing || e.codexBusy || e.localBusy || len(e.busyCredIDs) > 0 || len(e.busyFactory) > 0
 	lastUpdated := e.lastUpdated
 	var editCopy *editTarget
 	if e.editingTarget != nil {
@@ -35,10 +162,10 @@ func (e *Engine) RenderPage() PageDocument {
 	e.mu.RUnlock()
 
 	if scanCopy != nil {
-		return renderScanResultsPage(scanCopy, bannerCopy, en)
+		return renderScanResultsPage(scanCopy, bannerCopy, activity.enabled, en)
 	}
 	if editCopy != nil {
-		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, supportsRings, supportsVisual, bannerCopy, lastUpdated, en); ok {
+		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, supportsRings, supportsVisual, activity, bannerCopy, lastUpdated, en); ok {
 			return editDoc
 		}
 	}
@@ -61,7 +188,7 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	// 1. Primary Bento Small-Card Grid (auto-detected local subscriptions that have readable quota + merged API cards)
-	topCards, periodGroups := buildSubscriptionCards(st, opts, supportsRings, supportsVisual, false, en)
+	topCards, periodGroups := buildSubscriptionCards(st, opts, supportsRings, supportsVisual, activity, false, en)
 
 	if len(topCards) > 0 {
 		blocks = append(blocks, buildPageSubscriptionBlocks(topCards, supportsRings, en)...)
@@ -71,7 +198,7 @@ func (e *Engine) RenderPage() PageDocument {
 	blocks = append(blocks, periodGroups...)
 
 	// 3. Per-Subscription Directory (click "编辑" on any subscription to open its dedicated Edit Page)
-	if dirRows := buildSubscriptionDirectoryRows(st, opts, en); len(dirRows) > 0 {
+	if dirRows := buildSubscriptionDirectoryRows(st, opts, activity, en); len(dirRows) > 0 {
 		blocks = append(blocks, UIBlock{
 			Type:   "list",
 			ID:     "subscriptions-directory",
@@ -98,6 +225,7 @@ func (e *Engine) RenderPage() PageDocument {
 				ID:   "api-empty-actions",
 				Items: []UIAction{
 					*addProviderAction(tr(en, "手动添加 API", "Add API Manually"), "secondary", en),
+					factoryAddAction(en, "secondary"),
 				},
 			},
 		)
@@ -131,6 +259,7 @@ func buildSubscriptionCards(
 	opts Options,
 	supportsRings bool,
 	supportsVisual bool,
+	activity renderActivity,
 	compact bool,
 	en bool,
 ) ([]UIMetricItem, []UIBlock) {
@@ -138,20 +267,44 @@ func buildSubscriptionCards(
 	barCards := make([]UIBlock, 0, 4)
 
 	if opts.EnableCodex {
-		metricCards = append(metricCards, buildCodexSmallCards(st, supportsRings, supportsVisual, compact, en)...)
-	}
-	if opts.EnableLocalAutoDetect {
-		for _, ls := range st.LocalSubs {
-			mItems, barBlock := buildLocalSubCardRepresentation(ls, st.Focus, supportsRings, supportsVisual, compact, en)
-			metricCards = append(metricCards, mItems...)
-			if barBlock != nil {
-				barCards = append(barCards, *barBlock)
+		codexCards := buildCodexSmallCards(st, supportsRings, supportsVisual, compact, en)
+		if state := activity.codexState(); state != "" {
+			for i := range codexCards {
+				codexCards[i].State = state
 			}
+		}
+		metricCards = append(metricCards, codexCards...)
+	}
+	_, selectedFactory := factoryAccountViews(st, opts, en)
+	for _, ls := range visibleLocalSubscriptions(st, opts, en) {
+		if ls.ID == store.FactoryLocalID {
+			card := factorySummary(ls, supportsRings, compact, en)
+			if st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID {
+				card.Badge, card.BadgeTone = tr(en, "盯盘", "Pinned"), "accent"
+			}
+			card.State = activity.factoryAccountState(selectedFactory.ID)
+			metricCards = append(metricCards, card)
+			continue
+		}
+		mItems, barBlock := buildLocalSubCardRepresentation(ls, st.Focus, supportsRings, supportsVisual, compact, en)
+		if state := activity.localState(); state != "" {
+			for i := range mItems {
+				mItems[i].State = state
+			}
+		}
+		metricCards = append(metricCards, mItems...)
+		if barBlock != nil {
+			barCards = append(barCards, *barBlock)
 		}
 	}
 
 	for _, p := range st.Providers {
 		mItems, barBlock := buildProviderCardRepresentation(p, st.Focus, supportsRings, supportsVisual, compact, en)
+		if state := activity.providerState(p); state != "" {
+			for i := range mItems {
+				mItems[i].State = state
+			}
+		}
 		metricCards = append(metricCards, mItems...)
 		if barBlock != nil {
 			barCards = append(barCards, *barBlock)
@@ -768,6 +921,12 @@ func providerCardBadge(p store.ProviderRecord, agg ProviderAggregation, isFocuse
 		if agg.EnabledCount == 0 {
 			return tr(en, "已停用", "Disabled"), "neutral"
 		}
+		if agg.Fraction != nil && *agg.Fraction < 0.15 {
+			return tr(en, "告急", "Critical"), "critical"
+		}
+		if agg.Fraction != nil && *agg.Fraction < 0.40 {
+			return tr(en, "偏低", "Low"), "warning"
+		}
 		if agg.HasAttention {
 			return tr(en, "需关注", "Attention"), "warning"
 		}
@@ -783,6 +942,12 @@ func providerCardBadge(p store.ProviderRecord, agg ProviderAggregation, isFocuse
 		}
 		if c.ConnectionState == "failed" || c.QuotaError != "" {
 			return tr(en, "异常", "Issue"), "warning"
+		}
+		if agg.Fraction != nil && *agg.Fraction < 0.15 {
+			return tr(en, "告急", "Critical"), "critical"
+		}
+		if agg.Fraction != nil && *agg.Fraction < 0.40 {
+			return tr(en, "偏低", "Low"), "warning"
 		}
 	}
 	return "", ""
@@ -806,30 +971,59 @@ func buildProviderCardDetail(p store.ProviderRecord, agg ProviderAggregation, co
 			if t := formatShortClock(c.LastCheckedAt); t != "" {
 				parts = append(parts, t)
 			}
+		} else if len(parts) == 0 {
+			// Keep a consistent 3-zone vertical rhythm (Header -> Visual/Value -> 1-line Footer)
+			// across 2-column Bento rows in the 380pt popover so 1-key cards align level with
+			// multi-key and reset-clock cards beside them.
+			if c.MaskedHint != "" {
+				parts = append(parts, c.MaskedHint)
+			} else if t := formatShortClock(c.LastCheckedAt); t != "" {
+				parts = append(parts, tr(en, t+" 更新", "Updated "+t))
+			}
 		}
 		return strings.Join(parts, " · ")
 	}
 
 	var parts []string
 	disabledText := tr(en, "已停用", "Disabled")
+	hasNumericSum := !agg.IsSharedQuota && len(extractNumericQuotas(agg.CombinedQuotas)) > 0
+	keyCountBadge := tr(en, fmt.Sprintf("%d 把 Key", len(p.Credentials)), fmt.Sprintf("%d keys", len(p.Credentials)))
 	if agg.EnabledCount == 0 {
 		if badge != disabledText && agg.Summary != disabledText {
 			parts = append(parts, disabledText)
 		}
 	} else if agg.EnabledCount < len(p.Credentials) {
 		parts = append(parts, tr(en, fmt.Sprintf("%d/%d 启用", agg.EnabledCount, len(p.Credentials)), fmt.Sprintf("%d/%d on", agg.EnabledCount, len(p.Credentials))))
-	} else if keyCountBadge := tr(en, fmt.Sprintf("%d 把 Key", len(p.Credentials)), fmt.Sprintf("%d keys", len(p.Credentials))); badge != keyCountBadge {
+	} else if hasNumericSum {
+		if badge == keyCountBadge {
+			parts = append(parts, tr(en, "多 Key 合计", "Summed"))
+		} else {
+			parts = append(parts, tr(en, fmt.Sprintf("%d 把 Key 合计", len(p.Credentials)), fmt.Sprintf("%d keys total", len(p.Credentials))))
+		}
+	} else if badge != keyCountBadge {
 		parts = append(parts, keyCountBadge)
 	}
 	if !compact {
 		if t := latestCheckedClock(p.Credentials); t != "" {
 			parts = append(parts, t)
 		}
+	} else if len(parts) == 0 {
+		if r := firstPeriodicResetClockLocalized(agg.CombinedQuotas, en); r != "" {
+			parts = append(parts, r)
+		} else if t := latestCheckedClock(p.Credentials); t != "" {
+			parts = append(parts, tr(en, t+" 更新", "Updated "+t))
+		}
 	}
 	return strings.Join(parts, " · ")
 }
 
 func firstPeriodicResetClockLocalized(quotas []store.QuotaItem, en bool) string {
+	// Prefer the most constrained periodic window's reset clock first, then fall back to any window.
+	if m := mostConstrainedMetric(quotas); m != nil && m.Kind == store.QuotaKindPercent {
+		if r := formatResetClockLocalized(m.ResetAt, en); r != "" {
+			return r
+		}
+	}
 	for _, q := range quotas {
 		if q.Kind == store.QuotaKindPercent {
 			if r := formatResetClockLocalized(q.ResetAt, en); r != "" {
@@ -861,9 +1055,9 @@ func latestCheckedClock(creds []store.CredentialRecord) string {
 }
 
 // buildPageSubscriptionBlocks groups Bento cards by visual morphology when host supports ui.rings:
-// - When both ring cards and numeric/balance cards have >= 2 items, split into two balanced grids
-//   ("周期额度" and "余额与积分") so ring gauges get generous room and no orphan card dangles alone.
-// - Otherwise keep a single unified Bento grid ordered ring-cards-first to avoid lone full-width stretches.
+//   - When both ring cards and numeric/balance cards have >= 2 items, split into two balanced grids
+//     ("周期额度" and "余额与积分") so ring gauges get generous room and no orphan card dangles alone.
+//   - Otherwise keep a single unified Bento grid ordered ring-cards-first to avoid lone full-width stretches.
 func buildPageSubscriptionBlocks(cards []UIMetricItem, supportsRings bool, en bool) []UIBlock {
 	if !supportsRings {
 		return chunkMetricsBlocks("sub-cards", "", cards, 6)
@@ -1044,12 +1238,13 @@ func buildPageSubtitle(st store.State, opts Options, isRefreshing bool, en bool)
 	if opts.EnableCodex && isCodexVisible(st.Codex) {
 		localCount++
 	}
-	if opts.EnableLocalAutoDetect {
-		for _, ls := range st.LocalSubs {
-			if isLocalSubVisible(ls) {
-				localCount++
-			}
+	for _, ls := range st.LocalSubs {
+		if opts.EnableLocalAutoDetect && ls.ID != store.FactoryLocalID && isLocalSubVisible(ls) {
+			localCount++
 		}
+	}
+	if accounts, _ := factoryAccountViews(st, opts, en); len(accounts) > 0 {
+		parts = append(parts, tr(en, fmt.Sprintf("%d 个 Factory 账号", len(accounts)), fmt.Sprintf("Factory · %d", len(accounts))))
 	}
 	if localCount > 0 {
 		parts = append(parts, tr(en, fmt.Sprintf("%d 项本机订阅", localCount), fmt.Sprintf("%d local", localCount)))
@@ -1159,7 +1354,7 @@ func addProviderAction(title, style string, en bool) *UIAction {
 	}
 }
 
-func buildSubscriptionDirectoryRows(st store.State, opts Options, en bool) []UIRowItem {
+func buildSubscriptionDirectoryRows(st store.State, opts Options, activity renderActivity, en bool) []UIRowItem {
 	rows := make([]UIRowItem, 0, len(st.Providers)+len(st.LocalSubs)+1)
 
 	if opts.EnableCodex && isCodexVisible(st.Codex) {
@@ -1184,6 +1379,7 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, en bool) []UIR
 			Value:     val,
 			Badge:     codexFocusBadge(isFocused, en),
 			BadgeTone: rowBadgeTone(isFocused, false),
+			State:     activity.codexState(),
 			Action: &UIAction{
 				ID:          "edit.open",
 				Title:       tr(en, "编辑", "Edit"),
@@ -1194,37 +1390,41 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, en bool) []UIR
 		})
 	}
 
-	if opts.EnableLocalAutoDetect {
-		for _, ls := range st.LocalSubs {
-			if !isLocalSubVisible(ls) {
-				continue
-			}
+	foundFactory := false
+	_, selectedFactory := factoryAccountViews(st, opts, en)
+	for _, ls := range visibleLocalSubscriptions(st, opts, en) {
+		if ls.ID == store.FactoryLocalID {
 			isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
-			sym := ls.Symbol
-			if sym == "" {
-				sym = "sparkles"
-			}
-			sub := tr(en, "本机只读", "Local read-only")
-			if ls.Plan != "" {
-				sub = ls.Plan + " · " + sub
-			}
-			rows = append(rows, UIRowItem{
-				ID:        "dir-local-" + ls.ID,
-				Symbol:    sym,
-				Title:     ls.Name,
-				Subtitle:  sub,
-				Value:     emptyFallback(formatQuotaListLocalized(ls.Quotas, en), "—"),
-				Badge:     codexFocusBadge(isFocused, en),
-				BadgeTone: rowBadgeTone(isFocused, false),
-				Action: &UIAction{
-					ID:          "edit.open",
-					Title:       tr(en, "编辑", "Edit"),
-					SystemImage: "chevron.right",
-					Style:       "quiet",
-					Payload:     map[string]any{"focusKind": "local", "localId": ls.ID},
-				},
-			})
+			rows = append(rows, factoryDirectoryRow(ls, isFocused, activity.factoryAccountState(selectedFactory.ID), en))
+			foundFactory = true
+			continue
 		}
+		isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
+		sym := ls.Symbol
+		if sym == "" {
+			sym = "sparkles"
+		}
+		sub := tr(en, "本机只读", "Local read-only")
+		if ls.Plan != "" {
+			sub = ls.Plan + " · " + sub
+		}
+		rows = append(rows, UIRowItem{
+			ID:        "dir-local-" + ls.ID,
+			Symbol:    sym,
+			Title:     ls.Name,
+			Subtitle:  sub,
+			Value:     emptyFallback(formatQuotaListLocalized(ls.Quotas, en), "—"),
+			Badge:     codexFocusBadge(isFocused, en),
+			BadgeTone: rowBadgeTone(isFocused, false),
+			State:     activity.localState(),
+			Action: &UIAction{
+				ID:          "edit.open",
+				Title:       tr(en, "编辑", "Edit"),
+				SystemImage: "chevron.right",
+				Style:       "quiet",
+				Payload:     map[string]any{"focusKind": "local", "localId": ls.ID},
+			},
+		})
 	}
 
 	for _, p := range st.Providers {
@@ -1244,6 +1444,7 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, en bool) []UIR
 			Value:     emptyFallback(agg.Summary, "—"),
 			Badge:     codexFocusBadge(isFocused, en),
 			BadgeTone: rowBadgeTone(isFocused, agg.HasAttention),
+			State:     activity.providerState(p),
 			Action: &UIAction{
 				ID:          "edit.open",
 				Title:       tr(en, "编辑", "Edit"),
@@ -1254,6 +1455,10 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, en bool) []UIR
 		})
 	}
 
+	if !foundFactory && len(rows) > 0 {
+		add := factoryAddAction(en, "quiet")
+		rows = append(rows, UIRowItem{BadgeTone: "neutral", ID: "dir-add-factory", Title: "Factory", Symbol: "cpu", Action: &add})
+	}
 	return rows
 }
 
@@ -1273,6 +1478,7 @@ func renderSubscriptionEditPage(
 	target editTarget,
 	supportsRings bool,
 	supportsVisual bool,
+	activity renderActivity,
 	bannerCopy *statusBanner,
 	lastUpdated time.Time,
 	en bool,
@@ -1445,6 +1651,7 @@ func renderSubscriptionEditPage(
 					Subtitle:  strings.Join(subParts, " · "),
 					Value:     val,
 					BadgeTone: tone,
+					State:     activity.credentialState(c),
 					Action: &UIAction{
 						ID:          "credential.edit",
 						Title:       tr(en, "编辑", "Edit"),
@@ -1500,6 +1707,11 @@ func renderSubscriptionEditPage(
 		}
 		isFocused := st.Focus.Kind == "codex"
 		if cards := buildCodexSmallCards(st, supportsRings, supportsVisual, false, en); len(cards) > 0 {
+			if state := activity.codexState(); state != "" {
+				for i := range cards {
+					cards[i].State = state
+				}
+			}
 			blocks = append(blocks, UIBlock{
 				Type:  "metrics",
 				ID:    "edit-codex-card",
@@ -1577,6 +1789,9 @@ func renderSubscriptionEditPage(
 		}, true
 
 	case "local":
+		if target.LocalID == store.FactoryLocalID {
+			return renderFactoryPage(st, opts, activity, en, backAction, blocks), true
+		}
 		if !opts.EnableLocalAutoDetect {
 			return PageDocument{}, false
 		}
@@ -1594,6 +1809,11 @@ func renderSubscriptionEditPage(
 		isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == matched.ID
 		cards, barBlock := buildLocalSubCardRepresentation(*matched, st.Focus, supportsRings, supportsVisual, false, en)
 		if len(cards) > 0 {
+			if state := activity.localState(); state != "" {
+				for i := range cards {
+					cards[i].State = state
+				}
+			}
 			blocks = append(blocks, UIBlock{
 				Type:  "metrics",
 				ID:    "edit-local-card",
@@ -1804,16 +2024,17 @@ func deleteProviderFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
 
 func (e *Engine) RenderPopover() PopoverDocument {
 	e.mu.RLock()
-	st := cloneState(e.state)
+	st := e.displayStateLocked()
 	opts := e.options
 	supportsRings := e.hostCapabilities["ui.rings"]
 	supportsVisual := e.hostCapabilities["ui.visual"]
+	activity := e.snapshotActivityLocked()
 	en := isEnglishLocale(e.locale)
 	e.mu.RUnlock()
 
 	blocks := make([]UIBlock, 0, 4)
 
-	metricCards, barCards := buildSubscriptionCards(st, opts, supportsRings, supportsVisual, true, en)
+	metricCards, barCards := buildSubscriptionCards(st, opts, supportsRings, supportsVisual, activity, true, en)
 
 	if len(metricCards) == 0 && len(barCards) == 0 {
 		blocks = append(blocks, UIBlock{
@@ -1824,18 +2045,23 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Message:     tr(en, "本机已登录的 AI 工具将自动识别，或在主窗口一键扫描本机 API。", "Signed-in local AI tools appear automatically, or scan local APIs in the main window."),
 		})
 	} else {
-		// Fit cleanly into the host v1.3.8+ 272pt one-screen popover budget (2x2 Bento cap).
-		metricCards = selectPopoverMetricCards(metricCards, st, 4)
-		if supportsRings && len(metricCards) > 1 {
-			metricCards = orderRingCardsFirst(metricCards)
+		// Fit cleanly into host v2.7.x 380pt one-screen budget (<= 460pt recommended, <= 516pt zero-scroll):
+		// top 4 prioritized Bento cards (~198pt) + optional compact overflow list (<= 4 single-line rows, ~150pt)
+		// + quick action bar (28pt) = <= 392pt zero-scroll.
+		selectedCards, overflowCards := partitionPopoverMetricCards(metricCards, st, 4)
+		if supportsRings && len(selectedCards) > 1 {
+			selectedCards = orderRingCardsFirst(selectedCards)
 		}
-		if len(metricCards) > 0 {
+		if len(selectedCards) > 0 {
 			blocks = append(blocks, UIBlock{
 				Type:  "metrics",
 				ID:    "pop-bento-cards",
 				Style: "bento",
-				Items: metricCards,
+				Items: selectedCards,
 			})
+		}
+		if len(overflowCards) > 0 && len(barCards) == 0 {
+			blocks = append(blocks, buildPopoverOverflowList(overflowCards, en))
 		}
 		for i, bc := range barCards {
 			if i >= 1 || len(blocks) >= 3 {
@@ -1846,12 +2072,10 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		}
 	}
 
-	quickActions := []UIAction{{
-		ID:          "refresh.all",
-		Title:       tr(en, "刷新", "Refresh"),
-		SystemImage: "arrow.clockwise",
-		Style:       "quiet",
-	}}
+	// The host popover footer already provides a native refresh button (forceRefresh: true);
+	// only render popover-specific quick actions (pin switching / Factory account switching)
+	// with uniform secondary keycap styling.
+	var quickActions []UIAction
 	if countSwitchableFocusTargets(st, opts) >= 2 {
 		quickActions = append(quickActions, UIAction{
 			ID:          "focus.next",
@@ -1860,11 +2084,16 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Style:       "secondary",
 		})
 	}
-	blocks = append(blocks, UIBlock{
-		Type:  "actions",
-		ID:    "pop-quick-actions",
-		Items: quickActions,
-	})
+	if accounts, selected := factoryAccountViews(st, opts, en); len(accounts) > 1 {
+		quickActions = append(quickActions, factorySwitchAction(accounts, selected.ID, en))
+	}
+	if len(quickActions) > 0 {
+		blocks = append(blocks, UIBlock{
+			Type:  "actions",
+			ID:    "pop-quick-actions",
+			Items: quickActions,
+		})
+	}
 
 	badgeText := ""
 	badgeTone := "neutral"
@@ -1881,9 +2110,64 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	}
 }
 
+func buildPopoverOverflowList(overflow []UIMetricItem, en bool) UIBlock {
+	const maxRows = 4
+	limit := len(overflow)
+	hasTail := false
+	if limit > maxRows {
+		limit = maxRows - 1
+		hasTail = true
+	}
+	rows := make([]UIRowItem, 0, limit+1)
+	for _, item := range overflow[:limit] {
+		sym := item.Symbol
+		if sym == "" {
+			sym = "key.horizontal"
+		}
+		tone := item.Tone
+		if tone == "" {
+			tone = "neutral"
+		}
+		row := UIRowItem{
+			ID:        "pop-more-" + item.ID,
+			Symbol:    sym,
+			Title:     truncateRunes(item.Label, 14),
+			Value:     emptyFallback(item.Value, "—"),
+			BadgeTone: tone,
+			State:     item.State,
+		}
+		if item.Badge != "" && item.Badge != row.Value && (item.BadgeTone == "warning" || item.BadgeTone == "critical" || item.BadgeTone == "accent") {
+			row.Badge = item.Badge
+			row.BadgeTone = item.BadgeTone
+		}
+		rows = append(rows, row)
+	}
+	if hasTail {
+		rest := len(overflow) - limit
+		rows = append(rows, UIRowItem{
+			ID:        "pop-more-summary",
+			Symbol:    "ellipsis.circle",
+			Title:     tr(en, fmt.Sprintf("其余 %d 项在主窗口查看", rest), fmt.Sprintf("%d more in main window", rest)),
+			BadgeTone: "neutral",
+		})
+	}
+	return UIBlock{
+		Type:   "list",
+		ID:     "pop-more-subscriptions",
+		Title:  tr(en, fmt.Sprintf("其余订阅（%d）", len(overflow)), fmt.Sprintf("More (%d)", len(overflow))),
+		Layout: "compact",
+		Rows:   rows,
+	}
+}
+
 func selectPopoverMetricCards(cards []UIMetricItem, st store.State, limit int) []UIMetricItem {
+	selected, _ := partitionPopoverMetricCards(cards, st, limit)
+	return selected
+}
+
+func partitionPopoverMetricCards(cards []UIMetricItem, st store.State, limit int) ([]UIMetricItem, []UIMetricItem) {
 	if len(cards) <= limit {
-		return cards
+		return cards, nil
 	}
 	type ranked struct {
 		item UIMetricItem
@@ -1923,11 +2207,15 @@ func selectPopoverMetricCards(cards []UIMetricItem, st store.State, limit int) [
 		}
 		items[j+1] = cur
 	}
-	out := make([]UIMetricItem, 0, limit)
+	selected := make([]UIMetricItem, 0, limit)
 	for i := 0; i < limit; i++ {
-		out = append(out, items[i].item)
+		selected = append(selected, items[i].item)
 	}
-	return out
+	overflow := make([]UIMetricItem, 0, len(items)-limit)
+	for i := limit; i < len(items); i++ {
+		overflow = append(overflow, items[i].item)
+	}
+	return selected, overflow
 }
 
 func countSwitchableFocusTargets(st store.State, opts Options) int {
@@ -1935,13 +2223,7 @@ func countSwitchableFocusTargets(st store.State, opts Options) int {
 	if opts.EnableCodex && isCodexVisible(st.Codex) {
 		n++
 	}
-	if opts.EnableLocalAutoDetect {
-		for _, ls := range st.LocalSubs {
-			if isLocalSubVisible(ls) {
-				n++
-			}
-		}
-	}
+	n += len(visibleLocalSubscriptions(st, opts, false))
 	for _, p := range st.Providers {
 		if providerHasEnabledCredential(p) {
 			n++
@@ -1954,7 +2236,7 @@ func countSwitchableFocusTargets(st store.State, opts Options) int {
 
 func (e *Engine) RenderMenuBar() MenuBarPayload {
 	e.mu.RLock()
-	st := cloneState(e.state)
+	st := e.displayStateLocked()
 	opts := e.options
 	en := isEnglishLocale(e.locale)
 	e.mu.RUnlock()
@@ -1964,9 +2246,12 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 			return renderProviderMenuBar(*p, en)
 		}
 	}
-	if st.Focus.Kind == "local" && opts.EnableLocalAutoDetect {
-		if ls := resolveFocusedLocalSub(st); ls != nil && isLocalSubVisible(*ls) {
-			return renderLocalSubMenuBar(*ls, en)
+	locals := visibleLocalSubscriptions(st, opts, en)
+	if st.Focus.Kind == "local" {
+		for _, ls := range locals {
+			if ls.ID == st.Focus.LocalID {
+				return menuForSubscription(ls, en)
+			}
 		}
 	}
 	if st.Focus.Kind == "codex" && opts.EnableCodex && isCodexVisible(st.Codex) {
@@ -1976,12 +2261,8 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 	if opts.EnableCodex && isCodexVisible(st.Codex) {
 		return renderCodexMenuBar(st.Codex, en)
 	}
-	if opts.EnableLocalAutoDetect {
-		for _, ls := range st.LocalSubs {
-			if isLocalSubVisible(ls) {
-				return renderLocalSubMenuBar(ls, en)
-			}
-		}
+	if len(locals) > 0 {
+		return menuForSubscription(locals[0], en)
 	}
 	for _, p := range st.Providers {
 		if providerHasEnabledCredential(p) {
@@ -2052,17 +2333,11 @@ func renderCodexMenuBar(cx store.CodexSnapshot, en bool) MenuBarPayload {
 	}
 }
 
-func resolveFocusedLocalSub(st store.State) *store.LocalSubSnapshot {
-	if st.Focus.Kind != "local" || st.Focus.LocalID == "" {
-		return nil
+func menuForSubscription(ls store.LocalSubSnapshot, en bool) MenuBarPayload {
+	if ls.ID == store.FactoryLocalID {
+		return factoryMenuBar(ls, en)
 	}
-	for i := range st.LocalSubs {
-		if st.LocalSubs[i].ID == st.Focus.LocalID {
-			cp := st.LocalSubs[i]
-			return &cp
-		}
-	}
-	return nil
+	return renderLocalSubMenuBar(ls, en)
 }
 
 func renderLocalSubMenuBar(ls store.LocalSubSnapshot, en bool) MenuBarPayload {
@@ -2114,9 +2389,9 @@ func renderLocalSubMenuBar(ls store.LocalSubSnapshot, en bool) MenuBarPayload {
 // ComputeBadge counts visible subscriptions/services needing attention for the sidebar badge.
 func (e *Engine) ComputeBadge() *BadgePayload {
 	e.mu.RLock()
-	st := cloneState(e.state)
+	st := e.displayStateLocked()
 	enableCodex := e.options.EnableCodex
-	enableLocal := e.options.EnableLocalAutoDetect
+	opts := e.options
 	e.mu.RUnlock()
 
 	issues := 0
@@ -2125,13 +2400,13 @@ func (e *Engine) ComputeBadge() *BadgePayload {
 			issues++
 		}
 	}
-	if enableLocal {
-		for _, ls := range st.LocalSubs {
-			if isLocalSubVisible(ls) {
-				if frac := fractionFromQuota(ls.Quotas); frac != nil && *frac < 0.20 {
-					issues++
-				}
-			}
+	for _, ls := range visibleLocalSubscriptions(st, opts, false) {
+		if ls.ID == store.FactoryLocalID && ls.Status != "available" {
+			issues++
+			continue
+		}
+		if frac := fractionFromQuota(ls.Quotas); frac != nil && *frac < 0.20 {
+			issues++
 		}
 	}
 	for _, p := range st.Providers {

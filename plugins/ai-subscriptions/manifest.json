@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.6.2",
+  "version": "1.7.0",
   "minHostVersion": "2.2.0",
-  "summary": "只读监测本机 AI 订阅与自定义 API 额度。",
-  "summaryEn": "Track local AI subscriptions and custom API quotas.",
+  "summary": "只读监测本机 AI 订阅、Factory 多账号与自定义 API 额度。",
+  "summaryEn": "Track local AI subscriptions, Factory accounts and custom API quotas.",
   "icon": "key.horizontal",
   "replaces": [
     "com.aibro.plugin.codex-quota",
@@ -48,7 +48,7 @@
     },
     {
       "kind": "network.userConfiguredOrigins",
-      "reason": "仅向用户主动录入的 API 地址读取模型目录、查询余额/周期额度或执行显式调用诊断"
+      "reason": "向支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，调用诊断由用户触发。不支持本机回环 API 地址。"
     },
     {
       "kind": "secrets.pluginVault",
@@ -56,7 +56,7 @@
     },
     {
       "kind": "storage.pluginKV",
-      "reason": "在插件专属隔离目录保存自定义 API 名称、地址、模型选择与最近一次额度缓存"
+      "reason": "在插件专属隔离目录保存自定义 API 配置、Factory 账号标识、查看选择与额度缓存"
     },
     {
       "kind": "migration.legacyApiProviders",

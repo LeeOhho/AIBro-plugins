@@ -38,9 +38,11 @@ func TestNormalizeBaseURL(t *testing.T) {
 		{"https://api.deepseek.com/", "https://api.deepseek.com/v1", ProtocolOpenAI, false},
 		{"https://api.anthropic.com/v1/messages", "https://api.anthropic.com/v1", ProtocolAnthropic, false},
 		{"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent", "https://generativelanguage.googleapis.com/v1beta", ProtocolGemini, false},
-		{"localhost:8080/v1", "http://localhost:8080/v1", ProtocolOpenAI, false},
-		{"127.0.0.1:3000", "http://127.0.0.1:3000/v1", ProtocolOpenAI, false},
-		{"http://api.example.com/v1", "", "", true}, // non-loopback HTTP forbidden
+		{"localhost:8080/v1", "", "", true},
+		{"127.0.0.1:3000", "", "", true},
+		{"http://api.example.com/v1", "", "", true}, // all API destinations require HTTPS
+		{"https://[::1]:8080/v1", "", "", true},
+		{"https://app.localhost./v1", "", "", true},
 		{"https://user:pass@api.example.com/v1", "", "", true},
 		{"ftp://api.example.com", "", "", true},
 	}

@@ -1198,12 +1198,9 @@ func normalizeCustomAPIURL(rawURL, protoHint string) (string, string, bool) {
 	if err != nil || u == nil {
 		return "", "", false
 	}
-	// Strictly HTTPS remote endpoints only (filters http://127.0.0.1 / localhost local proxies).
-	if !strings.EqualFold(u.Scheme, "https") {
-		return "", "", false
-	}
+	// NormalizeBaseURL has already enforced the common network policy.
 	host := strings.ToLower(u.Hostname())
-	if host == "" || isLoopbackTarget(host) || host == "0.0.0.0" || strings.HasSuffix(host, ".local") {
+	if strings.HasSuffix(host, ".local") {
 		return "", "", false
 	}
 	if ignoredInternalAPIHosts[host] {

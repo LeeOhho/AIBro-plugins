@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +14,7 @@ import (
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
 	"aibro.plugins/ai-subscriptions/internal/codex"
 	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"aibro.plugins/ai-subscriptions/internal/hostrpc"
 	"aibro.plugins/ai-subscriptions/internal/localsubs"
 	"aibro.plugins/ai-subscriptions/internal/store"
@@ -53,9 +53,11 @@ func DefaultOptions() Options {
 }
 
 type statusBanner struct {
-	Title   string
-	Message string
-	Tone    string // accent | success | warning | critical
+	Title     string
+	TitleEn   string // optional English title kept across locale changes
+	Message   string
+	MessageEn string // optional English text for notices kept across locale changes
+	Tone      string // accent | success | warning | critical
 }
 
 type editTarget struct {
@@ -64,7 +66,19 @@ type editTarget struct {
 	LocalID    string
 }
 
-const hostScheduleRefreshID = "quota-refresh"
+const (
+	hostScheduleRefreshID    = "quota-refresh"
+	invalidateCoalesceWindow = 180 * time.Millisecond
+)
+
+// ScheduleFiredEvent carries host v2.0.0+ / v2.7.1+ plugin.scheduleFired metadata.
+type ScheduleFiredEvent struct {
+	ID            string
+	ScheduledFor  string
+	LateBySeconds float64
+	MissedSlots   int
+	Coalesced     bool
+}
 
 // Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
 type Engine struct {
@@ -73,34 +87,46 @@ type Engine struct {
 	prober          APIProber
 	localScanner    LocalSubsScanner
 	localAPIScanner LocalAPIScanner
+	factoryClient   localsubs.FactoryClient
+	factoryMu       sync.Mutex // serialize Factory vault and metadata commits, never network probes
+	busyFactory     map[string]bool
 	now             func() time.Time
 
-	mu                 sync.RWMutex
-	state              store.State
-	options            Options
-	locale             string
+	mu                   sync.RWMutex
+	state                store.State
+	options              Options
+	locale               string
 	hostCapabilities     map[string]bool
 	hostScheduleActive   bool
 	lastScheduledSeconds int
 	banner               *statusBanner
-	editingTarget      *editTarget
-	scanSession        *scanSession
-	loadOnce           sync.Once
-	loadedCh           chan struct{}
-	loadedClose        sync.Once
-	loadedFlag         atomic.Bool
-	loadingFlag        atomic.Bool
-	refreshing         bool
-	codexBusy          bool
-	localBusy          bool
-	busyCredIDs        map[string]bool
-	lastUpdated        time.Time
+	editingTarget        *editTarget
+	scanSession          *scanSession
+	loadOnce             sync.Once
+	loadedCh             chan struct{}
+	loadedClose          sync.Once
+	loadedFlag           atomic.Bool
+	loadingFlag          atomic.Bool
+	refreshing           bool
+	codexBusy            bool
+	localBusy            bool
+	busyCredIDs          map[string]bool
+	lastUpdated          time.Time
 
 	sem        chan struct{}
 	optionsCh  chan struct{}
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 	wg         sync.WaitGroup
+
+	// Push deduplication & invalidate coalescing (aligns with host v2.7.1 180ms tail-merge).
+	pushMu            sync.Mutex
+	lastMenuBarSig    string
+	lastBadgeSig      string
+	pendingInvalidate string
+	invalidateTimer   *time.Timer
+	lastInvalidateAt  time.Time
+	stopping          bool
 }
 
 // NewEngine creates a new AI Subscriptions plugin engine.
@@ -116,6 +142,7 @@ func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProbe
 		hostCapabilities: make(map[string]bool),
 		loadedCh:         make(chan struct{}),
 		busyCredIDs:      make(map[string]bool),
+		busyFactory:      make(map[string]bool),
 		sem:              make(chan struct{}, 4),
 		optionsCh:        make(chan struct{}, 1),
 	}
@@ -259,9 +286,14 @@ func (e *Engine) Start(ctx context.Context) {
 		defer e.wg.Done()
 		e.loadInitialState(runCtx)
 		e.maybeMigrateLegacyProviders(runCtx)
-		e.RefreshAll(runCtx)
+		scheduled, shouldRefresh := e.syncHostScheduleOnStartup(runCtx)
+		if shouldRefresh {
+			e.RefreshAll(runCtx)
+		} else {
+			e.pushLiveUpdates()
+		}
 
-		if e.syncHostSchedule(runCtx) {
+		if scheduled {
 			for {
 				select {
 				case <-runCtx.Done():
@@ -302,6 +334,109 @@ func (e *Engine) Start(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// syncHostScheduleOnStartup reconciles host.schedule registration for on-demand wake-ups
+// without resetting host v2.7.1 lastFiredAt / missedSlots bookkeeping.
+// Returns (hostScheduleActive, shouldRefreshNow).
+func (e *Engine) syncHostScheduleOnStartup(ctx context.Context) (bool, bool) {
+	interval := e.refreshInterval()
+	if e.host == nil || !e.hasHostCapability("host.schedule") {
+		e.mu.Lock()
+		e.hostScheduleActive = false
+		e.lastScheduledSeconds = 0
+		e.mu.Unlock()
+		return false, !e.hasFreshCachedReadings(interval)
+	}
+
+	sec := int(interval / time.Second)
+	if sec < 60 {
+		sec = 60
+	}
+	if sec > 604800 {
+		sec = 604800
+	}
+
+	// Inspect existing host schedules first so an on-demand wake-up preserves lastFiredAt /
+	// missedSlots (calling host.schedule.set unconditionally resets that bookkeeping).
+	listCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	items, err := e.host.ScheduleList(listCtx)
+	cancel()
+	if err == nil {
+		for _, item := range items {
+			if item.ID == hostScheduleRefreshID && item.Kind == "interval" {
+				e.mu.Lock()
+				e.hostScheduleActive = true
+				e.lastScheduledSeconds = sec
+				e.mu.Unlock()
+				shouldRefresh := item.MissedSlots > 0 || !e.hasFreshCachedReadings(interval)
+				return true, shouldRefresh
+			}
+		}
+	}
+
+	scheduled := e.syncHostSchedule(ctx)
+	return scheduled, !e.hasFreshCachedReadings(interval)
+}
+
+func (e *Engine) hasFreshCachedReadings(maxAge time.Duration) bool {
+	if maxAge <= 0 {
+		return false
+	}
+	now := e.now()
+	e.mu.RLock()
+	st := e.state
+	e.mu.RUnlock()
+
+	// Any enabled credential that has never been probed yet requires an immediate refresh.
+	for _, p := range st.Providers {
+		if _, err := endpoint.Parse(p.BaseURL); err != nil {
+			continue
+		}
+		for _, c := range p.Credentials {
+			if c.Enabled && c.ConnectionState == "untested" {
+				return false
+			}
+		}
+	}
+	// Any saved Factory account with empty CheckedAt requires a refresh.
+	for _, a := range st.Factory.Accounts {
+		if a.CheckedAt == "" {
+			return false
+		}
+	}
+
+	latest := newestStateRefreshTime(st)
+	if latest.IsZero() {
+		return false
+	}
+	age := now.Sub(latest)
+	return age >= 0 && age < maxAge
+}
+
+func newestStateRefreshTime(st store.State) time.Time {
+	best := parseRFC3339OrZero(st.LastFullRefreshAt)
+	if !best.IsZero() {
+		return best
+	}
+	consider := func(iso string) {
+		if t := parseRFC3339OrZero(iso); t.After(best) {
+			best = t
+		}
+	}
+	consider(st.Codex.LastCheckedAt)
+	for _, ls := range st.LocalSubs {
+		consider(ls.LastCheckedAt)
+	}
+	for _, a := range st.Factory.Accounts {
+		consider(a.CheckedAt)
+	}
+	for _, p := range st.Providers {
+		for _, c := range p.Credentials {
+			consider(c.LastCheckedAt)
+		}
+	}
+	return best
 }
 
 func (e *Engine) syncHostSchedule(ctx context.Context) bool {
@@ -348,8 +483,18 @@ func (e *Engine) syncHostSchedule(ctx context.Context) bool {
 }
 
 // HandleScheduleFired responds to host v2.0.0+ plugin.scheduleFired notifications.
-func (e *Engine) HandleScheduleFired(_ context.Context, scheduleID, _ string, _ float64) {
-	if scheduleID != hostScheduleRefreshID {
+func (e *Engine) HandleScheduleFired(ctx context.Context, scheduleID, scheduledFor string, lateBySeconds float64) {
+	e.HandleScheduleFiredEvent(ctx, ScheduleFiredEvent{
+		ID:            scheduleID,
+		ScheduledFor:  scheduledFor,
+		LateBySeconds: lateBySeconds,
+	})
+}
+
+// HandleScheduleFiredEvent handles host v2.0.0+ / v2.7.1+ plugin.scheduleFired notifications
+// including missedSlots and coalesced metadata.
+func (e *Engine) HandleScheduleFiredEvent(_ context.Context, ev ScheduleFiredEvent) {
+	if ev.ID != hostScheduleRefreshID {
 		return
 	}
 	e.launchBackground(func(bgCtx context.Context) {
@@ -359,6 +504,15 @@ func (e *Engine) HandleScheduleFired(_ context.Context, scheduleID, _ string, _ 
 
 // Stop cancels all background work cleanly and wipes ephemeral scan secrets from memory.
 func (e *Engine) Stop() {
+	e.pushMu.Lock()
+	e.stopping = true
+	if e.invalidateTimer != nil {
+		e.invalidateTimer.Stop()
+		e.invalidateTimer = nil
+	}
+	e.pendingInvalidate = ""
+	e.pushMu.Unlock()
+
 	e.mu.Lock()
 	cancel := e.rootCancel
 	e.clearScanSessionLocked()
@@ -411,6 +565,11 @@ func (e *Engine) loadInitialState(ctx context.Context) {
 	if err == nil {
 		e.mu.Lock()
 		e.state = st
+		if e.lastUpdated.IsZero() {
+			if t := newestStateRefreshTime(st); !t.IsZero() {
+				e.lastUpdated = t
+			}
+		}
 		e.mu.Unlock()
 		e.loadedFlag.Store(true)
 		e.markLoaded()
@@ -494,11 +653,11 @@ func (e *Engine) maybeMigrateLegacyProviders(ctx context.Context) {
 
 		// Filter valid non-empty API keys from legacy export.
 		type validCred struct {
-			rawKey   string
-			label    string
-			enabled  bool
-			model    string
-			models   []string
+			rawKey  string
+			label   string
+			enabled bool
+			model   string
+			models  []string
 		}
 		var valid []validCred
 		seenInProvider := make(map[string]struct{})
@@ -644,9 +803,136 @@ func (e *Engine) pushLiveUpdates() {
 	if e.host == nil {
 		return
 	}
-	e.host.PushMenuBar(e.RenderMenuBar())
-	e.host.PushBadge(e.ComputeBadge())
-	e.host.InvalidateUI("all")
+	e.pushMenuBarIfChanged()
+	e.pushBadgeIfChanged()
+	e.invalidateUI("all", false)
+}
+
+func (e *Engine) pushProgressUpdate(target string) {
+	if e.host == nil {
+		return
+	}
+	e.pushMenuBarIfChanged()
+	e.pushBadgeIfChanged()
+	e.invalidateUI(target, true)
+}
+
+func (e *Engine) pushPageOnly() {
+	if e.host == nil {
+		return
+	}
+	e.invalidateUI("page", false)
+}
+
+func (e *Engine) pushPageProgress() {
+	if e.host == nil {
+		return
+	}
+	e.invalidateUI("page", true)
+}
+
+func (e *Engine) pushMenuBarIfChanged() {
+	mb := e.RenderMenuBar()
+	raw, err := json.Marshal(mb)
+	sig := string(raw)
+	e.pushMu.Lock()
+	if e.stopping || (err == nil && e.lastMenuBarSig == sig) {
+		e.pushMu.Unlock()
+		return
+	}
+	e.lastMenuBarSig = sig
+	e.pushMu.Unlock()
+	e.host.PushMenuBar(mb)
+}
+
+func (e *Engine) pushBadgeIfChanged() {
+	badge := e.ComputeBadge()
+	var sig string
+	if badge == nil {
+		sig = "nil"
+	} else if raw, err := json.Marshal(badge); err == nil {
+		sig = string(raw)
+	}
+	e.pushMu.Lock()
+	if e.stopping || (sig != "" && e.lastBadgeSig == sig) {
+		e.pushMu.Unlock()
+		return
+	}
+	e.lastBadgeSig = sig
+	e.pushMu.Unlock()
+	e.host.PushBadge(badge)
+}
+
+func mergeInvalidateTarget(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	if a == b {
+		return a
+	}
+	return "all"
+}
+
+func (e *Engine) invalidateUI(target string, coalesce bool) {
+	if e.host == nil {
+		return
+	}
+	if target == "" {
+		target = "all"
+	}
+	now := e.now()
+
+	e.pushMu.Lock()
+	if e.stopping {
+		e.pushMu.Unlock()
+		return
+	}
+	merged := mergeInvalidateTarget(e.pendingInvalidate, target)
+	if !coalesce {
+		if e.invalidateTimer != nil {
+			e.invalidateTimer.Stop()
+			e.invalidateTimer = nil
+		}
+		e.pendingInvalidate = ""
+		e.lastInvalidateAt = now
+		e.pushMu.Unlock()
+		e.host.InvalidateUI(merged)
+		return
+	}
+
+	if e.invalidateTimer == nil && (e.lastInvalidateAt.IsZero() || now.Sub(e.lastInvalidateAt) >= invalidateCoalesceWindow) {
+		e.pendingInvalidate = ""
+		e.lastInvalidateAt = now
+		e.pushMu.Unlock()
+		e.host.InvalidateUI(merged)
+		return
+	}
+
+	e.pendingInvalidate = merged
+	if e.invalidateTimer == nil {
+		wait := invalidateCoalesceWindow - now.Sub(e.lastInvalidateAt)
+		if wait < 25*time.Millisecond || wait > invalidateCoalesceWindow {
+			wait = invalidateCoalesceWindow
+		}
+		e.invalidateTimer = time.AfterFunc(wait, func() {
+			e.pushMu.Lock()
+			if e.stopping || e.pendingInvalidate == "" {
+				e.invalidateTimer = nil
+				e.pushMu.Unlock()
+				return
+			}
+			emit := e.pendingInvalidate
+			e.pendingInvalidate = ""
+			e.invalidateTimer = nil
+			e.lastInvalidateAt = e.now()
+			e.pushMu.Unlock()
+			e.host.InvalidateUI(emit)
+		})
+	}
+	e.pushMu.Unlock()
 }
 
 // RefreshAll refreshes Codex (if enabled) and all enabled API credentials concurrently with bounded permits.
@@ -664,13 +950,29 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 	for _, p := range e.state.Providers {
 		providerIDs = append(providerIDs, p.ID)
 	}
+	accounts := append([]store.FactoryAccount(nil), e.state.Factory.Accounts...)
+	notifyRunning := e.hostCapabilities["ui.activityState"]
 	e.mu.Unlock()
 
+	if notifyRunning {
+		e.invalidateUI("all", true)
+	}
+
 	defer func() {
+		now := e.now()
 		e.mu.Lock()
 		e.refreshing = false
-		e.lastUpdated = e.now()
+		e.lastUpdated = now
+		var snapshot *store.State
+		if ctx.Err() == nil {
+			e.state.LastFullRefreshAt = now.UTC().Format(time.RFC3339)
+			cp := cloneState(e.state)
+			snapshot = &cp
+		}
 		e.mu.Unlock()
+		if snapshot != nil {
+			_ = e.saveState(ctx, *snapshot)
+		}
 		e.pushLiveUpdates()
 	}()
 
@@ -688,6 +990,13 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 			defer wg.Done()
 			e.RefreshLocalSubs(ctx)
 		}()
+	}
+	for _, account := range accounts {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			e.refreshFactoryAccount(ctx, id)
+		}(account.ID)
 	}
 	for _, pid := range providerIDs {
 		wg.Add(1)
@@ -726,11 +1035,17 @@ func (e *Engine) RefreshLocalSubs(ctx context.Context) {
 	found := scanner.ScanAll(qCtx)
 	e.mu.Lock()
 	e.state.LocalSubs = found
+	e.localBusy = false
+	inBatch := e.refreshing
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
 	_ = e.saveState(ctx, snapshot)
-	e.pushLiveUpdates()
+	if inBatch {
+		e.pushProgressUpdate("all")
+	} else {
+		e.pushLiveUpdates()
+	}
 }
 
 // RefreshSingleLocalSub probes one detected local tool by ID.
@@ -784,7 +1099,11 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		return
 	}
 	e.codexBusy = true
+	notifyRunning := e.hostCapabilities["ui.activityState"] && !e.refreshing
 	e.mu.Unlock()
+	if notifyRunning {
+		e.invalidateUI("all", true)
+	}
 
 	defer func() {
 		e.mu.Lock()
@@ -890,11 +1209,17 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		e.state.Codex.FiveHourResetAt = ""
 		e.state.Codex.SevenDayResetAt = ""
 	}
+	e.codexBusy = false
+	inBatch := e.refreshing
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
 	_ = e.saveState(ctx, snapshot)
-	e.pushLiveUpdates()
+	if inBatch {
+		e.pushProgressUpdate("all")
+	} else {
+		e.pushLiveUpdates()
+	}
 }
 
 // RefreshProvider refreshes all enabled credentials under one URL provider with bounded concurrency.
@@ -915,6 +1240,11 @@ func (e *Engine) RefreshProvider(ctx context.Context, providerID string) {
 	e.mu.RUnlock()
 
 	if len(credIDs) == 0 {
+		return
+	}
+	// Older installations may have saved a loopback provider. Keep its
+	// configuration and vault entry intact without reading its keys to refresh.
+	if _, err := endpoint.Parse(provider.BaseURL); err != nil {
 		return
 	}
 
@@ -963,7 +1293,11 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 	}
 	cred := provider.Credentials[cIdx]
 	e.busyCredIDs[credID] = true
+	notifyRunning := e.hostCapabilities["ui.activityState"] && !e.refreshing
 	e.mu.Unlock()
+	if notifyRunning {
+		e.invalidateUI("page", true)
+	}
 
 	defer func() {
 		e.mu.Lock()
@@ -971,6 +1305,10 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 		e.mu.Unlock()
 	}()
 
+	parsedURL, err := endpoint.Parse(provider.BaseURL)
+	if err != nil {
+		return
+	}
 	nowISO := e.now().UTC().Format(time.RFC3339)
 
 	if strings.TrimSpace(rawKey) == "" {
@@ -978,10 +1316,6 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 		return
 	}
 
-	parsedURL, err := url.Parse(provider.BaseURL)
-	if err != nil {
-		return
-	}
 	src := config.Source{
 		ID:            cred.ID,
 		DisplayName:   provider.Name,
@@ -1017,12 +1351,14 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 	if resp.GetReachable() {
 		target.ConnectionState = "connected"
 		target.ConnectionError = ""
+		target.ConnectionErrorCode = ""
 		target.Models = resp.GetModels()
 		if target.SelectedModel == "" && len(target.Models) > 0 {
 			target.SelectedModel = target.Models[0]
 		}
 	} else {
 		target.ConnectionState = "failed"
+		target.ConnectionErrorCode = resp.GetErrorCode()
 		target.ConnectionError = formatProbeError(resp.GetErrorCode(), resp.GetErrorMessage())
 	}
 
@@ -1046,11 +1382,17 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 			target.QuotaError = formatProbeError(code, resp.GetQuotaErrorMessage())
 		}
 	}
+	delete(e.busyCredIDs, credID)
+	inBatch := e.refreshing
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
 	_ = e.saveState(ctx, snapshot)
-	e.pushLiveUpdates()
+	if inBatch {
+		e.pushProgressUpdate("all")
+	} else {
+		e.pushLiveUpdates()
+	}
 }
 
 func (e *Engine) applyCredentialMissingSecret(ctx context.Context, providerID, credID, nowISO string) {
@@ -1091,6 +1433,10 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 	cred := provider.Credentials[cIdx]
 	e.mu.RUnlock()
 
+	parsedURL, err := endpoint.Parse(provider.BaseURL)
+	if err != nil {
+		return apiAddressMessage(err, e.isEnglish()), false
+	}
 	if !cred.Enabled {
 		return "该 Key 已停用，请先启用后再验证调用", false
 	}
@@ -1105,10 +1451,6 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 	rawKey := secrets[credID]
 	if strings.TrimSpace(rawKey) == "" {
 		return "该 Key 的加密凭据缺失，请重新录入", false
-	}
-	parsedURL, err := url.Parse(provider.BaseURL)
-	if err != nil {
-		return "服务地址无效", false
 	}
 
 	src := config.Source{
@@ -1132,6 +1474,8 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 		if res.GetState() == gatewayv1.InvocationCheckState_INVOCATION_CHECK_STATE_PASSED {
 			passed = true
 			detail = fmt.Sprintf("调用通过（%d ms）", res.GetLatencyMs())
+		} else if res.GetCode() == string(endpoint.Local) {
+			detail = endpoint.Local.Message(e.isEnglish())
 		} else {
 			detail = formatProbeError(res.GetCode(), fmt.Sprintf("HTTP %d", res.GetHttpStatus()))
 		}
@@ -1166,6 +1510,7 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 // MARK: - Declarative Action Dispatcher
 
 type actionPayload struct {
+	AccountID    string         `json:"accountId,omitempty"`
 	ProviderID   string         `json:"providerId,omitempty"`
 	CredentialID string         `json:"credentialId,omitempty"`
 	LocalID      string         `json:"localId,omitempty"`
@@ -1191,7 +1536,6 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		e.setBanner(nil)
 		e.launchBackground(func(bgCtx context.Context) {
 			e.RefreshAll(bgCtx)
-			e.pushLiveUpdates()
 		})
 
 	case "codex.refresh":
@@ -1215,6 +1559,9 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		e.editingTarget = nil
 		e.banner = nil
 		e.mu.Unlock()
+
+	case "factory.add", "factory.select", "factory.remove", "factory.refresh":
+		e.handleFactoryAction(ctx, actionID, p)
 
 	case "scan.localAPIs":
 		e.handleScanLocalAPIs(ctx)
@@ -1328,15 +1675,8 @@ func (e *Engine) handleFocusNext(ctx context.Context) {
 	if e.options.EnableCodex && isCodexVisible(e.state.Codex) {
 		targets = append(targets, store.FocusTarget{Kind: "codex"})
 	}
-	if e.options.EnableLocalAutoDetect {
-		for _, ls := range e.state.LocalSubs {
-			if isLocalSubVisible(ls) {
-				targets = append(targets, store.FocusTarget{
-					Kind:    "local",
-					LocalID: ls.ID,
-				})
-			}
-		}
+	for _, ls := range visibleLocalSubscriptions(e.state, e.options, isEnglishLocale(e.locale)) {
+		targets = append(targets, store.FocusTarget{Kind: "local", LocalID: ls.ID})
 	}
 	for _, p := range e.state.Providers {
 		if providerHasEnabledCredential(p) {
@@ -1589,7 +1929,7 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 	}
 	baseURL, proto, err := store.NormalizeBaseURL(urlRaw)
 	if err != nil {
-		e.setBanner(&statusBanner{Title: tr(en, "API 地址无效", "Invalid API URL"), Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "API 地址无效", "Invalid API URL"), Message: apiAddressMessage(err, en), Tone: "warning"})
 		return
 	}
 	selectedModel, err := store.ValidateOptionalModel(modelRaw)
@@ -1887,7 +2227,7 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 	}
 	baseURL, proto, err := store.NormalizeBaseURL(stringField(values, "baseURL"))
 	if err != nil {
-		e.setBanner(&statusBanner{Title: tr(en, "API 地址无效", "Invalid API URL"), Message: err.Error(), Tone: "warning"})
+		e.setBanner(&statusBanner{Title: tr(en, "API 地址无效", "Invalid API URL"), Message: apiAddressMessage(err, en), Tone: "warning"})
 		return
 	}
 
@@ -2450,6 +2790,14 @@ func protoWindowName(w gatewayv1.QuotaWindow) string {
 	}
 }
 
+func apiAddressMessage(err error, en bool) string {
+	var policy endpoint.Error
+	if errors.As(err, &policy) {
+		return policy.Message(en)
+	}
+	return err.Error()
+}
+
 func formatProbeError(code, message string) string {
 	switch code {
 	case "auth_failed", "unauthorized", "invalid_api_key":
@@ -2479,6 +2827,7 @@ func formatProbeError(code, message string) string {
 
 func cloneState(st store.State) store.State {
 	cp := st
+	cp.Factory = st.Factory.Clone()
 	if st.Codex.FiveHourPercent != nil {
 		v := *st.Codex.FiveHourPercent
 		cp.Codex.FiveHourPercent = &v

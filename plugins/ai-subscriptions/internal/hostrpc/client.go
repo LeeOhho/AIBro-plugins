@@ -71,6 +71,16 @@ type ScheduleSetRequest struct {
 	EverySeconds int    `json:"everySeconds,omitempty"`
 }
 
+// ScheduleListItem mirrors one item returned by host.schedule.list (host v2.0.0+;
+// lastFiredAt and missedSlots added in host v2.7.1).
+type ScheduleListItem struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	NextFireAt  string `json:"nextFireAt,omitempty"`
+	LastFiredAt string `json:"lastFiredAt,omitempty"`
+	MissedSlots int    `json:"missedSlots"`
+}
+
 // HostClient abstracts all Plugin -> Host reverse RPC calls and push notifications.
 type HostClient interface {
 	SecretGet(ctx context.Context, key string) (string, bool, error)
@@ -86,6 +96,7 @@ type HostClient interface {
 
 	ScheduleSet(ctx context.Context, req ScheduleSetRequest) error
 	ScheduleCancel(ctx context.Context, id string) error
+	ScheduleList(ctx context.Context) ([]ScheduleListItem, error)
 
 	PushMenuBar(payload any)
 	InvalidateUI(target string)
@@ -336,6 +347,25 @@ func (c *StdioClient) ScheduleSet(ctx context.Context, req ScheduleSetRequest) e
 func (c *StdioClient) ScheduleCancel(ctx context.Context, id string) error {
 	_, err := c.Call(ctx, "host.schedule.cancel", map[string]any{"id": id})
 	return err
+}
+
+// ScheduleList returns all schedules registered by this plugin, including host v2.7.1
+// lastFiredAt and missedSlots metadata for on-demand wake-up reconciliation.
+func (c *StdioClient) ScheduleList(ctx context.Context) ([]ScheduleListItem, error) {
+	raw, err := c.Call(ctx, "host.schedule.list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var resp struct {
+		Items []ScheduleListItem `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Items, nil
 }
 
 func (c *StdioClient) PushMenuBar(payload any) {

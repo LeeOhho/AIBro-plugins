@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
 
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"aibro.plugins/ai-subscriptions/internal/hostrpc"
 )
 
@@ -58,12 +58,14 @@ const (
 
 // QuotaItem represents one normalized quota reading.
 type QuotaItem struct {
-	Kind     string  `json:"kind"`               // percent | money | points | quantity
-	Window   string  `json:"window,omitempty"`   // fiveHour | daily | sevenDay | monthly | overall
-	Currency string  `json:"currency,omitempty"` // USD | CNY | ...
-	Unit     string  `json:"unit,omitempty"`
-	Amount   float64 `json:"amount"`
-	ResetAt  string  `json:"resetAt,omitempty"`
+	Pool      string  `json:"pool,omitempty"` // Factory Standard and Droid Core have independent windows
+	Unlimited bool    `json:"unlimited,omitempty"`
+	Kind      string  `json:"kind"`               // percent | money | points | quantity
+	Window    string  `json:"window,omitempty"`   // fiveHour | daily | sevenDay | monthly | overall
+	Currency  string  `json:"currency,omitempty"` // USD | CNY | ...
+	Unit      string  `json:"unit,omitempty"`
+	Amount    float64 `json:"amount"`
+	ResetAt   string  `json:"resetAt,omitempty"`
 }
 
 // CredentialRecord stores non-secret metadata and cached diagnostics for one API key under a URL.
@@ -77,6 +79,7 @@ type CredentialRecord struct {
 	Models              []string    `json:"models,omitempty"`
 	ConnectionState     string      `json:"connectionState"` // untested | connected | failed
 	ConnectionError     string      `json:"connectionError,omitempty"`
+	ConnectionErrorCode string      `json:"connectionErrorCode,omitempty"`
 	Quotas              []QuotaItem `json:"quotas,omitempty"`
 	QuotaScope          string      `json:"quotaScope,omitempty"` // "" | account | key
 	QuotaError          string      `json:"quotaError,omitempty"`
@@ -121,13 +124,14 @@ type CodexSnapshot struct {
 // (e.g., MiniMax Code, Droid, Grok Build, WorkBuddy, ZCode, Claude Code, Kimi Code, GitHub Copilot).
 // Tools that are absent, Keychain-locked, or report no quota remain hidden.
 type LocalSubSnapshot struct {
-	ID            string      `json:"id"`
-	Name          string      `json:"name"`
-	Symbol        string      `json:"symbol"`
-	Status        string      `json:"status"` // available | absent
-	Plan          string      `json:"plan,omitempty"`
-	Quotas        []QuotaItem `json:"quotas,omitempty"`
-	LastCheckedAt string      `json:"lastCheckedAt,omitempty"`
+	FactoryIdentity *FactoryIdentity `json:"factoryIdentity,omitempty"`
+	ID              string           `json:"id"`
+	Name            string           `json:"name"`
+	Symbol          string           `json:"symbol"`
+	Status          string           `json:"status"` // available | absent
+	Plan            string           `json:"plan,omitempty"`
+	Quotas          []QuotaItem      `json:"quotas,omitempty"`
+	LastCheckedAt   string           `json:"lastCheckedAt,omitempty"`
 }
 
 // FocusTarget identifies which subscription drives the menu bar.
@@ -141,12 +145,14 @@ type FocusTarget struct {
 
 // State is the complete non-secret persisted state stored via host.storage.
 type State struct {
-	SchemaVersion  int                `json:"schemaVersion"`
-	LegacyMigrated bool               `json:"legacyMigrated,omitempty"`
-	Codex          CodexSnapshot      `json:"codex"`
-	LocalSubs      []LocalSubSnapshot `json:"localSubs,omitempty"`
-	Providers      []ProviderRecord   `json:"providers"`
-	Focus          FocusTarget        `json:"focus"`
+	Factory           FactoryState       `json:"-"` // independently persisted, so a concurrent provider refresh cannot revert an account change
+	SchemaVersion     int                `json:"schemaVersion"`
+	LegacyMigrated    bool               `json:"legacyMigrated,omitempty"`
+	LastFullRefreshAt string             `json:"lastFullRefreshAt,omitempty"`
+	Codex             CodexSnapshot      `json:"codex"`
+	LocalSubs         []LocalSubSnapshot `json:"localSubs,omitempty"`
+	Providers         []ProviderRecord   `json:"providers"`
+	Focus             FocusTarget        `json:"focus"`
 }
 
 // NewDefaultState creates an empty initial state with Codex as default focus.
@@ -185,7 +191,10 @@ func LoadState(ctx context.Context, host hostrpc.HostClient) (State, error) {
 		return st, err
 	}
 	if !exists {
-		return NewDefaultState(), nil
+		st = NewDefaultState()
+	}
+	if _, err := host.StorageGet(ctx, FactoryStorageKey, &st.Factory); err != nil {
+		return st, err
 	}
 	if st.SchemaVersion == 0 {
 		st.SchemaVersion = 1
@@ -292,45 +301,33 @@ func ValidateOptionalModel(raw string) (string, error) {
 }
 
 // NormalizeBaseURL normalizes a user-pasted URL and infers its protocol (openai / anthropic / gemini),
-// matching AI Bro's ProviderURLNormalizer behavior.
+// accepting only remote HTTPS API endpoints.
 func NormalizeBaseURL(raw string) (string, string, error) {
 	value := strings.TrimSpace(raw)
 	value = strings.Trim(value, `"'`+"`")
 	value = strings.TrimSpace(value)
 	if value == "" || len(value) > MaxURLBytes {
-		return "", "", errors.New("请检查 API 地址；远程服务需使用 HTTPS，本机地址可用 HTTP。")
+		return "", "", endpoint.Invalid
 	}
 	if strings.ContainsAny(value, "\x00\r\n\t ") {
 		return "", "", errors.New("API 地址不能包含空白或控制字符。")
 	}
 	if !strings.Contains(value, "://") {
-		if looksLikeLoopback(value) {
-			value = "http://" + value
-		} else {
-			value = "https://" + value
-		}
+		value = "https://" + value
 	}
 	u, err := url.Parse(value)
 	if err != nil || u == nil {
-		return "", "", errors.New("请检查 API 地址；远程服务需使用 HTTPS，本机地址可用 HTTP。")
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return "", "", errors.New("仅支持 HTTPS（或本机 HTTP）API 地址。")
+		return "", "", endpoint.Invalid
 	}
 	if u.User != nil {
 		return "", "", errors.New("API 地址中不允许嵌入账号密码。")
 	}
+	if err := endpoint.Validate(u); err != nil {
+		return "", "", err
+	}
 	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return "", "", errors.New("请检查 API 地址；缺少有效主机名。")
-	}
-	if scheme == "http" && !isLoopbackHost(host) {
-		return "", "", errors.New("远程 API 地址必须使用 HTTPS；仅本机地址允许 HTTP。")
-	}
-
 	port := u.Port()
-	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+	if port == "443" {
 		port = ""
 	}
 	if port != "" {
@@ -346,7 +343,7 @@ func NormalizeBaseURL(raw string) (string, string, error) {
 			u.Host = host
 		}
 	}
-	u.Scheme = scheme
+	u.Scheme = "https"
 	u.RawQuery = ""
 	u.Fragment = ""
 
@@ -398,41 +395,6 @@ func inferProtocol(host, path string) string {
 		return ProtocolGemini
 	}
 	return ProtocolOpenAI
-}
-
-func looksLikeLoopback(raw string) bool {
-	authority := raw
-	if idx := strings.IndexByte(authority, '/'); idx >= 0 {
-		authority = authority[:idx]
-	}
-	if strings.HasPrefix(authority, "[::1]") {
-		return true
-	}
-	host := authority
-	if h, _, err := net.SplitHostPort(authority); err == nil {
-		host = h
-	}
-	return isLoopbackHost(strings.ToLower(host))
-}
-
-func isLoopbackHost(host string) bool {
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "::1" || host == "[::1]" {
-		return true
-	}
-	parts := strings.Split(host, ".")
-	if len(parts) != 4 || parts[0] != "127" {
-		return false
-	}
-	for _, p := range parts {
-		if p == "" {
-			return false
-		}
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 || n > 255 {
-			return false
-		}
-	}
-	return true
 }
 
 // ParseAPIKeys extracts, normalizes, validates, and deduplicates one or multiple API keys

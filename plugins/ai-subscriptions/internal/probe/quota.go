@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/url"
 	"path"
@@ -11,6 +12,7 @@ import (
 
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
 	"aibro.plugins/ai-subscriptions/internal/config"
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"aibro.plugins/ai-subscriptions/internal/opencode"
 )
 
@@ -104,6 +106,8 @@ func (service *Service) readQuota(
 		attempted[quotaAttemptIdentity(candidate.backend, target.Path)] = struct{}{}
 		if result, err := service.readQuotaCandidate(ctx, quotaSource, target, candidate); err == nil {
 			return result, nil
+		} else if errors.Is(err, endpoint.Local) {
+			return quotaReadResult{}, err
 		} else if ctx.Err() != nil {
 			return quotaReadResult{}, probeError{code: "network_unavailable"}
 		}
@@ -117,6 +121,9 @@ func (service *Service) readQuota(
 			attempted[identity] = struct{}{}
 			result, err := service.readQuotaCandidate(ctx, quotaSource, target, candidate)
 			if err != nil {
+				if errors.Is(err, endpoint.Local) {
+					return quotaReadResult{}, err
+				}
 				if ctx.Err() != nil {
 					return quotaReadResult{}, probeError{code: "network_unavailable"}
 				}

@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"aibro.plugins/ai-subscriptions/internal/store"
+	"aibro.plugins/ai-subscriptions/internal/testhttp"
 )
 
 func TestMiniMaxProberReadOnlyPlanAndCredits(t *testing.T) {
@@ -40,7 +40,7 @@ func TestMiniMaxProberReadOnlyPlanAndCredits(t *testing.T) {
 	}
 
 	var sawRefresh atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth2/token" {
 			sawRefresh.Store(true)
 			w.WriteHeader(http.StatusForbidden)
@@ -93,7 +93,7 @@ func TestMiniMaxProberReadOnlyPlanAndCredits(t *testing.T) {
 
 	// Expired accessToken must return absent immediately with ZERO network calls.
 	var calls atomic.Int32
-	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv2 := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 	}))
 	defer srv2.Close()
@@ -118,7 +118,7 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 		// Only loginkeychain -> must return absent with zero network calls.
 		_ = os.WriteFile(filepath.Join(tmp, ".factory", "auth.v2.loginkeychain"), []byte("encrypted-blob"), 0o600)
 		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"limits":{"standard":{"fiveHour":{"usedPercent":25,"windowEnd":"2026-12-06T12:00:00Z"},"weekly":{"usedPercent":40,"windowEnd":"2026-12-10T00:00:00Z"}}},"extraUsageAllowed":true,"extraUsageBalanceCents":1550}`))
@@ -143,7 +143,7 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 		tmp := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(tmp, ".grok"), 0o700)
 		_ = os.WriteFile(filepath.Join(tmp, ".grok", "auth.json"), []byte(`{"cursor::session":{"key":"cursor-bad"},"https://auth.x.ai::u1":{"key":"xai-good","expires_at":"2026-12-07T00:00:00Z"}}`), 0o600)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Authorization") != "Bearer xai-good" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -165,7 +165,7 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 		_ = os.MkdirAll(lsDir, 0o700)
 		_ = os.WriteFile(filepath.Join(lsDir, "sealed.info"), []byte(`{"auth":{"accessToken":{"$wbEncrypted":true}}}`), 0o600)
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/billing/meter/get-user-resource-summary" {
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -193,7 +193,7 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 		_ = os.MkdirAll(zDir, 0o700)
 		_ = os.WriteFile(filepath.Join(zDir, "credentials.json"), []byte(`{"zcodejwttoken":"enc:v2:os:abcdef:iv.tag.data"}`), 0o600)
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":30,"nextResetTime":1796540000000},{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":15}]}`))
 		}))
 		defer srv.Close()
@@ -233,7 +233,7 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 		_ = os.MkdirAll(filepath.Join(tmp, ".codex"), 0o700)
 		_ = os.WriteFile(filepath.Join(tmp, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"cx-tok","account_id":"acct-1"}}`), 0o600)
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/claude":
 				_, _ = w.Write([]byte(`{"five_hour":{"utilization":20,"resets_at":"2026-12-06T12:00:00Z"},"seven_day":{"utilization":35,"resets_at":"2026-12-10T00:00:00Z"}}`))
@@ -283,7 +283,7 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 
 		// Local JWT with chatgpt_plan_type="free" -> short-circuits with ZERO HTTP calls!
 		var freeJWTCalls atomic.Int32
-		freeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		freeSrv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			freeJWTCalls.Add(1)
 		}))
 		defer freeSrv.Close()

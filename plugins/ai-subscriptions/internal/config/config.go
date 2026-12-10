@@ -2,8 +2,8 @@ package config
 
 import (
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
+	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"errors"
-	"net"
 	"net/url"
 	"path"
 	"strings"
@@ -117,18 +117,11 @@ func normalizeBaseURL(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, errors.New("base URL is invalid")
 	}
-	if parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return nil, errors.New("base URL must use http or https")
-	}
 	if parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
 		return nil, errors.New("base URL must contain only a host, path, and optional query")
 	}
-	host := parsed.Hostname()
-	if host == "" {
-		return nil, errors.New("base URL host is invalid")
-	}
-	if parsed.Scheme == "http" && !isLoopbackHost(host) {
-		return nil, errors.New("non-loopback base URL must use https")
+	if err := endpoint.Validate(parsed); err != nil {
+		return nil, err
 	}
 
 	cleanedPath := path.Clean("/" + strings.TrimSpace(parsed.Path))
@@ -150,12 +143,4 @@ func normalizeBaseURL(raw string) (*url.URL, error) {
 	parsed.Path = strings.TrimSuffix(cleanedPath, "/")
 	parsed.RawPath = ""
 	return parsed, nil
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }

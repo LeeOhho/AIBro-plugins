@@ -23,8 +23,12 @@ type fakeHostClient struct {
 	legacyExportCalled int
 	scheduleSets       []hostrpc.ScheduleSetRequest
 	scheduleCancels    []string
+	scheduleList       []hostrpc.ScheduleListItem
+	scheduleListErr    error
+	scheduleListCalls  int
 	menuBarPushes      []MenuBarPayload
 	invalidates        int
+	invalidateTargets  []string
 	badges             []any
 	logs               []string
 }
@@ -124,6 +128,16 @@ func (f *fakeHostClient) ScheduleCancel(_ context.Context, id string) error {
 	return nil
 }
 
+func (f *fakeHostClient) ScheduleList(_ context.Context) ([]hostrpc.ScheduleListItem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.scheduleListCalls++
+	if f.scheduleListErr != nil {
+		return nil, f.scheduleListErr
+	}
+	return append([]hostrpc.ScheduleListItem(nil), f.scheduleList...), nil
+}
+
 func (f *fakeHostClient) PushMenuBar(payload any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -132,9 +146,10 @@ func (f *fakeHostClient) PushMenuBar(payload any) {
 	}
 }
 
-func (f *fakeHostClient) InvalidateUI(_ string) {
+func (f *fakeHostClient) InvalidateUI(target string) {
 	f.mu.Lock()
 	f.invalidates++
+	f.invalidateTargets = append(f.invalidateTargets, target)
 	f.mu.Unlock()
 }
 
@@ -290,8 +305,8 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 
 	// Verify aggregated quota across 3 keys ($12.50 * 3 = $37.50).
 	agg := AggregateProvider(eng.state.Providers[0])
-	if agg.Summary != "合计 $37.50" {
-		t.Fatalf("expected aggregated USD sum '合计 $37.50', got %q", agg.Summary)
+	if agg.Summary != "$37.50" {
+		t.Fatalf("expected aggregated USD sum '$37.50', got %q", agg.Summary)
 	}
 
 	// 3. Append 1 more key to the SAME URL via provider.addKeys (skipping duplicate).
@@ -491,8 +506,8 @@ func TestAggregateProviderNeverCombinesIncompatibleUnitsOrMissingReadings(t *tes
 			{ID: "2", Enabled: true, Quotas: []store.QuotaItem{{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 35}}},
 		},
 	}
-	if agg := AggregateProvider(pPct); agg.Summary != "最低 5H 35%" {
-		t.Fatalf("expected '最低 5H 35%%', got %q", agg.Summary)
+	if agg := AggregateProvider(pPct); agg.Summary != "5H 35%" {
+		t.Fatalf("expected '5H 35%%', got %q", agg.Summary)
 	}
 }
 
@@ -839,20 +854,21 @@ func TestBentoGroupingAndCopyDeduplication(t *testing.T) {
 	if strings.Contains(popItems[0].Detail, "ze***@gmail.com") || !strings.Contains(popItems[0].Detail, "重置") {
 		t.Fatalf("compact Codex ring detail should prioritize reset clock over email, got %q", popItems[0].Detail)
 	}
-	if popItems[1].Detail != "" {
+	if strings.Contains(popItems[1].Detail, "claude-opus-5-5") || strings.Contains(popItems[1].Detail, "openkodo.dev") {
 		t.Fatalf("compact openkodo popover card must omit model & URL for clean display, got %q", popItems[1].Detail)
 	}
-	if popItems[2].Detail != "" {
+	if strings.Contains(popItems[2].Detail, "MiniMax-H3") || strings.Contains(popItems[2].Detail, "hi.example.com") || strings.Contains(popItems[2].Detail, "正常") {
 		t.Fatalf("compact Hi Models popover card must omit model, URL & duplicate '正常', got %q", popItems[2].Detail)
 	}
-	if popItems[3].Detail != "" {
+	if strings.Contains(popItems[3].Detail, "3 把 Key") || strings.Contains(popItems[3].Detail, "正常") || strings.Contains(popItems[3].Detail, "iiiiitoken.com") {
 		t.Fatalf("compact WOYAO.PRO popover card must omit URL & duplicate '3 把 Key · 正常', got %q", popItems[3].Detail)
 	}
 
-	// Popover retains concise refresh button ("刷新"), and triggering refresh emits ZERO explanation callout banner!
+	// Popover omits redundant refresh button (host footer owns refresh) and shows uniform secondary pin switch;
+	// triggering refresh.all still emits ZERO explanation callout banner!
 	actionItems := pop.Blocks[1].Items.([]UIAction)
-	if len(actionItems) == 0 || actionItems[0].ID != "refresh.all" || actionItems[0].Title != "刷新" || actionItems[0].SystemImage != "arrow.clockwise" {
-		t.Fatalf("expected clean refresh button in popover quick actions, got %+v", actionItems)
+	if len(actionItems) != 1 || actionItems[0].ID != "focus.next" || actionItems[0].Style != "secondary" {
+		t.Fatalf("expected uniform secondary focus.next action without duplicate refresh button, got %+v", actionItems)
 	}
 	eng.EnsureLoaded(context.Background())
 	afterRefresh := eng.HandleAction(context.Background(), "refresh.all", nil)
