@@ -22,6 +22,69 @@
 | 宿主定时原语（幂等时间槽 + 唤醒合并） | `host.schedule`（`set` / `cancel` / `list`）+ `plugin.scheduleFired` | `v2.0.0` | 需检测 `hostCapabilities.contains("host.schedule")`，缺省保留自建定时 |
 | 受控沙箱网页微应用（零进程 `webApp` + `ui.webView` 块） | `ui.webView` / `manifest.webApp` + 权限 `ui.webView` | `v2.1.0` | 需设置 `minHostVersion: "2.1.0"` 或检测 `hostCapabilities.contains("ui.webView")` |
 | 深度主题插件化与双管理架构（`theme-spec.md` v1） | 左侧「插件管理 + 主题管理」，主题包扩展 `--aibro-radius` / `--aibro-font-family` / `--aibro-material` | `v2.2.0` | 插件协议仍为 v1（现有插件零改动，自动随深度主题换肤） |
+| 声明式运行/完成态微动效与定时错槽判定 | `ui.activityState`（`state: "idle" \| "running" \| "done"`）、`host.schedule.list` `lastFiredAt` / `missedSlots`、`PluginMenuBarTone` 兼容 `success` | `v2.7.1` | 协议仍为 v1；旧宿主自动忽略 `state`，兼容旧宿主时菜单栏 `tone` 仍建议发送 `healthy` |
+| `webApp` 划词/剪贴板送译、双语入口、深度主题变量与原生容错 | `manifest.webApp.textQuery`（`textQueryTemplate` / `textQueryTemplateEn`）、`manifest.webApp.locale`（`urlEn`）、`ui.webView.surfaceContext`（`data-aibro-surface` / `data-aibro-pinned` / 19 变量 / 毛玻璃透明） | `v2.7.2` | 协议仍为 v1；旧宿主忽略新增可选字段并沿用 `url` |
+
+---
+
+## v2.7.2（2026-12-10）
+
+零进程 `webApp` 微应用核心体验与深度主题融合升级（协议仍为 `v1`，完全向后兼容 `v2.7.1` 与全部现网插件）：
+- **声明式划词 / 剪贴板一键送译（`hostCapabilities` 新增 `"manifest.webApp.textQuery"`）**：
+  - `PluginWebAppSpec` 与 `type: "webView"` 块新增可选 `textQueryTemplate: String?`（与 `textQueryTemplateEn: String?`），强制校验公网 HTTPS、`allowedOrigins` 与 `{{text}}` 禁止出现在 scheme/host/port；
+  - 宿主在菜单栏弹层底栏/主窗顶栏一键按钮、`⌘⇧V` 快捷键、菜单栏右键菜单、`⌘K` 快速跳转以及 macOS 系统「服务 → 用 AI Bro 查询选中文本」（`NSServices`，零辅助功能权限）提供用户显式触发入口，单次读取选区/剪贴板（≤ 4000 字符）做严格 RFC 3986 编码后纯 HTTPS URL 导航（零 JS 注入、严禁后台轮询）。
+- **`webApp` 双语入口随宿主实时联动（`hostCapabilities` 新增 `"manifest.webApp.locale"`）**：
+  - `PluginWebAppSpec` 新增可选 `urlEn: String?`（同受公网 HTTPS + `allowedOrigins` 校验），切换 AI Bro 中英文界面时弹层与侧栏 `webApp` 自动切换对应语言入口与查询模板。
+- **深度主题 19 变量、承载上下文属性与毛玻璃透明背景（`hostCapabilities` 新增 `"ui.webView.surfaceContext"`）**：
+  - 向 `WKWebView` 增补透传 `--aibro-field`、`--aibro-control-hovered`、`--aibro-control-pressed`、`--aibro-border-width`、`--aibro-shadow`，并在 `<html>` 增补 `data-aibro-surface="popover"|"sidebar"` 与 `data-aibro-pinned="true"|"false"`（切换置顶/主题零重载实时生效）；
+  - 毛玻璃主题（`vibrancyGlass`）下自动关闭 `WKWebView` 不透明底色并透传半透明 `--aibro-canvas` / `--aibro-surface`。
+- **明确剪贴板写入与麦克风权限契约 + Direction A 原生网络容错页**：
+  - 合同明确用户显式点击手势下允许单向写入剪贴板（禁静默读）；`WKUIDelegate` 对麦克风与摄像头统一默认拒绝（`.deny`），便于插件在 `injectCSS` 中裁剪无效语音入口；
+  - 主文档加载设置 `15s` 超时，失败或超时时渲染主题一致的 Direction A 原生错误兜底卡片（含诊断原因、`重试 (⌘R)` 与 `在浏览器打开`）。
+- **统一三份合同口径**：同步修订 `plugin-protocol.md`、`plugin-visual-spec.md` 与 `theme-spec.md`，消除早期 `v2.1.0` 草案关于默认 `userAgent`、`showsToolbar` 与变量清单的不一致。
+
+---
+
+## v2.7.1（2026-12-10）
+
+基于插件真机实测的可靠性修复、协议合同补齐与声明式运行态微动效升级（协议仍为 `v1`，完全向后兼容 `v2.7.0` 与所有现网插件）：
+- **修复高频 `host.ui.invalidate` 触发 `Swift.CancellationError` 整页红字报错（P0）**：
+  - 插件页面与弹层的所有异步渲染/动作 `catch` 块统一忽略取消异常（`CancellationError` / `Task.isCancelled` / `URLError.cancelled`），不再覆盖当前已渲染文档；
+  - 引入按插件单调递增的请求代际令牌，仅允许最新一次请求的结果或错误写回界面，过时返回自动丢弃；
+  - 宿主侧对同一插件的 `host.ui.invalidate` 增加 `180ms` 尾沿合并（自动并集合并 `page` / `popover` 目标），避免长任务进度推送高频打断在途渲染。
+- **补齐 `host.schedule` 离线/休眠错过时间槽判定能力**：
+  - `host.schedule.list` 返回项新增 `lastFiredAt`（ISO8601 或 `null`）与 `missedSlots`（整数 `>= 0`，统计 `(lastFiredAt ?? createdAt, now]` 内尚未触发的时间槽数量，含过期 `once` 槽），方便 `on-demand` 插件启动后立即判断是否需要补检；
+  - `plugin.scheduleFired` 通知新增 `missedSlots` 与 `coalesced`（`missedSlots > 1` 时为 `true`）。
+- **新增声明式运行/完成态原语（`hostCapabilities` 新增 `"ui.activityState"`）**：
+  - `hero`、`PluginUIMetricItem` 与 `PluginUIRowItem` 支持可选横切字段 `state: "idle" | "running" | "done"`（未知值安全解码为 `nil`）；
+  - `running` 态由基座渲染原生 `CALayer` 柔和旋转精密弧（遵循系统 Reduce Motion，离屏/隐藏自动停转零耗电），`done` 态统一呈现瑞士仪器绿圆环勾选确认态。
+- **补全协议与视觉规范合同**：
+  - `Contracts/plugin-protocol.md` 补全 `PluginMenuBarPayload` 正式字段表与 `PluginMenuBarTone` 枚举说明（明确 `healthy` 永久兼容，`v2.7.1+` 解码层同时接受 `success` 别名并安全兜底未知值）；补齐 `hero` 完整字段表（`visual.form`、`unit` 光学拆分规则与 `state`）；
+  - `Contracts/plugin-visual-spec.md` 新增 `v2.7.x` `380pt` 弹层一屏直读定量高度预算表与滚动阈值（内容区 `≤ 516pt` 零滚动、`≤ 460pt` 推荐、单列表最多直展 9 行）。
+
+---
+
+## v2.7.0（2026-12-10）
+
+纯 AppKit 新一代「克制编辑风 × 精密仪器」（Editorial Instrument · AppKit Native v3）视觉与动效架构重构（沿用协议 v1、全部能力与主题格式，完全向后兼容 `v2.6.0`，插件无需修改或重新打包）：
+- **修复字体混排与图标锐度**：放弃强制 `PingFang SC` 覆盖西文，改用 macOS 原生 `NSFont.systemFont`（SF Pro 西文 + PingFang SC 正规字重级联）与 `monospacedDigitSystemFont` 等宽数字，SF Symbols 统一采用像素对齐的 `.light`/`.regular` 细线字重，拉大 5 档编辑字阶对比度。
+- **落实单层表面铁律（彻底去除“框套框”）**：默认暖白/暖炭色板升级为更清透的 Editorial Chalk（`#F3F1EC` / `#FAF9F6` / `0.5pt` 极细描边）；声明式 `metrics(style: "bento")` 与设置工作台左栏直铺画布、移除外层冗余大框，380pt 弹层释放更多横向呼吸空间且 4 环卡片零截断。
+- **持久化 `CALayer` 弹簧动效与 Top 5 侧栏**：`AIBroSwitch`、`AIBroChoiceBar` 与菜单栏通道轨 `PopoverChannelRail` 改由持久化 `CALayer` + 临界阻尼 `CASpringAnimation` 驱动，悬停与页面切换引入柔和阻尼过渡；左侧 184pt 导航栏支持插件默认 Top 5 +「展开全部」独立滚动，且选态切换改为原位更新零整页重建。
+
+---
+
+## v2.6.0（2026-12-10）
+
+纯 AppKit 前端视觉与工业控件精雕修复（沿用协议 v1、全部能力与主题格式，完全向后兼容 `v2.5.0`，插件无需修改或重新打包）：
+- 修复声明式图表与卡片回归：12 刻度圆环进度弧置于刻度之上不再断裂；柱状图改用圆角顶槽与居中刻度读数；折线图增加底面积渐变与端点圆点；水平 Bento / 列表卡片等高拉伸并恢复语义胶囊徽章、行间细线与图标槽。
+- 替换失焦变灰的系统原生 `NSSwitch`、`NSPopUpButton`、`NSSearchField` 与原生分段控件为纯 AppKit Direction A 工业控件（`AIBroSwitch` 机械拨片开关、`AIBroChoiceBar` 凹槽分段、`AIBroSearchField` 搜索框、`AIBroBadge` 语义徽章、`AIBroIconTile`、`AIBroDivider`、`AIBroLiveDot`、`AIBroBrandMarkView`）。
+- 恢复 184pt 侧栏分隔线、底部 `AI BRO` 矢量徽标与信号橙选中指示点；菜单栏弹层恢复双层精雕描边、单页签标题栏、多页签凹槽通道轨与底缘滚动渐隐；设置页恢复主题速切色点与 1:1 真实模拟顶栏工作台；主题管理恢复 3 列微型窗口画廊卡片；`⌘K` 快速跳转升级双行悬浮命令面板。
+
+---
+
+## v2.5.0（2026-12-10）
+
+基座改用 AppKit 渲染已有页面、弹层和主题。沿用协议 v1、原有能力、权限和数据目录。插件无需为此次界面迁移提高最低基座版本或重新打包。
 
 ---
 

@@ -51,7 +51,9 @@
     "ui.form",
     "ui.filePicker",
     "ui.visual",
+    "ui.activityState",
     "ui.webView",
+    "ui.webView.surfaceContext",
     "host.secrets",
     "host.storage",
     "host.legacyProviders",
@@ -59,7 +61,9 @@
     "host.schedule",
     "host.locale",
     "manifest.replaces",
-    "manifest.webApp"
+    "manifest.webApp",
+    "manifest.webApp.textQuery",
+    "manifest.webApp.locale"
   ]
 }
 ```
@@ -75,13 +79,14 @@
 | `popover.render` | Request | 返回菜单栏弹层 `PluginPopoverDocument` |
 | `page.action` | Request | 响应按钮点击或表单提交（`PluginUIAction.form`） |
 | `menubar.render` | Request | 返回顶部状态栏 `PluginMenuBarPayload` |
-| `plugin.scheduleFired` | Notification | 宿主定时原语到点推送 `{"id", "scheduledFor", "lateBySeconds"}`（需宿主广播 `host.schedule`） |
+| `plugin.scheduleFired` | Notification | 宿主定时原语到点推送 `{"id", "scheduledFor", "lateBySeconds", "missedSlots", "coalesced"}`（需宿主广播 `host.schedule`；`missedSlots` 与 `coalesced` 自 `v2.7.1` 引入） |
 
-> **时间槽语义（`host.schedule`）**：宿主拥有时钟与幂等簿记，插件只声明「什么时候想被叫醒」。每个时间槽最多触发一次；休眠唤醒或宿主重启后错过的多个槽**合并为一次** `plugin.scheduleFired`，并通过 `lateBySeconds` 告知迟了多久，插件自行决定补做还是跳过（例如定时断网可设宽限、行情轮询可直接跳过）。宿主不会积压补发，也不会在插件未运行时排队。
+> **时间槽语义（`host.schedule`）**：宿主拥有时钟与幂等簿记，插件只声明「什么时候想被叫醒」。每个时间槽最多触发一次；休眠唤醒或宿主重启后错过的多个槽**合并为一次** `plugin.scheduleFired`，并通过 `lateBySeconds`（迟延秒数）、`missedSlots`（本次合并覆盖的未触发槽数，至少为 `1`）与 `coalesced`（`missedSlots > 1` 时为 `true`）告知插件，插件自行决定补做还是跳过（例如定时断网可设宽限、行情轮询可直接跳过）。宿主不会积压补发，也不会在插件未运行时排队。`on-demand` 插件被用户唤醒后，可在握手完成时调用 `host.schedule.list` 读取 `lastFiredAt` 与 `missedSlots`，据此判定离线/休眠期间是否错过了时间槽。
 
 ### 2.3 插件 → 宿主原语
 
 - `host.menubar.push` / `host.ui.invalidate` / `host.badge` / `host.notify` / `host.log`
+  - **`host.ui.invalidate` 宿主合并语义（`v2.7.1+`）**：宿主对同一插件短时间内连续推送的 `host.ui.invalidate` 执行约 `180ms` 尾沿合并（自动并集合并 `page` 与 `popover` 目标），并对异步 `page.render` / `popover.render` / `menubar.render` 实行“最新请求胜出”与取消安全保护，确保进度型插件高频刷新时既不打断在途渲染、也不会将取消态显示为页面错误。
 - `host.secrets.get` / `set` / `delete` / `list`（受 `secrets.pluginVault` 权限门控）
 - `host.storage.get` / `set` / `delete` / `list`（隔离键值存储）
 - `host.legacyProviders.export`（空参数 `{}`；双门控只读一次性继承旧版 `aibro.sqlite3` + `credentials.v1.aibro` API 服务与加密 Key，仅当已启用插件同时声明权限 `"migration.legacyApiProviders"` 且 `replaces` 包含 `"com.aibro.plugin.api-quota"` 时放行，绝不删除宿主旧库数据）
@@ -89,9 +94,13 @@
 - `host.context.read`（只读共享无密钥摘要，需声明 `contextReads`）
 - `host.schedule.set` / `host.schedule.cancel` / `host.schedule.list`（宿主定时原语，需宿主广播 `host.schedule`）：
   - `set` 参数 `{"id": "...", "kind": "interval" | "daily" | "once", ...}`；`interval` 需 `everySeconds`（`60…604800`），`daily` 需 `hour`（`0…23`）与 `minute`（`0…59`）及可选 `weekdays`（ISO `1`=周一…`7`=周日，缺省每天），`once` 需将来的 `at`（ISO8601）。返回 `{"id", "nextFireAt"}`。
-  - `cancel` 参数 `{"id"}`；`list` 返回 `{"items": [{"id", "kind", "nextFireAt"}]}`。
-  - 每个插件最多 `16` 个定时，落盘于 `plugins/data/<id>/schedules.json`（`0600`）。同一 `id` 再次 `set` 会重置该定时（含已触发簿记）。
-  - 到点由宿主推送 `plugin.scheduleFired`；插件未运行、已停用或熔断时不触发也不排队。
+  - `cancel` 参数 `{"id"}`；
+  - `list` 返回 `{"items": [{"id", "kind", "nextFireAt", "lastFiredAt", "missedSlots"}]}`：
+    - `nextFireAt`：下一次将触发时间槽（ISO8601 字符串，若无后续槽如已过期 `once` 则为 `null`）；
+    - `lastFiredAt`（`v2.7.1+`）：最近一次实际触发的时间槽（ISO8601 字符串，尚未触发过则为 `null`）；
+    - `missedSlots`（`v2.7.1+`）：严格晚于 `lastFiredAt ?? createdAt` 且不晚于当前时间、尚未触发的时间槽数量（整数 `>= 0`；含超过 6 小时宽限未补发的 `once` 槽）。
+  - 每个插件最多 `16` 个定时，落盘于 `plugins/data/<id>/schedules.json`（`0600`）。同一 `id` 再次 `set` 会重置该定时（含已触发簿记，重置后 `lastFiredAt` 为 `null`、`missedSlots` 为 `0`）。
+  - 到点由宿主推送 `plugin.scheduleFired`（含 `id` / `scheduledFor` / `lateBySeconds` / `missedSlots` / `coalesced`）；插件未运行、已停用或熔断时不触发也不排队（`on-demand` 插件的 `interval` 定时在休眠期不唤醒进程，醒来后可通过 `host.schedule.list` 的 `missedSlots` 判定是否需要补查）。
 
 ### 2.4 网络边界（插件自理，无宿主 HTTP 原语）
 
@@ -104,9 +113,37 @@
 
 ---
 
-## 3. 声明式 UI Block 契约（向后兼容，逐块容错解码）
+## 3. 声明式 UI Block 与菜单栏载荷契约（向后兼容，逐块容错解码）
 
-`PluginPageDocument.blocks` 与 `PluginPopoverDocument.blocks` 均采用逐元素容错解码（未知 `type` 自动跳过，不影响同页其他合法块）。
+`PluginPageDocument.blocks`（上限 24 块）与 `PluginPopoverDocument.blocks`（上限 8 块）均采用逐元素容错解码（未知 `type` 自动跳过，不影响同页其他合法块）。
+
+### 3.0 菜单栏状态载荷（`PluginMenuBarPayload`，`menubar.render` / `host.menubar.push`）
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `pluginID` | `String` | 是 | 与 `manifest.id` 一致的插件标识 |
+| `pluginName` | `String` | 是 | 当前语言下的插件名称（用于多段串联与悬浮提示） |
+| `symbol` | `String?` | 否 | macOS 14+ 单色 SF Symbol 名称（缺省回退 `manifest.icon`） |
+| `compactText` | `String` | 是 | 紧凑密度顶栏读数（建议 ≤ 8 字符，如 `84%`、`1.2M/s`、`3/5`；不要加冗余前缀） |
+| `standardText` | `String` | 是 | 标准密度顶栏读数（如 `Codex 84%`、`↓1.2M`） |
+| `detailedText` | `String?` | 否 | 详尽密度顶栏读数；缺省回退 `standardText` |
+| `gaugeFraction` | `Double?` | 否 | 主微表盘/进度条比例（自动 clamp 至 `0...1`，用于「微表盘 / 柱条」顶栏样式） |
+| `secondaryGaugeFraction` | `Double?` | 否 | 次级微表盘比例（自动 clamp 至 `0...1`，双环微表盘时生效） |
+| `tone` | `PluginMenuBarTone` | 否 | 状态栏语义色，缺省 `"neutral"`（合法枚举见下表） |
+| `tooltip` | `String?` | 否 | 顶栏悬浮提示文本（多插件串联时自动合并展示），缺省 `""` |
+| `needsAttention` | `Bool?` | 否 | 是否在状态栏图标右上角叠加信号橙提醒点，缺省 `false` |
+
+**`PluginMenuBarTone` 词表与兼容策略**：
+
+| 取值 | 语义与视觉 | 兼容说明 |
+|---|---|---|
+| `"neutral"` | 默认哑光中性墨色（跟随系统顶栏浅/深色） | 稳态、无告警指标默认使用 |
+| `"healthy"` | 瑞士仪器绿（充裕/健康态） | **协议 v1 规范值（永久保留兼容）**；若插件需兼容 `v2.7.0` 及更早宿主，**必须继续发送 `"healthy"`** |
+| `"success"` | 等价映射为 `healthy`（`v2.7.1+` 兼容别名） | 为避免与 UI 块 `PluginUITone.success` 混淆，`v2.7.1+` 解码层自动接受 `"success"` 并映射为 `.healthy`；旧宿主不支持此别名 |
+| `"warning"` | 仪表琥珀（偏低/需关注） | 与 `PluginUITone.warning` 同名 |
+| `"critical"` | 氧化警示红（告急/故障） | 与 `PluginUITone.critical` 同名 |
+
+> 兜底：`v2.7.1+` 遇到未知 `tone` 字符串（如误传 `"accent"`）会自动降级为 `"neutral"`，不再导致整条 `PluginMenuBarPayload` 解码失败。
 
 ### 3.1 `type: "metrics"`（支持独立 Bento 小卡片网格）
 
@@ -132,6 +169,7 @@
 | `unit` | `String?` | 否 | 显式单位（≤12 字符）。命中 `value` 后缀时按光学值/单位基线拆分；未声明或未命中时沿用宿主内置单位词表 |
 | `detail` | `String?` | 否 | 底部单行简短元信息 |
 | `tone` | `PluginUITone` | 否 | 语义色：`neutral` / `accent` / `success` / `warning` / `critical` |
+| `state` | `PluginUIActivityState?` | 否 | 可选声明式运行态（`"idle" \| "running" \| "done"`，见 §3.3.2，需宿主广播 `ui.activityState`）；`running` 在卡片左上图标位渲染原生旋转指示器，`done` 渲染完成确认态；未知值降级为 `nil` |
 
 > 中间可视化区先看 `visual.form`：显式声明时按声明渲染，并压过 `rings` / `miniBars` / `sparkline`。未声明 `visual` 时沿用缺省顺序 **`rings`（1–4 项） > `miniBars`（≥2 项） > `sparkline`（≥2 项） > `progress`（连续细轨）**。形态由插件选择，宿主不再为某个字段指定唯一造型，也不会静默丢弃插件显式给出的可视化。
 
@@ -160,17 +198,47 @@
 | `layout` | `String?` | 否 | `"standard"`（默认）或 `"compact"`（单行紧凑行高约 28–32pt） |
 | `rows` | `[PluginUIRowItem]` | 是 | 最多 100 项 |
 
-**`PluginUIRowItem` 字段**：`id`、`title`、可选 `symbol`（16pt 固定宽度左对齐 SF Symbol）、`subtitle`、`secondaryValue`（右对齐等宽次级数值列，排在 `value` 左侧）、`value`、`badge`、`badgeTone`、`progress`、`visual`（可选，仅 `track` / `readout` 有效）、`action`、`indentLevel`（可选整数 `0...2`，解码自动 clamp；`nil` 或 `0` 为普通行/父分组行，`>= 1` 为缩进子行，向后兼容不升 `protocolVersion`）。
+**`PluginUIRowItem` 字段**：`id`、`title`、可选 `symbol`（左侧图标槽单色 SF Symbol）、`subtitle`、`secondaryValue`（右对齐等宽次级数值列，排在 `value` 左侧）、`value`、`badge`、`badgeTone`、`progress`、`visual`（可选，仅 `track` / `readout` 有效）、`action`、`indentLevel`（可选整数 `0...2`，解码自动 clamp；`nil` 或 `0` 为普通行/父分组行，`>= 1` 为缩进子行，向后兼容不升 `protocolVersion`）、`state`（可选 `"idle" | "running" | "done"`，见 §3.3.2；`running` / `done` 态在左侧图标槽原生展示旋转/完成指示器并覆盖静态 `symbol`，无需再手动替换 `arrow.triangle.2.circlepath`）。
 > 兼容性去重与树形层级：`layout == "compact"` 且 `secondaryValue != nil` 时，若 `badge == secondaryValue` 宿主自动跳过重复胶囊，仅保留差异状态胶囊（如 `"持续高载"`）。当同一 `list` 中存在 `indentLevel > 0` 的行时，宿主自动切换为树形分组渲染：仅在 `indentLevel == 0` 的行上方绘制跨组分割线，子行按 `level * 24pt` 物理左缩进并附 `6pt` 前导圆点（显式 `symbol` 优先），副标题与 `2pt` 进度细轨与子行标题左对齐。
 
-### 3.3 其他内置声明式块
+### 3.3 `type: "hero"` 与其他内置声明式块
 
-- `type: "hero"`：核心摘要大卡片，支持可选 `sparkline` / `sparklineSecondary` / `progress` / `visual` / `unit` 与头部 `actions`；`progress` 缺省渲染为连续细轨，`visual.form` 可取 `track` / `segments` / `ring` / `readout`。
-- `type: "bars"`：独立多核心竖向 `1.5pt` 切削矩形 VU 柱阵（最多 32 项，带底部等宽核心标签与悬浮读数）。
-- `type: "callout"` / `"actions"` / `"empty"`：语义提醒条、操作按钮栏与标准空态。
-- `PluginUIAction.form`：原生弹窗表单（支持 `text` / `secret`（原生 `SecureField`）/ `multiline` / `toggle` / `choice` / `file`（含原生 `NSOpenPanel` 文件浏览按钮，需宿主广播 `ui.filePicker`），最多 12 字段）。
+#### 3.3.1 `type: "hero"` 正式字段表
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `id` | `String` | 是 | 块唯一 ID（刷新前后保持稳定） |
+| `title` | `String` | 是 | 顶部区段标签（`12.5pt Medium`） |
+| `value` | `String` | 是 | 核心大号等宽读数（`25pt Semibold`） |
+| `unit` | `String?` | 否 | 显式单位（≤ 12 字符）。命中 `value` 尾部时自动做光学值/单位拆分（尾随带空格保留间隔，紧贴如 `%`/`°C` 保持紧密）；未声明或未命中时按宿主内置词表拆分（`MB/s`、`KB/s`、`GB/s`、`B/s`、`tok/s`、`RPM`、`TB`、`GB`、`MB`、`KB`、`W`、`ms`、`积分`、`pts`、`Token`、`tokens`、`°C`、`%`；含 `·` 或非 `/s` 斜杠的复合读数保持整串不拆） |
+| `subtitle` | `String?` | 否 | 底部补充说明文字（支持自动换行） |
+| `progress` | `Double?` | 否 | 单标量比例（自动 clamp 至 `0...1`） |
+| `sparkline` / `sparklineSecondary` | `[Double]?` | 否 | 单/双轨示波趋势曲线（clamp 至 `0...1`，最多最近 60 点；主窗高 `46pt` / 弹层高 `28pt`） |
+| `visual` | `PluginUIVisual?` | 否 | 单标量形态覆盖：`visual.form` 支持 `"track"`（连续细轨，`5pt`）、`"segments"`（分段电平条，`8pt`，段数 `4...24` 默认 `16`）、`"ring"`（12 刻度单环，`36pt`）、`"readout"`（仅读数，不画图形）；`visual.showsValue: false` 可隐藏大号读数。显式 `visual.form` 优先级高于 `sparkline` / `progress`；未声明时按 `sparkline（≥2 点） > progress（track） > readout` 自动选择 |
+| `tone` | `PluginUITone` | 否 | 语义色，缺省 `"neutral"` |
+| `actions` | `[PluginUIAction]` | 否 | 右上角键帽操作栏（弹层最多直露 2 个、主窗最多直露 4 个，超出自动收入「更多」菜单），缺省 `[]` |
+| `state` | `PluginUIActivityState?` | 否 | 可选声明式运行态（`"idle" \| "running" \| "done"`，见 §3.3.2）；`running` / `done` 在 `title` 左侧呈现原生指示器 |
+
+#### 3.3.2 声明式运行与完成态（`state`，`ui.activityState`，`v2.7.1+`）
+
+`hero`、`PluginUIMetricItem` 与 `PluginUIRowItem` 共同支持可选横切字段 `state`（`PluginUIActivityState`）：
+
+| 取值 | 基座原生呈现 | Reduce Motion 降级 |
+|---|---|---|
+| 省略 / `"idle"` | 保持默认静态图标与布局（零开销） | 一致 |
+| `"running"` | 在图标槽 / 标题前导位渲染原生 `CALayer` 柔和旋转弧（默认信号橙或沿用项 `tone`），视图离屏或隐藏时自动停止渲染，零后台能耗 | 自动停转，降级为静态 3/4 精密弧 + 中心点 |
+| `"done"` | 在同一位置切换为瑞士仪器绿（`success`）圆环勾选确认态，并随 `running → done` 触发单次轻阻尼定格过渡 | 即时切换，无缩放动画 |
+
+> 向后兼容：协议版本仍为 `1`；插件可检查 `hostCapabilities.contains("ui.activityState")` 判断宿主是否支持原生动效；旧宿主自动忽略未知的 `state` 键；未知字符串或错误 JSON 类型解码为 `nil`（不丢弃块）。
+
+#### 3.3.3 其他内置块与交互原语
+
+- `type: "bars"`：独立多核心竖向切削矩形 VU 柱阵（最多 32 项，带底部等宽核心标签与悬浮读数）。
+- `type: "callout"` / `"actions"` / `"empty"`：语义提醒条、操作按钮栏（当 `actions` 含唯一 `primary` 与同排 `quiet` 且无图标/表单/文件选择时自动渲染为单选分段轨）与标准空态。
+- `PluginUIAction.form`：原生弹窗表单（支持 `text` / `secret`（原生安全输入框）/ `multiline` / `toggle` / `choice` / `file`（含原生 `NSOpenPanel` 文件浏览按钮，需宿主广播 `ui.filePicker`），最多 12 字段）。
 - `PluginUIAction.filePicker`：用户显式点击按钮时由宿主直接调起原生 `NSOpenPanel`（`{ title, prompt?, allowsMultipleSelection?, canChooseDirectories?, allowedExtensions? }`，需宿主广播 `ui.filePicker`），零 RPC 超时风险；用户选定后宿主将 `payload.paths: [String]` 透传至 `page.action`（取消则不发送）。
-- `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行（`.lineLimit(1)` + `.fixedSize(horizontal: true, vertical: false)`），适配窄窗口多按钮对齐。
+- `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行，适配窄窗口多按钮对齐。
+- **380pt 弹层定量高度预算**：详见 [plugin-visual-spec.md §5.1](./plugin-visual-spec.md#51-v27x-380pt-弹层一屏直读定量高度预算)。
 
 ### 3.4 `manifest.optionsSchema` 极简配置与宿主渐进呈现规范
 
@@ -178,9 +246,9 @@
 - **禁止项**：严禁在 `optionsSchema` 暴露轮询/采样秒数（由插件内部自适应节流）、与页面实时切换重复的默认项（如默认周期/默认排序，应直接通过 `host.storage` 持久化上次选择），或超过 1 个的同类碎片提醒/探测开关（详见 [plugin-visual-spec.md](./plugin-visual-spec.md) 第 4.1 节）。
 - **运维入口由宿主托管**：日志查看、进程重启、权限与 SHA-256 校验、本地目录热重载均由宿主默认收敛至 `⌥ Option` 渐进层或故障横幅就地恢复，插件不得在声明式页面中重复自建。
 
-### 3.5 受控沙箱网页微应用（`ui.webView` 与零进程 `manifest.webApp`，`v2.1.0+`）
+### 3.5 受控沙箱网页微应用（`ui.webView` 与零进程 `manifest.webApp`，`v2.1.0+`，`v2.7.2` 增强）
 
-AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍为 `1`，完全向后兼容），允许插件开发者以两种模式在菜单栏弹层或主窗口侧栏中承载外部 HTTPS 轻工具网页（如翻译、词典、AI 对话、速查表等）。所有网页均由宿主隔离模块调用 macOS 系统 `WKWebView` 按需渲染（零 Chromium、冷启动零实例、最多 3 个活跃实例 LRU 自动回收）。
+AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额外广播 `"manifest.webApp.textQuery"`、`"manifest.webApp.locale"` 与 `"ui.webView.surfaceContext"`（协议版本仍为 `1`，完全向后兼容），允许插件开发者以两种模式在菜单栏弹层或主窗口侧栏中承载外部 HTTPS 轻工具网页（如翻译、词典、AI 对话、速查表等）。所有网页均由宿主隔离模块调用 macOS 系统 `WKWebView` 按需渲染（零 Chromium、冷启动零实例、最多 3 个活跃实例 LRU 自动回收）。
 
 #### 模式 A：零进程纯清单模式（`manifest.webApp` — 推荐用于纯网页封装）
 
@@ -193,18 +261,21 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `url` | `String` | 是 | 初始入口地址，**强制 HTTPS**，禁止 `localhost` / 回环 / 私有内网 IP |
-| `allowedOrigins` | `[String]` | 是 | 允许在沙箱内直接导航的 HTTPS Origin 白名单（1–16 项，格式 `https://host[:port]`，必须包含初始 `url` 的 Origin）；域外链接自动交由系统默认浏览器打开 |
-| `popoverWidth` | `Int?` | 否 | 弹层初始宽度，范围 `360...760`（默认 `460`，用户也可拖拽右下角自由调整并持久化） |
+| `url` | `String` | 是 | 默认（简体中文）初始入口地址，**强制 HTTPS**，禁止 `localhost` / 回环 / 私有内网 IP |
+| `urlEn` | `String?` | 否 | 可选英文入口地址（`v2.7.2+`，同受公网 HTTPS 与 `allowedOrigins` 校验）；当宿主语言切换至 `"en"` 时优先使用并实时导航，缺省回退 `url` |
+| `textQueryTemplate` | `String?` | 否 | 可选声明式划词/剪贴板一键查询 HTTPS URL 模板（`v2.7.2+`，必须包含 `{{text}}` 占位符且仅允许位于 path/query/fragment，同受公网 HTTPS 与 `allowedOrigins` 双探针校验）。用户主动触发快捷键 `⌘⇧V`、底栏/顶栏按钮、菜单栏右键、`⌘K` 或 macOS 系统「服务 → 用 AI Bro 查询选中文本」时，宿主单次读取选区/剪贴板（最多 `4000` 字符），经 RFC 3986 严格百分号编码填入 `{{text}}` 后以纯 HTTPS URL 导航（零 JS 注入、严禁后台轮询监听） |
+| `textQueryTemplateEn` | `String?` | 否 | 可选英文查询模板（`v2.7.2+`，同受校验）；宿主为 `"en"` 时优先使用，缺省回退 `textQueryTemplate` |
+| `allowedOrigins` | `[String]` | 是 | 允许在沙箱内直接导航的 HTTPS Origin 白名单（1–16 项，格式 `https://host[:port]`，必须包含 `url` / `urlEn` / `textQueryTemplate*` 的 Origin）；域外链接自动交由系统默认浏览器打开 |
+| `popoverWidth` | `Int?` | 否 | 弹层初始宽度，范围 `360...760`（默认 `460`，用户也可拖拽右下角自由调整并按插件持久化） |
 | `popoverHeight` | `Int?` | 否 | 弹层初始网页视口高度，范围 `280...820`（默认 `520`） |
 | `userAgent` | `String?` | 否 | `"desktop"`（默认，现代桌面响应式布局更适合 macOS 键盘与翻译/对话类工具）或 `"mobile"` |
-| `injectCSS` | `String?` | 否 | 可选声明式 CSS 样式裁剪与主题融合（可直接使用宿主注入的 `--aibro-canvas` / `--aibro-surface` / `--aibro-well` / `--aibro-border` / `--aibro-separator` / `--aibro-text` / `--aibro-secondary-text` / `--aibro-accent` / `--aibro-on-accent` 变量与 `html[data-aibro-theme="dark"|"light"]` 实时跟随 AI Bro 16 套主题），上限 `32 KiB`，严禁注入 JS |
-| `showsToolbar` | `Bool?` | 否 | 是否额外展示顶部浏览微栏，默认 `false`（推荐无框原生微应用形态；后退 `⌘[` / 刷新 `⌘R` / 浏览器打开 / 置顶 `⌘⇧P` / 还原大小已内置于底栏极简控件与快捷键） |
+| `injectCSS` | `String?` | 否 | 可选声明式 CSS 样式裁剪与深度主题融合，上限 `32 KiB`，严禁注入 JS。可直接使用宿主实时注入的全部 19 个 `--aibro-*` 变量（色值：`--aibro-canvas` / `--aibro-surface` / `--aibro-well` / `--aibro-field` / `--aibro-control-hovered` / `--aibro-control-pressed` / `--aibro-border` / `--aibro-separator` / `--aibro-text` / `--aibro-secondary-text` / `--aibro-tertiary-text` / `--aibro-accent` / `--aibro-on-accent`；形态/字体/材质：`--aibro-radius` / `--aibro-control-radius` / `--aibro-border-width` / `--aibro-shadow` / `--aibro-font-family` / `--aibro-material`）与 `<html>` 根节点属性（`data-aibro-theme="light"\|"dark"`、`data-aibro-preset="<theme-id>"`、`data-aibro-surface="popover"\|"sidebar"`、`data-aibro-pinned="true"\|"false"`）；毛玻璃主题（`vibrancyGlass`）下宿主自动关闭不透明背景并向 `--aibro-canvas` / `--aibro-surface` 透传半透明 `rgba(...)`（完整清单见 [theme-spec.md §4](./theme-spec.md#4-向沙箱网页微应用webapp透传的-css-变量与承载属性)） |
+| `showsToolbar` | `Bool?` | 否 | 是否额外展示顶部浏览微栏，默认 `false`（推荐无框原生微应用形态；后退 `⌘[` / 刷新 `⌘R` / 剪贴板送译 `⌘⇧V` / 置顶 `⌘⇧P` / 还原大小已内置于底栏极简控件与快捷键） |
 | `allowPin` | `Bool?` | 否 | 是否允许置顶悬浮与拖拽顶栏离轨常显，默认 `true` |
 | `resizable` | `Bool?` | 否 | 是否允许用户拖拽弹层右下角自由调大小并按插件记忆尺寸，默认 `true` |
 | `darkModeStrategy` | `String?` | 否 | `"native"`（默认：同步 `prefers-color-scheme` 与 `--aibro-*` 变量）或 `"adaptive"`（深色主题下额外对不支持暗黑模式的旧站点应用校准反色兜底） |
 
-**示例：30 行零代码打造「Google 翻译」菜单栏微应用插件（`manifest.json`）**
+**示例：零代码打造「Google 翻译」菜单栏微应用插件（`manifest.json`）**
 
 ```json
 {
@@ -212,8 +283,8 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍
   "id": "com.example.plugin.google-translate",
   "name": "谷歌翻译",
   "nameEn": "Google Translate",
-  "version": "1.0.0",
-  "minHostVersion": "2.1.0",
+  "version": "1.1.0",
+  "minHostVersion": "2.7.2",
   "summary": "在菜单栏随时划词与互译，支持置顶对照阅读",
   "summaryEn": "Compact Google Translate right in your menu bar with pin-on-top",
   "icon": "character.book.closed",
@@ -234,11 +305,14 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍
   ],
   "webApp": {
     "url": "https://translate.google.com/?sl=auto&tl=zh-CN",
+    "urlEn": "https://translate.google.com/?sl=auto&tl=en",
+    "textQueryTemplate": "https://translate.google.com/?sl=auto&tl=zh-CN&text={{text}}",
+    "textQueryTemplateEn": "https://translate.google.com/?sl=auto&tl=en&text={{text}}",
     "allowedOrigins": ["https://translate.google.com"],
     "popoverWidth": 480,
     "popoverHeight": 540,
     "userAgent": "desktop",
-    "injectCSS": "body { background: var(--aibro-canvas) !important; color: var(--aibro-text) !important; } header, footer { display: none !important; }",
+    "injectCSS": "body { background: var(--aibro-canvas) !important; color: var(--aibro-text) !important; } html[data-aibro-surface=\"popover\"] header, footer { display: none !important; }",
     "showsToolbar": false,
     "allowPin": true,
     "resizable": true
@@ -248,27 +322,39 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`（协议版本仍
 
 #### 模式 B：混合声明式块（`type: "webView"`）
 
-有子进程的插件（`executable` / `script`）在声明 `ui.webView` 权限且检测到 `hostCapabilities.contains("ui.webView")` 后，可在 `popover.render` 或 `page.render` 的 `blocks` 中返回：
+有子进程的插件（`executable` / `script`）在声明 `ui.webView` 权限且检测到 `hostCapabilities.contains("ui.webView")` 后，可在 `popover.render` 或 `page.render` 的 `blocks` 中返回（同样支持可选 `textQueryTemplate` 字段）：
 
 ```json
 {
   "type": "webView",
   "id": "translator-view",
   "url": "https://translate.google.com/?sl=auto&tl=zh-CN",
+  "textQueryTemplate": "https://translate.google.com/?sl=auto&tl=zh-CN&text={{text}}",
   "allowedOrigins": ["https://translate.google.com"],
-  "preferredWidth": 420,
-  "preferredHeight": 460,
-  "userAgent": "mobile",
+  "preferredWidth": 460,
+  "preferredHeight": 520,
+  "userAgent": "desktop",
   "injectCSS": "header { display: none !important; }",
-  "showsToolbar": true,
+  "showsToolbar": false,
   "allowPin": true
 }
 ```
 
+#### 剪贴板、媒体设备与网络容错策略（`v2.7.2` 明确契约）
+
+1. **剪贴板单向写入保障（禁读）**：
+   - 在用户显式点击手势（如网页内「复制译文」按钮触发 `navigator.clipboard.writeText()`）或按下 `⌘C` 时，宿主确保标准 Edit 菜单与 HTTPS 上下文可用，允许网页**单向写入剪贴板**；
+   - 宿主绝不向网页开放剪贴板静默读取权限，也不暴露任何 JS 桥接；若插件需将外部选中文本或剪贴板一键送入微应用，请声明 `textQueryTemplate` 交由宿主在用户显式触发时单次读取并按纯 HTTPS URL 导航。
+2. **麦克风 / 摄像头默认拒绝（最小权限原则）**：
+   - 宿主在 `WKUIDelegate` 的 `requestMediaCapturePermissionFor` 回调中对音频（麦克风）与视频（摄像头）统一返回 `.deny`（零弹窗打扰、零系统麦克风 TCC 申请）；
+   - 因此，网页微应用（如谷歌翻译）可在 `injectCSS` 中放心隐藏依赖 `getUserMedia` 的语音输入/摄像头入口，避免留出无反馈的死按钮。
+3. **网络不可达 / 超时原生兜底页**：
+   - 主文档请求默认超时 `15` 秒；发生超时、断网、无法解析域名或 HTTPS 证书校验失败时，宿主自动以匹配当前主题的 **Direction A 原生错误兜底卡片** 替代系统白屏，提供简要诊断原因、`重试 (⌘R)` 主键帽与 `在浏览器打开` 按钮。
+
 #### 强安全边界（内核不可协商）
 
 1. **权限门控**：未在 `manifest.json` 中声明 `"ui.webView"` 权限的插件，其 `type: "webView"` 块会被宿主直接拦截并提示缺少权限，绝不创建 `WKWebView`。
-2. **仅 HTTPS + 非内网 + 显式白名单**：禁止 `http:`、`file:`、`javascript:`、`data:`、`about:` 及 `localhost` / `127.0.0.0/8` / `::1` / `10.0.0.0/8` / `172.16.0.0/12` / `192.168.0.0/16` / `169.254.0.0/16` / `.local`。超出 `allowedOrigins` 的链接跳转自动交由 macOS 默认浏览器打开；网站发起的 OAuth 弹窗（`window.open` / `target="_blank"`）会在受管临时登录窗中共享同插件隔离会话，登录完成 `window.close()` 后自动关闭。
+2. **仅 HTTPS + 非内网 + 显式白名单**：禁止 `http:`、`file:`、`javascript:`、`data:`、`about:` 及 `localhost` / `127.0.0.0/8` / `::1` / `10.0.0.0/8` / `172.16.0.0/12` / `192.168.0.0/16` / `169.254.0.0/16` / `.local`；`urlEn` 与 `textQueryTemplate*` 须通过相同校验，且 `{{text}}` 禁止出现在 scheme / host / port 位置。超出 `allowedOrigins` 的链接跳转自动交由 macOS 默认浏览器打开；网站发起的 OAuth 弹窗（`window.open` / `target="_blank"`）会在受管临时登录窗中共享同插件隔离会话，登录完成 `window.close()` 后自动关闭。
 3. **独立持久化会话与彻底清理**：每个插件拥有按插件 ID 确定性派生的独立 `WKWebsiteDataStore(forIdentifier:)`，Cookie / LocalStorage 在插件之间严格隔离；卸载并选择清除数据时由宿主一并销毁该数据存储。
 4. **纯 CSS 裁剪、零 JS 注入、零宿主桥接**：仅支持受长度限制（≤ 32 KiB）的纯声明式 `injectCSS`；宿主严禁向网页暴露 `host.secrets`、`host.storage`、`host.context` 或注册任何 `WKScriptMessageHandler`。
 

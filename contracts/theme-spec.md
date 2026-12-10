@@ -110,13 +110,18 @@ AI Bro 自 `v2.2.0` 起将视觉主题彻底插件化：
 | `geometry.borderWidth` | `Double` | 否（默认 `0.75`） | 范围 `0...2`（pt） |
 | `geometry.shadowStyle` | `String` | 否（默认 `"none"`） | `"none"` \| `"subtle"` \| `"elevated"` |
 
-## 4. 向沙箱网页微应用（`webApp`）透传的 CSS 变量
+## 4. 向沙箱网页微应用（`webApp`）透传的 CSS 变量与承载属性
 
-宿主在切换任意动态主题时，自动向所有活跃 `WKWebView` 实时刷新以下变量（零页面重载）：
+宿主在切换任意动态主题、切换弹层/侧栏承载容器或变更置顶状态时，自动向所有活跃 `WKWebView` 实时刷新以下变量与属性（零页面重载）：
 
-- 色值：`--aibro-canvas`、`--aibro-surface`、`--aibro-well`、`--aibro-border`、`--aibro-separator`、`--aibro-text`、`--aibro-secondary-text`、`--aibro-tertiary-text`、`--aibro-accent`、`--aibro-on-accent`
-- 形态与字体（`v2.2.0+`）：`--aibro-radius`、`--aibro-control-radius`、`--aibro-font-family`、`--aibro-material`
-- 根节点属性：`html[data-aibro-theme="light"|"dark"]`、`html[data-aibro-preset="<theme-id>"]`
+- **语义色值（13 项）**：`--aibro-canvas`、`--aibro-surface`、`--aibro-well`、`--aibro-field`（`v2.7.2+`）、`--aibro-control-hovered`（`v2.7.2+`）、`--aibro-control-pressed`（`v2.7.2+`）、`--aibro-border`、`--aibro-separator`、`--aibro-text`、`--aibro-secondary-text`、`--aibro-tertiary-text`、`--aibro-accent`、`--aibro-on-accent`
+- **几何、阴影、字体与材质（6 项）**：`--aibro-radius`、`--aibro-control-radius`、`--aibro-border-width`（带 `px`，`v2.7.2+`）、`--aibro-shadow`（`none` / 轻阴影 / 抬升阴影 CSS 值，`v2.7.2+`）、`--aibro-font-family`、`--aibro-material`
+- **根节点属性（4 项）**：
+  - `html[data-aibro-theme="light"|"dark"]`
+  - `html[data-aibro-preset="<theme-id>"]`
+  - `html[data-aibro-surface="popover"|"sidebar"]`（`v2.7.2+`，精准区分菜单栏弹层与主窗口侧栏，不受拖宽尺寸干扰）
+  - `html[data-aibro-pinned="true"|"false"]`（`v2.7.2+`，实时反映弹层置顶态）
+- **毛玻璃材质透明联动（`v2.7.2+`）**：当承载容器处于 `vibrancyGlass` 材质时，宿主自动对 `WKWebView` 关闭不透明底色（`drawsBackground = false`、`underPageBackgroundColor = .clear`），并将 `--aibro-canvas` 与 `--aibro-surface` 透传为按 `glassTintOpacity` 计算的半透明 `rgba(...)`，消除毛玻璃弹层中的不透明矩形接缝。
 
 ## 5. 主题市场索引格式（`themes-registry.json` / `community-themes-registry.json`）
 
