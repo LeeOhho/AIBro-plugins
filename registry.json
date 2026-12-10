@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-10T07:03:28Z",
+  "updatedAt": "2026-12-10T07:10:33Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.6.2",
+      "version": "1.7.0",
       "minHostVersion": "2.2.0",
-      "summary": "只读监测本机 AI 订阅与自定义 API 额度。",
-      "summaryEn": "Track local AI subscriptions and custom API quotas.",
+      "summary": "只读监测本机 AI 订阅、Factory 多账号与自定义 API 额度。",
+      "summaryEn": "Track local AI subscriptions, Factory accounts and custom API quotas.",
       "icon": "key.horizontal",
       "replaces": [
         "com.aibro.plugin.codex-quota",
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.6.2/ai-subscriptions-1.6.2-darwin-arm64.tar.gz",
-      "sha256": "f19e4823d1e9691e4d577f86bd731b7b5d6daeebf42e39394e439659870e1aff",
-      "sizeBytes": 7549019,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.7.0/ai-subscriptions-1.7.0-darwin-arm64.tar.gz",
+      "sha256": "9e0ed18ff821580089d468fdc0359122b767cb7ef628e14116dd04f6e72353f4",
+      "sizeBytes": 7642658,
       "capabilities": [
         "quota.codex",
         "quota.api",
@@ -48,7 +48,7 @@
         },
         {
           "kind": "network.userConfiguredOrigins",
-          "reason": "仅向用户主动录入的 API 地址读取模型目录、查询余额/周期额度或执行显式调用诊断"
+          "reason": "向支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，调用诊断由用户触发。不支持本机回环 API 地址。"
         },
         {
           "kind": "secrets.pluginVault",
@@ -56,7 +56,7 @@
         },
         {
           "kind": "storage.pluginKV",
-          "reason": "在插件专属隔离目录保存自定义 API 名称、地址、模型选择与最近一次额度缓存"
+          "reason": "在插件专属隔离目录保存自定义 API 配置、Factory 账号标识、查看选择与额度缓存"
         },
         {
           "kind": "migration.legacyApiProviders",
