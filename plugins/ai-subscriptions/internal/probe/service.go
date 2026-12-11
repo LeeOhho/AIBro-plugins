@@ -116,6 +116,63 @@ func (service *Service) ProbeWithQuotaHint(
 	return result
 }
 
+// ProbeQuotaOnly reads quota using the cached endpoint hint without hitting /v1/models on routine
+// background ticks. If quota is unsupported or not entitled, it falls back to /v1/models so
+// reachability diagnostics remain accurate.
+func (service *Service) ProbeQuotaOnly(
+	ctx context.Context,
+	source config.Source,
+	hint *gatewayv1.QuotaProbeHint,
+) *gatewayv1.ProbeSourceResponse {
+	started := service.now()
+	if err := endpoint.Validate(source.BaseURL); err != nil {
+		code, message := publicError(err)
+		return &gatewayv1.ProbeSourceResponse{
+			ErrorCode:         code,
+			ErrorMessage:      message,
+			QuotaErrorCode:    code,
+			QuotaErrorMessage: message,
+			ObservedUnixMs:    started.UnixMilli(),
+		}
+	}
+	if opencode.IsGo(source.BaseURL) {
+		headers := make(map[string]string, len(source.CustomHeaders)+1)
+		for name, value := range source.CustomHeaders {
+			if !strings.EqualFold(name, opencode.SessionHeader) {
+				headers[name] = value
+			}
+		}
+		headers[opencode.SessionHeader] = "aibro-probe-" + rand.Text()
+		source.CustomHeaders = headers
+	}
+	result := &gatewayv1.ProbeSourceResponse{}
+	quota, quotaErr := service.readQuota(ctx, source, hint)
+	result.LatencyMs = elapsedMilliseconds(started, service.now())
+	if quotaErr == nil {
+		result.Reachable = true
+		result.Quota = quota.metrics
+		result.QuotaBackend = quota.backend
+		result.QuotaEndpointPath = quota.endpointPath
+		result.ObservedUnixMs = service.now().UnixMilli()
+		return result
+	}
+	code, msg := publicError(quotaErr)
+	result.QuotaErrorCode, result.QuotaErrorMessage = code, msg
+	if code == "quota_unsupported" || code == "quota_not_entitled" {
+		models, err := service.readModels(ctx, source)
+		if err == nil {
+			result.Reachable = true
+			result.Models = models
+		} else {
+			result.ErrorCode, result.ErrorMessage = publicError(err)
+		}
+	} else {
+		result.ErrorCode, result.ErrorMessage = code, msg
+	}
+	result.ObservedUnixMs = service.now().UnixMilli()
+	return result
+}
+
 func (service *Service) readModels(ctx context.Context, source config.Source) ([]string, error) {
 	target := *source.BaseURL
 	target.Path = strings.TrimSuffix(target.Path, "/") + "/models"

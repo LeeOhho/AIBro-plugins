@@ -481,6 +481,14 @@ func factoryMenuBar(s store.LocalSubSnapshot, isActive, en bool) MenuBarPayload 
 		q := factoryLowest(pools[0].windows)
 		mb.CompactText = factoryLeft(q)
 		mb.StandardText = "Factory " + mb.CompactText
+		if len(pools) > 1 {
+			sec := factoryLowest(pools[1].windows)
+			if sec.Unlimited {
+				mb.SecondaryGaugeFraction = floatPtr(1.0)
+			} else {
+				mb.SecondaryGaugeFraction = floatPtr(sec.Amount / 100.0)
+			}
+		}
 	} else {
 		mb.StandardText = "Factory " + item.Value
 	}
@@ -624,7 +632,7 @@ func factoryDirectoryRow(s store.LocalSubSnapshot, isFocused bool, isActive bool
 	}
 }
 
-func renderFactoryPage(st store.State, opts Options, activity renderActivity, en bool, back UIAction, blocks []UIBlock) PageDocument {
+func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, activity renderActivity, en bool, back UIAction, blocks []UIBlock) PageDocument {
 	view := resolveFactoryView(st, opts, en)
 	accounts, a := view.Accounts, view.Selected
 	subtitle := ""
@@ -684,6 +692,9 @@ func renderFactoryPage(st store.State, opts Options, activity renderActivity, en
 	if a.Status != "available" {
 		doc.Blocks = append(doc.Blocks, UIBlock{Type: "callout", ID: "factory-quota-status", Tone: factoryErrorTone(a.Status), Title: a.Label, Message: factoryStatus(a.Status, en)})
 	} else {
+		if trend := buildFactoryTrendBlock(a, caps, en); trend != nil {
+			doc.Blocks = append(doc.Blocks, *trend)
+		}
 		for _, p := range factoryPools(a.Quotas, en) {
 			rows = nil
 			for _, q := range p.windows {
@@ -696,6 +707,9 @@ func renderFactoryPage(st store.State, opts Options, activity renderActivity, en
 				}
 				if !q.Unlimited {
 					r.Progress = floatPtr(q.Amount / 100)
+					if caps.chartStyles {
+						r.Visual = &UIVisual{Form: "wash"}
+					}
 				} else {
 					r.Value = tr(en, "不限额", "Unlimited")
 				}

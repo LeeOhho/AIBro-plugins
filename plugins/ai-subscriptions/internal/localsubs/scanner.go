@@ -75,27 +75,29 @@ func (e Env) httpClient() *http.Client {
 }
 
 var subscriptionTransport = endpoint.Transport(http.DefaultTransport.(*http.Transport), net.Dialer{
-	Timeout: 30 * time.Second, KeepAlive: 30 * time.Second,
+	Timeout: 10 * time.Second, KeepAlive: 30 * time.Second,
 })
 
+var sharedNoCrossHostRedirectClient = &http.Client{
+	Timeout:   defaultProbeTimeout,
+	Transport: subscriptionTransport,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		// Never leak Authorization headers across different hosts (e.g., Akamai CN/Global 307 redirects).
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return http.ErrUseLastResponse
+		}
+		if endpoint.Validate(req.URL) != nil {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	},
+}
+
 func defaultNoCrossHostRedirectClient() *http.Client {
-	return &http.Client{
-		Timeout:   defaultProbeTimeout,
-		Transport: subscriptionTransport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			// Never leak Authorization headers across different hosts (e.g., Akamai CN/Global 307 redirects).
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-				return http.ErrUseLastResponse
-			}
-			if endpoint.Validate(req.URL) != nil {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
-	}
+	return sharedNoCrossHostRedirectClient
 }
 
 // Scanner runs all built-in read-only local subscription probers with bounded concurrency.

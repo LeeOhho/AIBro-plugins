@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.7.2"
+	PluginVersion = "1.8.0"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -90,12 +90,46 @@ type UIRingItem struct {
 	Fraction float64 `json:"fraction"`
 	Tone     string  `json:"tone"` // neutral | accent | success | warning | critical
 	Detail   string  `json:"detail,omitempty"`
+	Series   string  `json:"series,omitempty"` // v2.8.0: series1..series6
+}
+
+type UIChartScale struct {
+	Mode           string   `json:"mode,omitempty"` // raw | normalized
+	Unit           string   `json:"unit,omitempty"`
+	Min            *float64 `json:"min,omitempty"`
+	Max            *float64 `json:"max,omitempty"`
+	Benchmark      *float64 `json:"benchmark,omitempty"`
+	BenchmarkLabel string   `json:"benchmarkLabel,omitempty"`
+	Labels         []string `json:"labels,omitempty"`
 }
 
 type UIVisual struct {
-	Form       string `json:"form,omitempty"`       // track | segments | ring | readout
-	Segments   *int   `json:"segments,omitempty"`   // 4...24
-	ShowsValue *bool  `json:"showsValue,omitempty"` // optional override for rings
+	Form             string        `json:"form,omitempty"`             // track | segments | ring | readout | wash
+	Segments         any           `json:"segments,omitempty"`         // int (4...48) or "auto" (v2.8.0+)
+	DialStyle        string        `json:"dialStyle,omitempty"`        // arc270 | ring360
+	BarStyle         string        `json:"barStyle,omitempty"`         // skyline | capsules | ranked
+	CurveStyle       string        `json:"curveStyle,omitempty"`       // smooth | step | linear
+	TraceLayout      string        `json:"traceLayout,omitempty"`      // overlay | mirror
+	CardLayout       string        `json:"cardLayout,omitempty"`       // stacked | split
+	Series           string        `json:"series,omitempty"`           // series1..series6
+	SecondarySeries  string        `json:"secondarySeries,omitempty"`  // series1..series6
+	Scale            *UIChartScale `json:"scale,omitempty"`            // v2.8.0 ui.chartRawScale
+	ShowGrid         *bool         `json:"showGrid,omitempty"`         // v2.8.0
+	ShowTicks        *bool         `json:"showTicks,omitempty"`        // v2.8.0
+	ShowBenchmark    *bool         `json:"showBenchmark,omitempty"`    // v2.8.0
+	ThermalGradient  *bool         `json:"thermalGradient,omitempty"`  // v2.8.0
+	InteractiveProbe *bool         `json:"interactiveProbe,omitempty"` // v2.8.0
+	ShowsValue       *bool         `json:"showsValue,omitempty"`       // optional override for rings
+}
+
+type UICompositionSegment struct {
+	ID        string  `json:"id"`
+	Label     string  `json:"label"`
+	Value     float64 `json:"value"`
+	ValueText string  `json:"valueText,omitempty"`
+	Detail    string  `json:"detail,omitempty"`
+	Tone      string  `json:"tone,omitempty"`
+	Series    string  `json:"series,omitempty"`
 }
 
 const (
@@ -120,6 +154,7 @@ type UIMetricItem struct {
 	BadgeTone          string       `json:"badgeTone,omitempty"`
 	MiniBars           []float64    `json:"miniBars,omitempty"`
 	Rings              []UIRingItem `json:"rings,omitempty"`
+	Span               *int         `json:"span,omitempty"`  // v2.8.0: 1...3 Bento column span
 	State              string       `json:"state,omitempty"` // idle | running | done (host v2.7.1 ui.activityState)
 }
 
@@ -148,26 +183,28 @@ type UIBarItem struct {
 }
 
 type UIBlock struct {
-	Type               string      `json:"type"` // hero | metrics | bars | list | callout | actions | empty
-	ID                 string      `json:"id"`
-	Title              string      `json:"title,omitempty"`
-	Style              string      `json:"style,omitempty"`  // metrics: "bento"
-	Layout             string      `json:"layout,omitempty"` // list: "standard" | "compact"
-	Value              string      `json:"value,omitempty"`
-	Unit               string      `json:"unit,omitempty"`
-	Subtitle           string      `json:"subtitle,omitempty"`
-	Message            string      `json:"message,omitempty"`
-	SystemImage        string      `json:"systemImage,omitempty"`
-	Progress           *float64    `json:"progress,omitempty"`
-	Visual             *UIVisual   `json:"visual,omitempty"`
-	Tone               string      `json:"tone,omitempty"`
-	State              string      `json:"state,omitempty"` // hero: idle | running | done (host v2.7.1 ui.activityState)
-	Sparkline          []float64   `json:"sparkline,omitempty"`
-	SparklineSecondary []float64   `json:"sparklineSecondary,omitempty"`
-	Actions            []UIAction  `json:"actions,omitempty"`
-	Action             *UIAction   `json:"action,omitempty"`
-	Items              any         `json:"items,omitempty"` // []UIMetricItem, []UIBarItem, or []UIAction
-	Rows               []UIRowItem `json:"rows,omitempty"`
+	Type               string                 `json:"type"` // hero | metrics | bars | composition | list | callout | actions | empty
+	ID                 string                 `json:"id"`
+	Title              string                 `json:"title,omitempty"`
+	Style              string                 `json:"style,omitempty"`  // metrics: "bento"
+	Layout             string                 `json:"layout,omitempty"` // list: "standard" | "compact"
+	Value              string                 `json:"value,omitempty"`
+	Unit               string                 `json:"unit,omitempty"`
+	Subtitle           string                 `json:"subtitle,omitempty"`
+	TotalText          string                 `json:"totalText,omitempty"` // composition (v2.8.0+)
+	Message            string                 `json:"message,omitempty"`
+	SystemImage        string                 `json:"systemImage,omitempty"`
+	Progress           *float64               `json:"progress,omitempty"`
+	Visual             *UIVisual              `json:"visual,omitempty"`
+	Tone               string                 `json:"tone,omitempty"`
+	State              string                 `json:"state,omitempty"` // hero: idle | running | done (host v2.7.1 ui.activityState)
+	Sparkline          []float64              `json:"sparkline,omitempty"`
+	SparklineSecondary []float64              `json:"sparklineSecondary,omitempty"`
+	Actions            []UIAction             `json:"actions,omitempty"`
+	Action             *UIAction              `json:"action,omitempty"`
+	Items              any                    `json:"items,omitempty"`    // []UIMetricItem, []UIBarItem, or []UIAction
+	Rows               []UIRowItem            `json:"rows,omitempty"`     // list
+	Segments           []UICompositionSegment `json:"segments,omitempty"` // composition (v2.8.0+)
 }
 
 type PageDocument struct {
@@ -195,7 +232,19 @@ func floatPtr(v float64) *float64 {
 	return &clamped
 }
 
+func rawFloatPtr(v float64) *float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
+	cp := v
+	return &cp
+}
+
 func intPtr(v int) *int {
+	return &v
+}
+
+func boolPtr(v bool) *bool {
 	return &v
 }
 

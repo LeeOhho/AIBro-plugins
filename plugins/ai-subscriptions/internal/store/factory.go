@@ -23,13 +23,16 @@ type FactoryActiveSession struct {
 }
 
 type FactoryAccount struct {
-	ID        string          `json:"id"`
-	Label     string          `json:"label"`
-	Region    string          `json:"region"`
-	Identity  FactoryIdentity `json:"identity"`
-	Status    string          `json:"status"`
-	Quotas    []QuotaItem     `json:"quotas,omitempty"`
-	CheckedAt string          `json:"checkedAt,omitempty"`
+	ID              string          `json:"id"`
+	Label           string          `json:"label"`
+	Region          string          `json:"region"`
+	Identity        FactoryIdentity `json:"identity"`
+	Status          string          `json:"status"`
+	Quotas          []QuotaItem     `json:"quotas,omitempty"`
+	CheckedAt       string          `json:"checkedAt,omitempty"`
+	HistoryStandard []float64       `json:"historyStandard,omitempty"`
+	HistoryCore     []float64       `json:"historyCore,omitempty"`
+	HistoryAt       []string        `json:"historyAt,omitempty"`
 }
 
 type FactoryState struct {
@@ -50,7 +53,15 @@ func (s FactoryState) Index(id string) int {
 
 // Account readings are replaced as a whole. No caller mutates a shared quota slice.
 func (s FactoryState) Clone() FactoryState {
-	s.Accounts = append([]FactoryAccount(nil), s.Accounts...)
+	accounts := make([]FactoryAccount, len(s.Accounts))
+	for i, a := range s.Accounts {
+		cp := a
+		cp.HistoryStandard = append([]float64(nil), a.HistoryStandard...)
+		cp.HistoryCore = append([]float64(nil), a.HistoryCore...)
+		cp.HistoryAt = append([]string(nil), a.HistoryAt...)
+		accounts[i] = cp
+	}
+	s.Accounts = accounts
 	if s.LocalActive != nil {
 		cp := *s.LocalActive
 		s.LocalActive = &cp

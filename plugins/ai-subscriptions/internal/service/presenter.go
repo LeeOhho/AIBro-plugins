@@ -100,16 +100,40 @@ func (a renderActivity) credentialState(c store.CredentialRecord) string {
 	return ""
 }
 
+type cachedEndpointPolicy struct {
+	blocked bool
+	policy  endpoint.Error
+}
+
+func (e *Engine) endpointPolicyForURL(baseURL string) (endpoint.Error, bool) {
+	if cached, ok := e.endpointPolicyCache.Load(baseURL); ok {
+		cp := cached.(cachedEndpointPolicy)
+		return cp.policy, cp.blocked
+	}
+	_, err := endpoint.Parse(baseURL)
+	policy, blocked := err.(endpoint.Error)
+	e.endpointPolicyCache.Store(baseURL, cachedEndpointPolicy{blocked: blocked, policy: policy})
+	return policy, blocked
+}
+
 // Hide obsolete readings for legacy local relays without deleting the user's
 // stored data. The service remains in the directory for editing or deletion.
 func (e *Engine) displayStateLocked() store.State {
-	st := cloneState(e.state)
+	return e.applyEndpointDisplayMask(cloneState(e.state), isEnglishLocale(e.locale))
+}
+
+func (e *Engine) displayStateSummaryLocked() store.State {
+	return e.applyEndpointDisplayMask(cloneStateSummary(e.state), isEnglishLocale(e.locale))
+}
+
+func (e *Engine) applyEndpointDisplayMask(st store.State, en bool) store.State {
 	for i := range st.Providers {
 		p := &st.Providers[i]
-		_, addrErr := endpoint.Parse(p.BaseURL)
+		urlPolicy, urlBlocked := e.endpointPolicyForURL(p.BaseURL)
 		for j := range p.Credentials {
 			c := &p.Credentials[j]
-			policy, blocked := addrErr.(endpoint.Error)
+			policy := urlPolicy
+			blocked := urlBlocked
 			if !blocked {
 				if c.ConnectionErrorCode != string(endpoint.Local) && c.ConnectionError != endpoint.Local.Message(false) {
 					continue
@@ -118,8 +142,8 @@ func (e *Engine) displayStateLocked() store.State {
 			}
 			c.ConnectionState = "failed"
 			c.ConnectionErrorCode = string(policy)
-			c.ConnectionError = policy.Message(isEnglishLocale(e.locale))
-			c.Quotas, c.Models, c.History = nil, nil, nil
+			c.ConnectionError = policy.Message(en)
+			c.Quotas, c.Models, c.History, c.BalanceHistory = nil, nil, nil, nil
 			c.QuotaError = c.ConnectionError
 			c.QuotaUnsupported, c.QuotaNotEntitled = false, false
 			c.InvocationState, c.InvocationDetail = "", ""
@@ -139,8 +163,7 @@ func (e *Engine) RenderPage() PageDocument {
 	e.mu.RLock()
 	st := e.displayStateLocked()
 	opts := e.options
-	supportsRings := e.hostCapabilities["ui.rings"]
-	supportsVisual := e.hostCapabilities["ui.visual"]
+	caps := e.snapshotCapabilitiesLocked()
 	activity := e.snapshotActivityLocked()
 	en := isEnglishLocale(e.locale)
 	var bannerCopy *statusBanner
@@ -170,7 +193,7 @@ func (e *Engine) RenderPage() PageDocument {
 		return renderScanResultsPage(scanCopy, bannerCopy, activity.enabled, en)
 	}
 	if editCopy != nil {
-		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, supportsRings, supportsVisual, activity, bannerCopy, lastUpdated, en); ok {
+		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, caps, activity, bannerCopy, lastUpdated, en); ok {
 			return editDoc
 		}
 	}
@@ -193,10 +216,38 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	// 1. Primary Bento Small-Card Grid (auto-detected local subscriptions that have readable quota + merged API cards)
-	topCards, periodGroups := buildSubscriptionCards(st, opts, supportsRings, supportsVisual, activity, false, en)
+	topCards, periodGroups := buildSubscriptionCards(st, opts, caps, activity, false, en)
 
-	if len(topCards) > 0 {
-		blocks = append(blocks, buildPageSubscriptionBlocks(topCards, supportsRings, en)...)
+	activeFilter := ""
+	filteredCards := topCards
+	if len(topCards) >= mainPageFilterMinSubscriptions {
+		activeFilter = normalizePageFilter(st.PageFilter)
+		attnCount := 0
+		for _, c := range topCards {
+			if cardNeedsAttention(c) {
+				attnCount++
+			}
+		}
+		blocks = append(blocks, buildMainPageFilterRail(activeFilter, attnCount, en))
+		filteredCards = filterMetricCards(topCards, activeFilter)
+	}
+
+	if len(filteredCards) > 0 {
+		blocks = append(blocks, buildPageSubscriptionBlocks(filteredCards, st.Focus, caps, en)...)
+	} else if activeFilter != "" && len(topCards) > 0 {
+		blocks = append(blocks, UIBlock{
+			Type:        "empty",
+			ID:          "filter-empty",
+			SystemImage: "line.3.horizontal.decrease.circle",
+			Title:       tr(en, "当前筛选下暂无订阅", "No matching subscriptions"),
+			Message:     tr(en, "可切换至「全部」查看全部已接入订阅。", "Switch back to All to see every subscription."),
+			Action: &UIAction{
+				ID:      "view.setFilter",
+				Title:   tr(en, "查看全部", "Show All"),
+				Style:   "secondary",
+				Payload: map[string]any{"filter": ""},
+			},
+		})
 	}
 
 	// 2. Multi-Period Small-Card Grids (when host does not support ui.rings)
@@ -262,8 +313,7 @@ func (e *Engine) RenderPage() PageDocument {
 func buildSubscriptionCards(
 	st store.State,
 	opts Options,
-	supportsRings bool,
-	supportsVisual bool,
+	caps renderCapabilities,
 	activity renderActivity,
 	compact bool,
 	en bool,
@@ -272,7 +322,7 @@ func buildSubscriptionCards(
 	barCards := make([]UIBlock, 0, 4)
 
 	if opts.EnableCodex {
-		codexCards := buildCodexSmallCards(st, supportsRings, supportsVisual, compact, en)
+		codexCards := buildCodexSmallCards(st, caps, compact, en)
 		if state := activity.codexState(); state != "" {
 			for i := range codexCards {
 				codexCards[i].State = state
@@ -283,7 +333,7 @@ func buildSubscriptionCards(
 	factoryView := resolveFactoryView(st, opts, en)
 	for _, ls := range visibleLocalSubscriptions(st, opts, en) {
 		if ls.ID == store.FactoryLocalID {
-			card := factorySummaryWithMode(ls, supportsRings, compact, factoryView.FollowingActive, factoryView.ManualOverride, en)
+			card := factorySummaryWithMode(ls, caps.rings, compact, factoryView.FollowingActive, factoryView.ManualOverride, en)
 			if st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID {
 				card.Badge, card.BadgeTone = tr(en, "盯盘", "Pinned"), "accent"
 				marker := ""
@@ -301,11 +351,12 @@ func buildSubscriptionCards(
 					}
 				}
 			}
+			decorateRingCardVisual(&card, caps)
 			card.State = activity.factoryAccountState(factoryView.Selected.ID)
 			metricCards = append(metricCards, card)
 			continue
 		}
-		mItems, barBlock := buildLocalSubCardRepresentation(ls, st.Focus, supportsRings, supportsVisual, compact, en)
+		mItems, barBlock := buildLocalSubCardRepresentation(ls, st.Focus, caps, compact, en)
 		if state := activity.localState(); state != "" {
 			for i := range mItems {
 				mItems[i].State = state
@@ -318,7 +369,7 @@ func buildSubscriptionCards(
 	}
 
 	for _, p := range st.Providers {
-		mItems, barBlock := buildProviderCardRepresentation(p, st.Focus, supportsRings, supportsVisual, compact, en)
+		mItems, barBlock := buildProviderCardRepresentation(p, st.Focus, caps, compact, en)
 		if state := activity.providerState(p); state != "" {
 			for i := range mItems {
 				mItems[i].State = state
@@ -333,13 +384,19 @@ func buildSubscriptionCards(
 	return metricCards, barCards
 }
 
-func quotaSegmentsVisual(supportsVisual bool) *UIVisual {
-	if !supportsVisual {
+func quotaSegmentsVisual(caps renderCapabilities) *UIVisual {
+	if !caps.visual {
 		return nil
+	}
+	if caps.chartStyles {
+		return &UIVisual{
+			Form:     "segments",
+			Segments: "auto",
+		}
 	}
 	return &UIVisual{
 		Form:     "segments",
-		Segments: intPtr(16),
+		Segments: 16,
 	}
 }
 
@@ -370,7 +427,7 @@ func isLocalSubVisible(ls store.LocalSubSnapshot) bool {
 	return ls.Status == "available" && len(ls.Quotas) > 0
 }
 
-func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual bool, compact bool, en bool) []UIMetricItem {
+func buildCodexSmallCards(st store.State, caps renderCapabilities, compact bool, en bool) []UIMetricItem {
 	cx := st.Codex
 	if !isCodexVisible(cx) {
 		return nil
@@ -379,7 +436,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 
 	codexTitle := codexDisplayName(cx.PlanType)
 	codexQuotas := codexQuotaItems(cx)
-	if supportsRings && len(codexQuotas) > 0 {
+	if caps.rings && len(codexQuotas) > 0 {
 		primaryFrac := codexPrimaryFraction(cx)
 		primaryVal := "—"
 		if cx.SevenDayPercent != nil {
@@ -400,7 +457,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 			detailParts = append(detailParts, cx.MaskedEmail)
 		}
 		badge, badgeTone := codexCardBadge(isFocused, primaryFrac, en)
-		return []UIMetricItem{{
+		item := UIMetricItem{
 			ID:        "card-codex-rings",
 			Label:     codexTitle,
 			Value:     primaryVal,
@@ -410,7 +467,9 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 			Badge:     badge,
 			BadgeTone: badgeTone,
 			Rings:     buildRingsForQuotasLocalized("codex", codexQuotas, en),
-		}}
+		}
+		decorateRingCardVisual(&item, caps)
+		return []UIMetricItem{item}
 	}
 
 	var out []UIMetricItem
@@ -423,7 +482,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 			Value:    formatPercent(*cx.FiveHourPercent),
 			Detail:   detail,
 			Progress: f,
-			Visual:   quotaSegmentsVisual(supportsVisual),
+			Visual:   quotaSegmentsVisual(caps),
 			Tone:     uiToneForFraction(f),
 			Symbol:   "chevron.left.forwardslash.chevron.right",
 		}
@@ -452,7 +511,7 @@ func buildCodexSmallCards(st store.State, supportsRings bool, supportsVisual boo
 			Value:     formatPercent(*cx.SevenDayPercent),
 			Detail:    strings.Join(detailParts, " · "),
 			Progress:  f,
-			Visual:    quotaSegmentsVisual(supportsVisual),
+			Visual:    quotaSegmentsVisual(caps),
 			Tone:      uiToneForFraction(f),
 			Symbol:    "chevron.left.forwardslash.chevron.right",
 			Badge:     badge,
@@ -525,8 +584,7 @@ func hasSparklineVariation(vals []float64) bool {
 func buildLocalSubCardRepresentation(
 	ls store.LocalSubSnapshot,
 	focus store.FocusTarget,
-	supportsRings bool,
-	supportsVisual bool,
+	caps renderCapabilities,
 	compact bool,
 	en bool,
 ) ([]UIMetricItem, *UIBlock) {
@@ -572,23 +630,25 @@ func buildLocalSubCardRepresentation(
 	}
 
 	if len(periodic) >= 2 {
-		if supportsRings {
+		if caps.rings {
 			val := formatPercent(mostConstrainedPercent(periodic))
 			if len(numeric) > 0 {
 				val = formatQuotaListLocalized(numeric, en)
 			}
-			return []UIMetricItem{{
+			item := UIMetricItem{
 				ID:        "card-local-" + ls.ID,
 				Label:     ls.Name,
 				Value:     val,
-				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+				Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 				Detail:    detail,
 				Tone:      uiToneForFraction(frac),
 				Symbol:    sym,
 				Badge:     badge,
 				BadgeTone: badgeTone,
 				Rings:     buildRingsForQuotasLocalized("local-"+ls.ID, periodic, en),
-			}}, nil
+			}
+			decorateRingCardVisual(&item, caps)
+			return []UIMetricItem{item}, nil
 		}
 		if compact {
 			val := formatPercent(mostConstrainedPercent(periodic))
@@ -603,10 +663,10 @@ func buildLocalSubCardRepresentation(
 				ID:        "card-local-" + ls.ID,
 				Label:     ls.Name,
 				Value:     val,
-				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+				Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 				Detail:    strings.Join(wParts, " · "),
 				Progress:  frac,
-				Visual:    quotaSegmentsVisual(supportsVisual),
+				Visual:    quotaSegmentsVisual(caps),
 				Tone:      uiToneForFraction(frac),
 				Symbol:    sym,
 				Badge:     badge,
@@ -628,7 +688,7 @@ func buildLocalSubCardRepresentation(
 				Value:     formatPercent(q.Amount),
 				Detail:    wDetail,
 				Progress:  &fCopy,
-				Visual:    quotaSegmentsVisual(supportsVisual),
+				Visual:    quotaSegmentsVisual(caps),
 				Tone:      uiToneForFraction(&fCopy),
 				Symbol:    sym,
 				Badge:     cBadge,
@@ -647,7 +707,7 @@ func buildLocalSubCardRepresentation(
 				ID:        "card-local-num-" + ls.ID,
 				Label:     ls.Name,
 				Value:     formatQuotaListLocalized(numeric, en),
-				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+				Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 				Detail:    detail,
 				Tone:      "neutral",
 				Symbol:    providerNumericSymbol(numeric),
@@ -670,18 +730,19 @@ func buildLocalSubCardRepresentation(
 			ID:        "card-local-" + ls.ID,
 			Label:     ls.Name,
 			Value:     val,
-			Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+			Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 			Detail:    detail,
 			Tone:      uiToneForFraction(&fCopy),
 			Symbol:    sym,
 			Badge:     badge,
 			BadgeTone: badgeTone,
 		}
-		if supportsRings {
+		if caps.rings {
 			item.Rings = buildRingsForQuotasLocalized("local-"+ls.ID, periodic, en)
+			decorateRingCardVisual(&item, caps)
 		} else {
 			item.Progress = &fCopy
-			item.Visual = quotaSegmentsVisual(supportsVisual)
+			item.Visual = quotaSegmentsVisual(caps)
 		}
 		return []UIMetricItem{item}, nil
 	}
@@ -690,7 +751,7 @@ func buildLocalSubCardRepresentation(
 		ID:        "card-local-" + ls.ID,
 		Label:     ls.Name,
 		Value:     formatQuotaListLocalized(numeric, en),
-		Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+		Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 		Detail:    detail,
 		Tone:      "neutral",
 		Symbol:    sym,
@@ -739,8 +800,7 @@ func codexQuotaItems(cx store.CodexSnapshot) []store.QuotaItem {
 func buildProviderCardRepresentation(
 	p store.ProviderRecord,
 	focus store.FocusTarget,
-	supportsRings bool,
-	supportsVisual bool,
+	caps renderCapabilities,
 	compact bool,
 	en bool,
 ) ([]UIMetricItem, *UIBlock) {
@@ -754,7 +814,7 @@ func buildProviderCardRepresentation(
 
 	// Case 1: Multi-period windows
 	if len(periodic) >= 2 {
-		if supportsRings {
+		if caps.rings {
 			val := formatPercent(mostConstrainedPercent(periodic))
 			if len(numeric) > 0 {
 				val = formatQuotaListLocalized(numeric, en)
@@ -763,18 +823,20 @@ func buildProviderCardRepresentation(
 			if agg.HasAttention && tone != "critical" {
 				tone = "warning"
 			}
-			return []UIMetricItem{{
+			item := UIMetricItem{
 				ID:        "card-provider-" + p.ID,
 				Label:     p.Name,
 				Value:     val,
-				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+				Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 				Detail:    detail,
 				Tone:      tone,
 				Symbol:    "gauge.with.dots.needle.67percent",
 				Badge:     badge,
 				BadgeTone: badgeTone,
 				Rings:     buildRingsForQuotasLocalized("p-"+p.ID, periodic, en),
-			}}, nil
+			}
+			decorateRingCardVisual(&item, caps)
+			return []UIMetricItem{item}, nil
 		}
 
 		if compact {
@@ -794,10 +856,10 @@ func buildProviderCardRepresentation(
 				ID:        "card-provider-" + p.ID,
 				Label:     p.Name,
 				Value:     val,
-				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+				Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 				Detail:    strings.Join(wParts, " · "),
 				Progress:  agg.Fraction,
-				Visual:    quotaSegmentsVisual(supportsVisual),
+				Visual:    quotaSegmentsVisual(caps),
 				Tone:      tone,
 				Symbol:    "gauge.with.dots.needle.67percent",
 				Badge:     badge,
@@ -825,7 +887,7 @@ func buildProviderCardRepresentation(
 				Value:     formatPercent(q.Amount),
 				Detail:    wDetail,
 				Progress:  &fCopy,
-				Visual:    quotaSegmentsVisual(supportsVisual),
+				Visual:    quotaSegmentsVisual(caps),
 				Tone:      uiToneForFraction(&fCopy),
 				Symbol:    "gauge.with.dots.needle.67percent",
 				Badge:     cardBadge,
@@ -844,7 +906,7 @@ func buildProviderCardRepresentation(
 				ID:        "card-provider-money-" + p.ID,
 				Label:     p.Name,
 				Value:     formatQuotaListLocalized(numeric, en),
-				Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+				Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 				Detail:    detail,
 				Tone:      "neutral",
 				Symbol:    providerNumericSymbol(numeric),
@@ -873,11 +935,12 @@ func buildProviderCardRepresentation(
 			Badge:     badge,
 			BadgeTone: badgeTone,
 		}
-		if supportsRings {
+		if caps.rings {
 			item.Rings = buildRingsForQuotasLocalized("p-"+p.ID, periodic, en)
+			decorateRingCardVisual(&item, caps)
 		} else {
 			item.Progress = f
-			item.Visual = quotaSegmentsVisual(supportsVisual)
+			item.Visual = quotaSegmentsVisual(caps)
 		}
 		return []UIMetricItem{item}, nil
 	}
@@ -896,7 +959,7 @@ func buildProviderCardRepresentation(
 		ID:        "card-provider-" + p.ID,
 		Label:     p.Name,
 		Value:     agg.Summary,
-		Unit:      explicitQuotaUnit(numeric, supportsVisual, en),
+		Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 		Detail:    detail,
 		Tone:      tone,
 		Symbol:    providerNumericSymbol(numeric),
@@ -1077,20 +1140,20 @@ func latestCheckedClock(creds []store.CredentialRecord) string {
 //   - When both ring cards and numeric/balance cards have >= 2 items, split into two balanced grids
 //     ("周期额度" and "余额与积分") so ring gauges get generous room and no orphan card dangles alone.
 //   - Otherwise keep a single unified Bento grid ordered ring-cards-first to avoid lone full-width stretches.
-func buildPageSubscriptionBlocks(cards []UIMetricItem, supportsRings bool, en bool) []UIBlock {
-	if !supportsRings {
-		return chunkMetricsBlocks("sub-cards", "", cards, 6)
+func buildPageSubscriptionBlocks(cards []UIMetricItem, focus store.FocusTarget, caps renderCapabilities, en bool) []UIBlock {
+	if !caps.rings {
+		return chunkMetricsBlocks("sub-cards", "", cards, 6, focus, caps)
 	}
 	ringCards, otherCards := partitionRingCards(cards)
 	if len(ringCards) >= 2 && len(otherCards) >= 2 {
-		blocks := chunkMetricsBlocks("sub-cards-rings", tr(en, "周期额度", "Periodic Quotas"), ringCards, 6)
-		blocks = append(blocks, chunkMetricsBlocks("sub-cards-balance", tr(en, "余额与积分", "Balances"), otherCards, 6)...)
+		blocks := chunkMetricsBlocks("sub-cards-rings", tr(en, "周期额度", "Periodic Quotas"), ringCards, 6, focus, caps)
+		blocks = append(blocks, chunkMetricsBlocks("sub-cards-balance", tr(en, "余额与积分", "Balances"), otherCards, 6, focus, caps)...)
 		return blocks
 	}
 	ordered := make([]UIMetricItem, 0, len(cards))
 	ordered = append(ordered, ringCards...)
 	ordered = append(ordered, otherCards...)
-	return chunkMetricsBlocks("sub-cards", "", ordered, 6)
+	return chunkMetricsBlocks("sub-cards", "", ordered, 6, focus, caps)
 }
 
 func partitionRingCards(cards []UIMetricItem) (ringCards []UIMetricItem, otherCards []UIMetricItem) {
@@ -1221,7 +1284,7 @@ func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, 
 	}
 }
 
-func chunkMetricsBlocks(idPrefix, title string, items []UIMetricItem, chunkSize int) []UIBlock {
+func chunkMetricsBlocks(idPrefix, title string, items []UIMetricItem, chunkSize int, focus store.FocusTarget, caps renderCapabilities) []UIBlock {
 	if len(items) == 0 {
 		return nil
 	}
@@ -1240,12 +1303,14 @@ func chunkMetricsBlocks(idPrefix, title string, items []UIMetricItem, chunkSize 
 			blockID = fmt.Sprintf("%s-%d", idPrefix, i/chunkSize+1)
 			blockTitle = ""
 		}
+		chunk := append([]UIMetricItem(nil), items[i:end]...)
+		applyBentoSpans(chunk, 3, focus, caps)
 		blocks = append(blocks, UIBlock{
 			Type:  "metrics",
 			ID:    blockID,
 			Title: blockTitle,
 			Style: "bento",
-			Items: items[i:end],
+			Items: chunk,
 		})
 	}
 	return blocks
@@ -1491,8 +1556,7 @@ func renderSubscriptionEditPage(
 	st store.State,
 	opts Options,
 	target editTarget,
-	supportsRings bool,
-	supportsVisual bool,
+	caps renderCapabilities,
 	activity renderActivity,
 	bannerCopy *statusBanner,
 	lastUpdated time.Time,
@@ -1628,6 +1692,14 @@ func renderSubscriptionEditPage(
 			Rows:   infoRows,
 		})
 
+		providerAgg := AggregateProviderLocalized(p, en)
+		if trend := buildProviderTrendBlock(p, providerAgg, caps, en); trend != nil {
+			blocks = append(blocks, *trend)
+		}
+		if comp := buildProviderCompositionBlock(p, providerAgg, caps, en); comp != nil {
+			blocks = append(blocks, *comp)
+		}
+
 		if len(p.Credentials) == 0 {
 			blocks = append(blocks, UIBlock{
 				Type:        "empty",
@@ -1721,7 +1793,7 @@ func renderSubscriptionEditPage(
 			return PageDocument{}, false
 		}
 		isFocused := st.Focus.Kind == "codex"
-		if cards := buildCodexSmallCards(st, supportsRings, supportsVisual, false, en); len(cards) > 0 {
+		if cards := buildCodexSmallCards(st, caps, false, en); len(cards) > 0 {
 			if state := activity.codexState(); state != "" {
 				for i := range cards {
 					cards[i].State = state
@@ -1733,6 +1805,9 @@ func renderSubscriptionEditPage(
 				Style: "bento",
 				Items: cards,
 			})
+		}
+		if trend := buildCodexTrendBlock(st.Codex, caps, en); trend != nil {
+			blocks = append(blocks, *trend)
 		}
 		infoRows := []UIRowItem{
 			{
@@ -1805,7 +1880,7 @@ func renderSubscriptionEditPage(
 
 	case "local":
 		if target.LocalID == store.FactoryLocalID {
-			return renderFactoryPage(st, opts, activity, en, backAction, blocks), true
+			return renderFactoryPage(st, opts, caps, activity, en, backAction, blocks), true
 		}
 		if !opts.EnableLocalAutoDetect {
 			return PageDocument{}, false
@@ -1822,7 +1897,7 @@ func renderSubscriptionEditPage(
 			return PageDocument{}, false
 		}
 		isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == matched.ID
-		cards, barBlock := buildLocalSubCardRepresentation(*matched, st.Focus, supportsRings, supportsVisual, false, en)
+		cards, barBlock := buildLocalSubCardRepresentation(*matched, st.Focus, caps, false, en)
 		if len(cards) > 0 {
 			if state := activity.localState(); state != "" {
 				for i := range cards {
@@ -2044,10 +2119,9 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		e.invalidateUI("page", false)
 	}
 	e.mu.RLock()
-	st := e.displayStateLocked()
+	st := e.displayStateSummaryLocked()
 	opts := e.options
-	supportsRings := e.hostCapabilities["ui.rings"]
-	supportsVisual := e.hostCapabilities["ui.visual"]
+	caps := e.snapshotCapabilitiesLocked()
 	activity := e.snapshotActivityLocked()
 	en := isEnglishLocale(e.locale)
 	factoryPinUntil := e.factoryPopoverPinUntil
@@ -2058,7 +2132,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 
 	blocks := make([]UIBlock, 0, 4)
 
-	metricCards, barCards := buildSubscriptionCards(st, opts, supportsRings, supportsVisual, activity, true, en)
+	metricCards, barCards := buildSubscriptionCards(st, opts, caps, activity, true, en)
 
 	if len(metricCards) == 0 && len(barCards) == 0 {
 		blocks = append(blocks, UIBlock{
@@ -2073,9 +2147,10 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		// top 4 prioritized Bento cards (~198pt) + optional compact overflow list (<= 4 single-line rows, ~150pt)
 		// + quick action bar (28pt) = <= 392pt zero-scroll.
 		selectedCards, overflowCards := partitionPopoverMetricCardsWithPromote(metricCards, st, 4, promoteFactory)
-		if supportsRings && len(selectedCards) > 1 {
+		if caps.rings && len(selectedCards) > 1 {
 			selectedCards = orderRingCardsFirst(selectedCards)
 		}
+		applyBentoSpans(selectedCards, 2, st.Focus, caps)
 		if len(selectedCards) > 0 {
 			blocks = append(blocks, UIBlock{
 				Type:  "metrics",
@@ -2159,6 +2234,7 @@ func buildPopoverOverflowList(overflow []UIMetricItem, en bool) UIBlock {
 			Value:     emptyFallback(item.Value, "—"),
 			BadgeTone: tone,
 			State:     item.State,
+			Action:    popoverOverflowPinAction(item, en),
 		}
 		if item.Badge != "" && item.Badge != row.Value && (item.BadgeTone == "warning" || item.BadgeTone == "critical" || item.BadgeTone == "accent" || item.ID == "card-local-"+store.FactoryLocalID) {
 			row.Badge = item.Badge
@@ -2296,7 +2372,7 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 		e.invalidateUI("all", false)
 	}
 	e.mu.RLock()
-	st := e.displayStateLocked()
+	st := e.displayStateSummaryLocked()
 	opts := e.options
 	en := isEnglishLocale(e.locale)
 	e.mu.RUnlock()
@@ -2450,7 +2526,7 @@ func renderLocalSubMenuBar(ls store.LocalSubSnapshot, en bool) MenuBarPayload {
 // ComputeBadge counts visible subscriptions/services needing attention for the sidebar badge.
 func (e *Engine) ComputeBadge() *BadgePayload {
 	e.mu.RLock()
-	st := e.displayStateLocked()
+	st := e.displayStateSummaryLocked()
 	enableCodex := e.options.EnableCodex
 	opts := e.options
 	e.mu.RUnlock()

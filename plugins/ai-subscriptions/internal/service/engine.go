@@ -37,6 +37,10 @@ type APIProber interface {
 	VerifyInvocation(ctx context.Context, source config.Source) *gatewayv1.ProbeSourceResponse
 }
 
+type quotaOnlyProber interface {
+	ProbeQuotaOnly(ctx context.Context, source config.Source, hint *gatewayv1.QuotaProbeHint) *gatewayv1.ProbeSourceResponse
+}
+
 // Options mirrors manifest.json optionsSchema.
 type Options struct {
 	RefreshIntervalSeconds int
@@ -70,6 +74,9 @@ const (
 	hostScheduleRefreshID    = "quota-refresh"
 	invalidateCoalesceWindow = 180 * time.Millisecond
 	factoryPopoverPinWindow  = 10 * time.Minute
+	modelsRefreshTTL         = 12 * time.Hour
+	maxConcurrentProbes      = 6
+	maxConcurrentPerHost     = 2
 )
 
 // ScheduleFiredEvent carries host v2.0.0+ / v2.7.1+ plugin.scheduleFired metadata.
@@ -118,10 +125,18 @@ type Engine struct {
 	lastUpdated          time.Time
 
 	sem        chan struct{}
+	hostSemMu  sync.Mutex
+	hostSems   map[string]chan struct{}
 	optionsCh  chan struct{}
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 	wg         sync.WaitGroup
+
+	// Persistence dirty-checking to avoid redundant host.storage.set writes / SQLite WAL bloat.
+	saveMu               sync.Mutex
+	lastSavedStateJSON   string
+	lastSavedFactoryJSON string
+	endpointPolicyCache  sync.Map // baseURL string -> cachedEndpointPolicy
 
 	// Push deduplication & invalidate coalescing (aligns with host v2.7.1 180ms tail-merge).
 	pushMu            sync.Mutex
@@ -147,7 +162,8 @@ func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProbe
 		loadedCh:         make(chan struct{}),
 		busyCredIDs:      make(map[string]bool),
 		busyFactory:      make(map[string]bool),
-		sem:              make(chan struct{}, 4),
+		sem:              make(chan struct{}, maxConcurrentProbes),
+		hostSems:         make(map[string]chan struct{}),
 		optionsCh:        make(chan struct{}, 1),
 	}
 }
@@ -395,7 +411,7 @@ func (e *Engine) Start(ctx context.Context) {
 				}
 				continue
 			case <-timer.C:
-				e.RefreshAll(runCtx)
+				e.RefreshAllRoutine(runCtx)
 			}
 		}
 	}()
@@ -563,7 +579,7 @@ func (e *Engine) HandleScheduleFiredEvent(_ context.Context, ev ScheduleFiredEve
 		return
 	}
 	e.launchBackground(func(bgCtx context.Context) {
-		e.RefreshAll(bgCtx)
+		e.RefreshAllRoutine(bgCtx)
 	})
 }
 
@@ -609,10 +625,58 @@ var errStateNotLoaded = errors.New("plugin state not loaded yet")
 // the next automatic save would overwrite the user's real provider list with an
 // empty one (orphaning the vault secrets behind it).
 func (e *Engine) saveState(ctx context.Context, snapshot store.State) error {
-	if e.host == nil || e.loadedFlag.Load() {
-		return store.SaveState(ctx, e.host, snapshot)
+	if e.host != nil && !e.loadedFlag.Load() {
+		return errStateNotLoaded
 	}
-	return errStateNotLoaded
+	snapshot.SchemaVersion = 1
+	raw, _ := json.Marshal(snapshot)
+	sig := string(raw)
+
+	e.saveMu.Lock()
+	if sig != "" && sig == e.lastSavedStateJSON {
+		e.saveMu.Unlock()
+		return nil
+	}
+	e.saveMu.Unlock()
+
+	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
+		return err
+	}
+	e.saveMu.Lock()
+	e.lastSavedStateJSON = sig
+	e.saveMu.Unlock()
+	return nil
+}
+
+func (e *Engine) seedSavedSignatures(st store.State) {
+	stCopy := st
+	stCopy.SchemaVersion = 1
+	rawState, _ := json.Marshal(stCopy)
+	rawFactory, _ := json.Marshal(st.Factory)
+	e.saveMu.Lock()
+	e.lastSavedStateJSON = string(rawState)
+	e.lastSavedFactoryJSON = string(rawFactory)
+	e.saveMu.Unlock()
+}
+
+func (e *Engine) acquireHostPermit(ctx context.Context, hostKey string) (func(), bool) {
+	key := strings.ToLower(strings.TrimSpace(hostKey))
+	if key == "" {
+		return func() {}, true
+	}
+	e.hostSemMu.Lock()
+	ch, ok := e.hostSems[key]
+	if !ok {
+		ch = make(chan struct{}, maxConcurrentPerHost)
+		e.hostSems[key] = ch
+	}
+	e.hostSemMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func (e *Engine) loadInitialState(ctx context.Context) {
@@ -639,6 +703,7 @@ func (e *Engine) loadInitialState(ctx context.Context) {
 		}
 		e.mu.Unlock()
 		e.refreshFactoryLocalActive(true)
+		e.seedSavedSignatures(st)
 		e.loadedFlag.Store(true)
 		e.markLoaded()
 	} else if e.host != nil {
@@ -1009,8 +1074,19 @@ func (e *Engine) invalidateUI(target string, coalesce bool) {
 	e.pushMu.Unlock()
 }
 
-// RefreshAll refreshes Codex (if enabled) and all enabled API credentials concurrently with bounded permits.
+// RefreshAll performs a user-initiated / startup full refresh across Codex, local tools,
+// Factory accounts, and all enabled API credentials (bypassing routine backoff and updating models).
 func (e *Engine) RefreshAll(ctx context.Context) {
+	e.refreshAll(ctx, false)
+}
+
+// RefreshAllRoutine performs a scheduled background refresh with quota-only polling,
+// shared-account key deduplication, failure backoff, and single-write batched persistence.
+func (e *Engine) RefreshAllRoutine(ctx context.Context) {
+	e.refreshAll(ctx, true)
+}
+
+func (e *Engine) refreshAll(ctx context.Context, routine bool) {
 	e.ensureLoaded(ctx)
 	e.mu.Lock()
 	if e.refreshing {
@@ -1048,6 +1124,13 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 		if snapshot != nil {
 			_ = e.saveState(ctx, *snapshot)
 		}
+		if len(accounts) > 0 && ctx.Err() == nil {
+			e.factoryMu.Lock()
+			if !e.commitFactory(ctx, e.factoryCopy()) {
+				e.factoryNotice("未能保存此次额度刷新。", "Could not save the refreshed quota.")
+			}
+			e.factoryMu.Unlock()
+		}
 		e.pushLiveUpdates()
 	}()
 
@@ -1070,14 +1153,14 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			e.refreshFactoryAccount(ctx, id)
+			e.refreshFactoryAccountInternal(ctx, id, true)
 		}(account.ID)
 	}
 	for _, pid := range providerIDs {
 		wg.Add(1)
 		go func(providerID string) {
 			defer wg.Done()
-			e.RefreshProvider(ctx, providerID)
+			e.refreshProviderWithMode(ctx, providerID, routine)
 		}(pid)
 	}
 	wg.Wait()
@@ -1116,10 +1199,10 @@ func (e *Engine) RefreshLocalSubs(ctx context.Context) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = e.saveState(ctx, snapshot)
 	if inBatch {
 		e.pushProgressUpdate("all")
 	} else {
+		_ = e.saveState(ctx, snapshot)
 		e.pushLiveUpdates()
 	}
 }
@@ -1250,10 +1333,10 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 			switch m.RemainingPercent.Window {
 			case codex.WindowFiveHour:
 				e.state.Codex.FiveHourPercent = &val
-				e.state.Codex.HistoryFiveHour = store.AppendHistory(e.state.Codex.HistoryFiveHour, val/100.0)
+				e.state.Codex.HistoryFiveHour, e.state.Codex.HistoryFiveHourAt = store.AppendTimedPercentHistory(e.state.Codex.HistoryFiveHour, e.state.Codex.HistoryFiveHourAt, val/100.0, nowISO)
 			case codex.WindowSevenDay:
 				e.state.Codex.SevenDayPercent = &val
-				e.state.Codex.HistorySevenDay = store.AppendHistory(e.state.Codex.HistorySevenDay, val/100.0)
+				e.state.Codex.HistorySevenDay, e.state.Codex.HistorySevenDayAt = store.AppendTimedPercentHistory(e.state.Codex.HistorySevenDay, e.state.Codex.HistorySevenDayAt, val/100.0, nowISO)
 			}
 		}
 		if resp.Account.ResetDates != nil {
@@ -1272,10 +1355,10 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		e.state.Codex.FiveHourResetAt = fallbackFiveReset
 		e.state.Codex.SevenDayResetAt = fallbackSevenReset
 		if fallbackFiveH != nil {
-			e.state.Codex.HistoryFiveHour = store.AppendHistory(e.state.Codex.HistoryFiveHour, *fallbackFiveH/100.0)
+			e.state.Codex.HistoryFiveHour, e.state.Codex.HistoryFiveHourAt = store.AppendTimedPercentHistory(e.state.Codex.HistoryFiveHour, e.state.Codex.HistoryFiveHourAt, *fallbackFiveH/100.0, nowISO)
 		}
 		if fallbackSevenD != nil {
-			e.state.Codex.HistorySevenDay = store.AppendHistory(e.state.Codex.HistorySevenDay, *fallbackSevenD/100.0)
+			e.state.Codex.HistorySevenDay, e.state.Codex.HistorySevenDayAt = store.AppendTimedPercentHistory(e.state.Codex.HistorySevenDay, e.state.Codex.HistorySevenDayAt, *fallbackSevenD/100.0, nowISO)
 		}
 	} else {
 		e.state.Codex.Status = resp.Status
@@ -1291,16 +1374,20 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = e.saveState(ctx, snapshot)
 	if inBatch {
 		e.pushProgressUpdate("all")
 	} else {
+		_ = e.saveState(ctx, snapshot)
 		e.pushLiveUpdates()
 	}
 }
 
 // RefreshProvider refreshes all enabled credentials under one URL provider with bounded concurrency.
 func (e *Engine) RefreshProvider(ctx context.Context, providerID string) {
+	e.refreshProviderWithMode(ctx, providerID, false)
+}
+
+func (e *Engine) refreshProviderWithMode(ctx context.Context, providerID string, routine bool) {
 	e.mu.RLock()
 	pIdx := e.state.FindProviderByID(providerID)
 	if pIdx < 0 {
@@ -1308,21 +1395,38 @@ func (e *Engine) RefreshProvider(ctx context.Context, providerID string) {
 		return
 	}
 	provider := e.state.Providers[pIdx]
-	credIDs := make([]string, 0, len(provider.Credentials))
+	enabledCreds := make([]store.CredentialRecord, 0, len(provider.Credentials))
 	for _, c := range provider.Credentials {
 		if c.Enabled {
-			credIDs = append(credIDs, c.ID)
+			enabledCreds = append(enabledCreds, c)
 		}
 	}
 	e.mu.RUnlock()
 
-	if len(credIDs) == 0 {
+	if len(enabledCreds) == 0 {
 		return
 	}
 	// Older installations may have saved a loopback provider. Keep its
 	// configuration and vault entry intact without reading its keys to refresh.
 	if _, err := endpoint.Parse(provider.BaseURL); err != nil {
 		return
+	}
+
+	// On routine background ticks, avoid hitting the same shared account wallet N times
+	// across multiple keys (prevents 429 rate-limits on official APIs like DeepSeek).
+	// Manual refreshes always probe every enabled credential.
+	targetCreds := enabledCreds
+	if routine && len(enabledCreds) >= 2 && resolveProviderQuotaShared(provider, enabledCreds) {
+		var readable []store.CredentialRecord
+		for _, c := range enabledCreds {
+			if len(c.Quotas) > 0 && c.ConnectionState == "connected" {
+				readable = append(readable, c)
+			}
+		}
+		if len(readable) > 0 {
+			rep := pickRepresentativeSharedCredential(readable)
+			targetCreds = []store.CredentialRecord{rep}
+		}
 	}
 
 	secrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
@@ -1334,28 +1438,27 @@ func (e *Engine) RefreshProvider(ctx context.Context, providerID string) {
 	}
 
 	var wg sync.WaitGroup
-	for _, cid := range credIDs {
-		rawKey := secrets[cid]
+	for _, c := range targetCreds {
+		rawKey := secrets[c.ID]
 		wg.Add(1)
 		go func(credID, apiKey string) {
 			defer wg.Done()
-			e.probeSingleCredential(ctx, providerID, credID, apiKey)
-		}(cid, rawKey)
+			e.probeSingleCredentialMode(ctx, providerID, credID, apiKey, routine)
+		}(c.ID, rawKey)
 	}
 	wg.Wait()
 }
 
 func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, rawKey string) {
+	e.probeSingleCredentialMode(ctx, providerID, credID, rawKey, false)
+}
+
+func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, credID, rawKey string, routine bool) {
 	if e.prober == nil {
 		return
 	}
-	select {
-	case e.sem <- struct{}{}:
-		defer func() { <-e.sem }()
-	case <-ctx.Done():
-		return
-	}
 
+	now := e.now()
 	e.mu.Lock()
 	pIdx := e.state.FindProviderByID(providerID)
 	if pIdx < 0 {
@@ -1369,6 +1472,42 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 		return
 	}
 	cred := provider.Credentials[cIdx]
+	if routine && cred.BackoffUntil != "" {
+		if until := parseRFC3339OrZero(cred.BackoffUntil); !until.IsZero() && now.Before(until) {
+			e.mu.Unlock()
+			return
+		}
+	}
+	// Resolve cached quota endpoint hint from this credential or a sibling credential sharing the same URL.
+	hintBackend, hintPath := cred.QuotaHintBackend, cred.QuotaHintPath
+	if hintPath == "" {
+		for _, sib := range provider.Credentials {
+			if sib.QuotaHintPath != "" && sib.QuotaHintBackend != 0 {
+				hintBackend, hintPath = sib.QuotaHintBackend, sib.QuotaHintPath
+				break
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	parsedURL, err := endpoint.Parse(provider.BaseURL)
+	if err != nil {
+		return
+	}
+
+	select {
+	case e.sem <- struct{}{}:
+		defer func() { <-e.sem }()
+	case <-ctx.Done():
+		return
+	}
+	releaseHost, ok := e.acquireHostPermit(ctx, parsedURL.Hostname())
+	if !ok {
+		return
+	}
+	defer releaseHost()
+
+	e.mu.Lock()
 	e.busyCredIDs[credID] = true
 	notifyRunning := e.hostCapabilities["ui.activityState"] && !e.refreshing
 	e.mu.Unlock()
@@ -1382,12 +1521,7 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 		e.mu.Unlock()
 	}()
 
-	parsedURL, err := endpoint.Parse(provider.BaseURL)
-	if err != nil {
-		return
-	}
 	nowISO := e.now().UTC().Format(time.RFC3339)
-
 	if strings.TrimSpace(rawKey) == "" {
 		e.applyCredentialMissingSecret(ctx, providerID, credID, nowISO)
 		return
@@ -1402,9 +1536,36 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 		Protocol:      toConfigProtocol(provider.Protocol),
 	}
 
+	var hint *gatewayv1.QuotaProbeHint
+	if hintPath != "" && hintBackend != 0 {
+		hint = &gatewayv1.QuotaProbeHint{
+			Backend:      gatewayv1.QuotaBackend(hintBackend),
+			EndpointPath: hintPath,
+		}
+	}
+
 	probeCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
-	resp := e.prober.ProbeWithQuotaHint(probeCtx, src, true, nil)
+
+	// Skip redundant /v1/models calls on routine background ticks when models were recently cached
+	// and the credential is already connected & quota-readable.
+	modelsFresh := len(cred.Models) > 0 && !parseRFC3339OrZero(cred.ModelsCheckedAt).IsZero() && now.Sub(parseRFC3339OrZero(cred.ModelsCheckedAt)) < modelsRefreshTTL
+	useQuotaOnly := routine && modelsFresh && cred.ConnectionState == "connected" && !cred.QuotaUnsupported && !cred.QuotaNotEntitled
+
+	var resp *gatewayv1.ProbeSourceResponse
+	didFetchModels := false
+	if useQuotaOnly {
+		if qProber, ok := e.prober.(quotaOnlyProber); ok {
+			resp = qProber.ProbeQuotaOnly(probeCtx, src, hint)
+			didFetchModels = len(resp.GetModels()) > 0
+		} else {
+			resp = e.prober.ProbeWithQuotaHint(probeCtx, src, true, hint)
+			didFetchModels = true
+		}
+	} else {
+		resp = e.prober.ProbeWithQuotaHint(probeCtx, src, true, hint)
+		didFetchModels = true
+	}
 
 	e.mu.Lock()
 	pIdx = e.state.FindProviderByID(providerID)
@@ -1429,9 +1590,12 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 		target.ConnectionState = "connected"
 		target.ConnectionError = ""
 		target.ConnectionErrorCode = ""
-		target.Models = resp.GetModels()
-		if target.SelectedModel == "" && len(target.Models) > 0 {
-			target.SelectedModel = target.Models[0]
+		if didFetchModels && len(resp.GetModels()) > 0 {
+			target.Models = resp.GetModels()
+			target.ModelsCheckedAt = nowISO
+			if target.SelectedModel == "" {
+				target.SelectedModel = target.Models[0]
+			}
 		}
 	} else {
 		target.ConnectionState = "failed"
@@ -1443,11 +1607,19 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 		items := convertProtoQuotas(resp.GetQuota())
 		target.Quotas = items
 		target.QuotaScope = quotaScopeFromProbe(provider.BaseURL, resp.GetQuotaBackend(), resp.GetQuotaEndpointPath())
+		if resp.GetQuotaEndpointPath() != "" && resp.GetQuotaBackend() != 0 {
+			target.QuotaHintBackend = int32(resp.GetQuotaBackend())
+			target.QuotaHintPath = resp.GetQuotaEndpointPath()
+		}
 		target.QuotaError = ""
 		target.QuotaUnsupported = false
 		target.QuotaNotEntitled = false
+		target.ConsecutiveFailures = 0
+		target.BackoffUntil = ""
 		if frac := fractionFromQuota(items); frac != nil {
-			target.History = store.AppendHistory(target.History, *frac)
+			target.History, target.HistoryAt = store.AppendTimedPercentHistory(target.History, target.HistoryAt, *frac, nowISO)
+		} else if numeric := extractNumericQuotas(items); len(numeric) > 0 {
+			target.BalanceHistory, target.BalanceHistoryAt = store.AppendTimedHistory(target.BalanceHistory, target.BalanceHistoryAt, numeric[0].Amount, nowISO)
 		}
 	} else if code := resp.GetQuotaErrorCode(); code != "" {
 		target.Quotas = nil
@@ -1455,20 +1627,54 @@ func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, 
 		target.QuotaNotEntitled = code == "quota_not_entitled"
 		if target.QuotaUnsupported || target.QuotaNotEntitled {
 			target.QuotaError = ""
+			// Back off routine probes for endpoints that confirmed they do not expose quota.
+			target.ConsecutiveFailures++
+			target.BackoffUntil = computeCredentialBackoff(e.now(), code, target.ConsecutiveFailures)
 		} else {
 			target.QuotaError = formatProbeError(code, resp.GetQuotaErrorMessage())
+			target.ConsecutiveFailures++
+			target.BackoffUntil = computeCredentialBackoff(e.now(), code, target.ConsecutiveFailures)
 		}
+	} else if !resp.GetReachable() {
+		target.ConsecutiveFailures++
+		target.BackoffUntil = computeCredentialBackoff(e.now(), resp.GetErrorCode(), target.ConsecutiveFailures)
 	}
 	delete(e.busyCredIDs, credID)
 	inBatch := e.refreshing
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
-	_ = e.saveState(ctx, snapshot)
 	if inBatch {
 		e.pushProgressUpdate("all")
 	} else {
+		_ = e.saveState(ctx, snapshot)
 		e.pushLiveUpdates()
+	}
+}
+
+func computeCredentialBackoff(now time.Time, errCode string, failures int) string {
+	switch errCode {
+	case "auth_failed", "authentication_failed", "unauthorized", "invalid_api_key", "forbidden":
+		dur := 30 * time.Minute
+		if failures >= 2 {
+			dur = 2 * time.Hour
+		}
+		return now.Add(dur).UTC().Format(time.RFC3339)
+	case "quota_unsupported", "unsupported", "quota_not_entitled":
+		dur := time.Hour
+		if failures >= 2 {
+			dur = 2 * time.Hour
+		}
+		return now.Add(dur).UTC().Format(time.RFC3339)
+	default:
+		if failures >= 3 {
+			dur := 10 * time.Minute
+			if failures >= 5 {
+				dur = 30 * time.Minute
+			}
+			return now.Add(dur).UTC().Format(time.RFC3339)
+		}
+		return ""
 	}
 }
 
@@ -1541,6 +1747,20 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 
 	vCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+
+	e.mu.Lock()
+	e.busyCredIDs[credID] = true
+	notifyRunning := e.hostCapabilities["ui.activityState"]
+	e.mu.Unlock()
+	if notifyRunning {
+		e.invalidateUI("page", false)
+	}
+	defer func() {
+		e.mu.Lock()
+		delete(e.busyCredIDs, credID)
+		e.mu.Unlock()
+	}()
+
 	resp := e.prober.VerifyInvocation(vCtx, src)
 	nowISO := e.now().UTC().Format(time.RFC3339)
 
@@ -1576,6 +1796,7 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 			target.InvocationCheckedAt = nowISO
 		}
 	}
+	delete(e.busyCredIDs, credID)
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
@@ -1593,6 +1814,7 @@ type actionPayload struct {
 	LocalID      string         `json:"localId,omitempty"`
 	FocusKind    string         `json:"focusKind,omitempty"`
 	CandidateID  string         `json:"candidateId,omitempty"`
+	Filter       string         `json:"filter,omitempty"`
 	Values       map[string]any `json:"values,omitempty"`
 }
 
@@ -1658,6 +1880,9 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 
 	case "focus.next":
 		e.handleFocusNext(ctx)
+
+	case "view.setFilter":
+		e.handleSetPageFilter(ctx, p.Filter)
 
 	case "subscription.manage":
 		e.handleManageSubscription(ctx, p.Values)
@@ -1781,6 +2006,24 @@ func (e *Engine) handleFocusNext(ctx context.Context) {
 
 	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
+}
+
+func (e *Engine) handleSetPageFilter(ctx context.Context, raw string) {
+	filter := strings.ToLower(strings.TrimSpace(raw))
+	switch filter {
+	case "attention", "periodic", "balance":
+	default:
+		filter = ""
+	}
+	e.mu.Lock()
+	changed := e.state.PageFilter != filter
+	e.state.PageFilter = filter
+	snapshot := cloneState(e.state)
+	e.mu.Unlock()
+	if changed {
+		_ = e.saveState(ctx, snapshot)
+		e.pushPageOnly()
+	}
 }
 
 func (e *Engine) focusProvider(ctx context.Context, providerID string) {
@@ -2338,11 +2581,19 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 			c.Models = nil
 			c.Quotas = nil
 			c.QuotaError = ""
+			c.QuotaHintBackend = 0
+			c.QuotaHintPath = ""
+			c.ModelsCheckedAt = ""
 			c.ConnectionState = "untested"
 			c.ConnectionError = ""
 			c.InvocationState = ""
 			c.InvocationDetail = ""
 			c.History = nil
+			c.HistoryAt = nil
+			c.BalanceHistory = nil
+			c.BalanceHistoryAt = nil
+			c.ConsecutiveFailures = 0
+			c.BackoffUntil = ""
 		}
 	}
 	snapshot := cloneState(e.state)
@@ -2704,12 +2955,23 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 		target.ConnectionError = ""
 		target.Quotas = nil
 		target.QuotaError = ""
+		target.QuotaHintBackend = 0
+		target.QuotaHintPath = ""
+		target.ModelsCheckedAt = ""
 		target.QuotaUnsupported = false
 		target.QuotaNotEntitled = false
 		target.InvocationState = ""
 		target.InvocationDetail = ""
 		target.InvocationCheckedAt = ""
 		target.History = nil
+		target.HistoryAt = nil
+		target.BalanceHistory = nil
+		target.BalanceHistoryAt = nil
+		target.ConsecutiveFailures = 0
+		target.BackoffUntil = ""
+	} else if enabledProvided && enabledVal {
+		target.ConsecutiveFailures = 0
+		target.BackoffUntil = ""
 	}
 	credLabel := target.Label
 	providerName := e.state.Providers[pIdx].Name
@@ -2903,6 +3165,14 @@ func formatProbeError(code, message string) string {
 }
 
 func cloneState(st store.State) store.State {
+	return cloneStateInternal(st, true)
+}
+
+func cloneStateSummary(st store.State) store.State {
+	return cloneStateInternal(st, false)
+}
+
+func cloneStateInternal(st store.State, includeModels bool) store.State {
 	cp := st
 	cp.Factory = st.Factory.Clone()
 	if st.Codex.FiveHourPercent != nil {
@@ -2914,7 +3184,9 @@ func cloneState(st store.State) store.State {
 		cp.Codex.SevenDayPercent = &v
 	}
 	cp.Codex.HistoryFiveHour = append([]float64(nil), st.Codex.HistoryFiveHour...)
+	cp.Codex.HistoryFiveHourAt = append([]string(nil), st.Codex.HistoryFiveHourAt...)
 	cp.Codex.HistorySevenDay = append([]float64(nil), st.Codex.HistorySevenDay...)
+	cp.Codex.HistorySevenDayAt = append([]string(nil), st.Codex.HistorySevenDayAt...)
 	cp.LocalSubs = make([]store.LocalSubSnapshot, len(st.LocalSubs))
 	for i, ls := range st.LocalSubs {
 		lsCopy := ls
@@ -2927,9 +3199,16 @@ func cloneState(st store.State) store.State {
 		pCopy.Credentials = make([]store.CredentialRecord, len(p.Credentials))
 		for j, c := range p.Credentials {
 			cCopy := c
-			cCopy.Models = append([]string(nil), c.Models...)
+			if includeModels {
+				cCopy.Models = append([]string(nil), c.Models...)
+			} else {
+				cCopy.Models = nil
+			}
 			cCopy.Quotas = append([]store.QuotaItem(nil), c.Quotas...)
 			cCopy.History = append([]float64(nil), c.History...)
+			cCopy.HistoryAt = append([]string(nil), c.HistoryAt...)
+			cCopy.BalanceHistory = append([]float64(nil), c.BalanceHistory...)
+			cCopy.BalanceHistoryAt = append([]string(nil), c.BalanceHistoryAt...)
 			pCopy.Credentials[j] = cCopy
 		}
 		cp.Providers[i] = pCopy

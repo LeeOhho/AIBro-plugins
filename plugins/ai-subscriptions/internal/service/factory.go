@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -11,8 +12,20 @@ import (
 // Factory accounts and the last selected view share their own non-secret KV
 // document. Other subscriptions' background saves cannot overwrite it.
 func (e *Engine) commitFactory(ctx context.Context, next store.FactoryState) bool {
-	if e.host.StorageSet(ctx, store.FactoryStorageKey, next) != nil {
-		return false
+	raw, _ := json.Marshal(next)
+	sig := string(raw)
+
+	e.saveMu.Lock()
+	unchanged := sig != "" && sig == e.lastSavedFactoryJSON
+	e.saveMu.Unlock()
+
+	if !unchanged {
+		if e.host.StorageSet(ctx, store.FactoryStorageKey, next) != nil {
+			return false
+		}
+		e.saveMu.Lock()
+		e.lastSavedFactoryJSON = sig
+		e.saveMu.Unlock()
 	}
 	e.mu.Lock()
 	next.LocalActive = e.state.Factory.LocalActive
@@ -201,6 +214,10 @@ func (e *Engine) removeFactory(ctx context.Context, id string) {
 }
 
 func (e *Engine) refreshFactoryAccount(ctx context.Context, id string) {
+	e.refreshFactoryAccountInternal(ctx, id, false)
+}
+
+func (e *Engine) refreshFactoryAccountInternal(ctx context.Context, id string, deferCommit bool) {
 	e.mu.Lock()
 	i := e.state.Factory.Index(id)
 	if i < 0 || e.host == nil || !e.loadedFlag.Load() || e.busyFactory[id] {
@@ -244,6 +261,7 @@ func (e *Engine) refreshFactoryAccount(ctx context.Context, id string) {
 	if ctx.Err() != nil {
 		return
 	}
+	nowISO := e.now().UTC().Format(time.RFC3339)
 	e.factoryMu.Lock()
 	defer e.factoryMu.Unlock()
 	next := e.factoryCopy()
@@ -253,9 +271,71 @@ func (e *Engine) refreshFactoryAccount(ctx context.Context, id string) {
 	} // a late result must not resurrect an account removed during the request
 	next.Accounts[i].Status = status
 	next.Accounts[i].Quotas = quotas
-	next.Accounts[i].CheckedAt = e.now().UTC().Format(time.RFC3339)
+	next.Accounts[i].CheckedAt = nowISO
+	if status == "available" {
+		recordFactoryAccountHistory(&next.Accounts[i], quotas, nowISO)
+	}
+	if deferCommit {
+		e.mu.Lock()
+		next.LocalActive = e.state.Factory.LocalActive
+		e.state.Factory = next
+		e.mu.Unlock()
+		return
+	}
 	if !e.commitFactory(ctx, next) {
 		e.factoryNotice("未能保存此次额度刷新。", "Could not save the refreshed quota.")
+	}
+}
+
+func recordFactoryAccountHistory(acct *store.FactoryAccount, quotas []store.QuotaItem, ts string) {
+	pools := factoryPools(quotas, false)
+	if len(pools) == 0 {
+		return
+	}
+	var stdVal, coreVal float64
+	hasStd, hasCore := false, false
+	for _, p := range pools {
+		if len(p.windows) == 0 {
+			continue
+		}
+		low := factoryLowest(p.windows)
+		amt := low.Amount
+		if low.Unlimited {
+			amt = 100
+		}
+		switch p.id {
+		case "standard":
+			stdVal = amt
+			hasStd = true
+		case "core":
+			coreVal = amt
+			hasCore = true
+		default:
+			if !hasStd {
+				stdVal = amt
+				hasStd = true
+			}
+		}
+	}
+	if !hasStd {
+		return
+	}
+	acct.HistoryStandard, acct.HistoryAt = store.AppendTimedHistory(acct.HistoryStandard, acct.HistoryAt, stdVal, ts)
+	if hasCore {
+		// Align HistoryCore to HistoryStandard length so dual-trace sparklines stay synchronized.
+		coreAligned := append([]float64(nil), acct.HistoryCore...)
+		if len(coreAligned) < len(acct.HistoryStandard)-1 {
+			pad := make([]float64, len(acct.HistoryStandard)-1-len(coreAligned))
+			for idx := range pad {
+				pad[idx] = coreVal
+			}
+			coreAligned = append(pad, coreAligned...)
+		}
+		coreAligned = append(coreAligned, coreVal)
+		if len(coreAligned) > store.MaxHistoryPoints {
+			coreAligned = coreAligned[len(coreAligned)-store.MaxHistoryPoints:]
+		}
+		acct.HistoryCore = coreAligned
 	}
 }
 

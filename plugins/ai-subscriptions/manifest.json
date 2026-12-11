@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "minHostVersion": "2.2.0",
   "summary": "只读监测本机 AI 订阅、Factory 多账号与自定义 API 额度。",
   "summaryEn": "Track local AI subscriptions, Factory accounts and custom API quotas.",

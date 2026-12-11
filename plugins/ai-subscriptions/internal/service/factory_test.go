@@ -447,10 +447,10 @@ func TestFactorySwitchPopoverRetentionFormDedupAndCrossSurfaceSync(t *testing.T)
 	host := newFakeHost()
 	api := newFactoryFixture(t)
 	e := api.engine(host)
-	e.EnsureLoaded(context.Background())
-	e.ApplyHostCapabilities([]string{"ui.rings", "ui.visual", "ui.activityState"})
 	clock := time.Date(2026, 12, 11, 3, 0, 0, 0, time.UTC)
 	e.now = func() time.Time { return clock }
+	e.EnsureLoaded(context.Background())
+	e.ApplyHostCapabilities([]string{"ui.rings", "ui.visual", "ui.activityState"})
 
 	// Seed realistic 5-subscription setup:
 	// Codex Pro (pinned, ring), Factory (2 email accounts, ring), openkodo (0% critical, ring),

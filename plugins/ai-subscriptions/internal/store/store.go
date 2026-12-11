@@ -25,7 +25,7 @@ const (
 	MaxNameBytes       = 512
 	MaxModelBytes      = 4 * 1024
 	MaxKeyBytes        = 4 * 1024
-	MaxHistoryPoints   = 30
+	MaxHistoryPoints   = 60
 )
 
 // Protocol constants aligned with gatewayv1.ProviderProtocol.
@@ -77,11 +77,14 @@ type CredentialRecord struct {
 	Enabled             bool        `json:"enabled"`
 	SelectedModel       string      `json:"selectedModel,omitempty"`
 	Models              []string    `json:"models,omitempty"`
+	ModelsCheckedAt     string      `json:"modelsCheckedAt,omitempty"`
 	ConnectionState     string      `json:"connectionState"` // untested | connected | failed
 	ConnectionError     string      `json:"connectionError,omitempty"`
 	ConnectionErrorCode string      `json:"connectionErrorCode,omitempty"`
 	Quotas              []QuotaItem `json:"quotas,omitempty"`
 	QuotaScope          string      `json:"quotaScope,omitempty"` // "" | account | key
+	QuotaHintBackend    int32       `json:"quotaHintBackend,omitempty"`
+	QuotaHintPath       string      `json:"quotaHintPath,omitempty"`
 	QuotaError          string      `json:"quotaError,omitempty"`
 	QuotaUnsupported    bool        `json:"quotaUnsupported,omitempty"`
 	QuotaNotEntitled    bool        `json:"quotaNotEntitled,omitempty"`
@@ -91,6 +94,11 @@ type CredentialRecord struct {
 	InvocationCheckedAt string      `json:"invocationCheckedAt,omitempty"`
 	LastCheckedAt       string      `json:"lastCheckedAt,omitempty"`
 	History             []float64   `json:"history,omitempty"`
+	HistoryAt           []string    `json:"historyAt,omitempty"`
+	BalanceHistory      []float64   `json:"balanceHistory,omitempty"`
+	BalanceHistoryAt    []string    `json:"balanceHistoryAt,omitempty"`
+	ConsecutiveFailures int         `json:"consecutiveFailures,omitempty"`
+	BackoffUntil        string      `json:"backoffUntil,omitempty"`
 }
 
 // ProviderRecord represents one user-named API base URL with 1..N encrypted API keys.
@@ -115,9 +123,11 @@ type CodexSnapshot struct {
 	SevenDayPercent *float64  `json:"sevenDayPercent,omitempty"`
 	FiveHourResetAt string    `json:"fiveHourResetAt,omitempty"`
 	SevenDayResetAt string    `json:"sevenDayResetAt,omitempty"`
-	LastCheckedAt   string    `json:"lastCheckedAt,omitempty"`
-	HistoryFiveHour []float64 `json:"historyFiveHour,omitempty"`
-	HistorySevenDay []float64 `json:"historySevenDay,omitempty"`
+	LastCheckedAt     string    `json:"lastCheckedAt,omitempty"`
+	HistoryFiveHour   []float64 `json:"historyFiveHour,omitempty"`
+	HistoryFiveHourAt []string  `json:"historyFiveHourAt,omitempty"`
+	HistorySevenDay   []float64 `json:"historySevenDay,omitempty"`
+	HistorySevenDayAt []string  `json:"historySevenDayAt,omitempty"`
 }
 
 // LocalSubSnapshot stores a strictly read-only, non-secret quota snapshot detected from a local AI tool
@@ -153,6 +163,7 @@ type State struct {
 	LocalSubs         []LocalSubSnapshot `json:"localSubs,omitempty"`
 	Providers         []ProviderRecord   `json:"providers"`
 	Focus             FocusTarget        `json:"focus"`
+	PageFilter        string             `json:"pageFilter,omitempty"` // "" (all) | attention | periodic | balance
 }
 
 // NewDefaultState creates an empty initial state with Codex as default focus.
@@ -488,6 +499,37 @@ func AppendHistory(existing []float64, fraction float64) []float64 {
 		out = out[len(out)-MaxHistoryPoints:]
 	}
 	return out
+}
+
+// AppendTimedHistory appends a raw numeric sample and its timestamp to aligned ring buffers.
+// Existing samples without prior timestamps are zero-padded so vals and times always match in length.
+func AppendTimedHistory(vals []float64, times []string, val float64, ts string) ([]float64, []string) {
+	alignedTimes := append([]string(nil), times...)
+	if len(alignedTimes) < len(vals) {
+		pad := make([]string, len(vals)-len(alignedTimes))
+		alignedTimes = append(pad, alignedTimes...)
+	} else if len(alignedTimes) > len(vals) {
+		alignedTimes = alignedTimes[len(alignedTimes)-len(vals):]
+	}
+	outVals := append(append([]float64(nil), vals...), val)
+	outTimes := append(alignedTimes, ts)
+	if len(outVals) > MaxHistoryPoints {
+		cut := len(outVals) - MaxHistoryPoints
+		outVals = outVals[cut:]
+		outTimes = outTimes[cut:]
+	}
+	return outVals, outTimes
+}
+
+// AppendTimedPercentHistory appends a clamped [0, 1] fraction sample and aligned timestamp.
+func AppendTimedPercentHistory(vals []float64, times []string, fraction float64, ts string) ([]float64, []string) {
+	if fraction < 0 {
+		fraction = 0
+	}
+	if fraction > 1 {
+		fraction = 1
+	}
+	return AppendTimedHistory(vals, times, fraction, ts)
 }
 
 // TotalCredentialCount returns total stored API keys across all providers.
