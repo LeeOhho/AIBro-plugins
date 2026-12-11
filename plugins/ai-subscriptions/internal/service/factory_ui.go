@@ -285,18 +285,37 @@ func positiveMoneyQuotas(items []store.QuotaItem) []store.QuotaItem {
 	return out
 }
 
+func abbreviateEmailLocal(local string, maxWidth, headRunes, tailRunes int) string {
+	local = strings.TrimSpace(local)
+	if local == "" {
+		return ""
+	}
+	if displayWidth(local) <= maxWidth {
+		return local
+	}
+	r := []rune(local)
+	if len(r) <= headRunes+tailRunes+1 {
+		return local
+	}
+	return string(r[:headRunes]) + "…" + string(r[len(r)-tailRunes:])
+}
+
 func factoryCardLabel(fullName string, compact bool) string {
 	acct := strings.TrimSpace(strings.TrimPrefix(fullName, "Factory · "))
 	if acct == "" {
 		return "Factory"
 	}
 	if at := strings.IndexByte(acct, '@'); at >= 0 {
-		prefix := strings.TrimSpace(acct[:at])
-		if prefix == "" || displayWidth(prefix) > 7 {
+		local := strings.TrimSpace(acct[:at])
+		if local == "" {
 			return "Factory"
 		}
-		acct = prefix
-	} else if displayWidth(acct) > 8 {
+		if compact {
+			return "Factory · " + abbreviateEmailLocal(local, 6, 2, 2)
+		}
+		return "Factory · " + abbreviateEmailLocal(local, 10, 4, 3)
+	}
+	if displayWidth(acct) > 8 {
 		return "Factory"
 	}
 	label := "Factory · " + acct
@@ -555,52 +574,6 @@ func factoryAddAction(en bool, style string) UIAction {
 		}}}
 }
 
-func factorySwitchAction(view factoryResolvedView, en bool) UIAction {
-	choices := make([]OptionChoice, 0, len(view.Accounts)+1)
-	counts := map[string]int{}
-	for _, a := range view.Accounts {
-		counts[a.Label]++
-	}
-	defaultChoice := view.Selected.ID
-	// Selecting the currently active account already restores Mode A auto-follow in handleFactoryAction,
-	// so avoid duplicating an extra verbose "auto-follow (email)" option when the active account is listed.
-	// Only surface an explicit recovery option when no active local account matches while manual mode is locked.
-	if view.ActiveAccountID == "" && view.FollowMode == store.FactoryFollowManual {
-		choices = append(choices, OptionChoice{
-			Value: store.FactorySelectAuto,
-			Label: tr(en, "恢复自动跟随本机账号", "Resume auto-follow"),
-		})
-	}
-	for _, a := range view.Accounts {
-		label := a.Label
-		if counts[label] > 1 {
-			label += " · " + factoryIdentityLabel(a.Identity, en)
-		}
-		if a.ID == view.ActiveAccountID {
-			label += tr(en, "（使用中）", " (Active)")
-		}
-		choices = append(choices, OptionChoice{Value: a.ID, Label: label})
-	}
-	subtitle := tr(en, "选择要查看额度的 Factory 账号。", "Choose which Factory account to display.")
-	if view.ActiveAccountID != "" {
-		subtitle = tr(en, "选择「使用中」账号将自动跟随本机；其他账号为临时查看。", "Selecting the active account resumes auto-follow; others switch manually.")
-	}
-	return UIAction{ID: "factory.select", Title: tr(en, "切换账号", "Account"), Style: "secondary", SystemImage: "person.2",
-		Form: &UIFormSpec{
-			Title:       tr(en, "查看 Factory 账号", "View Factory account"),
-			Subtitle:    subtitle,
-			SubmitTitle: tr(en, "查看", "View"),
-			Fields: []UIFormField{{
-				Key:          "accountId",
-				Label:        tr(en, "账号", "Account"),
-				Kind:         "choice",
-				DefaultValue: defaultChoice,
-				Choices:      choices,
-				Required:     true,
-			}},
-		}}
-}
-
 func factoryIdentityLabel(id store.FactoryIdentity, en bool) string {
 	if id.UserID == "" || id.OrgID == "" {
 		return tr(en, "本机来源，身份未确认", "Local source, identity unverified")
@@ -608,7 +581,45 @@ func factoryIdentityLabel(id store.FactoryIdentity, en bool) string {
 	return tr(en, "用户 ", "User ") + id.UserID + " · " + tr(en, "组织 ", "Org ") + id.OrgID
 }
 
-func factoryDirectoryRow(s store.LocalSubSnapshot, isFocused bool, isActive bool, state string, en bool) UIRowItem {
+func factoryAccountRowSubtitle(entry store.FactoryAccount, duplicateLabel bool, en bool) string {
+	var parts []string
+	if entry.Status != "available" {
+		parts = append(parts, factoryCardStatus(entry.Status, en))
+	} else {
+		pools := factoryPools(entry.Quotas, en)
+		for _, p := range pools {
+			if len(p.windows) == 0 {
+				continue
+			}
+			lbl := p.label
+			if lbl == "Droid Core" {
+				lbl = "Core"
+			}
+			parts = append(parts, lbl+" "+factoryLeft(factoryLowest(p.windows)))
+		}
+		if posMoney := positiveMoneyQuotas(entry.Quotas); len(posMoney) > 0 {
+			parts = append(parts, formatQuotaListLocalized(posMoney, en))
+		} else if len(pools) == 0 {
+			if money := extractNumericQuotas(entry.Quotas); len(money) > 0 {
+				parts = append(parts, tr(en, "额外余额 ", "Extra ")+formatQuotaListLocalized(money, en))
+			}
+		}
+	}
+	if duplicateLabel && entry.Identity.OrgID != "" {
+		r := []rune(entry.Identity.OrgID)
+		tail := entry.Identity.OrgID
+		if len(r) > 4 {
+			tail = "…" + string(r[len(r)-4:])
+		}
+		parts = append(parts, tr(en, "组织 ", "Org ")+tail)
+	}
+	if len(parts) == 0 {
+		return factoryIdentityLabel(entry.Identity, en)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func factoryDirectoryRow(s store.LocalSubSnapshot, isFocused bool, view factoryResolvedView, state string, en bool) UIRowItem {
 	summary := factorySummary(s, false, false, false, en)
 	badge := codexFocusBadge(isFocused, en)
 	badgeTone := rowBadgeTone(isFocused, s.Status != "available")
@@ -616,8 +627,13 @@ func factoryDirectoryRow(s store.LocalSubSnapshot, isFocused bool, isActive bool
 		badgeTone = factoryErrorTone(s.Status)
 	}
 	sub := strings.TrimPrefix(s.Name, "Factory · ")
-	if isActive {
+	if view.FollowingActive {
 		sub += " · " + tr(en, "使用中", "Active")
+	} else if view.ManualOverride {
+		sub += " · " + tr(en, "手动展示", "Manual")
+	}
+	if n := len(view.Accounts); n >= 2 {
+		sub += " · " + tr(en, fmt.Sprintf("共 %d 个账号", n), fmt.Sprintf("%d accounts", n))
 	}
 	return UIRowItem{
 		ID:        "dir-local-" + store.FactoryLocalID,
@@ -628,7 +644,7 @@ func factoryDirectoryRow(s store.LocalSubSnapshot, isFocused bool, isActive bool
 		Badge:     badge,
 		BadgeTone: badgeTone,
 		State:     state,
-		Action:    &UIAction{ID: "edit.open", Title: tr(en, "账号", "Accounts"), Style: "quiet", SystemImage: "chevron.right", Payload: map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}},
+		Action:    &UIAction{ID: "edit.open", Title: tr(en, "管理", "Manage"), Style: "quiet", SystemImage: "chevron.right", Payload: map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}},
 	}
 }
 
@@ -637,14 +653,14 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	accounts, a := view.Accounts, view.Selected
 	subtitle := ""
 	if view.FollowingActive {
-		subtitle = tr(en, "自动跟随本机当前使用账号", "Following active local account")
+		subtitle = tr(en, "自动跟随本机当前账号", "Following active local account")
 		if view.LocalActive != nil {
 			if tier := formatFactoryTier(view.LocalActive.Tier); tier != "" {
 				subtitle += " · " + tier
 			}
 		}
 	} else if view.ManualOverride {
-		subtitle = tr(en, "当前为手动切换查看", "Manually viewing another account")
+		subtitle = tr(en, "手动切换展示 · 不改动本机登录", "Manually viewing · local login unchanged")
 	}
 	doc := PageDocument{Title: "Factory", Subtitle: subtitle, HeaderActions: []UIAction{back, factoryAddAction(en, "primary")}, RefreshedAt: a.CheckedAt, Blocks: blocks}
 	if view.LocalActive != nil && view.ActiveAccountID == "" {
@@ -667,13 +683,17 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 		doc.Blocks = append(doc.Blocks, UIBlock{Type: "empty", ID: "factory-empty", Title: tr(en, "尚无 Factory 账号", "No Factory accounts"), Message: tr(en, "添加账号后即可查看额度。", "Add an account to view its quota."), SystemImage: "person.crop.circle"})
 		return doc
 	}
+	labelCounts := map[string]int{}
+	for _, entry := range accounts {
+		labelCounts[entry.Label]++
+	}
 	var rows []UIRowItem
 	for _, entry := range accounts {
 		r := UIRowItem{
 			BadgeTone: "neutral",
 			ID:        "factory-account-" + entry.ID,
 			Title:     entry.Label,
-			Subtitle:  factoryIdentityLabel(entry.Identity, en),
+			Subtitle:  factoryAccountRowSubtitle(entry, labelCounts[entry.Label] > 1, en),
 			Symbol:    "person.crop.circle",
 			State:     activity.factoryAccountState(entry.ID),
 		}
@@ -682,9 +702,13 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 			r.BadgeTone = "success"
 		}
 		if entry.ID == a.ID {
-			r.Value = tr(en, "正在查看", "Viewing")
+			r.Value = tr(en, "当前展示", "Showing")
 		} else {
-			r.Action = &UIAction{ID: "factory.select", Title: tr(en, "查看", "View"), Style: "quiet", Payload: map[string]any{"accountId": entry.ID}}
+			actTitle := tr(en, "切换展示", "Switch")
+			if entry.ID == view.ActiveAccountID {
+				actTitle = tr(en, "恢复跟随", "Follow")
+			}
+			r.Action = &UIAction{ID: "factory.select", Title: actTitle, Style: "secondary", Payload: map[string]any{"accountId": entry.ID}}
 		}
 		rows = append(rows, r)
 	}

@@ -155,14 +155,17 @@ func TestFactoryMultiAccountLifecycle(t *testing.T) {
 	if got := factoryBlock(t, page, "factory-pool-standard").Rows[0].Value; got != "80%" {
 		t.Fatalf("selected wrong quota: %s", got)
 	}
-	jsonContainsAll(t, page, []string{"Droid Core remaining", "Unlimited", "$12.50"}, "$0.00", "13%", "30%")
+	jsonContainsAll(t, factoryBlock(t, page, "factory-pool-standard"), []string{"80%", "Unlimited"}, "13%", "30%")
+	jsonContainsAll(t, factoryBlock(t, page, "factory-pool-core"), []string{"Droid Core remaining"}, "$0.00", "13%", "30%")
+	jsonContainsAll(t, factoryBlock(t, page, "factory-extra"), []string{"$12.50"}, "$0.00")
+	jsonContainsAll(t, factoryBlock(t, page, "factory-accounts").Rows[0], []string{"Standard 30% · Core 13%"})
 	if mb := e.RenderMenuBar(); mb.CompactText != "80%" || !strings.Contains(mb.Tooltip, "Work") {
 		t.Fatalf("pin did not switch: %+v", mb)
 	}
 	main := factoryAction(t, e, "edit.close", nil)
 	jsonContainsAll(t, main, []string{"Factory · Work", "Droid Core 60%", "$12.50"}, keyA, keyB, "Factory · Studio", "30%")
-	jsonContainsAll(t, e.RenderPopover(), []string{"factory.select", "Factory · Work", "$12.50"}, "13%")
-	// Native choice form supplies its account ID in values, unlike the page row.
+	jsonContainsAll(t, e.RenderPopover(), []string{"Factory · Work", "$12.50"}, "13%", "factory.select")
+	// Factory account switching lives inside the Factory page, while values.accountId remains accepted.
 	factoryAction(t, e, "factory.select", map[string]any{"values": map[string]any{"accountId": a}})
 	if e.RenderMenuBar().CompactText != "30%" {
 		t.Fatal("popover selection not reflected in menu bar")
@@ -187,7 +190,8 @@ func TestFactoryMultiAccountLifecycle(t *testing.T) {
 	}
 	page = factoryAction(t, restarted, "edit.open", map[string]any{"focusKind": "local", "localId": store.FactoryLocalID})
 	page = factoryAction(t, restarted, "factory.select", map[string]any{"accountId": a})
-	jsonContainsAll(t, page, []string{"API Key 已失效"}, keyA, keyB, "private diagnostic", "30%", "79%")
+	jsonContainsAll(t, factoryBlock(t, page, "factory-quota-status"), []string{"API Key 已失效"}, keyA, keyB, "private diagnostic", "30%", "79%")
+	jsonContainsAll(t, page, []string{"API Key 已失效"}, keyA, keyB, "private diagnostic", "30%", "factory-pool-")
 	if restarted.RenderMenuBar().CompactText != "—" {
 		t.Fatal("another account's quota appeared on a failed account")
 	}
@@ -357,20 +361,24 @@ func TestFactoryModeAAutoFollowActiveAccountAndManualOverride(t *testing.T) {
 	if mb := e.RenderMenuBar(); mb.CompactText != "80%" || mb.StandardText != "Factory 80%" || !strings.Contains(mb.DetailedText, "Work") || !strings.Contains(mb.Tooltip, "本机使用中") {
 		t.Fatalf("expected Mode A auto-follow Work on menu bar, got %+v", mb)
 	}
-	if !strings.Contains(page.Subtitle, "自动跟随本机当前使用账号") || !strings.Contains(page.Subtitle, "Team") {
+	if !strings.Contains(page.Subtitle, "自动跟随本机当前账号") || !strings.Contains(page.Subtitle, "Team") {
 		t.Fatalf("expected Factory detail subtitle to show auto-follow + Team tier, got %q", page.Subtitle)
 	}
 	acctRows := factoryBlock(t, page, "factory-accounts").Rows
-	if acctRows[1].Badge != "使用中" || acctRows[1].Value != "正在查看" || acctRows[0].Badge != "" {
-		t.Fatalf("expected Work row badged '使用中' and viewing, got %+v", acctRows)
+	if acctRows[1].Badge != "使用中" || acctRows[1].Value != "当前展示" || acctRows[0].Badge != "" {
+		t.Fatalf("expected Work row badged '使用中' and showing, got %+v", acctRows)
+	}
+	if !strings.Contains(acctRows[0].Subtitle, "Standard 30%") || !strings.Contains(acctRows[1].Subtitle, "Standard 80%") {
+		t.Fatalf("expected Factory account rows to show readable quota summaries instead of raw IDs, got %+v", acctRows)
 	}
 
-	// Main page card & directory show Factory · Work with active indicator.
+	// Main page card & directory show Factory · Work with active indicator & total count.
 	mainPage := factoryAction(t, e, "edit.close", nil)
-	jsonContainsAll(t, mainPage, []string{"Factory · Work", "使用中", "Work · 使用中"})
+	jsonContainsAll(t, mainPage, []string{"Factory · Work", "使用中", "Work · 使用中 · 共 2 个账号", "管理"})
 
 	// User switches active account locally in Factory/Droid to person-A!
 	// Advance clock past 2s TTL and simply render popover -> must auto-follow to Studio immediately!
+	// Global popover quick actions must NOT contain a Factory-specific switch button.
 	activeMu.Lock()
 	active = &store.FactoryActiveSession{
 		Identity: store.FactoryIdentity{UserID: "person-A", OrgID: "same-org"},
@@ -381,7 +389,7 @@ func TestFactoryModeAAutoFollowActiveAccountAndManualOverride(t *testing.T) {
 	clock = clock.Add(5 * time.Second)
 
 	pop := e.RenderPopover()
-	jsonContainsAll(t, pop, []string{"Factory · Studio", "使用中", "Studio（使用中）", "选择「使用中」账号将自动跟随本机"})
+	jsonContainsAll(t, pop, []string{"Factory · Studio", "使用中"}, "factory.select", "切换账号")
 	if mb := e.RenderMenuBar(); mb.CompactText != "30%" || !strings.Contains(mb.DetailedText, "Studio") {
 		t.Fatalf("expected auto-follow switch to Studio on menu bar, got %+v", mb)
 	}
@@ -531,33 +539,36 @@ func TestFactorySwitchPopoverRetentionFormDedupAndCrossSurfaceSync(t *testing.T)
 	e.mu.Unlock()
 	e.refreshFactoryLocalActive(true)
 
-	// 1. Popover switch form must NOT contain a redundant 3rd "auto-follow (email)" duplicate choice.
+	// 1. Popover global quick actions must NOT include a Factory-specific "切换账号" button!
 	pop0 := e.RenderPopover()
-	var switchAct *UIAction
 	for _, b := range pop0.Blocks {
 		if b.ID == "pop-quick-actions" {
-			for i := range b.Items.([]UIAction) {
-				act := b.Items.([]UIAction)[i]
+			for _, act := range b.Items.([]UIAction) {
 				if act.ID == "factory.select" {
-					switchAct = &act
+					t.Fatalf("global popover quick actions must not include Factory-only switch button: %+v", b.Items)
 				}
 			}
 		}
 	}
-	if switchAct == nil || switchAct.Form == nil || len(switchAct.Form.Fields) != 1 {
-		t.Fatalf("expected factory.select form in popover, got %+v", switchAct)
+
+	// 2. Factory detail page shows each account's quota directly (no raw userId/orgId clutter)
+	//    and exposes clear secondary switch buttons.
+	detail0 := factoryAction(t, e, "edit.open", map[string]any{"focusKind": "local", "localId": store.FactoryLocalID})
+	fRows := factoryBlock(t, detail0, "factory-accounts").Rows
+	if fRows[0].Subtitle != "Standard 52% · Core 11%" || fRows[1].Subtitle != "Standard 100% · Core 99%" {
+		t.Fatalf("expected quota summaries on Factory account rows, got %+v", fRows)
 	}
-	choices := switchAct.Form.Fields[0].Choices
-	if len(choices) != 2 || choices[0].Value != "fa0" || !strings.Contains(choices[0].Label, "使用中") || choices[1].Value != "fa1" {
-		t.Fatalf("expected exactly 2 deduplicated account choices, got %+v", choices)
-	}
-	if switchAct.Form.Subtitle == "" {
-		t.Fatal("expected explanatory subtitle on factory switch form")
+	if fRows[0].Value != "当前展示" || fRows[1].Action == nil || fRows[1].Action.Title != "切换展示" || fRows[1].Action.Style != "secondary" {
+		t.Fatalf("expected clear '当前展示' and secondary '切换展示' action, got %+v", fRows)
 	}
 
-	// 2. Switching to healthy fa1 via Popover form MUST keep Factory in pop-bento-cards (not vanish into overflow!)
-	//    and label the card with neutral "手动" badge so the user immediately sees the switched account.
-	factoryAction(t, e, "factory.select", map[string]any{"values": map[string]any{"accountId": "fa1"}})
+	// 3. Switching to healthy fa1 from Factory detail page keeps Factory in pop-bento-cards
+	//    with distinguishable email handle and "手动" badge; active row offers "恢复跟随".
+	detailManual := factoryAction(t, e, "factory.select", map[string]any{"accountId": "fa1"})
+	fRowsManual := factoryBlock(t, detailManual, "factory-accounts").Rows
+	if fRowsManual[0].Action == nil || fRowsManual[0].Action.Title != "恢复跟随" || fRowsManual[1].Value != "当前展示" {
+		t.Fatalf("expected active row to offer '恢复跟随' during manual override, got %+v", fRowsManual)
+	}
 	popManual := e.RenderPopover()
 	bento := popManual.Blocks[0].Items.([]UIMetricItem)
 	var factoryCard *UIMetricItem
@@ -569,40 +580,13 @@ func TestFactorySwitchPopoverRetentionFormDedupAndCrossSurfaceSync(t *testing.T)
 	if factoryCard == nil {
 		t.Fatalf("Factory card vanished from pop-bento-cards right after manual switch: %+v", bento)
 	}
-	if factoryCard.Value != "100%" || factoryCard.Badge != "手动" || factoryCard.Detail != "Droid Core 99%" {
+	if factoryCard.Label != "Factory · lo…wo" || factoryCard.Value != "100%" || factoryCard.Badge != "手动" || factoryCard.Detail != "Droid Core 99%" {
 		t.Fatalf("unexpected Factory card after manual switch to fa1: %+v", *factoryCard)
-	}
-
-	// 3. Logged-out + manual override exposes explicit "恢复自动跟随本机账号" recovery option.
-	activeMu.Lock()
-	active = nil
-	activeMu.Unlock()
-	clock = clock.Add(5 * time.Second)
-	popLoggedOut := e.RenderPopover()
-	for _, b := range popLoggedOut.Blocks {
-		if b.ID == "pop-quick-actions" {
-			for _, act := range b.Items.([]UIAction) {
-				if act.ID == "factory.select" {
-					c := act.Form.Fields[0].Choices
-					if len(c) != 3 || c[0].Value != store.FactorySelectAuto {
-						t.Fatalf("expected auto-follow recovery choice when logged out in manual mode, got %+v", c)
-					}
-				}
-			}
-		}
 	}
 
 	// 4. Cross-surface sync: restore local active -> switch to fa1 locally ->
 	//    RenderPopover detects switch, promotes Factory into Bento, AND invalidates "page" without looping.
-	activeMu.Lock()
-	active = &store.FactoryActiveSession{
-		Identity: store.FactoryIdentity{UserID: "u0", OrgID: "org-shared"},
-		Tier:     "pro",
-		Source:   "feature_flags",
-	}
-	activeMu.Unlock()
-	clock = clock.Add(5 * time.Second)
-	factoryAction(t, e, "factory.select", map[string]any{"values": map[string]any{"accountId": "fa0"}})
+	factoryAction(t, e, "factory.select", map[string]any{"accountId": "fa0"})
 	if e.factoryCopy().FollowMode != store.FactoryFollowAuto {
 		t.Fatalf("selecting active account must restore auto-follow, got %q", e.factoryCopy().FollowMode)
 	}
@@ -699,11 +683,14 @@ func TestFactorySwitchPopoverRetentionFormDedupAndCrossSurfaceSync(t *testing.T)
 		t.Fatalf("expected RenderMenuBar local switch to invalidate 'all', got %v", tMB)
 	}
 
-	// 7. Short email prefix appears cleanly on Bento card; long email prefix stays "Factory".
+	// 7. Short & long email handles remain cleanly distinguishable on both compact and full cards.
 	if got := factoryCardLabel("Factory · alice@example.com", true); got != "Factory · alice" {
-		t.Fatalf("expected short email prefix on Factory card, got %q", got)
+		t.Fatalf("expected short email prefix on compact Factory card, got %q", got)
 	}
-	if got := factoryCardLabel("Factory · longaccountone@example.com", true); got != "Factory" {
-		t.Fatalf("expected long email prefix to simplify to 'Factory', got %q", got)
+	if got := factoryCardLabel("Factory · longaccountone@example.com", true); got != "Factory · lo…ne" {
+		t.Fatalf("expected compact abbreviated email handle on Factory card, got %q", got)
+	}
+	if got := factoryCardLabel("Factory · longaccountone@example.com", false); got != "Factory · long…one" {
+		t.Fatalf("expected main-page abbreviated email handle on Factory card, got %q", got)
 	}
 }

@@ -1475,7 +1475,7 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, activity rende
 	for _, ls := range visibleLocalSubscriptions(st, opts, en) {
 		if ls.ID == store.FactoryLocalID {
 			isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
-			rows = append(rows, factoryDirectoryRow(ls, isFocused, factoryView.FollowingActive, activity.factoryAccountState(factoryView.Selected.ID), en))
+			rows = append(rows, factoryDirectoryRow(ls, isFocused, factoryView, activity.factoryAccountState(factoryView.Selected.ID), en))
 			foundFactory = true
 			continue
 		}
@@ -2172,8 +2172,8 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	}
 
 	// The host popover footer already provides a native refresh button (forceRefresh: true);
-	// only render popover-specific quick actions (pin switching / Factory account switching)
-	// with uniform secondary keycap styling.
+	// keep popover quick actions strictly scoped to global plugin-wide actions (menu bar pin).
+	// Provider-specific account switching (e.g. Factory) lives exclusively inside its own detail page.
 	var quickActions []UIAction
 	if countSwitchableFocusTargets(st, opts) >= 2 {
 		quickActions = append(quickActions, UIAction{
@@ -2182,9 +2182,6 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			SystemImage: "menubar.rectangle",
 			Style:       "secondary",
 		})
-	}
-	if len(fView.Accounts) > 1 {
-		quickActions = append(quickActions, factorySwitchAction(fView, en))
 	}
 	if len(quickActions) > 0 {
 		blocks = append(blocks, UIBlock{
