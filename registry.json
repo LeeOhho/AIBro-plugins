@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T14:17:08Z",
+  "updatedAt": "2026-12-11T15:35:24Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -106,15 +106,15 @@
       "id": "com.aibro.plugin.mac-monitor",
       "name": "AI 环境",
       "nameEn": "AI Environment",
-      "version": "2.3.1",
+      "version": "2.3.2",
       "minHostVersion": "1.1.0",
       "summary": "本机 AI 环境自动驾驶中枢：算力与本地模型运行时遥测、MCP 拓扑与孤儿回收、零密钥环境诊断、46 款 AI 应用与 CLI 更新及 AI 空间深度治理。",
       "summaryEn": "Autonomous local AI environment control plane: compute & local runtime telemetry, MCP topology & orphan reclamation, zero-secret diagnostics, 46+ AI app/CLI updates, and deep AI storage governance.",
       "icon": "cpu",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.3.1/mac-monitor-2.3.1-darwin-arm64.tar.gz",
-      "sha256": "c048fdf56bac339ec00b075e44569f0a4ee27071ace26121e67a478f5a2a1447",
-      "sizeBytes": 1129614,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.3.2/mac-monitor-2.3.2-darwin-arm64.tar.gz",
+      "sha256": "c6c92df2cfdb394544e8cc40293255dc34d0172157448a107e72b4ea89e9009a",
+      "sizeBytes": 1204303,
       "capabilities": [
         "companion",
         "ui.page",
