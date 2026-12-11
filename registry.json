@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T06:36:52Z",
+  "updatedAt": "2026-12-11T07:27:22Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.8.1",
+      "version": "1.9.0",
       "minHostVersion": "2.2.0",
-      "summary": "只读监测本机 AI 订阅、Factory 多账号与自定义 API 额度。",
-      "summaryEn": "Track local AI subscriptions, Factory accounts and custom API quotas.",
+      "summary": "监测本机 AI 订阅、Factory 多账号切换与自定义 API 额度。",
+      "summaryEn": "Track local AI subscriptions, switch Factory Droid accounts, and monitor custom API quotas.",
       "icon": "key.horizontal",
       "replaces": [
         "com.aibro.plugin.codex-quota",
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.8.1/ai-subscriptions-1.8.1-darwin-arm64.tar.gz",
-      "sha256": "d2a4c8e5e819c8631d0ce27ff5ddcfe7d0e66ecf3e6d4ee21e72dd35a93684d4",
-      "sizeBytes": 7741595,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.9.0/ai-subscriptions-1.9.0-darwin-arm64.tar.gz",
+      "sha256": "f6f3ecc14a626aafad697b2ce36ea5d20b95e6984325c79569c1422896b9c69b",
+      "sizeBytes": 7855736,
       "capabilities": [
         "quota.codex",
         "quota.api",
@@ -44,15 +44,15 @@
       "permissions": [
         {
           "kind": "local.codexRuntime",
-          "reason": "严格只读监测本机已登录 AI 工具的非钥匙串本地额度，并在用户主动触发时只读扫描本机 AI 工具已配置的自定义 API 地址与 Key（不修改外部文件、不触碰系统钥匙串）"
+          "reason": "监测本机已登录 AI 工具额度；在用户主动触发时只读扫描自定义 API，并通过 macOS 登录钥匙串中 Droid 密钥在内存中读取 Factory 加密登录快照以并行查询额度，及经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不落盘明文令牌）"
         },
         {
           "kind": "network.userConfiguredOrigins",
-          "reason": "向支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，调用诊断由用户触发。不支持本机回环 API 地址。"
+          "reason": "向 Factory 额度与 OAuth 续期接口（api.factory.ai、api.eu.factory.ai、api.workos.com）、支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，不支持本机回环地址。"
         },
         {
           "kind": "secrets.pluginVault",
-          "reason": "通过基座 AES-GCM 加密凭据仓安全保管用户录入的 API Key，插件绝不落盘明文密钥"
+          "reason": "通过基座 AES-GCM 加密凭据仓安全保管用户录入的 API Key 与 Factory 加密登录快照，插件绝不落盘明文密钥"
         },
         {
           "kind": "storage.pluginKV",
