@@ -151,6 +151,7 @@ final class UsageDatabase {
             try execute("PRAGMA query_only=ON")
             try execute("PRAGMA temp_store=MEMORY")
             try execute("PRAGMA cache_size=-16000")
+            try execute("PRAGMA mmap_size=67108864")
             try execute("PRAGMA busy_timeout=1000")
         } catch {
             closed = true

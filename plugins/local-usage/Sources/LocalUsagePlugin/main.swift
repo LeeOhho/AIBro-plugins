@@ -139,6 +139,23 @@ private struct SummaryCacheKey: Hashable {
     let includeProjects: Bool
 }
 
+private struct CachedSummaryEntry {
+    let summary: UsageDashboardSummary
+    let cachedAt: Date
+    let revision: Int64
+    let localDayKey: String
+}
+
+private struct HeatmapCacheKey: Hashable {
+    let source: UsageSource?
+}
+
+private struct CachedHeatmapEntry {
+    let days: [UsageHeatmapDay]
+    let revision: Int64
+    let localDayKey: String
+}
+
 private actor LocalUsageCoordinator {
     private let writer: StdoutLineWriter
     private var monitor: UsageMonitor?
@@ -171,12 +188,32 @@ private actor LocalUsageCoordinator {
     private var isShuttingDown = false
     private var nextHostRequestSeq: Int64 = 0
     private var pendingHostResponses: [String: CheckedContinuation<SendableJSONBox?, Never>] = [:]
-    private var summaryCache: [SummaryCacheKey: (summary: UsageDashboardSummary, cachedAt: Date)] = [:]
+    private var summaryCache: [SummaryCacheKey: CachedSummaryEntry] = [:]
+    private var heatmapCache: [HeatmapCacheKey: CachedHeatmapEntry] = [:]
     private var cacheEpoch: Int64 = 0
-    private let summaryCacheTTL: TimeInterval = 15
+    private var lastVerifiedRevision: Int64?
+    private var lastRevisionCheckedAt: Date = .distantPast
+    /// Rolling 24h boundary advances continuously; refresh at most every 60s when `dataRevision` is unchanged.
+    /// Multi-day windows (`7d` / `30d` / `90d`) and the 91d heatmap stay valid indefinitely until `dataRevision` or local date changes.
+    private let rolling24hCacheTTL: TimeInterval = 60
+    /// Coalesce external-writer revision probes to once per 10s so warm cache hits never wait behind
+    /// background pre-warming on `UsageDashboardReader` (all in-process writes invalidate synchronously).
+    private let revisionProbeInterval: TimeInterval = 10
 
     init(writer: StdoutLineWriter) {
         self.writer = writer
+    }
+
+    private static func localDayKey(for date: Date) -> String {
+        var seconds = time_t(date.timeIntervalSince1970.rounded(.towardZero))
+        var local = tm()
+        localtime_r(&seconds, &local)
+        return String(
+            format: "%04d-%02d-%02d",
+            Int(local.tm_year) + 1900,
+            Int(local.tm_mon) + 1,
+            Int(local.tm_mday)
+        )
     }
 
     private func ensureMonitor(dataDirectory: String?) async throws -> UsageMonitor {
@@ -200,14 +237,17 @@ private actor LocalUsageCoordinator {
         return created
     }
 
-    private func supportsBarsBlock() -> Bool {
-        hostCapabilities.isEmpty || hostCapabilities.contains("ui.bars")
+    private func resolvedHostCapabilities() -> UsageHostCapabilities {
+        UsageHostCapabilities.resolve(hostCapabilities: hostCapabilities, hostVersion: hostVersion)
     }
 
-    /// Persists the period the user last picked asynchronously so tab switches never block on atomic fsync.
-    private func persistActiveWindow() {
+    /// Persists the period and distribution view asynchronously so tab switches never block on atomic fsync.
+    private func persistPreferences() {
         guard let url = preferencesURL else { return }
-        let payload: [String: Any] = ["activeWindow": activeWindow.rawValue]
+        let payload: [String: Any] = [
+            "activeWindow": activeWindow.rawValue,
+            "distributionMode": distributionMode.rawValue,
+        ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
         Task.detached(priority: .utility) {
             try? data.write(to: url, options: [.atomic])
@@ -215,22 +255,64 @@ private actor LocalUsageCoordinator {
         }
     }
 
-    /// Reads back the remembered period; anything unreadable falls back to the
-    /// caller's default instead of failing the handshake.
-    private func restoredActiveWindow(fallback: UsageDashboardWindow) -> UsageDashboardWindow {
+    /// Reads back remembered UI choices; anything unreadable falls back safely instead of failing handshake.
+    private func restorePreferences(fallbackWindow: UsageDashboardWindow) {
+        activeWindow = fallbackWindow
+        distributionMode = .tools
         guard let url = preferencesURL,
               let data = try? Data(contentsOf: url),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let raw = root["activeWindow"] as? String,
-              let parsed = UsageDashboardWindow(rawValue: raw) else {
-            return fallback
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
         }
-        return parsed
+        if let rawWin = root["activeWindow"] as? String,
+           let parsedWin = UsageDashboardWindow(rawValue: rawWin) {
+            activeWindow = parsedWin
+        }
+        if let rawDist = root["distributionMode"] as? String,
+           let parsedDist = UsageDistributionMode(rawValue: rawDist) {
+            distributionMode = parsedDist
+        }
     }
 
     private func invalidateSummaryCache() {
         cacheEpoch &+= 1
         summaryCache.removeAll(keepingCapacity: true)
+        heatmapCache.removeAll(keepingCapacity: true)
+        lastVerifiedRevision = nil
+        lastRevisionCheckedAt = .distantPast
+    }
+
+    private func probeLiveRevisionIfDue(now: Date) async -> Int64? {
+        if let verified = lastVerifiedRevision,
+           now.timeIntervalSince(lastRevisionCheckedAt) < revisionProbeInterval {
+            return verified
+        }
+        guard let reader = dashboardReader else { return nil }
+        let rev = try? await reader.currentDataRevision()
+        if let rev {
+            lastVerifiedRevision = rev
+            lastRevisionCheckedAt = Date.now
+        }
+        return rev
+    }
+
+    private func isCachedSummaryValid(
+        _ entry: CachedSummaryEntry,
+        window: UsageDashboardWindow,
+        liveRevision: Int64?,
+        now: Date,
+        todayKey: String
+    ) -> Bool {
+        if let liveRevision, entry.revision != liveRevision {
+            return false
+        }
+        if entry.localDayKey != todayKey {
+            return false
+        }
+        if window == .hours24 {
+            return now.timeIntervalSince(entry.cachedAt) < rolling24hCacheTTL
+        }
+        return true
     }
 
     private func cachedSummary(
@@ -242,10 +324,12 @@ private actor LocalUsageCoordinator {
     ) async throws -> UsageDashboardSummary {
         let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects)
         let now = Date.now
-        if !bypassCache,
-           let cached = summaryCache[key],
-           now.timeIntervalSince(cached.cachedAt) < summaryCacheTTL {
-            return cached.summary
+        let todayKey = Self.localDayKey(for: now)
+        if !bypassCache, let cached = summaryCache[key] {
+            let liveRev = await probeLiveRevisionIfDue(now: now)
+            if isCachedSummaryValid(cached, window: window, liveRevision: liveRev, now: now, todayKey: todayKey) {
+                return cached.summary
+            }
         }
         let readEpoch = cacheEpoch
         let fresh: UsageDashboardSummary
@@ -265,31 +349,94 @@ private actor LocalUsageCoordinator {
             )
         }
         if readEpoch == cacheEpoch {
-            summaryCache[key] = (fresh, Date.now)
+            summaryCache[key] = CachedSummaryEntry(
+                summary: fresh,
+                cachedAt: Date.now,
+                revision: fresh.dataRevision,
+                localDayKey: todayKey
+            )
+            lastVerifiedRevision = fresh.dataRevision
+            lastRevisionCheckedAt = Date.now
         }
         return fresh
     }
 
-    /// Pre-warms the other 2 time windows (`24h` / `7d` / `30d`) on the WAL read-only connection so
-    /// switching periods in the popover or main page hits in-memory cache immediately (~0.01ms).
+    private func cachedHeatmap(
+        monitor: UsageMonitor,
+        source: UsageSource?,
+        bypassCache: Bool = false
+    ) async -> [UsageHeatmapDay] {
+        guard resolvedHostCapabilities().supportsHeatmap else { return [] }
+        let key = HeatmapCacheKey(source: source)
+        let now = Date.now
+        let todayKey = Self.localDayKey(for: now)
+        let liveRev = await probeLiveRevisionIfDue(now: now)
+        if !bypassCache,
+           let cached = heatmapCache[key],
+           cached.localDayKey == todayKey,
+           (liveRev == nil || cached.revision == liveRev) {
+            return cached.days
+        }
+        let readEpoch = cacheEpoch
+        let fresh: [UsageHeatmapDay]
+        if let reader = dashboardReader {
+            fresh = (try? await reader.dailyHeatmap(days: 91, source: source, now: now)) ?? []
+        } else {
+            fresh = (try? await monitor.dailyHeatmap(days: 91, source: source, now: now)) ?? []
+        }
+        if readEpoch == cacheEpoch, !fresh.isEmpty {
+            let rev: Int64
+            if let liveRev {
+                rev = liveRev
+            } else if let reader = dashboardReader {
+                rev = (try? await reader.currentDataRevision()) ?? 0
+            } else {
+                rev = 0
+            }
+            heatmapCache[key] = CachedHeatmapEntry(days: fresh, revision: rev, localDayKey: todayKey)
+            lastVerifiedRevision = rev
+            lastRevisionCheckedAt = Date.now
+        }
+        return fresh
+    }
+
+    /// Pre-warms sibling time windows (`24h` / `7d` / `30d` / `90d`) and the 91-day heatmap on the WAL
+    /// read-only connection so switching periods or opening the main page hits memory immediately (< 0.1ms).
     private func scheduleSiblingWindowPrewarm() {
         guard !isShuttingDown, let reader = dashboardReader else { return }
         prewarmTask?.cancel()
         let targets = UsageDashboardWindow.allCases.filter { $0 != activeWindow }
+        let shouldPrewarmHeatmap = resolvedHostCapabilities().supportsHeatmap
         let readEpoch = cacheEpoch
         prewarmTask = Task(priority: .utility) { [weak self] in
+            // Yield briefly so an immediate post-handshake `page.render` / `popover.render`
+            // never queues behind background pre-warming on `UsageDashboardReader`.
+            try? await Task.sleep(for: .milliseconds(120))
+            if Task.isCancelled { return }
+            if shouldPrewarmHeatmap, let self {
+                let alreadyWarm = await self.isHeatmapCached(source: nil)
+                if !alreadyWarm {
+                    let now = Date.now
+                    if let days = try? await reader.dailyHeatmap(days: 91, source: nil, now: now),
+                       !days.isEmpty {
+                        let rev = (try? await reader.currentDataRevision()) ?? 0
+                        await self.storePrewarmedHeatmap(days, revision: rev, todayKey: Self.localDayKey(for: now), epoch: readEpoch)
+                    }
+                }
+            }
             for window in targets {
                 if Task.isCancelled { return }
                 guard let self else { return }
                 let alreadyWarm = await self.isSummaryCached(window: window)
                 if alreadyWarm { continue }
+                let now = Date.now
                 if let summary = try? await reader.dashboardSummary(
                     window: window,
                     source: nil,
                     includeProjects: false,
-                    now: Date.now
+                    now: now
                 ) {
-                    await self.storePrewarmedSummary(summary, for: window, epoch: readEpoch)
+                    await self.storePrewarmedSummary(summary, for: window, todayKey: Self.localDayKey(for: now), epoch: readEpoch)
                 }
             }
         }
@@ -298,13 +445,25 @@ private actor LocalUsageCoordinator {
     private func isSummaryCached(window: UsageDashboardWindow) -> Bool {
         let key = SummaryCacheKey(window: window, source: nil, includeProjects: false)
         guard let cached = summaryCache[key] else { return false }
-        return Date.now.timeIntervalSince(cached.cachedAt) < summaryCacheTTL
+        let now = Date.now
+        return isCachedSummaryValid(cached, window: window, liveRevision: nil, now: now, todayKey: Self.localDayKey(for: now))
     }
 
-    private func storePrewarmedSummary(_ summary: UsageDashboardSummary, for window: UsageDashboardWindow, epoch: Int64) {
+    private func isHeatmapCached(source: UsageSource?) -> Bool {
+        let key = HeatmapCacheKey(source: source)
+        guard let cached = heatmapCache[key] else { return false }
+        return cached.localDayKey == Self.localDayKey(for: Date.now)
+    }
+
+    private func storePrewarmedSummary(_ summary: UsageDashboardSummary, for window: UsageDashboardWindow, todayKey: String, epoch: Int64) {
         guard !isShuttingDown, epoch == cacheEpoch else { return }
         let key = SummaryCacheKey(window: window, source: nil, includeProjects: false)
-        summaryCache[key] = (summary, Date.now)
+        summaryCache[key] = CachedSummaryEntry(summary: summary, cachedAt: Date.now, revision: summary.dataRevision, localDayKey: todayKey)
+    }
+
+    private func storePrewarmedHeatmap(_ days: [UsageHeatmapDay], revision: Int64, todayKey: String, epoch: Int64) {
+        guard !isShuttingDown, epoch == cacheEpoch else { return }
+        heatmapCache[HeatmapCacheKey(source: nil)] = CachedHeatmapEntry(days: days, revision: revision, localDayKey: todayKey)
     }
 
     private func responseIDString(from raw: Any?) -> String? {
@@ -682,7 +841,7 @@ private actor LocalUsageCoordinator {
                 let dataDir = params["dataDirectory"] as? String
                 let owner = try await ensureMonitor(dataDirectory: dataDir)
                 // The remembered in-page choice wins over the optionsSchema default.
-                activeWindow = restoredActiveWindow(fallback: options.defaultWindow)
+                restorePreferences(fallbackWindow: options.defaultWindow)
                 writer.writeResponse(id: id, result: [
                     "protocolVersion": 1,
                     "pluginID": kPluginID,
@@ -718,12 +877,14 @@ private actor LocalUsageCoordinator {
                 lastUserInteractionAt = .now
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let summary = try await cachedSummary(monitor: owner, window: activeWindow, source: nil)
+                let caps = resolvedHostCapabilities()
                 let doc = UsageDeclarativePresenter.popoverDocument(
                     summary: summary,
                     locale: locale,
                     isRefreshing: isRefreshing,
-                    supportsRowIndent: UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: hostVersion),
-                    scanState: scanState
+                    supportsRowIndent: caps.supportsRowIndent,
+                    scanState: scanState,
+                    capabilities: caps
                 )
                 writer.writeResponse(id: id, result: doc)
 
@@ -740,14 +901,18 @@ private actor LocalUsageCoordinator {
                     source: focusedTool,
                     includeProjects: distributionMode == .projects
                 )
+                let caps = resolvedHostCapabilities()
+                let heatmapDays = await cachedHeatmap(monitor: owner, source: focusedTool)
                 let doc = UsageDeclarativePresenter.pageDocument(
                     summary: summary,
                     locale: locale,
-                    supportsBarsBlock: supportsBarsBlock(),
+                    supportsBarsBlock: caps.supportsBarsBlock,
                     isRefreshing: isRefreshing,
                     modelsExpanded: modelsExpanded,
                     distributionMode: distributionMode,
-                    scanState: scanState
+                    scanState: scanState,
+                    heatmapDays: heatmapDays,
+                    capabilities: caps
                 )
                 writer.writeResponse(id: id, result: doc)
 
@@ -842,24 +1007,31 @@ private actor LocalUsageCoordinator {
         case "window.24h":
             activeWindow = .hours24
             modelsExpanded = false
-            persistActiveWindow()
+            persistPreferences()
             invalidatePopover = true
         case "window.7d":
             activeWindow = .days7
             modelsExpanded = false
-            persistActiveWindow()
+            persistPreferences()
             invalidatePopover = true
         case "window.30d":
             activeWindow = .days30
             modelsExpanded = false
-            persistActiveWindow()
+            persistPreferences()
+            invalidatePopover = true
+        case "window.90d":
+            activeWindow = .days90
+            modelsExpanded = false
+            persistPreferences()
             invalidatePopover = true
         case "models.toggleExpand":
             modelsExpanded.toggle()
         case "distribution.projects":
             distributionMode = .projects
+            persistPreferences()
         case "distribution.tools":
             distributionMode = .tools
+            persistPreferences()
         case "filter.clear":
             focusedTool = nil
             modelsExpanded = false
@@ -885,14 +1057,18 @@ private actor LocalUsageCoordinator {
             source: focusedTool,
             includeProjects: distributionMode == .projects
         )
+        let caps = resolvedHostCapabilities()
+        let heatmapDays = await cachedHeatmap(monitor: monitor, source: focusedTool)
         return UsageDeclarativePresenter.pageDocument(
             summary: pageSummary,
             locale: locale,
-            supportsBarsBlock: supportsBarsBlock(),
+            supportsBarsBlock: caps.supportsBarsBlock,
             isRefreshing: isRefreshing,
             modelsExpanded: modelsExpanded,
             distributionMode: distributionMode,
-            scanState: scanState
+            scanState: scanState,
+            heatmapDays: heatmapDays,
+            capabilities: caps
         )
     }
 }

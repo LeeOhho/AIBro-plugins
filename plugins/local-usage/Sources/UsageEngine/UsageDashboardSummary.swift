@@ -7,6 +7,7 @@ public enum UsageDashboardWindow: String, CaseIterable, Codable, Sendable {
     case hours24 = "24h"
     case days7 = "7d"
     case days30 = "30d"
+    case days90 = "90d"
 
     public func interval(now: Date, calendar: Calendar = .current) -> (start: Date, end: Date) {
         switch self {
@@ -20,7 +21,37 @@ public enum UsageDashboardWindow: String, CaseIterable, Codable, Sendable {
             let today = calendar.startOfDay(for: now)
             let start = calendar.date(byAdding: .day, value: -29, to: today) ?? now.addingTimeInterval(-30 * 86_400)
             return (start, now)
+        case .days90:
+            let today = calendar.startOfDay(for: now)
+            let start = calendar.date(byAdding: .day, value: -89, to: today) ?? now.addingTimeInterval(-90 * 86_400)
+            return (start, now)
         }
+    }
+}
+
+public struct UsageSpeedTrendPoint: Equatable, Sendable {
+    public var label: String
+    public var tokensPerSecond: Double
+
+    public init(label: String, tokensPerSecond: Double) {
+        self.label = label
+        self.tokensPerSecond = tokensPerSecond
+    }
+}
+
+public struct UsageHeatmapDay: Equatable, Sendable {
+    public var dateKey: String
+    public var label: String
+    public var totalTokens: Int64
+    public var requests: Int64
+    public var level: Int
+
+    public init(dateKey: String, label: String, totalTokens: Int64 = 0, requests: Int64 = 0, level: Int = 0) {
+        self.dateKey = dateKey
+        self.label = label
+        self.totalTokens = totalTokens
+        self.requests = requests
+        self.level = level
     }
 }
 
@@ -165,6 +196,7 @@ public struct UsageDashboardSummary: Sendable {
     public var totalRequests: Int64
     public var overallSpeed: UsageSpeedMetric?
     public var speedTrend: [Double]
+    public var speedTrendPoints: [UsageSpeedTrendPoint]
     public var trendBuckets: [UsageTrendBucket]
     public var models: [UsageModelSummaryRow]
     public var tools: [UsageToolGroupRow]
@@ -196,6 +228,7 @@ public struct UsageDashboardSummary: Sendable {
         totalRequests: Int64,
         overallSpeed: UsageSpeedMetric?,
         speedTrend: [Double] = [],
+        speedTrendPoints: [UsageSpeedTrendPoint] = [],
         trendBuckets: [UsageTrendBucket],
         models: [UsageModelSummaryRow],
         tools: [UsageToolGroupRow],
@@ -214,6 +247,7 @@ public struct UsageDashboardSummary: Sendable {
         self.totalRequests = totalRequests
         self.overallSpeed = overallSpeed
         self.speedTrend = speedTrend
+        self.speedTrendPoints = speedTrendPoints
         self.trendBuckets = trendBuckets
         self.models = models
         self.tools = tools
@@ -225,10 +259,43 @@ public struct UsageDashboardSummary: Sendable {
 }
 
 extension UsageDatabase {
-    /// Fast aggregated query tailored for the Magpie-inspired declarative UI and grouped menu bar popover.
-    /// For `.hours24`, queries exact rolling 24 hours from `usage_selected_events` (indexed by `ts`) across
-    /// 24 equal-width 60-minute rolling slices so bar #0 never absorbs >60m and bar #23 never drops to 0 at :01;
-    /// for `.days7` / `.days30`, queries `usage_model_rollups` so sealed history (>14 days) is included seamlessly.
+    /// Reads only `usage_control.revision` and `usage_config` (skipping the 3-table `UNION ALL`
+    /// future-timestamp scan and unused `roots` query) for sub-millisecond dashboard snapshots.
+    func currentDataRevision() throws -> Int64 {
+        try scalar("SELECT revision FROM usage_control WHERE id=1")
+    }
+
+    private func dashboardStatus() throws -> (revision: Int64, sources: [UsageSourceStatus]) {
+        let revision = try currentDataRevision()
+        var configBySource: [String: UsageSourceStatus] = [:]
+        let cfgStmt = try prepare("SELECT source, state FROM usage_config")
+        defer { sqlite3_finalize(cfgStmt) }
+        while sqlite3_step(cfgStmt) == SQLITE_ROW {
+            let srcKey = text(cfgStmt, 0)
+            let rawState = text(cfgStmt, 1)
+            if let decoded = try? jsonDecoder.decode(UsageSourceStatus.self, from: Data(rawState.utf8)) {
+                configBySource[srcKey] = decoded
+            }
+        }
+        let sources = UsageSource.allCases.map {
+            configBySource[$0.rawValue] ?? UsageSourceStatus(source: $0)
+        }
+        return (revision, sources)
+    }
+
+    /// O(1) probe: returns `true` only if the user explicitly excluded a duplicate Codex copy.
+    /// When `false` (the 99.9% case), `.hours24` queries hit `usage_events` directly without
+    /// evaluating `usage_selected_events`'s per-row correlated `usage_membership` subqueries.
+    private func hasExcludedFileSelections() throws -> Bool {
+        let stmt = try prepare("SELECT 1 FROM usage_file_selection WHERE included=0 LIMIT 1")
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
+    /// Fast aggregated query tailored for the declarative UI and grouped menu bar popover.
+    /// For `.hours24`, queries exact rolling 24 hours (direct `usage_events` fast-path when no
+    /// excluded file copies exist) across 24 equal-width 60-minute slices; for `.days7` / `.days30`
+    /// / `.days90`, queries `usage_model_rollups` so sealed history (up to 92 days) is included seamlessly.
     func dashboardSummary(
         window: UsageDashboardWindow,
         sourceFilter: UsageSource? = nil,
@@ -236,12 +303,13 @@ extension UsageDatabase {
         now: Date,
         calendar: Calendar = .current
     ) throws -> UsageDashboardSummary {
-        let status = try statusSnapshot(now: now)
-        let revision = status.dataRevision ?? 0
+        let status = try dashboardStatus()
+        let revision = status.revision
         let bounds = window.interval(now: now, calendar: calendar)
         let historyFloor = Self.historyStart(now)
         let startTs = max(historyFloor, bounds.start.timeIntervalSince1970)
         let endTs = now.timeIntervalSince1970 + 0.001
+        let hasExcludedFiles = (window == .hours24) ? (try hasExcludedFileSelections()) : false
 
         struct Accum {
             var input: Int64 = 0
@@ -309,8 +377,13 @@ extension UsageDatabase {
                 )
                 buckets.append(UsageTrendBucket(start: startDate, label: label, tooltipPrefix: tip))
             }
-        case .days7, .days30:
-            let dayCount = window == .days7 ? 7 : 30
+        case .days7, .days30, .days90:
+            let dayCount = switch window {
+            case .days7: 7
+            case .days30: 30
+            case .days90: 90
+            case .hours24: 1
+            }
             let today = calendar.startOfDay(for: now)
             buckets.reserveCapacity(dayCount)
             dayStarts.reserveCapacity(dayCount)
@@ -321,7 +394,7 @@ extension UsageDatabase {
                 let y = comps.year ?? 1970
                 let m = comps.month ?? 1
                 let d = comps.day ?? 1
-                let label = dayCount <= 7 ? String(format: "%d/%d", m, d) : String(format: "%02d", d)
+                let label = (dayCount == 30) ? String(format: "%02d", d) : String(format: "%d/%d", m, d)
                 let tip = String(format: "%02d-%02d", m, d)
                 buckets.append(UsageTrendBucket(start: day, label: label, tooltipPrefix: tip))
                 dayStarts.append(day.timeIntervalSince1970)
@@ -333,11 +406,12 @@ extension UsageDatabase {
         // Execute exact SQL aggregation
         let statement: OpaquePointer
         if window == .hours24 {
+            let sourceTable = hasExcludedFiles ? "usage_selected_events" : "usage_events"
             statement = try prepare("""
                 SELECT source, model, CAST((ts - ?) / 3600 AS INTEGER) AS bidx,
                        SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),
                        SUM(COALESCE(reasoning, 0)), SUM(CASE WHEN reasoning IS NOT NULL THEN 1 ELSE 0 END), COUNT(*)
-                FROM usage_selected_events
+                FROM \(sourceTable)
                 WHERE ts >= ? AND ts <= ? AND source <> ?
                 GROUP BY source, model, bidx
                 """, [String(rolling24StartTs), String(startTs), String(endTs), UsageSource.cindy.rawValue])
@@ -419,13 +493,15 @@ extension UsageDatabase {
             }
         }
 
-        // Single-pass indexed speed telemetry: computes per-tool/model speed AND chronological speedTrend together.
+        // Single-pass indexed speed telemetry: computes per-tool/model speed AND labeled chronological speedTrend together.
+        let hourLabels = (window == .hours24) ? buckets.map(\.tooltipPrefix) : []
         let speedTelemetry = try dashboardSpeedTelemetry(
             window: window,
             sourceFilter: sourceFilter,
             startTs: startTs,
             endTs: endTs,
             rolling24StartTs: rolling24StartTs,
+            hourLabels: hourLabels,
             dayStarts: dayStarts,
             dayKeys: dayKeys,
             nextDayBoundary: nextDayBoundary
@@ -433,14 +509,16 @@ extension UsageDatabase {
         let speedBySourceModel = speedTelemetry.bySourceModel
         let speedByModel = speedTelemetry.byModel
         let overallSpeed = speedTelemetry.overall
-        let speedTrend = speedTelemetry.trend
+        let speedTrendPoints = speedTelemetry.trendPoints
+        let speedTrend = speedTrendPoints.map(\.tokensPerSecond)
 
         // Equal-length preceding period total for factual period-over-period delta
         let previousPeriodTotalTokens = try previousPeriodTotal(
             window: window,
             sourceFilter: sourceFilter,
             currentStartTs: startTs,
-            historyFloor: historyFloor
+            historyFloor: historyFloor,
+            hasExcludedFiles: hasExcludedFiles
         )
 
         // On-demand project breakdown (O(1) EXISTS check in default Tools view; full aggregation only in Projects view)
@@ -451,7 +529,8 @@ extension UsageDatabase {
                 window: window,
                 sourceFilter: sourceFilter,
                 startTs: startTs,
-                endTs: endTs
+                endTs: endTs,
+                hasExcludedFiles: hasExcludedFiles
             )
             hasProjects = !projects.isEmpty
         } else {
@@ -460,7 +539,8 @@ extension UsageDatabase {
                 window: window,
                 sourceFilter: sourceFilter,
                 startTs: startTs,
-                endTs: endTs
+                endTs: endTs,
+                hasExcludedFiles: hasExcludedFiles
             )
         }
 
@@ -517,9 +597,6 @@ extension UsageDatabase {
             lhs.tokens.total == rhs.tokens.total ? lhs.source.title < rhs.source.title : lhs.tokens.total > rhs.tokens.total
         }
 
-        // Include custom root projections for source management view
-        let roots = try configuredRootsSummary()
-
         return UsageDashboardSummary(
             window: window,
             sourceFilter: sourceFilter,
@@ -531,13 +608,14 @@ extension UsageDatabase {
             totalRequests: totalAccum.requests,
             overallSpeed: overallSpeed.samples > 0 ? overallSpeed : nil,
             speedTrend: speedTrend,
+            speedTrendPoints: speedTrendPoints,
             trendBuckets: buckets,
             models: modelRows,
             tools: toolRows,
             projects: projects,
             hasProjects: hasProjects,
             sources: status.sources,
-            roots: roots
+            roots: []
         )
     }
 
@@ -562,22 +640,24 @@ extension UsageDatabase {
         var bySourceModel: [String: UsageSpeedMetric] = [:]
         var byModel: [String: UsageSpeedMetric] = [:]
         var overall = UsageSpeedMetric()
-        var trend: [Double] = []
+        var trendPoints: [UsageSpeedTrendPoint] = []
     }
 
     /// Single-pass indexed scan over `usage_speed` (via `usage_speed_time`) + `usage_speed_rollups`
-    /// that simultaneously builds per-source/model aggregates and the chronological `speedTrend` curve.
+    /// that simultaneously builds per-source/model aggregates and the labeled chronological `speedTrendPoints` curve.
     private func dashboardSpeedTelemetry(
         window: UsageDashboardWindow,
         sourceFilter: UsageSource?,
         startTs: Double,
         endTs: Double,
         rolling24StartTs: Double,
+        hourLabels: [String],
         dayStarts: [Double],
         dayKeys: [String],
         nextDayBoundary: Double
     ) throws -> DashboardSpeedTelemetry {
         struct SpeedBucket {
+            var label: String
             var output: Int64 = 0
             var decodeMs: Int64 = 0
             var tps: Double? {
@@ -588,7 +668,7 @@ extension UsageDatabase {
 
         var result = DashboardSpeedTelemetry()
         var trendBuckets: [String: SpeedBucket] = [:]
-        var sampleSpeeds: [Double] = []
+        var samplePoints: [UsageSpeedTrendPoint] = []
         var dayCursor = 0
 
         func accumulateSummary(
@@ -621,16 +701,25 @@ extension UsageDatabase {
             }
         }
 
+        @inline(__always)
+        func shortDayLabel(_ dayKey: String) -> String {
+            dayKey.count == 10 ? String(dayKey.dropFirst(5)) : dayKey
+        }
+
+        let detailSourceClause = sourceFilter == nil ? "" : " AND source = ?"
+        var detailArgs = [String(startTs), String(endTs)]
+        if let sourceFilter { detailArgs.append(sourceFilter.rawValue) }
+        // Single extraction of `firstTokenMilliseconds` (checked via SQLITE_NULL) eliminates 2 redundant
+        // `json_extract` evaluations per row compared to CASE WHEN ... IS NULL THEN ... ELSE ... END.
         let detailStmt = try prepare("""
             SELECT source, ts, json_extract(state,'$.model'),
                    json_extract(state,'$.outputTokens'),
                    json_extract(state,'$.decodeMilliseconds'),
-                   CASE WHEN json_extract(state,'$.firstTokenMilliseconds') IS NULL THEN 0 ELSE json_extract(state,'$.firstTokenMilliseconds') END,
-                   CASE WHEN json_extract(state,'$.firstTokenMilliseconds') IS NULL THEN 0 ELSE 1 END
+                   json_extract(state,'$.firstTokenMilliseconds')
             FROM usage_speed
-            WHERE ts >= ? AND ts <= ?
+            WHERE ts >= ? AND ts <= ?\(detailSourceClause)
             ORDER BY ts ASC
-            """, [String(startTs), String(endTs)])
+            """, detailArgs)
         defer { sqlite3_finalize(detailStmt) }
 
         while sqlite3_step(detailStmt) == SQLITE_ROW {
@@ -639,8 +728,9 @@ extension UsageDatabase {
             let model = text(detailStmt, 2)
             let output = sqlite3_column_int64(detailStmt, 3)
             let decodeMs = sqlite3_column_int64(detailStmt, 4)
-            let ttft = sqlite3_column_int64(detailStmt, 5)
-            let ttftCount = sqlite3_column_int64(detailStmt, 6)
+            let hasTTFT = sqlite3_column_type(detailStmt, 5) != SQLITE_NULL
+            let ttft = hasTTFT ? sqlite3_column_int64(detailStmt, 5) : 0
+            let ttftCount: Int64 = hasTTFT ? 1 : 0
 
             accumulateSummary(
                 source: source,
@@ -654,22 +744,32 @@ extension UsageDatabase {
 
             guard sourceFilter == nil || source == sourceFilter?.rawValue,
                   output > 0, decodeMs > 0 else { continue }
-            sampleSpeeds.append(Double(output) / (Double(decodeMs) / 1_000.0))
+            let sampleTPS = Double(output) / (Double(decodeMs) / 1_000.0)
 
             let key: String
+            let label: String
             if window == .hours24 {
                 let idx = min(23, max(0, Int(floor((ts - rolling24StartTs) / 3_600.0))))
                 key = String(format: "%02d", idx)
+                if idx < hourLabels.count {
+                    let full = hourLabels[idx]
+                    label = full.count >= 5 ? String(full.prefix(5)) : full
+                } else {
+                    label = "\(key):00"
+                }
             } else if !dayStarts.isEmpty && ts >= dayStarts[0] && ts < nextDayBoundary {
                 // Rows arrive in `ts ASC` order via `usage_speed_time`; advance cursor in O(1) amortized.
                 while dayCursor + 1 < dayStarts.count && ts >= dayStarts[dayCursor + 1] {
                     dayCursor += 1
                 }
                 key = dayKeys[dayCursor]
+                label = shortDayLabel(key)
             } else {
                 key = Self.speedDayKey(Date(timeIntervalSince1970: ts))
+                label = shortDayLabel(key)
             }
-            var bucket = trendBuckets[key] ?? SpeedBucket()
+            samplePoints.append(UsageSpeedTrendPoint(label: label, tokensPerSecond: sampleTPS))
+            var bucket = trendBuckets[key] ?? SpeedBucket(label: label)
             bucket.output &+= output
             bucket.decodeMs &+= decodeMs
             trendBuckets[key] = bucket
@@ -677,12 +777,15 @@ extension UsageDatabase {
 
         if window != .hours24 {
             let startDay = Self.speedDayKey(Date(timeIntervalSince1970: startTs))
+            let rollupSourceClause = sourceFilter == nil ? "" : " AND source = ?"
+            var rollupArgs = [startDay]
+            if let sourceFilter { rollupArgs.append(sourceFilter.rawValue) }
             let rollupStmt = try prepare("""
                 SELECT source, day, model, output, decode, ttft_sum, ttft_count, samples
                 FROM usage_speed_rollups
-                WHERE day >= ?
+                WHERE day >= ?\(rollupSourceClause)
                 ORDER BY day ASC
-                """, [startDay])
+                """, rollupArgs)
             defer { sqlite3_finalize(rollupStmt) }
 
             while sqlite3_step(rollupStmt) == SQLITE_ROW {
@@ -707,18 +810,22 @@ extension UsageDatabase {
 
                 guard sourceFilter == nil || source == sourceFilter?.rawValue,
                       output > 0, decodeMs > 0 else { continue }
-                var bucket = trendBuckets[day] ?? SpeedBucket()
+                var bucket = trendBuckets[day] ?? SpeedBucket(label: shortDayLabel(day))
                 bucket.output &+= output
                 bucket.decodeMs &+= decodeMs
                 trendBuckets[day] = bucket
             }
         }
 
-        let bucketedSeries = trendBuckets.keys.sorted().compactMap { trendBuckets[$0]?.tps }
+        let maxTrendPoints = (window == .days90) ? 90 : (window == .days30 ? 30 : 24)
+        let bucketedSeries: [UsageSpeedTrendPoint] = trendBuckets.keys.sorted().compactMap { key in
+            guard let bucket = trendBuckets[key], let tps = bucket.tps else { return nil }
+            return UsageSpeedTrendPoint(label: bucket.label, tokensPerSecond: tps)
+        }
         if bucketedSeries.count >= 2 {
-            result.trend = Array(bucketedSeries.suffix(24))
-        } else if sampleSpeeds.count >= 2 {
-            result.trend = Array(sampleSpeeds.suffix(24))
+            result.trendPoints = Array(bucketedSeries.suffix(maxTrendPoints))
+        } else if samplePoints.count >= 2 {
+            result.trendPoints = Array(samplePoints.suffix(60))
         }
         return result
     }
@@ -727,20 +834,33 @@ extension UsageDatabase {
         window: UsageDashboardWindow,
         sourceFilter: UsageSource?,
         startTs: Double,
-        endTs: Double
+        endTs: Double,
+        hasExcludedFiles: Bool
     ) throws -> Bool {
-        let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
         var args: [String]
         let sql: String
         if window == .hours24 {
             args = [String(startTs), String(endTs), UsageSource.cindy.rawValue]
             if let sourceFilter { args.append(sourceFilter.rawValue) }
-            sql = """
-                SELECT 1 FROM usage_selected_events
-                WHERE ts >= ? AND ts <= ? AND source <> ?\(sourceClause) AND project <> ''
-                LIMIT 1
-                """
+            if hasExcludedFiles {
+                let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
+                sql = """
+                    SELECT 1 FROM usage_selected_events
+                    WHERE ts >= ? AND ts <= ? AND source <> ?\(sourceClause) AND project <> ''
+                    LIMIT 1
+                    """
+            } else {
+                let sourceClause = sourceFilter == nil ? "" : " AND e.source = ?"
+                sql = """
+                    SELECT 1 FROM usage_events e
+                    INNER JOIN usage_annotations a ON e.source = a.source AND e.id = a.id
+                    WHERE e.ts >= ? AND e.ts <= ? AND e.source <> ?\(sourceClause)
+                      AND a.project IS NOT NULL AND a.project <> ''
+                    LIMIT 1
+                    """
+            }
         } else {
+            let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
             let startBucket = floor(startTs / 900.0) * 900.0
             let endBucket = floor(endTs / 900.0) * 900.0
             args = [String(startBucket), String(endBucket), UsageSource.cindy.rawValue]
@@ -760,22 +880,37 @@ extension UsageDatabase {
         window: UsageDashboardWindow,
         sourceFilter: UsageSource?,
         startTs: Double,
-        endTs: Double
+        endTs: Double,
+        hasExcludedFiles: Bool
     ) throws -> [UsageProjectSummaryRow] {
-        let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
         var args: [String]
         let sql: String
         if window == .hours24 {
             args = [String(startTs), String(endTs), UsageSource.cindy.rawValue]
             if let sourceFilter { args.append(sourceFilter.rawValue) }
-            sql = """
-                SELECT project, SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),
-                       SUM(COALESCE(reasoning, 0)), SUM(CASE WHEN reasoning IS NOT NULL THEN 1 ELSE 0 END), COUNT(*)
-                FROM usage_selected_events
-                WHERE ts >= ? AND ts <= ? AND source <> ?\(sourceClause) AND project <> ''
-                GROUP BY project
-                """
+            if hasExcludedFiles {
+                let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
+                sql = """
+                    SELECT project, SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),
+                           SUM(COALESCE(reasoning, 0)), SUM(CASE WHEN reasoning IS NOT NULL THEN 1 ELSE 0 END), COUNT(*)
+                    FROM usage_selected_events
+                    WHERE ts >= ? AND ts <= ? AND source <> ?\(sourceClause) AND project <> ''
+                    GROUP BY project
+                    """
+            } else {
+                let sourceClause = sourceFilter == nil ? "" : " AND e.source = ?"
+                sql = """
+                    SELECT a.project, SUM(e.input), SUM(e.output), SUM(e.cache_read), SUM(e.cache_write),
+                           SUM(COALESCE(e.reasoning, 0)), SUM(CASE WHEN e.reasoning IS NOT NULL THEN 1 ELSE 0 END), COUNT(*)
+                    FROM usage_events e
+                    INNER JOIN usage_annotations a ON e.source = a.source AND e.id = a.id
+                    WHERE e.ts >= ? AND e.ts <= ? AND e.source <> ?\(sourceClause)
+                      AND a.project IS NOT NULL AND a.project <> ''
+                    GROUP BY a.project
+                    """
+            }
         } else {
+            let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
             let startBucket = floor(startTs / 900.0) * 900.0
             let endBucket = floor(endTs / 900.0) * 900.0
             args = [String(startBucket), String(endBucket), UsageSource.cindy.rawValue]
@@ -820,12 +955,16 @@ extension UsageDatabase {
         window: UsageDashboardWindow,
         sourceFilter: UsageSource?,
         currentStartTs: Double,
-        historyFloor: Double
+        historyFloor: Double,
+        hasExcludedFiles: Bool
     ) throws -> Int64? {
+        // Retention holds 92 days; there is no full preceding 90-day baseline to compare against.
+        guard window != .days90 else { return nil }
         let spanSeconds: Double = switch window {
         case .hours24: 86_400
         case .days7: 7 * 86_400
         case .days30: 30 * 86_400
+        case .days90: 90 * 86_400
         }
         let prevStart = max(historyFloor, currentStartTs - spanSeconds)
         let prevEnd = currentStartTs
@@ -835,11 +974,12 @@ extension UsageDatabase {
         var args: [String]
         let sql: String
         if window == .hours24 {
+            let sourceTable = hasExcludedFiles ? "usage_selected_events" : "usage_events"
             args = [String(prevStart), String(prevEnd), UsageSource.cindy.rawValue]
             if let sourceFilter { args.append(sourceFilter.rawValue) }
             sql = """
                 SELECT COALESCE(SUM(input + output), 0)
-                FROM usage_selected_events
+                FROM \(sourceTable)
                 WHERE ts >= ? AND ts < ? AND source <> ?\(sourceClause)
                 """
         } else {
@@ -861,9 +1001,92 @@ extension UsageDatabase {
         return total > 0 ? total : nil
     }
 
-    private func configuredRootsSummary() throws -> [UsageRootProjection] {
-        let saved = try read([UsageStoredRoot].self, table: "usage_settings", id: "roots") ?? []
-        return saved.map { UsageRootProjection(id: $0.id, source: $0.source, name: $0.name) }
+    /// Aggregates a 13-week (91-day) local-calendar activity heatmap directly from `usage_model_rollups`
+    /// with DST-safe binary search and adaptive 4-level quantile intensity scoring.
+    func dailyHeatmap(
+        days: Int = 91,
+        sourceFilter: UsageSource? = nil,
+        now: Date,
+        calendar: Calendar = .current
+    ) throws -> [UsageHeatmapDay] {
+        let dayCount = max(7, min(371, days))
+        let today = calendar.startOfDay(for: now)
+        var cells: [UsageHeatmapDay] = []
+        var dayStarts: [Double] = []
+        cells.reserveCapacity(dayCount)
+        dayStarts.reserveCapacity(dayCount)
+
+        for offset in stride(from: dayCount - 1, through: 0, by: -1) {
+            let day = calendar.date(byAdding: .day, value: -offset, to: today) ?? today
+            let comps = calendar.dateComponents([.year, .month, .day], from: day)
+            let y = comps.year ?? 1970
+            let m = comps.month ?? 1
+            let d = comps.day ?? 1
+            let dateKey = String(format: "%04d-%02d-%02d", y, m, d)
+            let label = String(format: "%d/%d", m, d)
+            cells.append(UsageHeatmapDay(dateKey: dateKey, label: label))
+            dayStarts.append(day.timeIntervalSince1970)
+        }
+        let nextDayBoundary = (calendar.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86_400)).timeIntervalSince1970
+
+        let historyFloor = Self.historyStart(now)
+        let startTs = max(historyFloor, dayStarts[0])
+        let startBucket = floor(startTs / 900.0) * 900.0
+        let endBucket = floor(now.timeIntervalSince1970 / 900.0) * 900.0
+        let sourceClause = sourceFilter == nil ? "" : " AND source = ?"
+        var args = [String(startBucket), String(endBucket), UsageSource.cindy.rawValue]
+        if let sourceFilter { args.append(sourceFilter.rawValue) }
+
+        let stmt = try prepare("""
+            SELECT bucket, SUM(input + output), SUM(n)
+            FROM usage_model_rollups
+            WHERE bucket >= ? AND bucket <= ? AND source <> ?\(sourceClause)
+            GROUP BY bucket
+            """, args)
+        defer { sqlite3_finalize(stmt) }
+
+        while true {
+            try Task.checkCancellation()
+            let code = sqlite3_step(stmt)
+            if code == SQLITE_DONE { break }
+            guard code == SQLITE_ROW else { throw UsageReadError.storage }
+            let bucket = sqlite3_column_double(stmt, 0)
+            let total = max(0, sqlite3_column_int64(stmt, 1))
+            let reqs = max(0, sqlite3_column_int64(stmt, 2))
+            guard total > 0 || reqs > 0 else { continue }
+            if let idx = Self.localDayIndex(for: bucket, dayStarts: dayStarts, upperBound: nextDayBoundary) {
+                cells[idx].totalTokens &+= total
+                cells[idx].requests &+= reqs
+            }
+        }
+
+        // Compute adaptive 4-level intensity so a single outlier spike day never flattens normal activity.
+        let activeTotals = cells.map(\.totalTokens).filter { $0 > 0 }.sorted()
+        guard !activeTotals.isEmpty else { return cells }
+
+        if activeTotals.count >= 4 {
+            let n = activeTotals.count
+            let q25 = activeTotals[(n - 1) / 4]
+            let q50 = activeTotals[(n - 1) / 2]
+            let q75 = activeTotals[((n - 1) * 3) / 4]
+            for i in cells.indices where cells[i].totalTokens > 0 {
+                let v = cells[i].totalTokens
+                if v <= q25 { cells[i].level = 1 }
+                else if v <= q50 { cells[i].level = 2 }
+                else if v <= q75 { cells[i].level = 3 }
+                else { cells[i].level = 4 }
+            }
+        } else if let peak = activeTotals.last, peak > 0 {
+            let logPeak = log1p(Double(peak))
+            for i in cells.indices where cells[i].totalTokens > 0 {
+                let ratio = logPeak > 0 ? log1p(Double(cells[i].totalTokens)) / logPeak : 1.0
+                if ratio <= 0.25 { cells[i].level = 1 }
+                else if ratio <= 0.50 { cells[i].level = 2 }
+                else if ratio <= 0.75 { cells[i].level = 3 }
+                else { cells[i].level = 4 }
+            }
+        }
+        return cells
     }
 }
 
@@ -877,16 +1100,30 @@ extension UsageMonitor {
     ) throws -> UsageDashboardSummary {
         try database.dashboardSummary(window: window, sourceFilter: source, includeProjects: includeProjects, now: now)
     }
+
+    /// Returns a 91-day (13-week) daily token activity heatmap from pre-aggregated `usage_model_rollups`.
+    public func dailyHeatmap(
+        days: Int = 91,
+        source: UsageSource? = nil,
+        now: Date = Date()
+    ) throws -> [UsageHeatmapDay] {
+        try database.dailyHeatmap(days: days, sourceFilter: source, now: now)
+    }
 }
 
 /// Dedicated WAL read-only actor backed by an independent `SQLITE_OPEN_READONLY` connection.
-/// Completely decouples interactive UI reads (`24h` / `7d` / `30d`, tool filters, project views)
-/// from `UsageMonitor.collect()` disk scanning and SQLite WAL commits.
+/// Completely decouples interactive UI reads (`24h` / `7d` / `30d` / `90d`, tool filters, project views,
+/// and 91-day heatmaps) from `UsageMonitor.collect()` disk scanning and SQLite WAL commits.
 public actor UsageDashboardReader {
     private let database: UsageDatabase
 
     public init(storageURL: URL, clock: @escaping @Sendable () -> Date = { .now }) throws {
         self.database = try UsageDatabase(readOnlyURL: storageURL, clock: clock)
+    }
+
+    /// Ultra-fast (< 0.02ms) monotonic revision probe used by coordinator caches to avoid blind TTL misses.
+    public func currentDataRevision() throws -> Int64 {
+        try database.currentDataRevision()
     }
 
     public func dashboardSummary(
@@ -907,6 +1144,22 @@ public actor UsageDashboardReader {
             )
             try? database.execute("COMMIT")
             return summary
+        } catch {
+            try? database.execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    public func dailyHeatmap(
+        days: Int = 91,
+        source: UsageSource? = nil,
+        now: Date = Date()
+    ) throws -> [UsageHeatmapDay] {
+        try database.execute("BEGIN")
+        do {
+            let heatmap = try database.dailyHeatmap(days: days, sourceFilter: source, now: now)
+            try? database.execute("COMMIT")
+            return heatmap
         } catch {
             try? database.execute("ROLLBACK")
             throw error

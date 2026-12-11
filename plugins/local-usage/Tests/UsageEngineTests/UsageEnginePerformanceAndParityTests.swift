@@ -880,7 +880,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertEqual(summary.tools.count, 3)
 
         let allowedTones: Set<String> = ["neutral", "accent", "success", "warning", "critical"]
-        let allowedVisualForms: Set<String> = ["track", "segments", "ring", "readout"]
+        let allowedVisualForms: Set<String> = ["track", "segments", "ring", "readout", "wash"]
 
         func assertDocumentContract(_ doc: [String: Any], label: String) throws {
             let blocks = try XCTUnwrap(doc["blocks"] as? [[String: Any]])
@@ -939,20 +939,33 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let popBlocks = try XCTUnwrap(popover["blocks"] as? [[String: Any]])
         XCTAssertEqual(popBlocks.map { $0["id"] as? String }, [
             "pop-window-actions",
-            "pop-hero",
+            "pop-hero-24h",
             "pop-kpis",
             "pop-tool-model-hierarchy",
         ])
         let popActions = try XCTUnwrap(popBlocks[0]["items"] as? [[String: Any]])
-        XCTAssertEqual(popActions.count, 3, "Popover window rail must contain only 24h/7d/30d without extra refresh button")
+        XCTAssertEqual(popActions.count, 4, "Popover window rail must contain 24h/7d/30d/90d without extra refresh button")
         let popHero = popBlocks[1]
         XCTAssertTrue((popHero["title"] as? String)?.contains("+") == true, "Idle hero title must include factual period delta")
         let spark = try XCTUnwrap(popHero["sparkline"] as? [Double])
-        XCTAssertTrue(spark.allSatisfy { $0 >= 0 && $0 <= 1 })
-        XCTAssertEqual(spark.max() ?? 0, 1.0, accuracy: 0.0001)
-        let spark2 = try XCTUnwrap(popHero["sparklineSecondary"] as? [Double])
-        XCTAssertEqual(spark2.count, spark.count)
-        XCTAssertEqual(spark2.max() ?? 0, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(spark.count, 24)
+        let heroVisual = try XCTUnwrap(popHero["visual"] as? [String: Any])
+        XCTAssertEqual(heroVisual["curveStyle"] as? String, "smooth")
+        XCTAssertEqual(heroVisual["interactiveProbe"] as? Bool, true)
+        let heroScale = try XCTUnwrap(heroVisual["scale"] as? [String: Any])
+        XCTAssertEqual(heroScale["mode"] as? String, "raw")
+        XCTAssertNotNil(heroScale["unit"] as? String)
+        XCTAssertEqual((heroScale["labels"] as? [String])?.count, 24)
+
+        // Legacy (< v2.8) popover retains 0...1 dual-track log1p sparkline fallback
+        let legacyPopover = UsageDeclarativePresenter.popoverDocument(summary: summary, locale: "zh-Hans", capabilities: .legacyV27)
+        let legacyHero = try XCTUnwrap((legacyPopover["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero-24h" })
+        let legacySpark = try XCTUnwrap(legacyHero["sparkline"] as? [Double])
+        XCTAssertTrue(legacySpark.allSatisfy { $0 >= 0 && $0 <= 1 })
+        XCTAssertEqual(legacySpark.max() ?? 0, 1.0, accuracy: 0.0001)
+        let legacySpark2 = try XCTUnwrap(legacyHero["sparklineSecondary"] as? [Double])
+        XCTAssertEqual(legacySpark2.count, legacySpark.count)
+        XCTAssertEqual(legacySpark2.max() ?? 0, 1.0, accuracy: 0.0001)
 
         let popKPIItems = try XCTUnwrap(popBlocks[2]["items"] as? [[String: Any]])
         XCTAssertEqual(popKPIItems.count, 2)
@@ -970,15 +983,15 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let scanningState = UsageScanVisualState.scanning(progress: 0.62, currentSource: "Codex", completedSources: 18, totalSources: 30)
         let popScan = UsageDeclarativePresenter.popoverDocument(summary: summary, locale: "zh-Hans", scanState: scanningState)
         try assertDocumentContract(popScan, label: "popover.scanning")
-        let popScanHero = try XCTUnwrap((popScan["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+        let popScanHero = try XCTUnwrap((popScan["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero-24h" })
         XCTAssertEqual((popScanHero["visual"] as? [String: Any])?["form"] as? String, "segments")
-        XCTAssertEqual((popScanHero["visual"] as? [String: Any])?["segments"] as? Int, 16)
+        XCTAssertEqual((popScanHero["visual"] as? [String: Any])?["segments"] as? String, "auto")
         XCTAssertEqual(popScanHero["tone"] as? String, "accent")
 
         let doneState = UsageScanVisualState.completed(addedTokens: 42_000, totalSources: 30)
         let popDone = UsageDeclarativePresenter.popoverDocument(summary: summary, locale: "zh-Hans", scanState: doneState)
         try assertDocumentContract(popDone, label: "popover.done")
-        let popDoneHero = try XCTUnwrap((popDone["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+        let popDoneHero = try XCTUnwrap((popDone["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero-24h" })
         XCTAssertEqual(popDoneHero["tone"] as? String, "success")
         XCTAssertEqual(popDoneHero["progress"] as? Double, 1.0)
 
@@ -989,7 +1002,9 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let kpis = try XCTUnwrap(pageBlocks.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])
         XCTAssertNil(kpis[0]["sparkline"], "Main page card-total must not duplicate page-trend-bars with another token sparkline")
         XCTAssertEqual((kpis[0]["visual"] as? [String: Any])?["form"] as? String, "readout")
-        XCTAssertEqual((kpis[1]["visual"] as? [String: Any])?["form"] as? String, "track")
+        XCTAssertEqual((kpis[1]["visual"] as? [String: Any])?["form"] as? String, "ring")
+        XCTAssertEqual((kpis[1]["visual"] as? [String: Any])?["dialStyle"] as? String, "arc270")
+        XCTAssertEqual((kpis[1]["visual"] as? [String: Any])?["cardLayout"] as? String, "split")
         XCTAssertNotNil(kpis[2]["sparkline"], "Main page card-speed renders independent measured decode speed waveform")
 
         let modelRowsCollapsed = try XCTUnwrap(pageBlocks.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
@@ -1152,7 +1167,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
 
         let popIdle = UsageDeclarativePresenter.popoverDocument(summary: summaryDefault, locale: "zh-Hans")
         let popIdleBlocks = try XCTUnwrap(popIdle["blocks"] as? [[String: Any]])
-        let popIdleHero = try XCTUnwrap(popIdleBlocks.first { ($0["id"] as? String) == "pop-hero" })
+        let popIdleHero = try XCTUnwrap(popIdleBlocks.first { ($0["id"] as? String) == "pop-hero-24h" })
         XCTAssertNil(popIdleHero["state"], "Idle hero omits state for zero host overhead")
         let popIdleCards = try XCTUnwrap(popIdleBlocks.first { ($0["id"] as? String) == "pop-kpis" }?["items"] as? [[String: Any]])
         let popSpeedCard = try XCTUnwrap(popIdleCards.first { ($0["id"] as? String) == "pop-speed" })
@@ -1160,11 +1175,11 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertEqual((popSpeedCard["visual"] as? [String: Any])?["form"] as? String, "readout")
 
         let popScan = UsageDeclarativePresenter.popoverDocument(summary: summaryDefault, locale: "zh-Hans", scanState: scanState)
-        let popScanHero = try XCTUnwrap((popScan["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+        let popScanHero = try XCTUnwrap((popScan["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero-24h" })
         XCTAssertEqual(popScanHero["state"] as? String, "running")
 
         let popDone = UsageDeclarativePresenter.popoverDocument(summary: summaryDefault, locale: "zh-Hans", scanState: doneState)
-        let popDoneHero = try XCTUnwrap((popDone["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero" })
+        let popDoneHero = try XCTUnwrap((popDone["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-hero-24h" })
         XCTAssertEqual(popDoneHero["state"] as? String, "done")
 
         let pageScan = UsageDeclarativePresenter.pageDocument(summary: summaryDefault, locale: "zh-Hans", scanState: scanState)
@@ -1313,6 +1328,177 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         // Post-collect read on the SAME read-only connection must immediately see the committed Codex tokens!
         let postCollect30 = try await reader.dashboardSummary(window: .days30, now: now)
         XCTAssertTrue(postCollect30.tools.contains { $0.source == .codex }, "WAL reader must immediately see newly committed WAL writes")
+
+        await monitor.stopDiscovery()
+    }
+
+    // MARK: - v1.3.0 Host v2.8.0 Charts, 90d Window, 91d Heatmap, Composition, Fast-Path & Legacy Fallback
+
+    func testHostV28ChartStylesRawScaleCompositionHeatmapAndLegacyFallback() async throws {
+        // 1. Verify zero-allocation formatInteger edge cases
+        XCTAssertEqual(UsageDeclarativePresenter.formatInteger(0), "0")
+        XCTAssertEqual(UsageDeclarativePresenter.formatInteger(7), "7")
+        XCTAssertEqual(UsageDeclarativePresenter.formatInteger(999), "999")
+        XCTAssertEqual(UsageDeclarativePresenter.formatInteger(1_000), "1,000")
+        XCTAssertEqual(UsageDeclarativePresenter.formatInteger(12_345), "12,345")
+        XCTAssertEqual(UsageDeclarativePresenter.formatInteger(1_234_567_890), "1,234,567,890")
+
+        let root = try makeTempRoot("v130-v28"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let codexDir = home.appendingPathComponent(".codex/sessions/2026/12/11", isDirectory: true)
+        let piDir = home.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+
+        let now = Date.now
+        let iso = ISO8601DateFormatter()
+
+        // Seed sessions across 0, 5, 20, 45, 75 days ago so 90d window and 91d heatmap have rich multi-month data!
+        for (idx, dayOffset) in [0, 5, 20, 45, 75].enumerated() {
+            let ts = iso.string(from: now.addingTimeInterval(-Double(dayOffset) * 86_400 - 1_800))
+            let scale = (idx + 1) * 100_000
+            let lines = """
+            {"type":"session","id":"pi-90d-\(dayOffset)","cwd":"/Users/dev/work/AIBro"}
+            {"type":"message","id":"m90-\(dayOffset)-1","timestamp":"\(ts)","message":{"role":"assistant","model":"claude-sonnet-4-5","usage":{"input":\(scale),"output":\(scale / 10),"cacheRead":\(scale * 4 / 5),"cacheWrite":\(scale / 20)},"duration":12000,"ttft":1500}}
+            """
+            try Data((lines + "\n").utf8).write(to: piDir.appendingPathComponent("pi-90d-\(dayOffset).jsonl"))
+        }
+
+        // Seed Codex with reasoning tokens + speed samples in last 24h
+        let t2h = iso.string(from: now.addingTimeInterval(-2 * 3_600))
+        let t5h = iso.string(from: now.addingTimeInterval(-5 * 3_600))
+        try Data("""
+            {"timestamp":"\(t2h)","type":"session_meta","payload":{"id":"cx-v28","cwd":"/Users/dev/work/AIBro"}}
+            {"timestamp":"\(t2h)","type":"turn_context","payload":{"model":"gpt-5.3-codex"}}
+            {"timestamp":"\(t2h)","type":"token_usage_record","payload":{"response_id":"rv28-1","turn_id":"tv28-1","usage":{"input_tokens":500000,"cached_input_tokens":420000,"output_tokens":4000,"reasoning_output_tokens":1200}}}
+            {"timestamp":"\(t2h)","type":"event_msg","payload":{"type":"task_complete","turn_id":"tv28-1","duration_ms":50000,"time_to_first_token_ms":5000}}
+            {"timestamp":"\(t5h)","type":"token_usage_record","payload":{"response_id":"rv28-2","turn_id":"tv28-2","usage":{"input_tokens":300000,"cached_input_tokens":240000,"output_tokens":3000,"reasoning_output_tokens":800}}}
+            {"timestamp":"\(t5h)","type":"event_msg","payload":{"type":"task_complete","turn_id":"tv28-2","duration_ms":40000,"time_to_first_token_ms":4000}}
+            """.utf8 + Data([10])).write(to: codexDir.appendingPathComponent("rollout-v28.jsonl"))
+
+        let dbURL = root.appendingPathComponent("usage.sqlite3")
+        let monitor = try UsageMonitor(storageURL: dbURL, toolHome: home, environment: [:])
+        for src in UsageSource.allCases where src != .codex && src != .pi {
+            _ = try await monitor.setEnabled(false, source: src)
+        }
+        _ = try await monitor.collect()
+
+        let reader = try UsageDashboardReader(storageURL: dbURL)
+
+        // 2. Verify 90d window + 91d heatmap exact parity between UsageMonitor and UsageDashboardReader
+        let summary90Monitor = try await monitor.dashboardSummary(window: .days90, includeProjects: true, now: now)
+        let summary90Reader = try await reader.dashboardSummary(window: .days90, includeProjects: true, now: now)
+        XCTAssertEqual(summary90Reader.trendBuckets.count, 90)
+        XCTAssertEqual(summary90Reader.totalTokens, summary90Monitor.totalTokens)
+        XCTAssertEqual(summary90Reader.trendBuckets, summary90Monitor.trendBuckets)
+        XCTAssertEqual(summary90Reader.speedTrendPoints, summary90Monitor.speedTrendPoints)
+        XCTAssertNil(summary90Reader.previousPeriodTotalTokens, "90d window skips nonexistent 180d baseline query")
+        XCTAssertEqual(summary90Reader.trendBuckets.reduce(0) { $0 + $1.totalTokens }, summary90Reader.totalTokens.total)
+
+        let heatmapMonitor = try await monitor.dailyHeatmap(days: 91, now: now)
+        let heatmapReader = try await reader.dailyHeatmap(days: 91, now: now)
+        XCTAssertEqual(heatmapReader.count, 91)
+        XCTAssertEqual(heatmapReader, heatmapMonitor)
+        let activeHeatmapDays = heatmapReader.filter { $0.totalTokens > 0 }
+        XCTAssertGreaterThanOrEqual(activeHeatmapDays.count, 4)
+        XCTAssertTrue(heatmapReader.allSatisfy { (0...4).contains($0.level) })
+        XCTAssertTrue(activeHeatmapDays.contains { $0.level == 4 }, "Peak day must reach heatmap intensity level 4")
+
+        // Verify currentDataRevision() returns positive revision matching summary
+        let liveRev = try await reader.currentDataRevision()
+        XCTAssertEqual(liveRev, summary90Reader.dataRevision)
+
+        // 3. Verify full Host v2.8.0 Main Page document structure
+        let pageV28 = UsageDeclarativePresenter.pageDocument(
+            summary: summary90Reader,
+            locale: "zh-Hans",
+            heatmapDays: heatmapReader,
+            capabilities: .v28Full
+        )
+        let blocksV28 = try XCTUnwrap(pageV28["blocks"] as? [[String: Any]])
+        XCTAssertEqual(blocksV28.map { $0["id"] as? String }, [
+            "usage-window-actions",
+            "page-bento-kpis",
+            "page-trend-bars",
+            "page-token-composition",
+            "page-activity-heatmap",
+            "page-magpie-models",
+            "page-tools-hierarchy",
+        ])
+
+        // 3a. Verify 90d raw-scale skyline bars + short non-truncating valueText + benchmark
+        let barsBlock = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-trend-bars" })
+        let barItems = try XCTUnwrap(barsBlock["items"] as? [[String: Any]])
+        XCTAssertEqual(barItems.count, 90)
+        for bar in barItems {
+            let vt = (bar["valueText"] as? String) ?? ""
+            XCTAssertLessThanOrEqual(vt.count, 8, "Bar valueText must stay compact to prevent footer truncation: '\(vt)'")
+            XCTAssertNotNil(bar["value"] as? Double)
+        }
+        let barVisual = try XCTUnwrap(barsBlock["visual"] as? [String: Any])
+        XCTAssertEqual(barVisual["barStyle"] as? String, "skyline")
+        XCTAssertEqual(barVisual["showBenchmark"] as? Bool, true)
+        XCTAssertEqual(barVisual["interactiveProbe"] as? Bool, true)
+        let barScale = try XCTUnwrap(barsBlock["scale"] as? [String: Any])
+        XCTAssertEqual(barScale["mode"] as? String, "raw")
+        XCTAssertEqual((barScale["labels"] as? [String])?.count, 90)
+        XCTAssertNotNil(barScale["benchmark"] as? Double)
+
+        // 3b. Verify Token Composition sums strictly to total tokens with series1...series5
+        let compBlock = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-token-composition" })
+        XCTAssertEqual(compBlock["type"] as? String, "composition")
+        let segments = try XCTUnwrap(compBlock["segments"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(segments.count, 4)
+        let segmentSum = segments.reduce(0.0) { $0 + (($1["value"] as? Double) ?? 0) }
+        XCTAssertEqual(segmentSum, Double(summary90Reader.totalTokens.total), accuracy: 1.0, "Composition segments must sum strictly to total tokens")
+        XCTAssertTrue(segments.allSatisfy { ($0["series"] as? String)?.hasPrefix("series") == true })
+
+        // 3c. Verify 91-day Activity Heatmap block
+        let hmBlock = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-activity-heatmap" })
+        XCTAssertEqual(hmBlock["type"] as? String, "heatmap")
+        XCTAssertEqual(hmBlock["columns"] as? Int, 13)
+        XCTAssertEqual(hmBlock["rows"] as? Int, 7)
+        let hmCells = try XCTUnwrap(hmBlock["cells"] as? [[String: Any]])
+        XCTAssertEqual(hmCells.count, 91)
+
+        // 3d. Verify card-speed raw tok/s curve + wash list rows + semantic model IDs
+        let kpisV28 = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])
+        let speedVisual = try XCTUnwrap(kpisV28[2]["visual"] as? [String: Any])
+        let speedScale = try XCTUnwrap(speedVisual["scale"] as? [String: Any])
+        XCTAssertEqual(speedScale["mode"] as? String, "raw")
+        XCTAssertEqual(speedScale["unit"] as? String, "tok/s")
+        XCTAssertEqual(speedVisual["curveStyle"] as? String, "smooth")
+        let modelRowsV28 = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
+        XCTAssertTrue((modelRowsV28[0]["id"] as? String)?.hasPrefix("model::") == true)
+        XCTAssertEqual((modelRowsV28[0]["visual"] as? [String: Any])?["form"] as? String, "wash")
+
+        // 4. Verify menu bar `decode_speed` mode & concentric dual-arc `secondaryGaugeFraction`
+        let summary24 = try await reader.dashboardSummary(window: .hours24, now: now)
+        let speedMenu = UsageDeclarativePresenter.menuBarPayload(
+            summary: summary24,
+            options: LocalUsageOptions(menuBarMetric: "decode_speed"),
+            locale: "en"
+        )
+        XCTAssertTrue((speedMenu["compactText"] as? String)?.hasSuffix("t/s") == true)
+        XCTAssertTrue((speedMenu["standardText"] as? String)?.contains("tok/s") == true)
+        XCTAssertTrue((speedMenu["tooltip"] as? String)?.contains("tok/s") == true)
+
+        // 5. Verify clean legacy (< v2.8.0) graceful fallback
+        let pageLegacy = UsageDeclarativePresenter.pageDocument(
+            summary: summary90Reader,
+            locale: "zh-Hans",
+            heatmapDays: heatmapReader,
+            capabilities: .legacyV27
+        )
+        let blocksLegacy = try XCTUnwrap(pageLegacy["blocks"] as? [[String: Any]])
+        XCTAssertFalse(blocksLegacy.contains { ($0["type"] as? String) == "composition" })
+        XCTAssertFalse(blocksLegacy.contains { ($0["type"] as? String) == "heatmap" })
+        let kpisLegacy = try XCTUnwrap(blocksLegacy.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])
+        XCTAssertEqual((kpisLegacy[1]["visual"] as? [String: Any])?["form"] as? String, "track")
+        let speedSparkLegacy = try XCTUnwrap(kpisLegacy[2]["sparkline"] as? [Double])
+        XCTAssertTrue(speedSparkLegacy.allSatisfy { $0 >= 0 && $0 <= 1 })
+        let modelRowsLegacy = try XCTUnwrap(blocksLegacy.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
+        XCTAssertNil(modelRowsLegacy[0]["visual"], "Legacy host must not receive v2.8 wash visual override")
 
         await monitor.stopDiscovery()
     }
