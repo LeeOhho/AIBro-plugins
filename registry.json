@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T05:47:52Z",
+  "updatedAt": "2026-12-11T05:47:58Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -194,15 +194,15 @@
       "id": "com.aibro.plugin.attendance",
       "name": "考勤助手",
       "nameEn": "Attendance",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "minHostVersion": "1.2.4",
-      "summary": "一键打卡（当日持续计时、多次点击不中断，次日自动按首末结算）与工作日一键补考勤，支持锁定公司 Wi-Fi 仅统计在司首末亮屏（带电脑回家不补到 23:59）、手动修改、每日/月均工时及今日键盘敲击次数匿名统计。",
-      "summaryEn": "One-click punch (live all day across repeated clicks, settles next day), workday auto-fill with optional office Wi-Fi lock (excludes home screen usage), manual edits, daily & monthly average hours, and zero-permission daily keystrokes.",
+      "summary": "一键打卡（当日持续计时、多次点击不中断，次日自动按首末结算）与工作日一键补考勤，支持公司 Wi-Fi 锁定、16 周出勤节律热力图、90 天趋势、在司构成分析、月度 CSV 导出与匿名键盘敲击统计。",
+      "summaryEn": "One-click punch (live all day, settles next day), workday auto-fill with office Wi-Fi lock, 16-week rhythm heatmap, 90-day trends, office composition, CSV export, and zero-permission keystrokes.",
       "icon": "clock.badge.checkmark",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v1.3.0/attendance-1.3.0-darwin-arm64.tar.gz",
-      "sha256": "14d3ef74d84fcdc885d4295b3be414f0ec6bf3835b794167396374ce16590b99",
-      "sizeBytes": 323055,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v1.4.0/attendance-1.4.0-darwin-arm64.tar.gz",
+      "sha256": "e71cf716271c34382598e23e3ea277c6c1c0b9b11f138820b9752ccb3ec406ba",
+      "sizeBytes": 417306,
       "capabilities": [
         "companion",
         "ui.page",
