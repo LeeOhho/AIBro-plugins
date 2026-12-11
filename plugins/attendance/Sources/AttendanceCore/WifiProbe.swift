@@ -160,30 +160,59 @@ public enum AttendanceWifiSSIDMatcher {
 
 public protocol WifiStateProbing: Sendable {
     func currentStatus() -> AttendanceWifiStatus
+    func currentStatus(includeSavedSSIDs: Bool) -> AttendanceWifiStatus
     func startMonitoring(onChange: @escaping @Sendable () -> Void)
     func stopMonitoring()
+}
+
+public extension WifiStateProbing {
+    func currentStatus(includeSavedSSIDs: Bool) -> AttendanceWifiStatus {
+        currentStatus()
+    }
 }
 
 /// Strictly read-only macOS CoreWLAN probe (never toggles Wi-Fi power).
 /// When running under a Host advertising `host.wifi`, `AttendanceServer` overlays the
 /// CoreLocation-authorized SSID returned by `host.wifi.status` / `host.wifi.requestAuthorization`.
 public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
+    private static let eventDebounceSeconds: TimeInterval = 0.5
+    private static let eventSettleFollowUpSeconds: TimeInterval = 2.5
+
     private let lock = NSLock()
     private let callbackQueue = DispatchQueue(label: "com.aibro.plugin.attendance.wlan-events", qos: .utility)
     private var delegateProxy: AttendanceWifiEventProxy?
     private var cachedInterfaceName: String?
+    private var cachedSavedSSIDs: [String] = []
+    private var pendingDebounceWork: DispatchWorkItem?
+    private var pendingSettleWork: DispatchWorkItem?
 
     public init() {}
 
     public func currentStatus() -> AttendanceWifiStatus {
+        currentStatus(includeSavedSSIDs: true)
+    }
+
+    public func currentStatus(includeSavedSSIDs: Bool) -> AttendanceWifiStatus {
         guard let iface = resolvePrimaryInterface() else {
             return .unavailable
         }
         let name = iface.interfaceName
-        lock.withLock { cachedInterfaceName = name }
         let isPowerOn = iface.powerOn()
         let directSSID = isPowerOn ? AttendanceWifiSSIDMatcher.normalize(iface.ssid()) : nil
-        let saved = extractSavedSSIDs(from: iface)
+        let saved: [String]
+        if includeSavedSSIDs {
+            let fresh = extractSavedSSIDs(from: iface)
+            lock.withLock {
+                cachedInterfaceName = name
+                cachedSavedSSIDs = fresh
+            }
+            saved = fresh
+        } else {
+            saved = lock.withLock {
+                cachedInterfaceName = name
+                return cachedSavedSSIDs
+            }
+        }
         return AttendanceWifiStatus(
             interfaceName: name,
             isPowerOn: isPowerOn,
@@ -196,13 +225,7 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
     public func startMonitoring(onChange: @escaping @Sendable () -> Void) {
         let notify: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
-            self.callbackQueue.async {
-                onChange()
-            }
-            // Follow-up refresh once Wi-Fi association settles after wake/roaming.
-            self.callbackQueue.asyncAfter(deadline: .now() + 2.0) {
-                onChange()
-            }
+            self.scheduleDebouncedNotification(onChange: onChange)
         }
         let proxy = AttendanceWifiEventProxy(onChange: notify)
         let client = CWWiFiClient.shared()
@@ -219,9 +242,38 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
         let client = CWWiFiClient.shared()
         try? client.stopMonitoringAllEvents()
         client.delegate = nil
-        lock.withLock {
+        let (debounce, settle) = lock.withLock { () -> (DispatchWorkItem?, DispatchWorkItem?) in
             delegateProxy = nil
+            let d = pendingDebounceWork
+            let s = pendingSettleWork
+            pendingDebounceWork = nil
+            pendingSettleWork = nil
+            return (d, s)
         }
+        debounce?.cancel()
+        settle?.cancel()
+    }
+
+    /// Coalesces rapid bursts of `powerDidChange` / `linkDidChange` / `ssidDidChange` callbacks
+    /// on wake or AP roaming into a single debounced update plus one settle follow-up.
+    private func scheduleDebouncedNotification(onChange: @escaping @Sendable () -> Void) {
+        let debounceItem = DispatchWorkItem {
+            onChange()
+        }
+        let settleItem = DispatchWorkItem {
+            onChange()
+        }
+        let (oldDebounce, oldSettle) = lock.withLock { () -> (DispatchWorkItem?, DispatchWorkItem?) in
+            let prevD = pendingDebounceWork
+            let prevS = pendingSettleWork
+            pendingDebounceWork = debounceItem
+            pendingSettleWork = settleItem
+            return (prevD, prevS)
+        }
+        oldDebounce?.cancel()
+        oldSettle?.cancel()
+        callbackQueue.asyncAfter(deadline: .now() + Self.eventDebounceSeconds, execute: debounceItem)
+        callbackQueue.asyncAfter(deadline: .now() + Self.eventSettleFollowUpSeconds, execute: settleItem)
     }
 
     private func resolvePrimaryInterface() -> CWInterface? {

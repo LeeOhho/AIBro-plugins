@@ -22,6 +22,9 @@ public protocol KeyboardCounterProbing: Sendable {
 }
 
 public struct CoreGraphicsKeyboardProbe: KeyboardCounterProbing {
+    /// Kernel boot timestamp is constant for the lifetime of this process; cache once to avoid repeated `sysctlbyname` syscalls.
+    private static let cachedBootTimeSeconds: Int64 = readSystemBootTimeSeconds()
+
     public init() {}
 
     public func currentReading() -> KeyboardCounterReading? {
@@ -30,17 +33,49 @@ public struct CoreGraphicsKeyboardProbe: KeyboardCounterProbing {
         // - Covers both local hardware keyboards and remote desktop inputs (e.g. Screen Sharing / UURemote).
         // - Requires zero TCC permissions and physically cannot inspect which keys were pressed.
         let count = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyUp)
-        let bootTime = Self.systemBootTimeSeconds()
-        return KeyboardCounterReading(totalKeyUpCount: count, bootTimeSeconds: bootTime)
+        return KeyboardCounterReading(totalKeyUpCount: count, bootTimeSeconds: Self.cachedBootTimeSeconds)
     }
 
     public static func systemBootTimeSeconds() -> Int64 {
+        cachedBootTimeSeconds
+    }
+
+    private static func readSystemBootTimeSeconds() -> Int64 {
         var tv = timeval()
         var size = MemoryLayout<timeval>.stride
         guard sysctlbyname("kern.boottime", &tv, &size, nil, 0) == 0 else {
             return 0
         }
         return Int64(tv.tv_sec)
+    }
+}
+
+/// Process-wide cache of Darwin shared-memory notify tokens so 15s probes read state in user space
+/// without repeatedly registering and cancelling tokens on every tick.
+private final class DarwinNotifyFlagCache: @unchecked Sendable {
+    static let shared = DarwinNotifyFlagCache()
+
+    private let lock = NSLock()
+    private var tokens: [String: Int32] = [:]
+
+    func isFlagActive(_ name: String) -> Bool {
+        let token: Int32? = lock.withLock {
+            if let existing = tokens[name] {
+                return existing
+            }
+            var registered: Int32 = 0
+            guard notify_register_check(name, &registered) == NOTIFY_STATUS_OK else {
+                return nil
+            }
+            tokens[name] = registered
+            return registered
+        }
+        guard let token else { return false }
+        var state: UInt64 = 0
+        guard notify_get_state(token, &state) == NOTIFY_STATUS_OK else {
+            return false
+        }
+        return state != 0
     }
 }
 
@@ -51,6 +86,10 @@ public protocol ScreenStateProbing: Sendable {
 }
 
 public struct CoreGraphicsScreenProbe: ScreenStateProbing {
+    /// When recent HID input occurred within this window, a screensaver cannot be active,
+    /// allowing us to skip the expensive `CGWindowListCopyWindowInfo` WindowServer Mach IPC.
+    private static let recentInputSkipWindowScanSeconds: TimeInterval = 30.0
+
     public init() {}
 
     public func isScreenActivelyOn() -> Bool {
@@ -82,8 +121,13 @@ public struct CoreGraphicsScreenProbe: ScreenStateProbing {
         }
 
         // 3. Fallback window check for standalone/legacy ScreenSaverEngine windows (zero Screen Recording TCC needed).
-        if Self.isScreenSaverWindowOnScreen() {
-            return false
+        //    Skip WindowServer IPC when the user had recent HID input (screensaver cannot be active while typing/mousing).
+        let anyInputType = CGEventType(rawValue: ~0) ?? .keyUp
+        let idleSeconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInputType)
+        if !idleSeconds.isFinite || idleSeconds >= Self.recentInputSkipWindowScanSeconds {
+            if Self.isScreenSaverWindowOnScreen() {
+                return false
+            }
         }
 
         // 4. Verify at least one physical (non-virtual) display is online and awake.
@@ -111,16 +155,7 @@ public struct CoreGraphicsScreenProbe: ScreenStateProbing {
     }
 
     private static func isDarwinNotifyFlagActive(_ name: String) -> Bool {
-        var token: Int32 = 0
-        guard notify_register_check(name, &token) == NOTIFY_STATUS_OK else {
-            return false
-        }
-        defer { notify_cancel(token) }
-        var state: UInt64 = 0
-        guard notify_get_state(token, &state) == NOTIFY_STATUS_OK else {
-            return false
-        }
-        return state != 0
+        DarwinNotifyFlagCache.shared.isFlagActive(name)
     }
 
     private static func isScreenSaverWindowOnScreen() -> Bool {

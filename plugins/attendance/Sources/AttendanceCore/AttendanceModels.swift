@@ -19,6 +19,86 @@ public enum AttendanceLocale: String, Sendable, Equatable {
     }
 }
 
+/// Host capabilities parsed from `plugin.handshake` for progressive v2.8 enhancement
+/// while preserving full backwards compatibility down to `minHostVersion: "1.2.4"`.
+public struct AttendanceHostCapabilities: Equatable, Sendable {
+    public var hostWifi: Bool
+    public var hostSchedule: Bool
+    public var filePicker: Bool
+    public var visual: Bool
+    public var activityState: Bool
+    public var chartStyles: Bool
+    public var chartRawScale: Bool
+    public var composition: Bool
+    public var heatmap: Bool
+
+    public init(
+        hostWifi: Bool = false,
+        hostSchedule: Bool = false,
+        filePicker: Bool = false,
+        visual: Bool = false,
+        activityState: Bool = false,
+        chartStyles: Bool = false,
+        chartRawScale: Bool = false,
+        composition: Bool = false,
+        heatmap: Bool = false
+    ) {
+        self.hostWifi = hostWifi
+        self.hostSchedule = hostSchedule
+        self.filePicker = filePicker
+        self.visual = visual
+        self.activityState = activityState
+        self.chartStyles = chartStyles
+        self.chartRawScale = chartRawScale
+        self.composition = composition
+        self.heatmap = heatmap
+    }
+
+    public init(capabilityNames: [String]) {
+        let set = Set(capabilityNames)
+        self.hostWifi = set.contains("host.wifi")
+        self.hostSchedule = set.contains("host.schedule")
+        self.filePicker = set.contains("ui.filePicker")
+        self.visual = set.contains("ui.visual")
+        self.activityState = set.contains("ui.activityState")
+        self.chartStyles = set.contains("ui.chartStyles")
+        self.chartRawScale = set.contains("ui.chartRawScale")
+        self.composition = set.contains("ui.composition")
+        self.heatmap = set.contains("ui.heatmap")
+    }
+
+    public static let legacy = AttendanceHostCapabilities()
+
+    public static let v28 = AttendanceHostCapabilities(
+        hostWifi: true,
+        hostSchedule: true,
+        filePicker: true,
+        visual: true,
+        activityState: true,
+        chartStyles: true,
+        chartRawScale: true,
+        composition: true,
+        heatmap: true
+    )
+}
+
+public enum AttendanceChartMetric: String, Codable, Equatable, Hashable, Sendable {
+    case workHours
+    case screenTime
+    case keystrokes
+}
+
+public enum AttendanceChartRange: String, Codable, Equatable, Hashable, Sendable {
+    case month
+    case last90Days
+}
+
+public enum AttendanceActivityState: String, Equatable, Sendable {
+    case idle
+    case running
+    case done
+}
+
 public struct YearMonth: Codable, Equatable, Hashable, Comparable, Sendable {
     public let year: Int
     public let month: Int
@@ -300,6 +380,172 @@ public struct OvernightShiftSnapshot: Equatable, Sendable {
     }
 }
 
+/// Lightweight summary built exclusively for `menubar.render` and background `host.menubar.push`
+/// without scanning 31 days of historical screen intervals or WFH fallback intervals.
+public struct MenuBarSummary: Equatable, Sendable {
+    public let month: YearMonth
+    public let today: DayAttendanceSnapshot
+    public let activeOvernight: OvernightShiftSnapshot?
+    public let completedDays: Int
+    public let averageWorkMinutes: Double?
+    public let isOfficeWifiScoped: Bool
+
+    public init(
+        month: YearMonth,
+        today: DayAttendanceSnapshot,
+        activeOvernight: OvernightShiftSnapshot? = nil,
+        completedDays: Int,
+        averageWorkMinutes: Double?,
+        isOfficeWifiScoped: Bool
+    ) {
+        self.month = month
+        self.today = today
+        self.activeOvernight = activeOvernight
+        self.completedDays = completedDays
+        self.averageWorkMinutes = averageWorkMinutes
+        self.isOfficeWifiScoped = isOfficeWifiScoped
+    }
+
+    public init(from summary: MonthlyAttendanceSummary) {
+        self.month = summary.month
+        self.today = summary.today
+        self.activeOvernight = summary.activeOvernight
+        self.completedDays = summary.completedDays
+        self.averageWorkMinutes = summary.averageWorkMinutes
+        self.isOfficeWifiScoped = summary.isOfficeWifiScoped
+    }
+}
+
+/// Daily point for 90-day / multi-metric trend bars (Host v2.8 supports up to 120 bars).
+public struct TrendDayPoint: Equatable, Sendable {
+    public let dateKey: String
+    public let date: Date
+    public let isToday: Bool
+    public let isWorking: Bool
+    public let effectiveWorkMinutes: Int?
+    public let clockOutMinutes: Int?
+    public let screen: DailyScreenSummary?
+    public let keystrokes: Int?
+
+    public init(
+        dateKey: String,
+        date: Date,
+        isToday: Bool,
+        isWorking: Bool,
+        effectiveWorkMinutes: Int?,
+        clockOutMinutes: Int?,
+        screen: DailyScreenSummary?,
+        keystrokes: Int?
+    ) {
+        self.dateKey = dateKey
+        self.date = date
+        self.isToday = isToday
+        self.isWorking = isWorking
+        self.effectiveWorkMinutes = effectiveWorkMinutes
+        self.clockOutMinutes = clockOutMinutes
+        self.screen = screen
+        self.keystrokes = keystrokes
+    }
+}
+
+/// Single day cell for Host v2.8 `type: "heatmap"` (16-week attendance rhythm matrix).
+public struct HeatmapDayCell: Equatable, Sendable {
+    public let dateKey: String
+    public let date: Date
+    public let isToday: Bool
+    public let workMinutes: Int?
+    public let screen: DailyScreenSummary?
+    public let level: Int
+    public let hoursValue: Double
+
+    public init(
+        dateKey: String,
+        date: Date,
+        isToday: Bool,
+        workMinutes: Int?,
+        screen: DailyScreenSummary?,
+        level: Int,
+        hoursValue: Double
+    ) {
+        self.dateKey = dateKey
+        self.date = date
+        self.isToday = isToday
+        self.workMinutes = workMinutes
+        self.screen = screen
+        self.level = min(4, max(0, level))
+        self.hoursValue = max(0, hoursValue)
+    }
+}
+
+/// Monthly composition breakdown for Host v2.8 `type: "composition"`.
+public struct MonthCompositionSummary: Equatable, Sendable {
+    public let officeScreenMinutes: Int
+    public let nonOfficeScreenMinutes: Int
+    public let completedWorkdays: Int
+    public let activeOrPartialWorkdays: Int
+    public let fillableWorkdays: Int
+    public let otherWorkdays: Int
+
+    public init(
+        officeScreenMinutes: Int = 0,
+        nonOfficeScreenMinutes: Int = 0,
+        completedWorkdays: Int = 0,
+        activeOrPartialWorkdays: Int = 0,
+        fillableWorkdays: Int = 0,
+        otherWorkdays: Int = 0
+    ) {
+        self.officeScreenMinutes = max(0, officeScreenMinutes)
+        self.nonOfficeScreenMinutes = max(0, nonOfficeScreenMinutes)
+        self.completedWorkdays = max(0, completedWorkdays)
+        self.activeOrPartialWorkdays = max(0, activeOrPartialWorkdays)
+        self.fillableWorkdays = max(0, fillableWorkdays)
+        self.otherWorkdays = max(0, otherWorkdays)
+    }
+}
+
+/// Lossless daily screen rollup used to compact raw intervals older than 45 days.
+public struct ArchivedDailyScreen: Codable, Equatable, Hashable, Sendable {
+    public let totalSeconds: TimeInterval
+    public let firstOnTS: TimeInterval
+    public let lastOnTS: TimeInterval
+    public let hasFreshStartOnDay: Bool
+
+    public init(
+        totalSeconds: TimeInterval,
+        firstOnTS: TimeInterval,
+        lastOnTS: TimeInterval,
+        hasFreshStartOnDay: Bool
+    ) {
+        self.totalSeconds = max(0, totalSeconds)
+        self.firstOnTS = firstOnTS
+        self.lastOnTS = max(firstOnTS, lastOnTS)
+        self.hasFreshStartOnDay = hasFreshStartOnDay
+    }
+}
+
+/// Lossless per-SSID daily screen rollup so changing `companySSIDs` later still recomputes archived days accurately.
+public struct ArchivedWifiDayEntry: Codable, Equatable, Hashable, Sendable {
+    public let ssid: String
+    public let totalSeconds: TimeInterval
+    public let firstOnTS: TimeInterval
+    public let lastOnTS: TimeInterval
+    public let hasFreshStartOnDay: Bool
+
+    public init(
+        ssid: String,
+        totalSeconds: TimeInterval,
+        firstOnTS: TimeInterval,
+        lastOnTS: TimeInterval,
+        hasFreshStartOnDay: Bool
+    ) {
+        self.ssid = ssid
+        self.totalSeconds = max(0, totalSeconds)
+        self.firstOnTS = firstOnTS
+        self.lastOnTS = max(firstOnTS, lastOnTS)
+        self.hasFreshStartOnDay = hasFreshStartOnDay
+    }
+}
+
 public struct MonthlyAttendanceSummary: Equatable, Sendable {
     public let month: YearMonth
     public let isCurrentMonth: Bool
@@ -324,6 +570,14 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
     public let listDays: [DayAttendanceSnapshot]
     /// Chronological days in the month (1...lastVisibleDay) for daily bar chart.
     public let chartDays: [DayAttendanceSnapshot]
+    /// Monthly composition metrics (office vs non-office screen split or workday status distribution).
+    public let composition: MonthCompositionSummary
+    /// Raw work-hour series for the month's settled/active days (drives Bento KPI sparklines on Host v2.8).
+    public let workHoursSparkline: [Double]
+    public let workHoursSparklineLabels: [String]
+    /// Raw daily keystroke series for the month (drives Bento keystroke KPI sparkline on Host v2.8).
+    public let keystrokesSparkline: [Double]
+    public let keystrokesSparklineLabels: [String]
 
     public init(
         month: YearMonth,
@@ -343,7 +597,12 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         isOfficeWifiScoped: Bool = false,
         fillableMissingDaysCount: Int = 0,
         listDays: [DayAttendanceSnapshot],
-        chartDays: [DayAttendanceSnapshot]
+        chartDays: [DayAttendanceSnapshot],
+        composition: MonthCompositionSummary = MonthCompositionSummary(),
+        workHoursSparkline: [Double] = [],
+        workHoursSparklineLabels: [String] = [],
+        keystrokesSparkline: [Double] = [],
+        keystrokesSparklineLabels: [String] = []
     ) {
         self.month = month
         self.isCurrentMonth = isCurrentMonth
@@ -363,6 +622,11 @@ public struct MonthlyAttendanceSummary: Equatable, Sendable {
         self.fillableMissingDaysCount = fillableMissingDaysCount
         self.listDays = listDays
         self.chartDays = chartDays
+        self.composition = composition
+        self.workHoursSparkline = workHoursSparkline
+        self.workHoursSparklineLabels = workHoursSparklineLabels
+        self.keystrokesSparkline = keystrokesSparkline
+        self.keystrokesSparklineLabels = keystrokesSparklineLabels
     }
 }
 
@@ -411,6 +675,12 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var companySSIDs: [String]
     /// Live active screen-on intervals tagged with the connected Wi-Fi SSID.
     public var wifiScreenIntervals: [WifiScreenInterval]
+    /// Persisted UI view preferences (remembered without polluting `optionsSchema`).
+    public var chartMetric: AttendanceChartMetric?
+    public var chartRange: AttendanceChartRange?
+    /// Lossless daily rollups compacted from historical raw intervals older than 45 days.
+    public var archivedDailyScreen: [String: ArchivedDailyScreen]
+    public var archivedDailyWifiScreen: [String: [ArchivedWifiDayEntry]]
 
     public init(
         schemaVersion: Int = 1,
@@ -426,7 +696,11 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         preInstallCleanupVersion: Int = 1,
         autoFillExcludedDates: Set<String> = [],
         companySSIDs: [String] = [],
-        wifiScreenIntervals: [WifiScreenInterval] = []
+        wifiScreenIntervals: [WifiScreenInterval] = [],
+        chartMetric: AttendanceChartMetric? = nil,
+        chartRange: AttendanceChartRange? = nil,
+        archivedDailyScreen: [String: ArchivedDailyScreen] = [:],
+        archivedDailyWifiScreen: [String: [ArchivedWifiDayEntry]] = [:]
     ) {
         self.schemaVersion = schemaVersion
         self.records = records
@@ -442,6 +716,10 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         self.autoFillExcludedDates = autoFillExcludedDates
         self.companySSIDs = companySSIDs
         self.wifiScreenIntervals = wifiScreenIntervals
+        self.chartMetric = chartMetric
+        self.chartRange = chartRange
+        self.archivedDailyScreen = archivedDailyScreen
+        self.archivedDailyWifiScreen = archivedDailyWifiScreen
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -449,6 +727,7 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         case backfillVersion, weekendCleanupVersion, dailyKeystrokes, keyboardCheckpoint
         case installedDateKey, preInstallCleanupVersion, autoFillExcludedDates
         case companySSIDs, wifiScreenIntervals
+        case chartMetric, chartRange, archivedDailyScreen, archivedDailyWifiScreen
     }
 
     public init(from decoder: any Decoder) throws {
@@ -467,6 +746,10 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         autoFillExcludedDates = try c.decodeIfPresent(Set<String>.self, forKey: .autoFillExcludedDates) ?? []
         companySSIDs = try c.decodeIfPresent([String].self, forKey: .companySSIDs) ?? []
         wifiScreenIntervals = try c.decodeIfPresent([WifiScreenInterval].self, forKey: .wifiScreenIntervals) ?? []
+        chartMetric = try c.decodeIfPresent(AttendanceChartMetric.self, forKey: .chartMetric)
+        chartRange = try c.decodeIfPresent(AttendanceChartRange.self, forKey: .chartRange)
+        archivedDailyScreen = try c.decodeIfPresent([String: ArchivedDailyScreen].self, forKey: .archivedDailyScreen) ?? [:]
+        archivedDailyWifiScreen = try c.decodeIfPresent([String: [ArchivedWifiDayEntry]].self, forKey: .archivedDailyWifiScreen) ?? [:]
     }
 }
 

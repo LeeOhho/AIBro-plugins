@@ -9,6 +9,8 @@ public final class AttendanceStore {
     public static let currentPreInstallCleanupVersion = 1
     public static let retentionDays = 400
     public static let inactiveRetentionDays = 40
+    public static let historicalArchiveAgeDays = 45
+    public static let historicalCompactionThreshold = 1_000
     public static let intervalMergeGapSeconds: TimeInterval = 45
     public static let noiseSegmentThresholdSeconds: TimeInterval = 30
     /// Minimum active screen-on duration (15 min) required before a blank weekday qualifies for one-click auto-fill.
@@ -22,9 +24,15 @@ public final class AttendanceStore {
     private var lastLiveSampleAt: Date?
     private var lastLiveSampleWasOn = false
     private var lastLiveSampleSSID: String?
+    private var lastKeyboardSampleAt: TimeInterval?
     private var hasInProcessKeyboardSample = false
     private var screenDirty = false
     private var lastScreenSaveAt: Date = .distantPast
+    private var intervalsRevision: UInt64 = 0
+    private var cachedEffectiveIntervals: (revision: UInt64, intervals: [ScreenOnInterval])?
+    /// In-memory spans continuously observed by this live process (adjacent ticks <= `maxBridgeGap`).
+    /// Prevents 15s on->off state transitions from breaking `completeCoveredIncrement` and triggering needless archive scans.
+    private var liveMonitoredSpans: [ScreenOnInterval] = []
 
     public init(calendar: Calendar = .current) {
         self.calendar = calendar
@@ -41,6 +49,27 @@ public final class AttendanceStore {
     public var isOfficeWifiScoped: Bool { !ledger.companySSIDs.isEmpty }
     public var lastBackfillTimestamp: TimeInterval? { ledger.lastBackfillTimestamp }
     public var needsBackfillUpgrade: Bool { ledger.backfillVersion < Self.currentBackfillVersion }
+    public var chartMetric: AttendanceChartMetric { ledger.chartMetric ?? .workHours }
+    public var chartRange: AttendanceChartRange { ledger.chartRange ?? .month }
+    public var isDirty: Bool { screenDirty }
+    public var archivedDailyScreenCount: Int { ledger.archivedDailyScreen.count }
+
+    private func invalidateIntervalCache() {
+        intervalsRevision &+= 1
+        cachedEffectiveIntervals = nil
+    }
+
+    public func setChartMetric(_ metric: AttendanceChartMetric) {
+        guard chartMetric != metric else { return }
+        ledger.chartMetric = metric
+        saveNow()
+    }
+
+    public func setChartRange(_ range: AttendanceChartRange) {
+        guard chartRange != range else { return }
+        ledger.chartRange = range
+        saveNow()
+    }
 
     /// Configures persistence under the host-assigned plugin `dataDirectory` and loads existing data.
     @discardableResult
@@ -136,6 +165,13 @@ public final class AttendanceStore {
                 mergeGap: Self.intervalMergeGapSeconds,
                 retentionCutoff: now.timeIntervalSince1970 - Double(Self.inactiveRetentionDays) * 86_400
             )
+            if let retentionCutoffDate = calendar.date(byAdding: .day, value: -Self.retentionDays, to: now) {
+                let retentionCutoffKey = AttendanceTime.dateKey(for: retentionCutoffDate, calendar: calendar)
+                ledger.archivedDailyScreen = ledger.archivedDailyScreen.filter { $0.key >= retentionCutoffKey }
+                ledger.archivedDailyWifiScreen = ledger.archivedDailyWifiScreen.filter { $0.key >= retentionCutoffKey }
+            }
+            lastKeyboardSampleAt = ledger.keyboardCheckpoint?.lastSampleAt
+            invalidateIntervalCache()
             // One-time v1.0.2 migration: clear weekend records from pre-1.0.2 ledgers (which could have been
             // auto-filled in v1.0.1), so weekends strictly require manual confirmation or single-day fill.
             if ledger.weekendCleanupVersion < Self.currentWeekendCleanupVersion {
@@ -169,6 +205,8 @@ public final class AttendanceStore {
                 }
             }
             ledger = AttendanceLedgerFile()
+            lastKeyboardSampleAt = nil
+            invalidateIntervalCache()
             if preserved {
                 return "读取历史考勤数据失败，原文件已备份为 \(backupURL.lastPathComponent)，已初始化空账本：\(error.localizedDescription)"
             }
@@ -193,8 +231,16 @@ public final class AttendanceStore {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
+            // Sync latest in-memory keyboard observation timestamp into checkpoint whenever we write.
+            if let observedAt = lastKeyboardSampleAt, let cp = ledger.keyboardCheckpoint, observedAt > cp.lastSampleAt {
+                ledger.keyboardCheckpoint = KeyboardCounterCheckpoint(
+                    lastCounter: cp.lastCounter,
+                    lastBootTime: cp.lastBootTime,
+                    lastDateKey: cp.lastDateKey,
+                    lastSampleAt: observedAt
+                )
+            }
             let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(ledger)
             try data.write(to: fileURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
@@ -205,9 +251,24 @@ public final class AttendanceStore {
         }
     }
 
-    public func flushIfDirty(now: Date = .now, minInterval: TimeInterval = 60, force: Bool = false) {
+    public func flushIfDirty(now: Date = .now, minInterval: TimeInterval = 180, force: Bool = false) {
+        if force {
+            let needsCheckpointTimestampSync: Bool = {
+                guard let observedAt = lastKeyboardSampleAt,
+                      let cp = ledger.keyboardCheckpoint else {
+                    return false
+                }
+                return observedAt - cp.lastSampleAt >= 60
+            }()
+            if screenDirty || needsCheckpointTimestampSync {
+                compactOldIntervalsIfNeeded(now: now, force: false)
+                saveNow()
+            }
+            return
+        }
         guard screenDirty else { return }
-        if force || now.timeIntervalSince(lastScreenSaveAt) >= minInterval {
+        if now.timeIntervalSince(lastScreenSaveAt) >= minInterval {
+            compactOldIntervalsIfNeeded(now: now, force: false)
             saveNow()
         }
     }
@@ -411,7 +472,7 @@ public final class AttendanceStore {
             // Prefer office-scoped screen summary; for single-day manual edits on WFH days when office
             // screen data is absent, fall back to all-location local screen summary if available.
             let screen = dailyScreenSummary(for: dateKey, now: now)
-                ?? (isOfficeWifiScoped ? dailyScreenSummary(for: dateKey, intervals: ledger.screenIntervals, now: now) : nil)
+                ?? (isOfficeWifiScoped ? dailyScreenSummary(for: dateKey, intervals: ledger.screenIntervals, archivedWifiOnly: false, now: now) : nil)
             guard let screen, screen.totalSeconds > 0 else {
                 return .failure(.noScreenDataAvailable)
             }
@@ -548,6 +609,14 @@ public final class AttendanceStore {
             ? calendar.component(.day, from: now)
             : month.dayCount(calendar: calendar)
 
+        let screenByDay = batchDailyScreenSummaries(
+            forMonth: month,
+            lastDay: lastDay,
+            intervals: effectiveIntervals,
+            archivedWifiOnly: isOfficeWifiScoped,
+            now: now
+        )
+
         var filledDays = 0
         var filledClockIns = 0
         var filledClockOuts = 0
@@ -556,7 +625,7 @@ public final class AttendanceStore {
         for day in 1...lastDay {
             let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
             guard let dayDate = AttendanceTime.parseDateKey(key, calendar: calendar) else { continue }
-            let screen = dailyScreenSummary(for: key, intervals: effectiveIntervals, now: now)
+            let screen = screenByDay[key]
             guard let proposal = proposedAutoFillRecord(
                 dateKey: key,
                 dayDate: dayDate,
@@ -611,6 +680,7 @@ public final class AttendanceStore {
             return (clean, true)
         }
         ledger.companySSIDs.append(clean)
+        invalidateIntervalCache()
         saveNow()
         return (clean, false)
     }
@@ -623,6 +693,7 @@ public final class AttendanceStore {
         let before = ledger.companySSIDs.count
         ledger.companySSIDs.removeAll { AttendanceWifiSSIDMatcher.normalize($0)?.lowercased() == target }
         guard ledger.companySSIDs.count != before else { return false }
+        invalidateIntervalCache()
         saveNow()
         return true
     }
@@ -638,6 +709,7 @@ public final class AttendanceStore {
     ) -> [String] {
         if clearAll {
             ledger.companySSIDs = []
+            invalidateIntervalCache()
             saveNow()
             return []
         }
@@ -656,6 +728,7 @@ public final class AttendanceStore {
             next.append(picked)
         }
         ledger.companySSIDs = next
+        invalidateIntervalCache()
         saveNow()
         return next
     }
@@ -667,6 +740,8 @@ public final class AttendanceStore {
     ///   separately extend `wifiScreenIntervals` tagged with that exact SSID without ever bridging across different SSIDs.
     /// - Confirmed inactive ticks (off / locked / screensaver) extend `liveInactiveIntervals` so
     ///   historical OSLog backfills never resurrect confirmed screensaver or lock periods.
+    /// - Continuously monitored spans (`delta <= maxBridgeGap`) extend in-memory `liveMonitoredSpans`
+    ///   so brief on->off transition ticks never trigger redundant OSLog/worker archive scans.
     /// Returns `true` if active screen-on state or active Wi-Fi SSID transitioned.
     @discardableResult
     public func recordLiveScreenSample(
@@ -686,6 +761,14 @@ public final class AttendanceStore {
         lastLiveSampleAt = now
         lastLiveSampleWasOn = isScreenOn
         lastLiveSampleSSID = normalizedSSID
+
+        // Track continuous live observation window in memory (across both active and inactive ticks, including on->off flips).
+        if let prevDate {
+            let delta = nowTS - prevDate.timeIntervalSince1970
+            if delta > 0 && delta <= maxBridgeGap {
+                recordLiveMonitoredSpan(start: prevDate.timeIntervalSince1970, end: nowTS)
+            }
+        }
 
         guard isScreenOn else {
             if hadPrevious, !prevWasOn, let prevDate {
@@ -735,6 +818,7 @@ public final class AttendanceStore {
         }
         if next != ledger.screenIntervals {
             ledger.screenIntervals = next
+            invalidateIntervalCache()
             screenDirty = true
         }
 
@@ -772,6 +856,7 @@ public final class AttendanceStore {
             }
             if nextWifi != ledger.wifiScreenIntervals {
                 ledger.wifiScreenIntervals = nextWifi
+                invalidateIntervalCache()
                 screenDirty = true
             }
         }
@@ -779,14 +864,35 @@ public final class AttendanceStore {
         return stateTransitioned || ssidTransitioned
     }
 
+    private func recordLiveMonitoredSpan(start: TimeInterval, end: TimeInterval) {
+        let added = ScreenOnInterval(start: start, end: end)
+        let retention = end - 86_400 // Only recent 24h is ever relevant to incremental backfill windows.
+        if let last = liveMonitoredSpans.last,
+           added.start <= last.end + 0.001,
+           added.end >= last.start - 0.001 {
+            liveMonitoredSpans[liveMonitoredSpans.count - 1] = ScreenOnInterval(
+                start: min(last.start, added.start),
+                end: max(last.end, added.end)
+            )
+            if liveMonitoredSpans.count > 64 {
+                liveMonitoredSpans.removeAll { $0.end < retention }
+            }
+        } else {
+            liveMonitoredSpans.append(added)
+            liveMonitoredSpans = Self.normalizeIntervals(liveMonitoredSpans, mergeGap: 0, retentionCutoff: retention)
+        }
+    }
+
     /// Accumulates anonymous keyboard key-up deltas into today's counter while cleanly handling:
     /// - Same-day plugin restarts/upgrades (resumes from persisted checkpoint without losing keystrokes)
     /// - Midnight rollover and overnight Mac sleep (attributes post-wake deltas to the new day)
     /// - Same-day Mac reboots (captures keystrokes typed since today's boot)
     /// - Offline cross-day relaunches (resets baseline instead of attributing yesterday's offline typing to today)
+    /// - Zero-write idle discipline: never marks the ledger dirty merely because `lastSampleAt` ticked forward.
     /// Returns the non-negative delta added to today's count.
     @discardableResult
     public func recordKeyboardSample(_ reading: KeyboardCounterReading, at now: Date) -> Int {
+        let nowTS = now.timeIntervalSince1970
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
         let bootDateKey: String? = reading.bootTimeSeconds > 0
             ? AttendanceTime.dateKey(for: Date(timeIntervalSince1970: TimeInterval(reading.bootTimeSeconds)), calendar: calendar)
@@ -800,7 +906,8 @@ public final class AttendanceStore {
         if let prev = previous {
             let sameBoot = (reading.bootTimeSeconds == prev.lastBootTime)
             let sameDay = (todayKey == prev.lastDateKey)
-            let elapsed = now.timeIntervalSince1970 - prev.lastSampleAt
+            let prevSampleAt = lastKeyboardSampleAt ?? prev.lastSampleAt
+            let elapsed = nowTS - prevSampleAt
 
             if sameBoot {
                 if reading.totalKeyUpCount >= prev.lastCounter {
@@ -827,12 +934,7 @@ public final class AttendanceStore {
             delta = 0
         }
 
-        let nextCheckpoint = KeyboardCounterCheckpoint(
-            lastCounter: reading.totalKeyUpCount,
-            lastBootTime: reading.bootTimeSeconds,
-            lastDateKey: todayKey,
-            lastSampleAt: now.timeIntervalSince1970
-        )
+        lastKeyboardSampleAt = nowTS
 
         let hadTodayEntry = ledger.dailyKeystrokes[todayKey] != nil
         if delta > 0 {
@@ -843,8 +945,21 @@ public final class AttendanceStore {
             screenDirty = true
         }
 
-        if ledger.keyboardCheckpoint != nextCheckpoint {
-            ledger.keyboardCheckpoint = nextCheckpoint
+        // Only update persisted checkpoint (and dirty flag) when counter, boot time, or calendar day actually changed.
+        // Idle ticks with unchanged counter stay strictly in memory -> zero idle SSD writes!
+        let checkpointMeaningfullyChanged: Bool = {
+            guard let prev = previous else { return true }
+            return prev.lastCounter != reading.totalKeyUpCount
+                || prev.lastBootTime != reading.bootTimeSeconds
+                || prev.lastDateKey != todayKey
+        }()
+        if checkpointMeaningfullyChanged {
+            ledger.keyboardCheckpoint = KeyboardCounterCheckpoint(
+                lastCounter: reading.totalKeyUpCount,
+                lastBootTime: reading.bootTimeSeconds,
+                lastDateKey: todayKey,
+                lastSampleAt: nowTS
+            )
             screenDirty = true
         }
 
@@ -893,6 +1008,9 @@ public final class AttendanceStore {
         ledger.lastBackfillTimestamp = watermark.timeIntervalSince1970
         ledger.backfillVersion = Self.currentBackfillVersion
         let changed = ledger.screenIntervals != previous
+        if changed {
+            invalidateIntervalCache()
+        }
         if changed || previousVersion != ledger.backfillVersion {
             saveNow()
         } else {
@@ -902,11 +1020,18 @@ public final class AttendanceStore {
     }
 
     /// Incremental history can only add active time outside confirmed inactive spans. If their union
-    /// already covers the complete query (including its overlap), every possible archive result is a no-op.
+    /// (together with this process's continuous live-monitored observation spans) already covers
+    /// the complete query including overlap, every possible archive result is a no-op.
     func completeCoveredIncrement(since: Date, through now: Date) -> Bool {
         let start = since.timeIntervalSince1970, end = now.timeIntervalSince1970
         guard !needsBackfillUpgrade, let mark = lastBackfillTimestamp, mark <= end, start < end,
-              Self.covers(start: start, end: end, active: ledger.screenIntervals, inactive: ledger.liveInactiveIntervals)
+              Self.covers(
+                  start: start,
+                  end: end,
+                  active: ledger.screenIntervals,
+                  inactive: ledger.liveInactiveIntervals,
+                  monitored: liveMonitoredSpans
+              )
         else { return false }
         // A nonempty archive merge can also trim expired history. If that side effect is possible,
         // let the original merge decide whether to trim it.
@@ -916,20 +1041,187 @@ public final class AttendanceStore {
         return true
     }
 
-    static func covers(start: TimeInterval, end: TimeInterval,
-                       active: [ScreenOnInterval], inactive: [ScreenOnInterval]) -> Bool {
-        // Both arrays are normalized and ordered. Walk only the tails overlapping the recent window.
-        var a = active.count, i = inactive.count, cursor = end
+    static func covers(
+        start: TimeInterval,
+        end: TimeInterval,
+        active: [ScreenOnInterval],
+        inactive: [ScreenOnInterval],
+        monitored: [ScreenOnInterval] = []
+    ) -> Bool {
+        // All input arrays are normalized and ordered. Walk only the tails overlapping the recent window.
+        var a = active.count, i = inactive.count, m = monitored.count, cursor = end
         while cursor > start {
             while a > 0 && active[a - 1].start >= cursor { a -= 1 }
             while i > 0 && inactive[i - 1].start >= cursor { i -= 1 }
+            while m > 0 && monitored[m - 1].start >= cursor { m -= 1 }
             var next = cursor
             if a > 0, active[a - 1].end >= cursor { next = min(next, active[a - 1].start) }
             if i > 0, inactive[i - 1].end >= cursor { next = min(next, inactive[i - 1].start) }
+            if m > 0, monitored[m - 1].end >= cursor { next = min(next, monitored[m - 1].start) }
             guard next < cursor else { return false }
             cursor = next
         }
         return true
+    }
+
+    /// Compacts historical raw intervals older than `historicalArchiveAgeDays` (45d) into lossless daily summaries
+    /// when interval counts grow large (or when `force == true`), keeping the on-disk ledger small across 400 days.
+    @discardableResult
+    public func compactOldIntervalsIfNeeded(now: Date, force: Bool = false) -> Bool {
+        let shouldRun = force
+            || ledger.screenIntervals.count > Self.historicalCompactionThreshold
+            || ledger.wifiScreenIntervals.count > Self.historicalCompactionThreshold
+        guard shouldRun else { return false }
+
+        let todayStart = calendar.startOfDay(for: now)
+        guard let archiveCutoffDate = calendar.date(byAdding: .day, value: -Self.historicalArchiveAgeDays, to: todayStart),
+              let retentionCutoffDate = calendar.date(byAdding: .day, value: -Self.retentionDays, to: todayStart) else {
+            return false
+        }
+        let archiveCutoffTS = archiveCutoffDate.timeIntervalSince1970
+        let retentionCutoffKey = AttendanceTime.dateKey(for: retentionCutoffDate, calendar: calendar)
+        var mutated = false
+
+        // 1. Compact old all-location `screenIntervals`
+        let oldScreen = ledger.screenIntervals.filter { $0.end <= archiveCutoffTS }
+        if !oldScreen.isEmpty {
+            let keptScreen = ledger.screenIntervals.filter { $0.end > archiveCutoffTS }
+            let rolled = rollupDailyScreen(from: oldScreen)
+            for (key, summary) in rolled where key >= retentionCutoffKey {
+                if let existing = ledger.archivedDailyScreen[key] {
+                    ledger.archivedDailyScreen[key] = Self.mergeArchivedDaily(existing, summary)
+                } else {
+                    ledger.archivedDailyScreen[key] = summary
+                }
+            }
+            ledger.screenIntervals = keptScreen
+            mutated = true
+        }
+
+        // 2. Compact old SSID-tagged `wifiScreenIntervals` per (day, ssid) so future `companySSIDs` changes remain lossless
+        let oldWifi = ledger.wifiScreenIntervals.filter { $0.end <= archiveCutoffTS }
+        if !oldWifi.isEmpty {
+            let keptWifi = ledger.wifiScreenIntervals.filter { $0.end > archiveCutoffTS }
+            var groupedBySSID: [String: (display: String, intervals: [ScreenOnInterval])] = [:]
+            for item in oldWifi {
+                guard let clean = AttendanceWifiSSIDMatcher.normalize(item.ssid) else { continue }
+                let lower = clean.lowercased()
+                var bucket = groupedBySSID[lower] ?? (clean, [])
+                bucket.intervals.append(item.asScreenInterval)
+                groupedBySSID[lower] = bucket
+            }
+            for (_, bucket) in groupedBySSID {
+                let normalized = Self.normalizeIntervals(bucket.intervals, mergeGap: Self.intervalMergeGapSeconds)
+                let rolled = rollupDailyScreen(from: normalized)
+                for (dateKey, summary) in rolled where dateKey >= retentionCutoffKey {
+                    let entry = ArchivedWifiDayEntry(
+                        ssid: bucket.display,
+                        totalSeconds: summary.totalSeconds,
+                        firstOnTS: summary.firstOnTS,
+                        lastOnTS: summary.lastOnTS,
+                        hasFreshStartOnDay: summary.hasFreshStartOnDay
+                    )
+                    var existingEntries = ledger.archivedDailyWifiScreen[dateKey] ?? []
+                    if let idx = existingEntries.firstIndex(where: { $0.ssid.lowercased() == bucket.display.lowercased() }) {
+                        let prev = existingEntries[idx]
+                        let merged = Self.mergeArchivedDaily(
+                            ArchivedDailyScreen(totalSeconds: prev.totalSeconds, firstOnTS: prev.firstOnTS, lastOnTS: prev.lastOnTS, hasFreshStartOnDay: prev.hasFreshStartOnDay),
+                            summary
+                        )
+                        existingEntries[idx] = ArchivedWifiDayEntry(
+                            ssid: prev.ssid,
+                            totalSeconds: merged.totalSeconds,
+                            firstOnTS: merged.firstOnTS,
+                            lastOnTS: merged.lastOnTS,
+                            hasFreshStartOnDay: merged.hasFreshStartOnDay
+                        )
+                    } else {
+                        existingEntries.append(entry)
+                    }
+                    ledger.archivedDailyWifiScreen[dateKey] = existingEntries
+                }
+            }
+            ledger.wifiScreenIntervals = keptWifi
+            mutated = true
+        }
+
+        // Prune expired archived days beyond 400-day retention
+        let prevArchivedCount = ledger.archivedDailyScreen.count + ledger.archivedDailyWifiScreen.count
+        ledger.archivedDailyScreen = ledger.archivedDailyScreen.filter { $0.key >= retentionCutoffKey }
+        ledger.archivedDailyWifiScreen = ledger.archivedDailyWifiScreen.filter { $0.key >= retentionCutoffKey }
+        if ledger.archivedDailyScreen.count + ledger.archivedDailyWifiScreen.count != prevArchivedCount {
+            mutated = true
+        }
+
+        if mutated {
+            invalidateIntervalCache()
+            screenDirty = true
+        }
+        return mutated
+    }
+
+    private func rollupDailyScreen(from intervals: [ScreenOnInterval]) -> [String: ArchivedDailyScreen] {
+        guard !intervals.isEmpty else { return [:] }
+        struct DaySeg {
+            let start: TimeInterval
+            let end: TimeInterval
+            let fresh: Bool
+            let nextMidnightTS: TimeInterval
+        }
+        var byDay: [String: [DaySeg]] = [:]
+        for interval in intervals where interval.end > interval.start {
+            var cursor = calendar.startOfDay(for: Date(timeIntervalSince1970: interval.start))
+            while cursor.timeIntervalSince1970 < interval.end {
+                guard let nextMidnight = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+                let dayStartTS = cursor.timeIntervalSince1970
+                let nextMidTS = nextMidnight.timeIntervalSince1970
+                let segStart = max(interval.start, dayStartTS)
+                let segEnd = min(interval.end, nextMidTS)
+                if segEnd > segStart {
+                    let key = AttendanceTime.dateKey(for: cursor, calendar: calendar)
+                    byDay[key, default: []].append(
+                        DaySeg(start: segStart, end: segEnd, fresh: interval.start >= dayStartTS, nextMidnightTS: nextMidTS)
+                    )
+                }
+                cursor = nextMidnight
+            }
+        }
+        var out: [String: ArchivedDailyScreen] = [:]
+        for (key, segs) in byDay where !segs.isEmpty {
+            let total = segs.reduce(0.0) { $0 + ($1.end - $1.start) }
+            let significant = segs.filter { ($0.end - $0.start) >= Self.noiseSegmentThresholdSeconds }
+            let pool = significant.isEmpty ? segs : significant
+            let freshPool = pool.filter(\.fresh)
+            let firstTS = freshPool.first?.start ?? pool.first!.start
+            let lastSeg = pool.last!
+            let lastTS = lastSeg.end >= lastSeg.nextMidnightTS ? (lastSeg.nextMidnightTS - 60) : lastSeg.end
+            out[key] = ArchivedDailyScreen(
+                totalSeconds: total,
+                firstOnTS: firstTS,
+                lastOnTS: max(firstTS, lastTS),
+                hasFreshStartOnDay: !freshPool.isEmpty
+            )
+        }
+        return out
+    }
+
+    private static func mergeArchivedDaily(_ lhs: ArchivedDailyScreen, _ rhs: ArchivedDailyScreen) -> ArchivedDailyScreen {
+        let total = min(86_400, lhs.totalSeconds + rhs.totalSeconds)
+        let firstTS: TimeInterval
+        if lhs.hasFreshStartOnDay && !rhs.hasFreshStartOnDay {
+            firstTS = lhs.firstOnTS
+        } else if !lhs.hasFreshStartOnDay && rhs.hasFreshStartOnDay {
+            firstTS = rhs.firstOnTS
+        } else {
+            firstTS = min(lhs.firstOnTS, rhs.firstOnTS)
+        }
+        let lastTS = max(lhs.lastOnTS, rhs.lastOnTS)
+        return ArchivedDailyScreen(
+            totalSeconds: total,
+            firstOnTS: firstTS,
+            lastOnTS: max(firstTS, lastTS),
+            hasFreshStartOnDay: lhs.hasFreshStartOnDay || rhs.hasFreshStartOnDay
+        )
     }
 
     /// Subtracts `cutouts` from `base` intervals, returning normalized remaining intervals.
@@ -1029,38 +1321,169 @@ public final class AttendanceStore {
         return result
     }
 
-    /// Returns the effective screen-on intervals used for attendance display and one-click auto-fill:
-    /// - When `companySSIDs` is empty (default): all-location `screenIntervals` (live + OSLog/pmset backfill).
-    /// - When `companySSIDs` is non-empty: ONLY live `wifiScreenIntervals` matching the locked company SSIDs
-    ///   (strictly excluding home Wi-Fi sessions and Wi-Fi-blind OSLog/pmset backfills).
+    /// Returns the effective screen-on intervals used for attendance display and one-click auto-fill,
+    /// cached by `intervalsRevision` so repeated renders avoid re-filtering and re-sorting 400 days of Wi-Fi intervals.
     public func effectiveAttendanceScreenIntervals() -> [ScreenOnInterval] {
-        guard !ledger.companySSIDs.isEmpty else {
-            return ledger.screenIntervals
+        if let cached = cachedEffectiveIntervals, cached.revision == intervalsRevision {
+            return cached.intervals
         }
-        let matched = ledger.wifiScreenIntervals.compactMap { item -> ScreenOnInterval? in
-            AttendanceWifiSSIDMatcher.contains(ssid: item.ssid, in: ledger.companySSIDs)
-                ? item.asScreenInterval
-                : nil
+        let resolved: [ScreenOnInterval]
+        if ledger.companySSIDs.isEmpty {
+            resolved = ledger.screenIntervals
+        } else {
+            let lowerAllowed = Set(ledger.companySSIDs.compactMap { AttendanceWifiSSIDMatcher.normalize($0)?.lowercased() })
+            let matched = ledger.wifiScreenIntervals.compactMap { item -> ScreenOnInterval? in
+                guard let clean = AttendanceWifiSSIDMatcher.normalize(item.ssid)?.lowercased(),
+                      lowerAllowed.contains(clean) else {
+                    return nil
+                }
+                return item.asScreenInterval
+            }
+            resolved = Self.normalizeIntervals(matched, mergeGap: Self.intervalMergeGapSeconds)
         }
-        return Self.normalizeIntervals(matched, mergeGap: Self.intervalMergeGapSeconds)
+        cachedEffectiveIntervals = (intervalsRevision, resolved)
+        return resolved
     }
 
-    // MARK: - Daily & Monthly Aggregation
+    /// Binary searches normalized non-overlapping sorted intervals for the first index whose `end >= threshold`.
+    private static func firstIntervalIndex(in intervals: [ScreenOnInterval], endingAtOrAfter threshold: TimeInterval) -> Int {
+        var lo = 0
+        var hi = intervals.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if intervals[mid].end < threshold {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private func archivedSummary(for dateKey: String, wifiOnly: Bool) -> ArchivedDailyScreen? {
+        if wifiOnly {
+            guard let entries = ledger.archivedDailyWifiScreen[dateKey], !entries.isEmpty else { return nil }
+            let lowerAllowed = Set(ledger.companySSIDs.compactMap { AttendanceWifiSSIDMatcher.normalize($0)?.lowercased() })
+            var merged: ArchivedDailyScreen?
+            for entry in entries where lowerAllowed.contains(entry.ssid.lowercased()) {
+                let candidate = ArchivedDailyScreen(
+                    totalSeconds: entry.totalSeconds,
+                    firstOnTS: entry.firstOnTS,
+                    lastOnTS: entry.lastOnTS,
+                    hasFreshStartOnDay: entry.hasFreshStartOnDay
+                )
+                merged = merged.map { Self.mergeArchivedDaily($0, candidate) } ?? candidate
+            }
+            return merged
+        }
+        return ledger.archivedDailyScreen[dateKey]
+    }
+
+    // MARK: - Daily, Monthly, Heatmap & 90-Day Aggregations
 
     public func dailyScreenSummary(for dateKey: String, now: Date) -> DailyScreenSummary? {
-        dailyScreenSummary(for: dateKey, intervals: effectiveAttendanceScreenIntervals(), now: now)
+        dailyScreenSummary(
+            for: dateKey,
+            intervals: effectiveAttendanceScreenIntervals(),
+            archivedWifiOnly: isOfficeWifiScoped,
+            now: now
+        )
     }
 
     private func dailyScreenSummary(
         for dateKey: String,
         intervals: [ScreenOnInterval],
+        archivedWifiOnly: Bool = false,
         now: Date
     ) -> DailyScreenSummary? {
         guard let dayStart = AttendanceTime.parseDateKey(dateKey, calendar: calendar),
               let nextMidnight = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
             return nil
         }
+        let startIdx = Self.firstIntervalIndex(in: intervals, endingAtOrAfter: dayStart.timeIntervalSince1970)
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        return buildDailyScreenSummary(
+            dateKey: dateKey,
+            dayStart: dayStart,
+            nextMidnight: nextMidnight,
+            todayKey: todayKey,
+            intervals: intervals,
+            startIndex: startIdx,
+            archivedWifiOnly: archivedWifiOnly,
+            now: now
+        )
+    }
+
+    /// Single-pass `O(log N + D + K)` batch aggregation across chronologically ordered dates.
+    private func batchDailyScreenSummaries(
+        forMonth month: YearMonth,
+        lastDay: Int,
+        intervals: [ScreenOnInterval],
+        archivedWifiOnly: Bool,
+        now: Date
+    ) -> [String: DailyScreenSummary] {
+        guard lastDay >= 1 else { return [:] }
+        var days: [(dateKey: String, dayStart: Date, nextMidnight: Date)] = []
+        days.reserveCapacity(lastDay)
+        for day in 1...lastDay {
+            let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
+            guard let dayStart = AttendanceTime.parseDateKey(key, calendar: calendar),
+                  let nextMidnight = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
+                continue
+            }
+            days.append((key, dayStart, nextMidnight))
+        }
+        return batchDailyScreenSummaries(
+            orderedDays: days,
+            intervals: intervals,
+            archivedWifiOnly: archivedWifiOnly,
+            now: now
+        )
+    }
+
+    private func batchDailyScreenSummaries(
+        orderedDays: [(dateKey: String, dayStart: Date, nextMidnight: Date)],
+        intervals: [ScreenOnInterval],
+        archivedWifiOnly: Bool,
+        now: Date
+    ) -> [String: DailyScreenSummary] {
+        guard let firstDay = orderedDays.first else { return [:] }
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        var cursorIdx = Self.firstIntervalIndex(in: intervals, endingAtOrAfter: firstDay.dayStart.timeIntervalSince1970)
+        var results: [String: DailyScreenSummary] = [:]
+        results.reserveCapacity(orderedDays.count)
+
+        for day in orderedDays {
+            let dayStartTS = day.dayStart.timeIntervalSince1970
+            while cursorIdx < intervals.count && intervals[cursorIdx].end < dayStartTS {
+                cursorIdx += 1
+            }
+            if let summary = buildDailyScreenSummary(
+                dateKey: day.dateKey,
+                dayStart: day.dayStart,
+                nextMidnight: day.nextMidnight,
+                todayKey: todayKey,
+                intervals: intervals,
+                startIndex: cursorIdx,
+                archivedWifiOnly: archivedWifiOnly,
+                now: now
+            ) {
+                results[day.dateKey] = summary
+            }
+        }
+        return results
+    }
+
+    private func buildDailyScreenSummary(
+        dateKey: String,
+        dayStart: Date,
+        nextMidnight: Date,
+        todayKey: String,
+        intervals: [ScreenOnInterval],
+        startIndex: Int,
+        archivedWifiOnly: Bool,
+        now: Date
+    ) -> DailyScreenSummary? {
         let isToday = (dateKey == todayKey)
         let dayStartTS = dayStart.timeIntervalSince1970
         let hardEndTS = isToday ? min(nextMidnight.timeIntervalSince1970, now.timeIntervalSince1970) : nextMidnight.timeIntervalSince1970
@@ -1074,7 +1497,10 @@ public final class AttendanceStore {
 
         var segments: [ClippedSegment] = []
         var totalSeconds: TimeInterval = 0
-        for interval in intervals {
+        var idx = startIndex
+        while idx < intervals.count {
+            let interval = intervals[idx]
+            idx += 1
             if interval.end < dayStartTS { continue }
             if interval.start > hardEndTS { break }
             let segStart = max(interval.start, dayStartTS)
@@ -1090,7 +1516,18 @@ public final class AttendanceStore {
             )
         }
 
-        guard !segments.isEmpty else { return nil }
+        let archived = archivedSummary(for: dateKey, wifiOnly: archivedWifiOnly)
+        if segments.isEmpty {
+            guard let archived, archived.totalSeconds > 0 else { return nil }
+            return DailyScreenSummary(
+                date: dateKey,
+                totalSeconds: archived.totalSeconds,
+                firstOnDate: Date(timeIntervalSince1970: archived.firstOnTS),
+                lastOnDate: Date(timeIntervalSince1970: archived.lastOnTS),
+                isCurrentlyOn: false,
+                hasFreshStartOnDay: archived.hasFreshStartOnDay
+            )
+        }
 
         // Prefer fresh screen-on transitions (>= 30s if available) over an overnight midnight carryover tail,
         // so staying awake until 01:00 and starting work at 09:20 reports first screen-on as 09:20 rather than 00:00.
@@ -1098,12 +1535,27 @@ public final class AttendanceStore {
         let pool = significant.isEmpty ? segments : significant
         let freshPool = pool.filter(\.startedFreshOnDay)
 
-        let firstTS = freshPool.first?.start ?? pool.first!.start
+        var firstTS = freshPool.first?.start ?? pool.first!.start
         let rawLastTS = pool.last!.end
         // Clamp exact next-midnight boundary to 23:59:00 so HH:mm displays 23:59 instead of 00:00.
-        let lastTS = (rawLastTS >= nextMidnight.timeIntervalSince1970)
+        var lastTS = (rawLastTS >= nextMidnight.timeIntervalSince1970)
             ? (nextMidnight.timeIntervalSince1970 - 60)
             : rawLastTS
+        var hasFresh = !freshPool.isEmpty
+
+        if let archived, archived.totalSeconds > 0 {
+            let liveArchived = ArchivedDailyScreen(
+                totalSeconds: totalSeconds,
+                firstOnTS: firstTS,
+                lastOnTS: max(firstTS, lastTS),
+                hasFreshStartOnDay: hasFresh
+            )
+            let merged = Self.mergeArchivedDaily(archived, liveArchived)
+            totalSeconds = merged.totalSeconds
+            firstTS = merged.firstOnTS
+            lastTS = merged.lastOnTS
+            hasFresh = merged.hasFreshStartOnDay
+        }
 
         let isCurrentlyMatchedWifi: Bool = {
             guard isOfficeWifiScoped else { return true }
@@ -1119,7 +1571,7 @@ public final class AttendanceStore {
             firstOnDate: Date(timeIntervalSince1970: firstTS),
             lastOnDate: Date(timeIntervalSince1970: max(firstTS, lastTS)),
             isCurrentlyOn: currentlyOn,
-            hasFreshStartOnDay: !freshPool.isEmpty
+            hasFreshStartOnDay: hasFresh
         )
     }
 
@@ -1157,23 +1609,66 @@ public final class AttendanceStore {
         return activeOvernightShift(at: now) != nil
     }
 
+    /// Lightweight `O(log N + M)` summary for `menubar.render` and background `host.menubar.push`
+    /// (avoids scanning 31 days of historical screen intervals and WFH fallback intervals).
+    public func menuBarSummary(now: Date) -> MenuBarSummary {
+        let currentMonth = YearMonth(date: now, calendar: calendar)
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        let effectiveIntervals = effectiveAttendanceScreenIntervals()
+        let todaySnap = daySnapshot(
+            for: todayKey,
+            intervals: effectiveIntervals,
+            includeFallback: false,
+            now: now
+        ) ?? DayAttendanceSnapshot(
+            dateKey: todayKey,
+            date: calendar.startOfDay(for: now),
+            isToday: true,
+            record: nil,
+            screen: nil,
+            liveWorkMinutes: nil,
+            keystrokes: ledger.dailyKeystrokes[todayKey]
+        )
+        let activeOvernight = activeOvernightShift(at: now)
+
+        let monthPrefix = currentMonth.id + "-"
+        var completedDays = 0
+        var totalWorkMinutes = 0
+        for (key, rec) in ledger.records where key.hasPrefix(monthPrefix) && key != todayKey {
+            if let work = rec.completedWorkMinutes {
+                completedDays += 1
+                totalWorkMinutes += work
+            }
+        }
+        let avgWork: Double? = completedDays > 0 ? Double(totalWorkMinutes) / Double(completedDays) : nil
+        return MenuBarSummary(
+            month: currentMonth,
+            today: todaySnap,
+            activeOvernight: activeOvernight,
+            completedDays: completedDays,
+            averageWorkMinutes: avgWork,
+            isOfficeWifiScoped: isOfficeWifiScoped
+        )
+    }
+
     public func daySnapshot(for dateKey: String, now: Date) -> DayAttendanceSnapshot? {
-        daySnapshot(for: dateKey, intervals: effectiveAttendanceScreenIntervals(), now: now)
+        daySnapshot(for: dateKey, intervals: effectiveAttendanceScreenIntervals(), includeFallback: true, now: now)
     }
 
     private func daySnapshot(
         for dateKey: String,
         intervals: [ScreenOnInterval],
+        includeFallback: Bool,
         now: Date
     ) -> DayAttendanceSnapshot? {
         guard let date = AttendanceTime.parseDateKey(dateKey, calendar: calendar) else { return nil }
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
         let isToday = (dateKey == todayKey)
         let record = ledger.records[dateKey]
-        let screen = dailyScreenSummary(for: dateKey, intervals: intervals, now: now)
+        let screen = dailyScreenSummary(for: dateKey, intervals: intervals, archivedWifiOnly: isOfficeWifiScoped, now: now)
         let fallbackScreen: DailyScreenSummary?
-        if isOfficeWifiScoped && (screen == nil || (screen?.totalSeconds ?? 0) <= 0) {
-            let local = dailyScreenSummary(for: dateKey, intervals: ledger.screenIntervals, now: now)
+        if includeFallback && isOfficeWifiScoped && (screen == nil || (screen?.totalSeconds ?? 0) <= 0) {
+            let local = dailyScreenSummary(for: dateKey, intervals: ledger.screenIntervals, archivedWifiOnly: false, now: now)
             fallbackScreen = (local?.totalSeconds ?? 0) > 0 ? local : nil
         } else {
             fallbackScreen = nil
@@ -1196,7 +1691,11 @@ public final class AttendanceStore {
         )
     }
 
-    public func monthlySummary(for month: YearMonth, now: Date) -> MonthlyAttendanceSummary {
+    public func monthlySummary(
+        for month: YearMonth,
+        now: Date,
+        includeFallbackScreens: Bool = true
+    ) -> MonthlyAttendanceSummary {
         let currentMonth = YearMonth(date: now, calendar: calendar)
         let isCurrentMonth = (month == currentMonth)
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
@@ -1212,40 +1711,131 @@ public final class AttendanceStore {
         }
 
         let effectiveIntervals = effectiveAttendanceScreenIntervals()
-        let todaySnapshot = daySnapshot(for: todayKey, intervals: effectiveIntervals, now: now) ?? DayAttendanceSnapshot(
-            dateKey: todayKey,
-            date: calendar.startOfDay(for: now),
-            isToday: true,
-            record: nil,
-            screen: nil,
-            liveWorkMinutes: nil,
-            keystrokes: ledger.dailyKeystrokes[todayKey]
+
+        // Pre-build chronological day boundaries for single-pass O(log N + D + K) batch screen summarization.
+        var monthDays: [(day: Int, dateKey: String, dayStart: Date, nextMidnight: Date)] = []
+        monthDays.reserveCapacity(totalDaysInMonth)
+        for day in 1...totalDaysInMonth {
+            let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
+            guard let dayStart = AttendanceTime.parseDateKey(key, calendar: calendar),
+                  let nextMidnight = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
+                continue
+            }
+            monthDays.append((day, key, dayStart, nextMidnight))
+        }
+
+        let orderedDayInputs = monthDays.map { ($0.dateKey, $0.dayStart, $0.nextMidnight) }
+        let effectiveScreenByDay = batchDailyScreenSummaries(
+            orderedDays: orderedDayInputs,
+            intervals: effectiveIntervals,
+            archivedWifiOnly: isOfficeWifiScoped,
+            now: now
         )
+        // Compute all-location screen summaries in a single pass only when office Wi-Fi is locked and caller needs
+        // WFH fallback references or office-vs-non-office composition breakdown.
+        let allLocationScreenByDay: [String: DailyScreenSummary]
+        if isOfficeWifiScoped && includeFallbackScreens {
+            allLocationScreenByDay = batchDailyScreenSummaries(
+                orderedDays: orderedDayInputs,
+                intervals: ledger.screenIntervals,
+                archivedWifiOnly: false,
+                now: now
+            )
+        } else {
+            allLocationScreenByDay = [:]
+        }
+
+        let todaySnapshot: DayAttendanceSnapshot
+        if isCurrentMonth, let todayEntry = monthDays.first(where: { $0.dateKey == todayKey }) {
+            let record = ledger.records[todayKey]
+            let screen = effectiveScreenByDay[todayKey]
+            let fallback: DailyScreenSummary? = (includeFallbackScreens && isOfficeWifiScoped && (screen?.totalSeconds ?? 0) <= 0)
+                ? allLocationScreenByDay[todayKey]
+                : nil
+            let liveMinutes = record?.clockInMinutes.map { max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - $0) }
+            todaySnapshot = DayAttendanceSnapshot(
+                dateKey: todayKey,
+                date: todayEntry.dayStart,
+                isToday: true,
+                record: record,
+                screen: screen,
+                fallbackScreen: fallback,
+                liveWorkMinutes: liveMinutes,
+                keystrokes: ledger.dailyKeystrokes[todayKey]
+            )
+        } else {
+            todaySnapshot = daySnapshot(
+                for: todayKey,
+                intervals: effectiveIntervals,
+                includeFallback: false,
+                now: now
+            ) ?? DayAttendanceSnapshot(
+                dateKey: todayKey,
+                date: calendar.startOfDay(for: now),
+                isToday: true,
+                record: nil,
+                screen: nil,
+                liveWorkMinutes: nil,
+                keystrokes: ledger.dailyKeystrokes[todayKey]
+            )
+        }
         let activeOvernight = activeOvernightShift(at: now)
 
         var completedDays = 0
         var totalWorkMinutes = 0
         var screenDays = 0
         var totalScreenSeconds: TimeInterval = 0
+        var totalAllLocationScreenSeconds: TimeInterval = 0
         var keystrokeDays = 0
         var totalKeystrokes = 0
         var peakDailyKeystrokes: Int?
         var fillableMissingDaysCount = 0
+        var completedWorkdays = 0
+        var activeOrPartialWorkdays = 0
+        var otherWorkdays = 0
         var chartDays: [DayAttendanceSnapshot] = []
         var listDays: [DayAttendanceSnapshot] = []
+        var workHoursSparkline: [Double] = []
+        var workHoursSparklineLabels: [String] = []
+        var keystrokesSparkline: [Double] = []
+        var keystrokesSparklineLabels: [String] = []
 
         let minAutoFillDateKey = ledger.installedDateKey ?? todayKey
-        for day in 1...totalDaysInMonth {
-            let key = AttendanceTime.dateKey(year: month.year, month: month.month, day: day)
-            guard let snap = daySnapshot(for: key, intervals: effectiveIntervals, now: now) else { continue }
+        for entry in monthDays {
+            let key = entry.dateKey
+            let isToday = (key == todayKey)
+            let record = ledger.records[key]
+            let screen = effectiveScreenByDay[key]
+            let fallbackScreen: DailyScreenSummary? = (includeFallbackScreens && isOfficeWifiScoped && (screen?.totalSeconds ?? 0) <= 0)
+                ? allLocationScreenByDay[key]
+                : nil
+            let liveMinutes: Int? = (isToday && record?.clockInMinutes != nil)
+                ? max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - record!.clockInMinutes!)
+                : nil
+            let snap = DayAttendanceSnapshot(
+                dateKey: key,
+                date: entry.dayStart,
+                isToday: isToday,
+                record: record,
+                screen: screen,
+                fallbackScreen: fallbackScreen,
+                liveWorkMinutes: liveMinutes,
+                keystrokes: ledger.dailyKeystrokes[key]
+            )
+
             if let work = snap.completedWorkMinutes {
                 completedDays += 1
                 totalWorkMinutes += work
             }
+            if let allScreen = allLocationScreenByDay[key] {
+                totalAllLocationScreenSeconds += allScreen.totalSeconds
+            }
+
+            var isFillableDay = false
             if let screen = snap.screen, screen.totalSeconds > 0 {
                 screenDays += 1
                 totalScreenSeconds += screen.totalSeconds
-                if day <= lastChartDay,
+                if entry.day <= lastChartDay,
                    proposedAutoFillRecord(
                        dateKey: key,
                        dayDate: snap.date,
@@ -1256,15 +1846,37 @@ public final class AttendanceStore {
                        now: now
                    ) != nil {
                     fillableMissingDaysCount += 1
+                    isFillableDay = true
                 }
             }
+
+            // Workday composition counts (Mon-Fri up to lastChartDay)
+            if entry.day <= lastChartDay && !calendar.isDateInWeekend(entry.dayStart) {
+                if snap.completedWorkMinutes != nil {
+                    completedWorkdays += 1
+                } else if snap.isWorking || (snap.record != nil && !(snap.record?.isEmpty ?? true)) {
+                    activeOrPartialWorkdays += 1
+                } else if !isFillableDay {
+                    otherWorkdays += 1
+                }
+            }
+
             if let keys = snap.keystrokes, keys > 0 {
                 keystrokeDays += 1
                 totalKeystrokes += keys
                 peakDailyKeystrokes = max(peakDailyKeystrokes ?? 0, keys)
+                if entry.day <= lastChartDay {
+                    keystrokesSparkline.append(Double(keys))
+                    keystrokesSparklineLabels.append(String(format: "%02d-%02d", month.month, entry.day))
+                }
             }
-            if day <= lastChartDay {
+
+            if entry.day <= lastChartDay {
                 chartDays.append(snap)
+                if let workMins = snap.completedWorkMinutes {
+                    workHoursSparkline.append((Double(workMins) / 60.0 * 100.0).rounded() / 100.0)
+                    workHoursSparklineLabels.append(String(format: "%02d-%02d", month.month, entry.day))
+                }
             }
             let hasActivity = (snap.record != nil && !(snap.record?.isEmpty ?? true))
                 || snap.screen != nil
@@ -1279,6 +1891,18 @@ public final class AttendanceStore {
         let avgWork: Double? = completedDays > 0 ? Double(totalWorkMinutes) / Double(completedDays) : nil
         let avgScreen: Double? = screenDays > 0 ? totalScreenSeconds / Double(screenDays) : nil
         let avgKeystrokes: Double? = keystrokeDays > 0 ? Double(totalKeystrokes) / Double(keystrokeDays) : nil
+
+        let officeMinutes = Int((totalScreenSeconds / 60.0).rounded())
+        let allMinutes = Int((totalAllLocationScreenSeconds / 60.0).rounded())
+        let nonOfficeMinutes = isOfficeWifiScoped ? max(0, allMinutes - officeMinutes) : 0
+        let composition = MonthCompositionSummary(
+            officeScreenMinutes: isOfficeWifiScoped ? officeMinutes : 0,
+            nonOfficeScreenMinutes: nonOfficeMinutes,
+            completedWorkdays: completedWorkdays,
+            activeOrPartialWorkdays: activeOrPartialWorkdays,
+            fillableWorkdays: fillableMissingDaysCount,
+            otherWorkdays: otherWorkdays
+        )
 
         return MonthlyAttendanceSummary(
             month: month,
@@ -1298,7 +1922,193 @@ public final class AttendanceStore {
             isOfficeWifiScoped: isOfficeWifiScoped,
             fillableMissingDaysCount: fillableMissingDaysCount,
             listDays: listDays,
-            chartDays: chartDays
+            chartDays: chartDays,
+            composition: composition,
+            workHoursSparkline: workHoursSparkline,
+            workHoursSparklineLabels: workHoursSparklineLabels,
+            keystrokesSparkline: keystrokesSparkline,
+            keystrokesSparklineLabels: keystrokesSparklineLabels
         )
+    }
+
+    /// Single-pass `O(log N + D + K)` recent multi-month daily trend (up to 90 days for Host v2.8 `bars`).
+    public func trendDays(lastDays: Int = 90, now: Date) -> [TrendDayPoint] {
+        let count = min(120, max(7, lastDays))
+        let todayStart = calendar.startOfDay(for: now)
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        guard let startDay = calendar.date(byAdding: .day, value: -(count - 1), to: todayStart) else {
+            return []
+        }
+
+        var ordered: [(dateKey: String, dayStart: Date, nextMidnight: Date)] = []
+        ordered.reserveCapacity(count)
+        for offset in 0..<count {
+            guard let dayStart = calendar.date(byAdding: .day, value: offset, to: startDay),
+                  let nextMidnight = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
+                continue
+            }
+            let key = AttendanceTime.dateKey(for: dayStart, calendar: calendar)
+            ordered.append((key, dayStart, nextMidnight))
+        }
+
+        let effectiveIntervals = effectiveAttendanceScreenIntervals()
+        let screenByDay = batchDailyScreenSummaries(
+            orderedDays: ordered,
+            intervals: effectiveIntervals,
+            archivedWifiOnly: isOfficeWifiScoped,
+            now: now
+        )
+
+        return ordered.map { item in
+            let isToday = (item.dateKey == todayKey)
+            let rec = ledger.records[item.dateKey]
+            let isWorking = isToday && rec?.clockInMinutes != nil
+            let effectiveWork: Int?
+            if isWorking, let clockIn = rec?.clockInMinutes {
+                effectiveWork = max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - clockIn)
+            } else {
+                effectiveWork = isToday ? nil : rec?.completedWorkMinutes
+            }
+            return TrendDayPoint(
+                dateKey: item.dateKey,
+                date: item.dayStart,
+                isToday: isToday,
+                isWorking: isWorking,
+                effectiveWorkMinutes: effectiveWork,
+                clockOutMinutes: rec?.clockOutMinutes,
+                screen: screenByDay[item.dateKey],
+                keystrokes: ledger.dailyKeystrokes[item.dateKey]
+            )
+        }
+    }
+
+    /// Single-pass `O(log N + W*7 + K)` 16-week attendance rhythm heatmap aligned to ISO Monday.
+    public func heatmapDays(weeks: Int = 16, now: Date) -> [HeatmapDayCell] {
+        let clampedWeeks = min(52, max(4, weeks))
+        let todayStart = calendar.startOfDay(for: now)
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        // ISO Monday offset: weekday 1 = Sun (offset 6), 2 = Mon (0), ..., 7 = Sat (5).
+        let weekday = calendar.component(.weekday, from: todayStart)
+        let daysSinceMonday = (weekday + 5) % 7
+        guard let thisMonday = calendar.date(byAdding: .day, value: -daysSinceMonday, to: todayStart),
+              let gridStart = calendar.date(byAdding: .day, value: -(clampedWeeks - 1) * 7, to: thisMonday) else {
+            return []
+        }
+
+        var ordered: [(dateKey: String, dayStart: Date, nextMidnight: Date)] = []
+        ordered.reserveCapacity(clampedWeeks * 7)
+        var cursor = gridStart
+        while cursor <= todayStart {
+            guard let nextMidnight = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+            ordered.append((AttendanceTime.dateKey(for: cursor, calendar: calendar), cursor, nextMidnight))
+            cursor = nextMidnight
+        }
+
+        let effectiveIntervals = effectiveAttendanceScreenIntervals()
+        let screenByDay = batchDailyScreenSummaries(
+            orderedDays: ordered,
+            intervals: effectiveIntervals,
+            archivedWifiOnly: isOfficeWifiScoped,
+            now: now
+        )
+
+        return ordered.map { item in
+            let isToday = (item.dateKey == todayKey)
+            let rec = ledger.records[item.dateKey]
+            let workMinutes: Int?
+            if isToday, let clockIn = rec?.clockInMinutes {
+                workMinutes = max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - clockIn)
+            } else {
+                workMinutes = isToday ? nil : rec?.completedWorkMinutes
+            }
+            let screen = screenByDay[item.dateKey]
+            let activeMinutes = workMinutes ?? (screen.map { $0.totalMinutes > 0 ? $0.totalMinutes : 0 } ?? 0)
+            let hours = (Double(activeMinutes) / 60.0 * 100.0).rounded() / 100.0
+            let level: Int
+            if activeMinutes <= 0 {
+                level = 0
+            } else if activeMinutes < 360 { // < 6h
+                level = 1
+            } else if activeMinutes < 510 { // 6h - 8.5h
+                level = 2
+            } else if activeMinutes < 630 { // 8.5h - 10.5h
+                level = 3
+            } else { // >= 10.5h
+                level = 4
+            }
+            return HeatmapDayCell(
+                dateKey: item.dateKey,
+                date: item.dayStart,
+                isToday: isToday,
+                workMinutes: workMinutes,
+                screen: screen,
+                level: level,
+                hoursValue: hours
+            )
+        }
+    }
+
+    /// Generates an RFC 4180 UTF-8 BOM CSV ledger for `month` (Excel/Numbers-friendly, bilingual headers).
+    public func exportMonthlyCSV(for month: YearMonth, now: Date, locale: AttendanceLocale) -> String {
+        let summary = monthlySummary(for: month, now: now, includeFallbackScreens: false)
+        let screenHeader = summary.isOfficeWifiScoped
+            ? locale.t("在司亮屏(h)", "Office Screen (h)")
+            : locale.t("亮屏时长(h)", "Screen On (h)")
+        let header = [
+            locale.t("日期", "Date"),
+            locale.t("星期", "Weekday"),
+            locale.t("上班", "Clock In"),
+            locale.t("下班", "Clock Out"),
+            locale.t("工时(h)", "Work Hours (h)"),
+            locale.t("首次亮屏", "First Screen"),
+            locale.t("末次亮屏", "Last Screen"),
+            screenHeader,
+            locale.t("键盘敲击", "Keystrokes"),
+        ]
+
+        var lines: [String] = [header.map(Self.csvEscape).joined(separator: ",")]
+        let weekdaysZh = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        let weekdaysEn = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+        for day in summary.chartDays {
+            let wd = max(1, min(7, calendar.component(.weekday, from: day.date)))
+            let weekdayText = locale.isEnglish ? weekdaysEn[wd - 1] : weekdaysZh[wd - 1]
+            let inText = day.record?.clockInMinutes.map { AttendanceTime.formatFormMinutes($0) } ?? ""
+            let outText = day.record?.clockOutMinutes.map { AttendanceTime.formatFormMinutes($0) } ?? ""
+            let workText = day.effectiveWorkMinutes.map { String(format: "%.2f", Double($0) / 60.0) } ?? ""
+            let firstScreen = day.screen.map { AttendanceTime.formatClockDate($0.firstOnDate, calendar: calendar) } ?? ""
+            let lastScreen = day.screen.map { AttendanceTime.formatClockDate($0.lastOnDate, calendar: calendar) } ?? ""
+            let screenHours = day.screen.map { String(format: "%.2f", $0.totalSeconds / 3600.0) } ?? ""
+            let keysText = day.keystrokes.map(String.init) ?? ""
+
+            let row = [day.dateKey, weekdayText, inText, outText, workText, firstScreen, lastScreen, screenHours, keysText]
+            lines.append(row.map(Self.csvEscape).joined(separator: ","))
+        }
+
+        let avgWorkText = summary.averageWorkMinutes.map { String(format: "%.2f", $0 / 60.0) } ?? ""
+        let totalWorkText = summary.completedDays > 0 ? String(format: "%.2f", Double(summary.totalWorkMinutes) / 60.0) : ""
+        let totalScreenText = summary.totalScreenSeconds > 0 ? String(format: "%.2f", summary.totalScreenSeconds / 3600.0) : ""
+        let totalKeysText = summary.totalKeystrokes > 0 ? String(summary.totalKeystrokes) : ""
+        let summaryRow = [
+            locale.t("月度汇总 (\(summary.month.id))", "Monthly Summary (\(summary.month.id))"),
+            locale.t("已结算 \(summary.completedDays) 天", "\(summary.completedDays) settled"),
+            "",
+            locale.t("月均 \(avgWorkText)h", "Avg \(avgWorkText)h"),
+            totalWorkText,
+            "",
+            "",
+            totalScreenText,
+            totalKeysText,
+        ]
+        lines.append(summaryRow.map(Self.csvEscape).joined(separator: ","))
+
+        return "\u{FEFF}" + lines.joined(separator: "\r\n") + "\r\n"
+    }
+
+    private static func csvEscape(_ field: String) -> String {
+        if field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") {
+            return "\"\(field.replacingOccurrences(of: "\"", with: "\"\""))\""
+        }
+        return field
     }
 }

@@ -47,6 +47,7 @@ private struct StubBackfiller: ScreenLogBackfilling {
 private final class StubWifiProbe: WifiStateProbing, @unchecked Sendable {
     private let lock = NSLock()
     private var status: AttendanceWifiStatus
+    private var savedSSIDsCalls: [Bool] = []
 
     init(_ initial: AttendanceWifiStatus = .unavailable) {
         self.status = initial
@@ -57,7 +58,22 @@ private final class StubWifiProbe: WifiStateProbing, @unchecked Sendable {
     }
 
     func currentStatus() -> AttendanceWifiStatus {
-        lock.withLock { status }
+        currentStatus(includeSavedSSIDs: true)
+    }
+
+    func currentStatus(includeSavedSSIDs: Bool) -> AttendanceWifiStatus {
+        lock.withLock {
+            savedSSIDsCalls.append(includeSavedSSIDs)
+            return status
+        }
+    }
+
+    func recordedIncludeSavedFlags() -> [Bool] {
+        lock.withLock { savedSSIDsCalls }
+    }
+
+    func clearRecordedFlags() {
+        lock.withLock { savedSSIDsCalls.removeAll() }
     }
 
     func startMonitoring(onChange: @escaping @Sendable () -> Void) {}
@@ -543,7 +559,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.3.0")
+        #expect(hs["pluginVersion"] as? String == "1.4.0")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -672,7 +688,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "考勤助手")
         #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.3.0")
+        #expect(manifest["version"] as? String == "1.4.0")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let permissions = try #require(manifest["permissions"] as? [[String: Any]])
         let permKinds = permissions.compactMap { $0["kind"] as? String }
@@ -2002,9 +2018,412 @@ struct AttendanceCoreTests {
         let avgCard = try #require(items.first { ($0["id"] as? String) == "kpi-monthly-avg" })
         #expect(avgCard["value"] as? String == "9.5h")
     }
+
+    @Test("Host v2.8 UI primitives: Bento span/arc270/raw sparklines, raw bars, composition, 16-week heatmap, wash rows, dual-arc menu bar, and legacy degradation")
+    func host280VisualAndChartPrimitives() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 11, 15, 30, cal: cal) // Friday
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(KeyboardCounterReading(totalKeyUpCount: 20_000, bootTimeSeconds: 100)),
+            wifiProbe: StubWifiProbe(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: "Corp-5G", savedSSIDs: ["Corp-5G", "Home-5G"], locationAuthStatus: .authorized)),
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            hostCaller: { method, _ in
+                guard method == "host.wifi.status" else { return nil }
+                return [
+                    "authorizationStatus": "authorized",
+                    "interfaceName": "en0",
+                    "powerOn": true,
+                    "ssid": "Corp-5G",
+                    "savedSSIDs": ["Corp-5G", "Home-5G"],
+                ]
+            },
+            enableTimers: false,
+            installedDateKey: "2026-10-01",
+            now: now
+        )
+
+        let v28Caps = [
+            "design.hostFirst.v1", "ui.sparkline", "ui.bars", "ui.bentoMetrics", "ui.miniBars",
+            "ui.rings", "ui.compactList", "ui.form", "ui.filePicker", "ui.visual",
+            "ui.activityState", "ui.chartStyles", "ui.chartRawScale", "ui.composition",
+            "ui.heatmap", "host.wifi", "host.schedule", "host.locale",
+        ]
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": v28Caps],
+        ], now: now)
+
+        // Seed multiple settled workdays across Nov & Dec so sparklines, bars, heatmap, and composition all light up.
+        for (dateKey, cIn, cOut) in [
+            ("2026-11-20", "09:00", "18:30"),
+            ("2026-12-01", "09:00", "18:00"),
+            ("2026-12-02", "09:00", "19:30"),
+            ("2026-12-03", "09:15", "18:45"),
+            ("2026-12-08", "09:00", "20:00"),
+            ("2026-12-09", "09:30", "18:00"),
+            ("2026-12-10", "09:00", "18:30"),
+        ] {
+            server.handleMessageSync([
+                "jsonrpc": "2.0", "id": 10, "method": "page.action",
+                "params": ["actionId": "edit-day-\(dateKey)", "payload": ["date": dateKey, "values": ["clockIn": cIn, "clockOut": cOut]]],
+            ], now: now)
+        }
+
+        // Punch in today at 09:00 and simulate office screen time -> live 6h 30m at 15:30
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 11, "method": "page.action", "params": ["actionId": "punch"]], now: makeDate(2026, 12, 11, 9, 0, cal: cal))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 12, "method": "page.action", "params": ["actionId": "add-current-wifi", "payload": ["ssid": "Corp-5G"]]], now: makeDate(2026, 12, 11, 9, 1, cal: cal))
+        // Record several minutes of office screen on Dec 11
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 13, "method": "menubar.render", "params": [:]], now: makeDate(2026, 12, 11, 9, 1, cal: cal))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 14, "method": "menubar.render", "params": [:]], now: makeDate(2026, 12, 11, 9, 2, cal: cal))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 15, "method": "menubar.render", "params": [:]], now: now)
+
+        // 1. Menu bar carries both `gaugeFraction` (work) and `secondaryGaugeFraction` (screen) for v2.8 concentric dual-arc
+        let menu = try #require(recorder.response(for: 15))
+        #expect((menu["gaugeFraction"] as? Double) != nil)
+        #expect((menu["secondaryGaugeFraction"] as? Double) != nil)
+
+        // 2. Main page renders unified Bento with `span`, `arc270/split`, raw `sparkline`, raw `bars`, `composition`, `heatmap`, 1-row matched Wi-Fi, and `wash` rows
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 20, "method": "page.render", "params": [:]], now: now)
+        let page = try #require(recorder.response(for: 20))
+        #expect(countPrimaryActions(in: page) <= 1)
+        let blocks = try #require(page["blocks"] as? [[String: Any]])
+        let blockIDs = blocks.compactMap { $0["id"] as? String }
+        #expect(!blockIDs.contains("attendance-input-kpis")) // Merged cleanly into unified `attendance-kpis`!
+        #expect(blockIDs.contains("attendance-chart-controls"))
+        #expect(blockIDs.contains("attendance-daily-bars"))
+        #expect(blockIDs.contains("attendance-month-composition"))
+        #expect(blockIDs.contains("attendance-rhythm-heatmap"))
+
+        let kpis = try #require(blocks.first { ($0["id"] as? String) == "attendance-kpis" })
+        let kpiItems = try #require(kpis["items"] as? [[String: Any]])
+        #expect(kpiItems.count == 5)
+        let todayCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-today-work" })
+        let todayVisual = try #require(todayCard["visual"] as? [String: Any])
+        #expect(todayVisual["form"] as? String == "ring")
+        #expect(todayVisual["dialStyle"] as? String == "arc270")
+        #expect(todayVisual["cardLayout"] as? String == "split")
+
+        let avgCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-monthly-avg" })
+        #expect((avgCard["sparkline"] as? [Double])?.count == 6)
+        let avgVisual = try #require(avgCard["visual"] as? [String: Any])
+        let avgScale = try #require(avgVisual["scale"] as? [String: Any])
+        #expect(avgScale["mode"] as? String == "raw")
+        #expect(avgScale["unit"] as? String == "h")
+
+        let avgKeysCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-avg-keystrokes" })
+        #expect(avgKeysCard["span"] as? Int == 2)
+
+        let bars = try #require(blocks.first { ($0["id"] as? String) == "attendance-daily-bars" })
+        let barVisual = try #require(bars["visual"] as? [String: Any])
+        let barScale = try #require(barVisual["scale"] as? [String: Any])
+        #expect(barScale["mode"] as? String == "raw")
+        #expect(barScale["unit"] as? String == "h")
+        let barItems = try #require(bars["items"] as? [[String: Any]])
+        #expect(barItems.contains { ($0["value"] as? Double ?? 0) > 0 && ($0["highlight"] as? Bool) == true })
+
+        let heatmap = try #require(blocks.first { ($0["id"] as? String) == "attendance-rhythm-heatmap" })
+        #expect(heatmap["type"] as? String == "heatmap")
+        #expect(heatmap["rows"] as? Int == 7)
+        let heatCells = try #require(heatmap["cells"] as? [[String: Any]])
+        #expect(heatCells.count >= 105 && heatCells.count <= 112)
+        #expect(heatCells.contains { ($0["date"] as? String) == "2026-11-20" && ($0["level"] as? Int ?? 0) >= 3 })
+
+        // Steady-state matched Wi-Fi collapses into 1 compact row
+        let wifiBlock = try #require(blocks.first { ($0["id"] as? String) == "attendance-company-wifi" })
+        let wifiRows = try #require(wifiBlock["rows"] as? [[String: Any]])
+        #expect(wifiRows.count == 1)
+        #expect(wifiRows[0]["badge"] as? String == "在公司")
+
+        // Daily rows carry v2.8 `wash` visual
+        let dailyList = try #require(blocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let dailyRows = try #require(dailyList["rows"] as? [[String: Any]])
+        let dec8Row = try #require(dailyRows.first { ($0["id"] as? String) == "day-2026-12-08" })
+        let dec8Visual = try #require(dec8Row["visual"] as? [String: Any])
+        #expect(dec8Visual["form"] as? String == "wash")
+        #expect((dec8Row["progress"] as? Double ?? 0) > 0.5)
+
+        // Toolbar includes `export-csv` with native `filePicker`
+        let toolbar = try #require(blocks.first { ($0["id"] as? String) == "attendance-month-toolbar" })
+        let toolbarItems = try #require(toolbar["items"] as? [[String: Any]])
+        let exportBtn = try #require(toolbarItems.first { ($0["id"] as? String) == "export-csv" })
+        let picker = try #require(exportBtn["filePicker"] as? [String: Any])
+        #expect(picker["canChooseDirectories"] as? Bool == true)
+
+        // Popover with active undo banner stays <=516pt zero-scroll limit (adaptive 2 recent rows)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 21, "method": "popover.render", "params": [:]], now: now)
+        let popWithBanner = try #require(recorder.response(for: 21))
+        let popBannerBlocks = try #require(popWithBanner["blocks"] as? [[String: Any]])
+        #expect(estimatePopoverHeightPt(popBannerBlocks) <= 516)
+        #expect(countPrimaryActions(in: popWithBanner) <= 1)
+
+        // Dismiss banner -> normal steady-state popover stays strictly inside <=460pt budget with 3 recent rows
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 22, "method": "page.action", "params": ["actionId": "dismiss-banner"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 23, "method": "popover.render", "params": [:]], now: now)
+        let pop = try #require(recorder.response(for: 23))
+        let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
+        #expect(estimatePopoverHeightPt(popBlocks) <= 460)
+        #expect(countPrimaryActions(in: pop) <= 1)
+
+        // 3. Legacy host (no v2.8 capabilities): gracefully omits `heatmap`, `composition`, `export-csv`, `wash`, and `span`
+        let legacyRecorder = MessageRecorder()
+        let legacyServer = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { legacyRecorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+        legacyServer.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "en", "hostCapabilities": []],
+        ], now: now)
+        legacyServer.handleMessageSync([
+            "jsonrpc": "2.0", "id": 2, "method": "page.action",
+            "params": ["actionId": "edit-day-2026-12-08", "payload": ["date": "2026-12-08", "values": ["clockIn": "09:00", "clockOut": "18:30"]]],
+        ], now: now)
+        let legacyPage = try #require(legacyRecorder.response(for: 2))
+        let legacyBlocks = try #require(legacyPage["blocks"] as? [[String: Any]])
+        let legacyIDs = legacyBlocks.compactMap { $0["id"] as? String }
+        #expect(!legacyIDs.contains("attendance-rhythm-heatmap"))
+        #expect(!legacyIDs.contains("attendance-month-composition"))
+        let legacyList = try #require(legacyBlocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let legacyRows = try #require(legacyList["rows"] as? [[String: Any]])
+        let legacyDec8 = try #require(legacyRows.first { ($0["id"] as? String) == "day-2026-12-08" })
+        #expect(legacyDec8["progress"] == nil) // Must NOT emit progress/wash on legacy hosts!
+        #expect(legacyDec8["visual"] == nil)
+        let legacyToolbar = try #require(legacyBlocks.first { ($0["id"] as? String) == "attendance-month-toolbar" })
+        let legacyToolbarItems = try #require(legacyToolbar["items"] as? [[String: Any]])
+        #expect(!legacyToolbarItems.contains { ($0["id"] as? String) == "export-csv" })
+    }
+
+    @Test("Interactive v2.8 workflows: 90-day & metric switching persistence, 2-step prefilled edit forms, auto-fill done state, and CSV export")
+    func interactiveWorkflowsChartSwitchesPrefillAndCSVExport() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 11, 14, 0, cal: cal) // Friday
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-v28-workflow-\(UUID().uuidString)", isDirectory: true)
+        let exportDir = tmpDir.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let screenIntervals = [
+            ScreenOnInterval(start: makeDate(2026, 12, 9, 9, 15, cal: cal).timeIntervalSince1970, end: makeDate(2026, 12, 9, 18, 45, cal: cal).timeIntervalSince1970),
+            ScreenOnInterval(start: makeDate(2026, 12, 11, 9, 5, cal: cal).timeIntervalSince1970, end: now.timeIntervalSince1970),
+        ]
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(KeyboardCounterReading(totalKeyUpCount: 5_000, bootTimeSeconds: 100)),
+            logBackfiller: StubBackfiller(intervals: screenIntervals),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+        let caps = ["ui.filePicker", "ui.visual", "ui.activityState", "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.heatmap"]
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "dataDirectory": tmpDir.path, "hostCapabilities": caps],
+        ], now: now)
+        server.runBackfillSync(now: now, fullLookback: true)
+
+        // 1. Blank past workday (Dec 9) edit form pre-fills both clockIn (09:15) and clockOut (18:45); today (Dec 11) pre-fills clockIn ONLY!
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: now)
+        let page = try #require(recorder.response(for: 2))
+        let blocks = try #require(page["blocks"] as? [[String: Any]])
+        let list = try #require(blocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let rows = try #require(list["rows"] as? [[String: Any]])
+
+        let dec9Row = try #require(rows.first { ($0["id"] as? String) == "day-2026-12-09" })
+        let dec9Form = try #require((dec9Row["action"] as? [String: Any])?["form"] as? [String: Any])
+        let dec9Fields = try #require(dec9Form["fields"] as? [[String: Any]])
+        #expect(dec9Fields.first { ($0["key"] as? String) == "clockIn" }?["defaultValue"] as? String == "09:15")
+        #expect(dec9Fields.first { ($0["key"] as? String) == "clockOut" }?["defaultValue"] as? String == "18:45")
+
+        let todayRow = try #require(rows.first { ($0["id"] as? String) == "day-2026-12-11" })
+        let todayForm = try #require((todayRow["action"] as? [String: Any])?["form"] as? [String: Any])
+        let todayFields = try #require(todayForm["fields"] as? [[String: Any]])
+        #expect(todayFields.first { ($0["key"] as? String) == "clockIn" }?["defaultValue"] as? String == "09:05")
+        #expect(todayFields.first { ($0["key"] as? String) == "clockOut" }?["defaultValue"] as? String == "")
+
+        // 2. Auto-fill marks newly filled rows with `state: "done"`
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "auto-fill-missing"]], now: now)
+        let filledPage = try #require(recorder.response(for: 3))
+        let filledBlocks = try #require(filledPage["blocks"] as? [[String: Any]])
+        let filledList = try #require(filledBlocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let filledRows = try #require(filledList["rows"] as? [[String: Any]])
+        let filledDec9 = try #require(filledRows.first { ($0["id"] as? String) == "day-2026-12-09" })
+        #expect(filledDec9["state"] as? String == "done")
+
+        // 3. Switch chart to 90-day screen time and verify 90 bars + disk persistence across restart
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.action", "params": ["actionId": "chart-metric-screenTime"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "page.action", "params": ["actionId": "chart-range-last90Days"]], now: now)
+        let page90 = try #require(recorder.response(for: 5))
+        let blocks90 = try #require(page90["blocks"] as? [[String: Any]])
+        let bars90 = try #require(blocks90.first { ($0["id"] as? String) == "attendance-daily-bars" })
+        let barItems90 = try #require(bars90["items"] as? [[String: Any]])
+        #expect(barItems90.count == 90)
+        #expect((bars90["title"] as? String)?.contains("90 天") == true)
+        #expect(countPrimaryActions(in: page90) <= 1)
+
+        // Reload in a fresh store and confirm preferences persisted
+        let reloaded = AttendanceStore(calendar: cal)
+        reloaded.configure(dataDirectory: tmpDir.path, now: now)
+        #expect(reloaded.chartMetric == .screenTime)
+        #expect(reloaded.chartRange == .last90Days)
+
+        // 4. Export monthly CSV via `ui.filePicker` path payload
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 6, "method": "page.action",
+            "params": ["actionId": "export-csv", "payload": ["month": "2026-12", "paths": [exportDir.path]]],
+        ], now: now)
+        let exportedPage = try #require(recorder.response(for: 6))
+        let exportedJSON = String(decoding: try JSONSerialization.data(withJSONObject: exportedPage), as: UTF8.self)
+        #expect(exportedJSON.contains("attendance-2026-12.csv"))
+
+        let csvURL = exportDir.appendingPathComponent("attendance-2026-12.csv")
+        let csvData = try Data(contentsOf: csvURL)
+        // UTF-8 BOM check (EF BB BF)
+        #expect(csvData.starts(with: [0xEF, 0xBB, 0xBF]))
+        let csvText = String(decoding: csvData, as: UTF8.self)
+        #expect(csvText.contains("2026-12-09"))
+        #expect(csvText.contains("09:15,18:45,9.50"))
+        #expect(csvText.contains("月度汇总 (2026-12)"))
+    }
+
+    @Test("P0 performance: zero idle SSD writes on unchanged keystrokes, compact JSON, lossless 45d compaction, and fast menuBarSummary parity")
+    func p0PerformanceZeroIdleWritesCompactionAndMenuBarParity() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-p0-perf-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let now = makeDate(2026, 12, 11, 14, 0, cal: cal)
+        let store = AttendanceStore(calendar: cal)
+        store.configure(dataDirectory: tmpDir.path, now: now)
+
+        // 1. Initial keyboard baseline -> writes once, then 50 idle ticks with unchanged counter MUST stay clean (`isDirty == false`)!
+        let reading = KeyboardCounterReading(totalKeyUpCount: 12_345, bootTimeSeconds: 100)
+        _ = store.recordKeyboardSample(reading, at: now)
+        store.saveNow()
+        #expect(store.isDirty == false)
+
+        let ledgerURL = tmpDir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        let rawBytes = try Data(contentsOf: ledgerURL)
+        let rawText = String(decoding: rawBytes, as: UTF8.self)
+        #expect(!rawText.contains("\n  ")) // Compact JSON (no prettyPrinted indentation bloat)
+
+        let initialModDate = try FileManager.default.attributesOfItem(atPath: ledgerURL.path)[.modificationDate] as? Date
+        for tick in 1...50 {
+            let t = now.addingTimeInterval(TimeInterval(tick * 30))
+            _ = store.recordKeyboardSample(reading, at: t)
+            store.flushIfDirty(now: t, minInterval: 60)
+        }
+        #expect(store.isDirty == false)
+        let afterIdleModDate = try FileManager.default.attributesOfItem(atPath: ledgerURL.path)[.modificationDate] as? Date
+        #expect(afterIdleModDate == initialModDate) // Zero idle disk writes!
+
+        // 2. Lossless 45-day interval compaction preserves historical day summaries across both unrestricted and office Wi-Fi modes
+        let oldDay1 = makeDate(2026, 10, 10, 9, 20, cal: cal)
+        let oldDay1End = makeDate(2026, 10, 10, 18, 10, cal: cal)
+        let recentDay = makeDate(2026, 12, 8, 9, 0, cal: cal)
+        let recentDayEnd = makeDate(2026, 12, 8, 18, 0, cal: cal)
+        store.mergeBackfillIntervals([
+            ScreenOnInterval(start: oldDay1.timeIntervalSince1970, end: oldDay1End.timeIntervalSince1970),
+            ScreenOnInterval(start: recentDay.timeIntervalSince1970, end: recentDayEnd.timeIntervalSince1970),
+        ], through: now)
+        // Also seed SSID-tagged live ticks on oldDay1 (office 09:20-12:00 + home 21:00-23:00)
+        store.recordLiveScreenSample(isScreenOn: true, wifiSSID: "Corp-5G", at: makeDate(2026, 10, 10, 9, 20, cal: cal))
+        store.recordLiveScreenSample(isScreenOn: true, wifiSSID: "Corp-5G", at: makeDate(2026, 10, 10, 9, 21, cal: cal))
+        store.recordLiveScreenSample(isScreenOn: true, wifiSSID: "Home-5G", at: makeDate(2026, 10, 10, 21, 0, cal: cal))
+        store.recordLiveScreenSample(isScreenOn: true, wifiSSID: "Home-5G", at: makeDate(2026, 10, 10, 21, 1, cal: cal))
+
+        let beforeAll = store.dailyScreenSummary(for: "2026-10-10", now: now)
+        store.addCompanySSID("Corp-5G")
+        let beforeOffice = store.dailyScreenSummary(for: "2026-10-10", now: now)
+
+        #expect(store.compactOldIntervalsIfNeeded(now: now, force: true) == true)
+        #expect(store.archivedDailyScreenCount >= 1)
+        let afterOffice = store.dailyScreenSummary(for: "2026-10-10", now: now)
+        #expect(afterOffice?.totalMinutes == beforeOffice?.totalMinutes)
+        #expect(afterOffice?.firstOnDate == beforeOffice?.firstOnDate)
+        #expect(afterOffice?.lastOnDate == beforeOffice?.lastOnDate)
+
+        // Removing office Wi-Fi lock after compaction still restores exact all-location historical summary!
+        store.removeCompanySSID("Corp-5G")
+        let afterAll = store.dailyScreenSummary(for: "2026-10-10", now: now)
+        #expect(afterAll?.totalMinutes == beforeAll?.totalMinutes)
+        #expect(afterAll?.firstOnDate == beforeAll?.firstOnDate)
+        #expect(afterAll?.lastOnDate == beforeAll?.lastOnDate)
+
+        // 3. Lightweight `menuBarSummary` matches full `monthlySummary`
+        _ = store.editDay(dateRaw: "2026-12-08", clockInRaw: "09:00", clockOutRaw: "18:30", now: now)
+        _ = store.punch(now: makeDate(2026, 12, 11, 9, 15, cal: cal))
+        let fastMenu = store.menuBarSummary(now: now)
+        let fullMonth = store.monthlySummary(for: YearMonth(year: 2026, month: 12), now: now)
+        #expect(fastMenu.completedDays == fullMonth.completedDays)
+        #expect(fastMenu.averageWorkMinutes == fullMonth.averageWorkMinutes)
+        #expect(fastMenu.today.liveWorkMinutes == fullMonth.today.liveWorkMinutes)
+        #expect(fastMenu.today.screen?.totalMinutes == fullMonth.today.screen?.totalMinutes)
+    }
+
+    @Test("P1 liveMonitoredSpans bridges 15s on->off transition without triggering redundant OSLog archive scans")
+    func p1LiveMonitoredSpanAvoidsOnOffArchiveScan() {
+        let cal = makeShanghaiCalendar()
+        let base = makeDate(2026, 12, 11, 10, 0, 0, cal: cal)
+        let store = AttendanceStore(calendar: cal)
+        store.mergeBackfillIntervals(
+            [ScreenOnInterval(start: base.addingTimeInterval(-300).timeIntervalSince1970, end: base.timeIntervalSince1970)],
+            through: base
+        )
+        // Live continuous 15s ticks: ON -> ON -> OFF (creates 15s on->off transition gap!) -> OFF -> OFF
+        for offset in stride(from: 0, through: 180, by: 15) {
+            let t = base.addingTimeInterval(TimeInterval(offset))
+            let isOn = offset <= 60
+            _ = store.recordLiveScreenSample(isScreenOn: isOn, at: t)
+        }
+        let end = base.addingTimeInterval(180)
+        // Without `liveMonitoredSpans`, the [base+60, base+75] transition tick was uncovered by both active & inactive.
+        // With `liveMonitoredSpans`, continuous live observation cleanly covers the incremental window!
+        #expect(store.completeCoveredIncrement(since: base.addingTimeInterval(-120), through: end) == true)
+    }
+
+    @Test("P1 Wi-Fi probe skips savedSSIDs on menubar/popover renders and menuBarSignature deduplicates secondaryGaugeFraction")
+    func p1WifiLazySavedSSIDsAndDualArcDedup() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 11, 10, 0, cal: cal)
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: "Corp-5G", savedSSIDs: ["Corp-5G"], locationAuthStatus: .authorized))
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            now: now
+        )
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 1, "method": "plugin.handshake", "params": ["protocolVersion": 1]], now: now)
+        wifiProbe.clearRecordedFlags()
+
+        // After TTL expires (>8s): menubar & popover pass includeSavedSSIDs == false; page passes true
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "menubar.render", "params": [:]], now: now.addingTimeInterval(15))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "popover.render", "params": [:]], now: now.addingTimeInterval(30))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.render", "params": [:]], now: now.addingTimeInterval(45))
+        #expect(wifiProbe.recordedIncludeSavedFlags() == [false, false, true])
+    }
 }
 
-/// Conservative v2.7.1 §5.1 380pt popover height estimator matching `plugin-visual-spec.md`.
+/// Conservative Host v2.7.1 / v2.8 §5.1 380pt popover height estimator matching `plugin-visual-spec.md`.
 private func estimatePopoverHeightPt(_ blocks: [[String: Any]]) -> Int {
     guard !blocks.isEmpty else { return 0 }
     var total = 0
@@ -2012,11 +2431,35 @@ private func estimatePopoverHeightPt(_ blocks: [[String: Any]]) -> Int {
         let type = block["type"] as? String ?? ""
         switch type {
         case "hero":
-            total += 90
+            let visualForm = (block["visual"] as? [String: Any])?["form"] as? String
+            if block["sparkline"] != nil {
+                total += 127
+            } else if visualForm == "ring" {
+                total += 135
+            } else if visualForm == "segments" {
+                total += 107
+            } else if block["progress"] != nil {
+                total += 104
+            } else {
+                total += 90
+            }
         case "metrics":
-            let count = (block["items"] as? [[String: Any]])?.count ?? 0
-            let rows = max(1, (count + 1) / 2)
-            total += rows * 76 + max(0, rows - 1) * 6
+            let items = block["items"] as? [[String: Any]] ?? []
+            var idx = 0
+            var rowCount = 0
+            while idx < items.count {
+                let rowSlice = items[idx..<min(idx + 2, items.count)]
+                let rowHeight = rowSlice.map { item -> Int in
+                    if item["sparkline"] != nil || item["miniBars"] != nil { return 108 }
+                    if item["rings"] != nil { return 96 }
+                    if item["progress"] != nil { return 84 }
+                    return 76
+                }.max() ?? 76
+                total += rowHeight
+                rowCount += 1
+                idx += 2
+            }
+            total += max(0, rowCount - 1) * 6
         case "actions":
             total += 28
         case "callout", "empty":

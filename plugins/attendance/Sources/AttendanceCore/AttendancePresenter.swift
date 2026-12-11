@@ -2,7 +2,16 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.3.0"
+    public static let pluginVersion = "1.4.0"
+
+    private static let isoFormatterLock = NSLock()
+    private nonisolated(unsafe) static let sharedISOFormatter = ISO8601DateFormatter()
+
+    private static func formatISO8601(_ date: Date) -> String {
+        isoFormatterLock.withLock {
+            sharedISOFormatter.string(from: date)
+        }
+    }
 
     /// Truncates labels by visual column width (ASCII = 1 unit, CJK/wide = 2 units)
     /// so long Wi-Fi SSIDs never overflow 172pt Bento cards inside the 380pt popover.
@@ -32,6 +41,20 @@ public enum AttendancePresenter {
         locale: AttendanceLocale,
         calendar: Calendar = .current
     ) -> [String: Any] {
+        menuBarPayload(
+            summary: MenuBarSummary(from: summary),
+            wifiScope: wifiScope,
+            locale: locale,
+            calendar: calendar
+        )
+    }
+
+    public static func menuBarPayload(
+        summary: MenuBarSummary,
+        wifiScope: AttendanceWifiScopeState = .unrestricted,
+        locale: AttendanceLocale,
+        calendar: Calendar = .current
+    ) -> [String: Any] {
         let today = summary.today
         let screen = today.screen
         let pluginName = locale.t("考勤助手", "Attendance")
@@ -42,6 +65,11 @@ public enum AttendancePresenter {
         let detailed: String
         let tone: String
         let gaugeFraction: Double?
+        var secondaryGaugeFraction: Double?
+
+        if let screen, screen.totalMinutes > 0 {
+            secondaryGaugeFraction = min(1.0, max(0.0, Double(screen.totalMinutes) / 480.0))
+        }
 
         if today.isWorking, let elapsed = today.liveWorkMinutes {
             let durCompact = AttendanceTime.formatDuration(minutes: elapsed, compact: true)
@@ -96,11 +124,14 @@ public enum AttendancePresenter {
         if let gaugeFraction {
             payload["gaugeFraction"] = gaugeFraction
         }
+        if let secondaryGaugeFraction {
+            payload["secondaryGaugeFraction"] = secondaryGaugeFraction
+        }
         return payload
     }
 
     private static func buildTooltip(
-        summary: MonthlyAttendanceSummary,
+        summary: MenuBarSummary,
         wifiScope: AttendanceWifiScopeState,
         locale: AttendanceLocale,
         calendar: Calendar
@@ -190,19 +221,24 @@ public enum AttendancePresenter {
         wifiScope: AttendanceWifiScopeState = .unrestricted,
         banner: StatusBanner? = nil,
         isBackfilling: Bool = false,
+        backfillState: AttendanceActivityState? = nil,
+        capabilities: AttendanceHostCapabilities = .v28,
         locale: AttendanceLocale,
         calendar: Calendar = .current
     ) -> [String: Any] {
         let today = summary.today
         let isWorking = today.isWorking
+        let resolvedBackfillState: AttendanceActivityState? = backfillState ?? (isBackfilling ? .running : nil)
 
         let heroValue: String
         let heroSubtitle: String
         let heroTone: String
+        var heroProgress: Double?
 
         if isWorking, let elapsed = today.liveWorkMinutes, let inMins = today.record?.clockInMinutes {
             let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
             heroValue = AttendanceTime.formatDuration(minutes: elapsed)
+            heroProgress = min(1.0, max(0.0, Double(elapsed) / 480.0))
             if let outMins = today.record?.clockOutMinutes, let recorded = today.recordedWorkMinutes {
                 let outText = AttendanceTime.formatClockMinutes(outMins, locale: locale)
                 let recDur = AttendanceTime.formatDuration(minutes: recorded)
@@ -214,6 +250,7 @@ public enum AttendancePresenter {
         } else if let overnight = summary.activeOvernight, let inMins = overnight.record.clockInMinutes {
             let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
             heroValue = AttendanceTime.formatDuration(minutes: overnight.liveWorkMinutes)
+            heroProgress = min(1.0, max(0.0, Double(overnight.liveWorkMinutes) / 480.0))
             if let outMins = overnight.record.clockOutMinutes {
                 let outText = AttendanceTime.formatClockMinutes(outMins, locale: locale)
                 heroSubtitle = locale.t("昨日 \(inText)–\(outText) · 跨夜计时中", "Yesterday \(inText)–\(outText) · Overnight")
@@ -257,7 +294,7 @@ public enum AttendancePresenter {
             ])
         }
 
-        let heroBlock: [String: Any] = [
+        var heroBlock: [String: Any] = [
             "type": "hero",
             "id": "attendance-today-hero",
             "title": locale.t("今日考勤", "Today"),
@@ -266,18 +303,25 @@ public enum AttendancePresenter {
             "tone": heroTone,
             "actions": heroActions,
         ]
+        if let heroProgress {
+            heroBlock["progress"] = heroProgress
+            if capabilities.visual || capabilities.chartStyles {
+                heroBlock["visual"] = ["form": "track"]
+            }
+        }
 
-        let avgCard = monthlyAverageMetricCard(summary: summary, locale: locale, compact: true)
+        let avgCard = monthlyAverageMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: true)
         let screenCard = todayScreenMetricCard(
             screen: today.screen,
             wifiScope: wifiScope,
-            isBackfilling: isBackfilling,
+            backfillState: resolvedBackfillState,
+            capabilities: capabilities,
             locale: locale,
             calendar: calendar,
             compact: true
         )
         let todayKeysCard = todayKeystrokesMetricCard(summary: summary, locale: locale, compact: true)
-        let avgKeysCard = averageKeystrokesMetricCard(summary: summary, locale: locale, compact: true)
+        let avgKeysCard = averageKeystrokesMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: true)
 
         var blocks: [[String: Any]] = [
             heroBlock,
@@ -342,9 +386,12 @@ public enum AttendancePresenter {
             ])
         }
 
-        // Skip today (already covered by Hero + 3 KPI cards above) and cap at 3 past days
-        // so the 380pt popover comfortably stays inside Host v2.7.1's <=460pt one-screen budget.
-        let recentDays = Array(summary.listDays.filter { !$0.isToday }.prefix(3))
+        // Skip today (already covered by Hero + 4 KPI cards above) and adaptively cap recent rows
+        // (3 normal, 2 with 1 extra strip, 1 with 2 extra strips) so the 380pt popover stays
+        // strictly inside <=460pt normal / <=516pt worst-case zero-scroll budget.
+        let extraStripCount = max(0, blocks.count - 2)
+        let recentLimit = max(1, 3 - extraStripCount)
+        let recentDays = Array(summary.listDays.filter { !$0.isToday }.prefix(recentLimit))
         if !recentDays.isEmpty {
             blocks.append([
                 "type": "list",
@@ -355,9 +402,13 @@ public enum AttendancePresenter {
                     dayRow(
                         $0,
                         isOfficeWifiScoped: summary.isOfficeWifiScoped,
+                        maxDurationMinutes: 0,
+                        isRecentlyFilled: false,
+                        capabilities: capabilities,
                         locale: locale,
                         calendar: calendar,
-                        includeEditAction: false
+                        includeEditAction: false,
+                        allowWash: false
                     )
                 },
             ])
@@ -377,12 +428,21 @@ public enum AttendancePresenter {
         currentMonth: YearMonth,
         banner: StatusBanner?,
         isBackfilling: Bool = false,
+        backfillState: AttendanceActivityState? = nil,
+        capabilities: AttendanceHostCapabilities = .v28,
+        chartMetric: AttendanceChartMetric = .workHours,
+        chartRange: AttendanceChartRange = .month,
+        trendDays: [TrendDayPoint] = [],
+        heatmapDays: [HeatmapDayCell] = [],
+        recentlyAutoFilledDates: Set<String> = [],
         locale: AttendanceLocale,
         now: Date,
         calendar: Calendar = .current
     ) -> [String: Any] {
         let today = summary.today
         let isWorking = today.isWorking
+        let resolvedBackfillState: AttendanceActivityState? = backfillState ?? (isBackfilling ? .running : nil)
+        let effectiveChartRange: AttendanceChartRange = capabilities.chartRawScale ? chartRange : .month
 
         let subtitle: String
         if isWorking, let elapsed = today.liveWorkMinutes, let inMins = today.record?.clockInMinutes {
@@ -407,7 +467,7 @@ public enum AttendancePresenter {
             subtitle = locale.t("点击打卡记录今日考勤（当日持续计时，次日按首末结算）", "Click Punch to log today (tracks live all day, settles next day)")
         }
 
-        // Top-right headerActions: unified single Punch button (always primary CTA; repeated punches never stop live timing).
+        // Top-right headerActions: unified single Punch button (always sole primary CTA; repeated punches never stop live timing).
         let headerActions: [[String: Any]] = [
             [
                 "id": "punch",
@@ -434,7 +494,9 @@ public enum AttendancePresenter {
             ])
         }
 
-        // Month navigation + one-click auto-fill + manual arbitrary-date entry toolbar
+        let suggestedEntryDateKey = suggestedManualEntryDateKey(summary: summary, currentMonth: currentMonth, calendar: calendar)
+
+        // Month navigation + one-click auto-fill + manual arbitrary-date entry + optional CSV export
         // (all secondary/quiet so the page strictly keeps <= 1 signal-orange primary button).
         blocks.append([
             "type": "actions",
@@ -442,33 +504,43 @@ public enum AttendancePresenter {
             "items": monthToolbarActions(
                 selectedMonth: summary.month,
                 currentMonth: currentMonth,
-                todayDateKey: today.dateKey,
+                defaultDateKey: suggestedEntryDateKey,
                 fillableMissingDaysCount: summary.fillableMissingDaysCount,
+                hasExportableRows: !summary.chartDays.isEmpty,
+                capabilities: capabilities,
                 locale: locale
             ),
         ])
 
-        // 3-column Bento KPI row
-        let kpiItems: [[String: Any]]
+        // Unified 3-column Bento KPI grid (uses v2.8 `span: 2` on Row 2 to fill all 3 columns seamlessly,
+        // eliminating the legacy 3-col + 2-col split gap).
+        var kpiItems: [[String: Any]]
         if summary.isCurrentMonth {
             kpiItems = [
-                todayWorkMetricCard(today: today, activeOvernight: summary.activeOvernight, locale: locale),
-                monthlyAverageMetricCard(summary: summary, locale: locale, compact: false),
+                todayWorkMetricCard(today: today, activeOvernight: summary.activeOvernight, capabilities: capabilities, locale: locale),
+                monthlyAverageMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: false),
                 todayScreenMetricCard(
                     screen: today.screen,
                     wifiScope: wifiScope,
-                    isBackfilling: isBackfilling,
+                    backfillState: resolvedBackfillState,
+                    capabilities: capabilities,
                     locale: locale,
                     calendar: calendar,
                     compact: false
                 ),
+                todayKeystrokesMetricCard(summary: summary, locale: locale, compact: false),
+                averageKeystrokesMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: false, span: capabilities.chartStyles ? 2 : nil),
             ]
         } else {
             kpiItems = [
-                monthlyAverageMetricCard(summary: summary, locale: locale, compact: false),
+                monthlyAverageMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: false),
                 monthlyTotalMetricCard(summary: summary, locale: locale),
                 monthlyScreenMetricCard(summary: summary, locale: locale),
             ]
+            if summary.keystrokeDays > 0 {
+                kpiItems.append(averageKeystrokesMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: false, span: capabilities.chartStyles ? 2 : nil))
+                kpiItems.append(monthlyTotalKeystrokesMetricCard(summary: summary, locale: locale))
+            }
         }
         blocks.append([
             "type": "metrics",
@@ -477,38 +549,46 @@ public enum AttendancePresenter {
             "items": kpiItems,
         ])
 
-        // 2-column Bento keystroke row (always visible for current month; shown for past months when records exist)
-        if summary.isCurrentMonth {
-            blocks.append([
-                "type": "metrics",
-                "id": "attendance-input-kpis",
-                "style": "bento",
-                "items": [
-                    todayKeystrokesMetricCard(summary: summary, locale: locale, compact: false),
-                    averageKeystrokesMetricCard(summary: summary, locale: locale, compact: false),
-                ],
-            ])
-        } else if summary.keystrokeDays > 0 {
-            blocks.append([
-                "type": "metrics",
-                "id": "attendance-input-kpis",
-                "style": "bento",
-                "items": [
-                    averageKeystrokesMetricCard(summary: summary, locale: locale, compact: false),
-                    monthlyTotalKeystrokesMetricCard(summary: summary, locale: locale),
-                ],
-            ])
-        }
-
-        // Daily bar chart for the selected month (kept above Wi-Fi settings so primary telemetry sits above the fold)
-        if let barsBlock = dailyBarsBlock(summary: summary, locale: locale, calendar: calendar) {
+        // Daily / 90-day multi-metric bar chart + dimension/range controls (above Wi-Fi settings so primary telemetry sits above the fold)
+        if let barsBlock = dailyBarsBlock(
+            summary: summary,
+            chartMetric: chartMetric,
+            chartRange: effectiveChartRange,
+            trendDays: trendDays,
+            capabilities: capabilities,
+            locale: locale,
+            calendar: calendar
+        ) {
+            if let controls = chartControlsBlock(
+                chartMetric: chartMetric,
+                chartRange: effectiveChartRange,
+                capabilities: capabilities,
+                locale: locale
+            ) {
+                blocks.append(controls)
+            }
             blocks.append(barsBlock)
         }
 
-        // Company Wi-Fi scope section (optional lock so home usage never stretches office screen-on / auto-fill to 23:59)
+        // Host v2.8 monthly composition bar (office vs home screen split when Wi-Fi locked, otherwise workday status composition)
+        if capabilities.composition, let compBlock = compositionBlock(summary: summary, locale: locale) {
+            blocks.append(compBlock)
+        }
+
+        // Host v2.8 16-week attendance rhythm heatmap (unlocks 400-day ledger visibility)
+        if capabilities.heatmap, let heatBlock = heatmapBlock(
+            cells: heatmapDays,
+            isOfficeWifiScoped: summary.isOfficeWifiScoped,
+            locale: locale,
+            calendar: calendar
+        ) {
+            blocks.append(heatBlock)
+        }
+
+        // Company Wi-Fi scope section (compacts to 1 row when matched & locked so daily log surfaces earlier)
         blocks.append(companyWifiSectionBlock(wifiScope: wifiScope, locale: locale))
 
-        // Daily attendance + screen-on ledger
+        // Daily attendance + screen-on ledger (with Host v2.8 `wash` subtle duration bar per row)
         if summary.listDays.isEmpty {
             blocks.append([
                 "type": "empty",
@@ -518,6 +598,7 @@ public enum AttendancePresenter {
                 "message": locale.t("点击「手动补录」添加该月考勤，或切换回本月打卡。", "Use Manual Entry to log past days, or switch back to this month."),
             ])
         } else {
+            let maxListMinutes = summary.listDays.compactMap { $0.effectiveWorkMinutes ?? $0.screen?.totalMinutes }.max() ?? 0
             blocks.append([
                 "type": "list",
                 "id": "attendance-daily-list",
@@ -530,31 +611,55 @@ public enum AttendancePresenter {
                     dayRow(
                         $0,
                         isOfficeWifiScoped: summary.isOfficeWifiScoped,
+                        maxDurationMinutes: maxListMinutes,
+                        isRecentlyFilled: recentlyAutoFilledDates.contains($0.dateKey),
+                        capabilities: capabilities,
                         locale: locale,
                         calendar: calendar,
-                        includeEditAction: true
+                        includeEditAction: true,
+                        allowWash: capabilities.chartStyles
                     )
                 },
             ])
         }
 
-        let formatter = ISO8601DateFormatter()
         return [
             "title": locale.t("考勤助手", "Attendance"),
             "subtitle": subtitle,
             "headerActions": headerActions,
             "blocks": blocks,
-            "refreshedAt": formatter.string(from: now),
+            "refreshedAt": formatISO8601(now),
         ]
     }
 
     // MARK: - Month Toolbar & Forms
 
+    /// Prefers the most recent missing workday in the viewed month for Manual Entry, falling back to today or day 1.
+    private static func suggestedManualEntryDateKey(
+        summary: MonthlyAttendanceSummary,
+        currentMonth: YearMonth,
+        calendar: Calendar
+    ) -> String {
+        if let missingWorkday = summary.listDays.first(where: { day in
+            !day.isToday
+                && !calendar.isDateInWeekend(day.date)
+                && day.completedWorkMinutes == nil
+                && ((day.screen?.totalSeconds ?? 0) > 0 || (day.fallbackScreen?.totalSeconds ?? 0) > 0)
+        }) {
+            return missingWorkday.dateKey
+        }
+        return summary.month == currentMonth
+            ? summary.today.dateKey
+            : AttendanceTime.dateKey(year: summary.month.year, month: summary.month.month, day: 1)
+    }
+
     private static func monthToolbarActions(
         selectedMonth: YearMonth,
         currentMonth: YearMonth,
-        todayDateKey: String,
+        defaultDateKey: String,
         fillableMissingDaysCount: Int,
+        hasExportableRows: Bool,
+        capabilities: AttendanceHostCapabilities,
         locale: AttendanceLocale
     ) -> [[String: Any]] {
         var items: [[String: Any]] = [
@@ -597,10 +702,6 @@ public enum AttendancePresenter {
             "systemImage": "wand.and.stars",
             "style": fillableMissingDaysCount > 0 ? "secondary" : "quiet",
         ])
-
-        let defaultDateKey = selectedMonth == currentMonth
-            ? todayDateKey
-            : AttendanceTime.dateKey(year: selectedMonth.year, month: selectedMonth.month, day: 1)
 
         items.append([
             "id": "edit-any-day",
@@ -646,6 +747,22 @@ public enum AttendancePresenter {
             ],
         ])
 
+        if capabilities.filePicker && hasExportableRows {
+            items.append([
+                "id": "export-csv",
+                "title": locale.t("导出 CSV", "Export CSV"),
+                "systemImage": "square.and.arrow.up",
+                "style": "quiet",
+                "payload": ["month": selectedMonth.id],
+                "filePicker": [
+                    "title": locale.t("选择导出目录（\(selectedMonth.id)）", "Choose Export Folder (\(selectedMonth.id))"),
+                    "prompt": locale.t("导出到此目录", "Export Here"),
+                    "allowsMultipleSelection": false,
+                    "canChooseDirectories": true,
+                ],
+            ])
+        }
+
         return items
     }
 
@@ -655,6 +772,7 @@ public enum AttendancePresenter {
         locale: AttendanceLocale,
         calendar: Calendar
     ) -> [String: Any] {
+        let isBlankRecord = (day.record == nil || (day.record?.isEmpty ?? true))
         let existingIn = day.record?.clockInMinutes.map { AttendanceTime.formatFormMinutes($0) } ?? ""
         let existingOut = day.record?.clockOutMinutes.map { AttendanceTime.formatFormMinutes($0) } ?? ""
         let primaryScreen = (day.screen?.totalSeconds ?? 0) > 0 ? day.screen : nil
@@ -662,6 +780,27 @@ public enum AttendancePresenter {
         let isUsingFallback = (primaryScreen == nil && refScreen != nil)
         let inPlaceholder = refScreen.map { AttendanceTime.formatClockDate($0.firstOnDate, calendar: calendar) } ?? "09:00"
         let outPlaceholder = refScreen.map { AttendanceTime.formatClockDate($0.lastOnDate, calendar: calendar) } ?? "18:30"
+
+        // Pre-fill blank days with screen-on reference so 1-day logging drops from 4 taps to 2 taps (Open -> Save).
+        // Today only pre-fills clock-in so live work-hour tracking stays open.
+        let defaultIn: String
+        let defaultOut: String
+        let didPrefillFromScreen: Bool
+        if isBlankRecord, let screen = refScreen {
+            let firstMins = AttendanceTime.minutesOfDay(for: screen.firstOnDate, calendar: calendar)
+            let lastMins = AttendanceTime.minutesOfDay(for: screen.lastOnDate, calendar: calendar)
+            defaultIn = AttendanceTime.formatFormMinutes(firstMins)
+            if !day.isToday && lastMins > firstMins {
+                defaultOut = AttendanceTime.formatFormMinutes(lastMins)
+            } else {
+                defaultOut = ""
+            }
+            didPrefillFromScreen = true
+        } else {
+            defaultIn = existingIn
+            defaultOut = existingOut
+            didPrefillFromScreen = false
+        }
 
         let subtitle: String
         if let screen = refScreen {
@@ -676,10 +815,17 @@ public enum AttendancePresenter {
             } else {
                 refLabel = locale.t("亮屏参考", "Screen ref")
             }
-            subtitle = locale.t(
-                "\(refLabel)：首 \(first) · 末 \(last) · 共 \(dur)",
-                "\(refLabel): \(first) – \(last) · \(dur)"
-            )
+            if didPrefillFromScreen {
+                subtitle = locale.t(
+                    "已按\(refLabel)预填（\(first)–\(last) · \(dur)），核对后直接保存",
+                    "Pre-filled from \(refLabel) (\(first)–\(last) · \(dur)); review & Save"
+                )
+            } else {
+                subtitle = locale.t(
+                    "\(refLabel)：首 \(first) · 末 \(last) · 共 \(dur)",
+                    "\(refLabel): \(first) – \(last) · \(dur)"
+                )
+            }
         } else {
             subtitle = locale.t(
                 "格式 HH:mm（跨夜可填 24:30），留空可清除单侧时间",
@@ -693,7 +839,7 @@ public enum AttendancePresenter {
                 "label": locale.t("上班时间", "Clock In"),
                 "kind": "text",
                 "placeholder": inPlaceholder,
-                "defaultValue": existingIn,
+                "defaultValue": defaultIn,
                 "required": false,
             ],
             [
@@ -701,7 +847,7 @@ public enum AttendancePresenter {
                 "label": locale.t("下班时间", "Clock Out"),
                 "kind": "text",
                 "placeholder": outPlaceholder,
-                "defaultValue": existingOut,
+                "defaultValue": defaultOut,
                 "required": false,
             ],
         ]
@@ -719,7 +865,7 @@ public enum AttendancePresenter {
             ])
         }
 
-        if day.record != nil && !(day.record?.isEmpty ?? true) {
+        if !isBlankRecord {
             fields.append([
                 "key": "clearRecord",
                 "label": locale.t("清除当日打卡", "Clear Attendance"),
@@ -728,7 +874,7 @@ public enum AttendancePresenter {
             ])
         }
 
-        let buttonTitle = (day.record == nil || (day.record?.isEmpty ?? true))
+        let buttonTitle = isBlankRecord
             ? locale.t("补卡", "Log")
             : locale.t("修改", "Edit")
 
@@ -746,11 +892,12 @@ public enum AttendancePresenter {
         ]
     }
 
-    // MARK: - Bento KPI Cards (Pure Readout Auto-Centered, Neutral Majority)
+    // MARK: - Bento KPI Cards (Host v2.8 Instruments + Graceful Legacy Fallback)
 
     private static func todayWorkMetricCard(
         today: DayAttendanceSnapshot,
         activeOvernight: OvernightShiftSnapshot?,
+        capabilities: AttendanceHostCapabilities,
         locale: AttendanceLocale
     ) -> [String: Any] {
         var card: [String: Any] = [
@@ -764,6 +911,15 @@ public enum AttendancePresenter {
             card["badge"] = locale.t("在岗", "Working")
             card["badgeTone"] = "accent"
             card["tone"] = "accent"
+            if capabilities.chartStyles {
+                card["progress"] = min(1.0, max(0.0, Double(live) / 480.0))
+                card["visual"] = [
+                    "form": "ring",
+                    "dialStyle": "arc270",
+                    "cardLayout": "split",
+                    "showTicks": true,
+                ]
+            }
             if let rec = today.record, let recorded = today.recordedWorkMinutes {
                 let recDur = AttendanceTime.formatDuration(minutes: recorded)
                 card["detail"] = locale.t("\(punchRangeText(rec, locale: locale)) · 已记 \(recDur)", "\(punchRangeText(rec, locale: locale)) · \(recDur) logged")
@@ -776,6 +932,15 @@ public enum AttendancePresenter {
             card["badge"] = locale.t("跨夜", "Overnight")
             card["badgeTone"] = "accent"
             card["tone"] = "accent"
+            if capabilities.chartStyles {
+                card["progress"] = min(1.0, max(0.0, Double(overnight.liveWorkMinutes) / 480.0))
+                card["visual"] = [
+                    "form": "ring",
+                    "dialStyle": "arc270",
+                    "cardLayout": "split",
+                    "showTicks": true,
+                ]
+            }
             let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
             if let outMins = overnight.record.clockOutMinutes {
                 let outText = AttendanceTime.formatClockMinutes(outMins, locale: locale)
@@ -799,6 +964,7 @@ public enum AttendancePresenter {
 
     private static func monthlyAverageMetricCard(
         summary: MonthlyAttendanceSummary,
+        capabilities: AttendanceHostCapabilities,
         locale: AttendanceLocale,
         compact: Bool
     ) -> [String: Any] {
@@ -822,6 +988,24 @@ public enum AttendancePresenter {
                     "\(summary.completedDays) 天已结算 · 均 \(avgHM) · 共 \(totalDec)",
                     "\(summary.completedDays)d settled · Avg \(avgHM) · Total \(totalDec)"
                 )
+                // Main page Bento card: embed raw work-hours sparkline with 8h benchmark & 0-RPC probe on Host v2.8
+                if capabilities.chartRawScale && summary.workHoursSparkline.count >= 2 {
+                    card["sparkline"] = summary.workHoursSparkline
+                    card["visual"] = [
+                        "curveStyle": "smooth",
+                        "series": "series1",
+                        "showBenchmark": true,
+                        "interactiveProbe": true,
+                        "scale": [
+                            "mode": "raw",
+                            "unit": "h",
+                            "min": 0.0,
+                            "benchmark": 8.0,
+                            "benchmarkLabel": "8h",
+                            "labels": summary.workHoursSparklineLabels,
+                        ] as [String: Any],
+                    ] as [String: Any]
+                }
             }
         } else {
             card["value"] = "—"
@@ -860,7 +1044,8 @@ public enum AttendancePresenter {
     private static func todayScreenMetricCard(
         screen: DailyScreenSummary?,
         wifiScope: AttendanceWifiScopeState,
-        isBackfilling: Bool,
+        backfillState: AttendanceActivityState?,
+        capabilities: AttendanceHostCapabilities,
         locale: AttendanceLocale,
         calendar: Calendar,
         compact: Bool
@@ -876,6 +1061,10 @@ public enum AttendancePresenter {
             card["badge"] = locale.t("需授权", "Auth")
             card["badgeTone"] = "warning"
         }
+        // Full `running -> done` declarative activityState lifecycle (covers initial scan & Cmd+R force refresh)
+        if capabilities.activityState, let state = backfillState, state != .idle, !wifiScope.isRestricted {
+            card["state"] = state.rawValue
+        }
         if let screen, screen.totalSeconds > 0 {
             card["value"] = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
             let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
@@ -883,11 +1072,15 @@ public enum AttendancePresenter {
             card["detail"] = compact
                 ? locale.t("首 \(first) · 末 \(last)", "\(first) – \(last)")
                 : locale.t("首次 \(first) · 最后 \(last)", "First \(first) · Last \(last)")
+            if capabilities.chartStyles {
+                card["progress"] = min(1.0, max(0.0, Double(screen.totalMinutes) / 480.0))
+                card["visual"] = [
+                    "form": "segments",
+                    "segments": "auto",
+                ]
+            }
         } else {
             card["value"] = "—"
-            if isBackfilling && !wifiScope.isRestricted {
-                card["state"] = "running"
-            }
             if wifiScope.isRestricted {
                 switch wifiScope.matchStatus {
                 case let .matched(ssid):
@@ -950,8 +1143,10 @@ public enum AttendancePresenter {
 
     private static func averageKeystrokesMetricCard(
         summary: MonthlyAttendanceSummary,
+        capabilities: AttendanceHostCapabilities,
         locale: AttendanceLocale,
-        compact: Bool
+        compact: Bool,
+        span: Int? = nil
     ) -> [String: Any] {
         var card: [String: Any] = [
             "id": "kpi-avg-keystrokes",
@@ -960,6 +1155,9 @@ public enum AttendancePresenter {
             "badgeTone": "neutral",
             "tone": "neutral",
         ]
+        if let span, !compact {
+            card["span"] = span
+        }
         if let avg = summary.averageDailyKeystrokes, summary.keystrokeDays > 0 {
             let avgFmt = AttendanceTime.formatCount(Int(avg.rounded()))
             card["value"] = locale.t("\(avgFmt) 次", avgFmt)
@@ -975,6 +1173,26 @@ public enum AttendancePresenter {
                 card["detail"] = compact
                     ? locale.t("共 \(summary.keystrokeDays) 天", "\(summary.keystrokeDays)d recorded")
                     : locale.t("共 \(summary.keystrokeDays) 天有记录", "\(summary.keystrokeDays) recorded days")
+            }
+            if !compact && capabilities.chartRawScale && summary.keystrokesSparkline.count >= 2 {
+                var scale: [String: Any] = [
+                    "mode": "raw",
+                    "min": 0.0,
+                    "benchmark": avg.rounded(),
+                    "benchmarkLabel": locale.t("日均 \(avgFmt)", "Avg \(avgFmt)"),
+                    "labels": summary.keystrokesSparklineLabels,
+                ]
+                if !locale.isEnglish {
+                    scale["unit"] = "次"
+                }
+                card["sparkline"] = summary.keystrokesSparkline
+                card["visual"] = [
+                    "curveStyle": "smooth",
+                    "series": "series2",
+                    "showBenchmark": true,
+                    "interactiveProbe": true,
+                    "scale": scale,
+                ] as [String: Any]
             }
         } else {
             card["value"] = "—"
@@ -1038,6 +1256,34 @@ public enum AttendancePresenter {
         locale: AttendanceLocale
     ) -> [String: Any] {
         let hardware = wifiScope.hardware
+
+        // Steady-state compaction: when office Wi-Fi lock is enabled AND currently matched,
+        // collapse into a single compact row so the daily attendance log surfaces higher on screen.
+        if wifiScope.isRestricted, case let .matched(ssid) = wifiScope.matchStatus {
+            let listTitle = locale.t(
+                "公司 Wi-Fi 名单（\(wifiScope.companySSIDs.count) 个）",
+                "Office Wi-Fi List (\(wifiScope.companySSIDs.count))"
+            )
+            let listSubtitle = formatCompanySSIDSummary(wifiScope.companySSIDs, locale: locale)
+            let matchedRow: [String: Any] = [
+                "id": "company-wifi-list-row",
+                "symbol": "wifi",
+                "title": listTitle,
+                "subtitle": listSubtitle,
+                "secondaryValue": locale.t("当前 \(truncateDisplayWidth(ssid, maxUnits: 16))", "On \(truncateDisplayWidth(ssid, maxUnits: 16))"),
+                "badge": locale.t("在公司", "Office"),
+                "badgeTone": "accent",
+                "action": editCompanyWifisAction(wifiScope: wifiScope, locale: locale),
+            ]
+            return [
+                "type": "list",
+                "id": "attendance-company-wifi",
+                "title": locale.t("公司 Wi-Fi 范围", "Office Wi-Fi Scope"),
+                "layout": "compact",
+                "rows": [matchedRow],
+            ]
+        }
+
         let currentTitle: String
         let currentSubtitle: String
         let currentAction: [String: Any]
@@ -1301,41 +1547,140 @@ public enum AttendancePresenter {
         return preview
     }
 
-    // MARK: - Daily Bars Chart
+    // MARK: - Chart Controls, Daily / 90-Day Bars, Composition & Heatmap (Host v2.8)
+
+    private static func chartControlsBlock(
+        chartMetric: AttendanceChartMetric,
+        chartRange: AttendanceChartRange,
+        capabilities: AttendanceHostCapabilities,
+        locale: AttendanceLocale
+    ) -> [String: Any]? {
+        // Keep all chart switcher buttons `secondary` (selected) or `quiet` (unselected) so top-right Punch remains the sole `primary` button.
+        var items: [[String: Any]] = [
+            [
+                "id": "chart-metric-workHours",
+                "title": locale.t("工时", "Hours"),
+                "style": chartMetric == .workHours ? "secondary" : "quiet",
+            ],
+            [
+                "id": "chart-metric-screenTime",
+                "title": locale.t("亮屏", "Screen"),
+                "style": chartMetric == .screenTime ? "secondary" : "quiet",
+            ],
+            [
+                "id": "chart-metric-keystrokes",
+                "title": locale.t("敲击", "Keys"),
+                "style": chartMetric == .keystrokes ? "secondary" : "quiet",
+            ],
+        ]
+        if capabilities.chartRawScale {
+            items.append([
+                "id": "chart-range-month",
+                "title": locale.t("本月", "Month"),
+                "style": chartRange == .month ? "secondary" : "quiet",
+            ])
+            items.append([
+                "id": "chart-range-last90Days",
+                "title": locale.t("近 90 天", "90 Days"),
+                "style": chartRange == .last90Days ? "secondary" : "quiet",
+            ])
+        }
+        return [
+            "type": "actions",
+            "id": "attendance-chart-controls",
+            "items": items,
+        ]
+    }
 
     private static func dailyBarsBlock(
         summary: MonthlyAttendanceSummary,
+        chartMetric: AttendanceChartMetric,
+        chartRange: AttendanceChartRange,
+        trendDays: [TrendDayPoint],
+        capabilities: AttendanceHostCapabilities,
         locale: AttendanceLocale,
         calendar: Calendar
     ) -> [String: Any]? {
-        guard !summary.chartDays.isEmpty else { return nil }
-        let hasWorkHours = summary.chartDays.contains { ($0.effectiveWorkMinutes ?? 0) > 0 }
-        let hasScreenHours = summary.chartDays.contains { ($0.screen?.totalMinutes ?? 0) > 0 }
-        guard hasWorkHours || hasScreenHours else { return nil }
-
-        let maxMinutes: Double
-        if hasWorkHours {
-            let peak = summary.chartDays.compactMap(\.effectiveWorkMinutes).max() ?? 0
-            maxMinutes = max(600.0, Double(peak)) // At least 10h scale for clean visual proportion
+        let sourcePoints: [TrendDayPoint]
+        if chartRange == .last90Days && capabilities.chartRawScale && !trendDays.isEmpty {
+            sourcePoints = trendDays
         } else {
-            let peak = summary.chartDays.compactMap { $0.screen?.totalMinutes }.max() ?? 0
-            maxMinutes = max(600.0, Double(peak))
+            sourcePoints = summary.chartDays.map { day in
+                TrendDayPoint(
+                    dateKey: day.dateKey,
+                    date: day.date,
+                    isToday: day.isToday,
+                    isWorking: day.isWorking,
+                    effectiveWorkMinutes: day.effectiveWorkMinutes,
+                    clockOutMinutes: day.record?.clockOutMinutes,
+                    screen: day.screen,
+                    keystrokes: day.keystrokes
+                )
+            }
+        }
+        guard !sourcePoints.isEmpty else { return nil }
+
+        let hasWorkHours = sourcePoints.contains { ($0.effectiveWorkMinutes ?? 0) > 0 }
+        let hasScreenHours = sourcePoints.contains { ($0.screen?.totalMinutes ?? 0) > 0 }
+        let hasKeystrokes = sourcePoints.contains { ($0.keystrokes ?? 0) > 0 }
+
+        // Resolve effective metric (fallback gracefully to screen time when user hasn't punched yet on default workHours mode)
+        let resolvedMetric: AttendanceChartMetric
+        switch chartMetric {
+        case .workHours:
+            if hasWorkHours {
+                resolvedMetric = .workHours
+            } else if hasScreenHours {
+                resolvedMetric = .screenTime
+            } else if hasKeystrokes {
+                resolvedMetric = .keystrokes
+            } else {
+                return nil
+            }
+        case .screenTime:
+            guard hasScreenHours || hasWorkHours else { return nil }
+            resolvedMetric = hasScreenHours ? .screenTime : .workHours
+        case .keystrokes:
+            guard hasKeystrokes || hasWorkHours || hasScreenHours else { return nil }
+            resolvedMetric = hasKeystrokes ? .keystrokes : (hasWorkHours ? .workHours : .screenTime)
         }
 
-        let items: [[String: Any]] = summary.chartDays.map { day in
-            let dayNum = calendar.component(.day, from: day.date)
-            let label = String(format: "%02d", dayNum)
-            let minutes: Int
-            let valueText: String
-            let tone: String
+        let is90d = (chartRange == .last90Days && capabilities.chartRawScale && !trendDays.isEmpty)
+        let scrTag = summary.isOfficeWifiScoped ? locale.t("在司", "Office") : locale.t("亮屏", "Screen")
 
-            if hasWorkHours {
-                minutes = day.effectiveWorkMinutes ?? 0
+        switch resolvedMetric {
+        case .workHours:
+            let peakMins = sourcePoints.compactMap(\.effectiveWorkMinutes).max() ?? 0
+            let maxMinutes = max(600.0, Double(peakMins))
+            let nonZeroWork = sourcePoints.compactMap { pt -> Int? in
+                guard !pt.isWorking, let m = pt.effectiveWorkMinutes, m > 0 else { return nil }
+                return m
+            }
+            let benchmarkHours: Double
+            let benchmarkLabel: String
+            if !nonZeroWork.isEmpty {
+                let avgMins = Double(nonZeroWork.reduce(0, +)) / Double(nonZeroWork.count)
+                benchmarkHours = (avgMins / 60.0 * 100.0).rounded() / 100.0
+                let avgText = AttendanceTime.formatDecimalHours(minutes: avgMins)
+                benchmarkLabel = is90d ? locale.t("均 \(avgText)", "Avg \(avgText)") : locale.t("月均 \(avgText)", "Avg \(avgText)")
+            } else {
+                benchmarkHours = 8.0
+                benchmarkLabel = "8h"
+            }
+
+            let items: [[String: Any]] = sourcePoints.map { pt in
+                let label = barAxisLabel(for: pt.date, isMultiMonth: is90d, calendar: calendar)
+                let minutes = pt.effectiveWorkMinutes ?? 0
+                let hours = (Double(minutes) / 60.0 * 100.0).rounded() / 100.0
+                let valueText: String
+                let tone: String
+                let isHighlight = pt.isToday || (peakMins > 0 && minutes == peakMins)
+
                 if minutes > 0 {
                     let workText = AttendanceTime.formatDuration(minutes: minutes)
                     let workSegment: String
-                    if day.isWorking {
-                        if let outMins = day.record?.clockOutMinutes {
+                    if pt.isWorking {
+                        if let outMins = pt.clockOutMinutes {
                             let outText = AttendanceTime.formatCompactClockMinutes(outMins)
                             workSegment = locale.t("在岗 \(workText)（末卡 \(outText)）", "Live \(workText) (Last \(outText))")
                         } else {
@@ -1344,70 +1689,396 @@ public enum AttendancePresenter {
                     } else {
                         workSegment = locale.t("工时 \(workText)", "Work \(workText)")
                     }
-                    if let screen = day.screen, screen.totalMinutes > 0 {
+                    if let screen = pt.screen, screen.totalMinutes > 0 {
                         let scrText = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
-                        let scrTag = summary.isOfficeWifiScoped ? locale.t("在司", "Office") : locale.t("亮屏", "Screen")
-                        valueText = locale.t("\(day.dateKey) · \(workSegment) · \(scrTag) \(scrText)", "\(day.dateKey) · \(workSegment) · \(scrTag) \(scrText)")
+                        valueText = "\(pt.dateKey) · \(workSegment) · \(scrTag) \(scrText)"
                     } else {
-                        valueText = "\(day.dateKey) · \(workSegment)"
+                        valueText = "\(pt.dateKey) · \(workSegment)"
                     }
-                    tone = day.isToday ? "accent" : "neutral"
+                    tone = pt.isToday ? "accent" : "neutral"
                 } else {
-                    valueText = locale.t("\(day.dateKey) · 未打卡", "\(day.dateKey) · No punch")
+                    valueText = locale.t("\(pt.dateKey) · 未打卡", "\(pt.dateKey) · No punch")
                     tone = "neutral"
                 }
-            } else {
-                minutes = day.screen?.totalMinutes ?? 0
-                if let screen = day.screen, minutes > 0 {
-                    let scrText = AttendanceTime.formatDuration(minutes: minutes)
-                    let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
-                    let last = AttendanceTime.formatClockDate(screen.lastOnDate, calendar: calendar)
-                    let scrTag = summary.isOfficeWifiScoped ? locale.t("在司", "Office") : locale.t("亮屏", "Screen")
-                    valueText = locale.t("\(day.dateKey) · \(scrTag) \(scrText)（\(first)–\(last)）", "\(day.dateKey) · \(scrTag) \(scrText) (\(first)–\(last))")
-                    tone = day.isToday ? "accent" : "neutral"
-                } else {
-                    valueText = locale.t("\(day.dateKey) · 无记录", "\(day.dateKey) · No data")
-                    tone = "neutral"
+
+                var bar: [String: Any] = [
+                    "id": "bar-\(pt.dateKey)",
+                    "label": label,
+                    "fraction": min(1.0, max(0.0, Double(minutes) / maxMinutes)),
+                    "valueText": valueText,
+                    "tone": tone,
+                ]
+                if capabilities.chartRawScale {
+                    bar["value"] = hours
+                    bar["highlight"] = isHighlight
+                    if !pt.isToday && minutes > 0 {
+                        bar["series"] = "series1"
+                    }
                 }
+                return bar
             }
 
-            return [
-                "id": "bar-\(day.dateKey)",
-                "label": label,
-                "fraction": min(1.0, max(0.0, Double(minutes) / maxMinutes)),
-                "valueText": valueText,
-                "tone": tone,
-            ]
-        }
-
-        let title: String
-        let subtitle: String
-        if hasWorkHours {
-            title = locale.t("每日工时", "Daily Work Hours")
-            if let avg = summary.averageWorkMinutes {
+            let title = is90d ? locale.t("近 90 天工时", "90-Day Work Hours") : locale.t("每日工时", "Daily Work Hours")
+            let subtitle: String
+            if is90d {
+                let daysCount = nonZeroWork.count
+                subtitle = daysCount > 0
+                    ? locale.t("\(benchmarkLabel) · 已结算 \(daysCount) 天", "\(benchmarkLabel) · \(daysCount)d settled")
+                    : locale.t("近 90 天每日打卡趋势", "90-day punch trend")
+            } else if let avg = summary.averageWorkMinutes {
                 let avgText = AttendanceTime.formatDecimalHours(minutes: avg)
                 subtitle = locale.t("月均 \(avgText) · \(summary.completedDays) 天", "Avg \(avgText) · \(summary.completedDays)d")
             } else {
                 subtitle = summary.month.displayTitle(locale: locale)
             }
-        } else {
-            title = summary.isOfficeWifiScoped
-                ? locale.t("每日在司亮屏", "Daily Office Screen")
-                : locale.t("每日亮屏时长", "Daily Screen On")
-            if let avgSec = summary.averageScreenSeconds {
+
+            return assembleBarsBlock(
+                title: title,
+                subtitle: subtitle,
+                items: items,
+                unit: "h",
+                benchmark: benchmarkHours,
+                benchmarkLabel: benchmarkLabel,
+                capabilities: capabilities
+            )
+
+        case .screenTime:
+            let peakMins = sourcePoints.compactMap { $0.screen?.totalMinutes }.max() ?? 0
+            let maxMinutes = max(600.0, Double(peakMins))
+            let activeScreenMins = sourcePoints.compactMap { $0.screen?.totalMinutes }.filter { $0 > 0 }
+            let benchmarkHours: Double
+            let benchmarkLabel: String
+            if !activeScreenMins.isEmpty {
+                let avgMins = Double(activeScreenMins.reduce(0, +)) / Double(activeScreenMins.count)
+                benchmarkHours = (avgMins / 60.0 * 100.0).rounded() / 100.0
+                let avgDur = AttendanceTime.formatDuration(minutes: Int(avgMins.rounded()))
+                benchmarkLabel = locale.t("日均 \(avgDur)", "Avg \(avgDur)")
+            } else {
+                benchmarkHours = 8.0
+                benchmarkLabel = "8h"
+            }
+
+            let items: [[String: Any]] = sourcePoints.map { pt in
+                let label = barAxisLabel(for: pt.date, isMultiMonth: is90d, calendar: calendar)
+                let minutes = pt.screen?.totalMinutes ?? 0
+                let hours = (Double(minutes) / 60.0 * 100.0).rounded() / 100.0
+                let valueText: String
+                let tone: String
+                let isHighlight = pt.isToday || (peakMins > 0 && minutes == peakMins)
+
+                if let screen = pt.screen, minutes > 0 {
+                    let scrText = AttendanceTime.formatDuration(minutes: minutes)
+                    let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
+                    let last = AttendanceTime.formatClockDate(screen.lastOnDate, calendar: calendar)
+                    valueText = locale.t("\(pt.dateKey) · \(scrTag) \(scrText)（\(first)–\(last)）", "\(pt.dateKey) · \(scrTag) \(scrText) (\(first)–\(last))")
+                    tone = pt.isToday ? "accent" : "neutral"
+                } else {
+                    valueText = locale.t("\(pt.dateKey) · 无记录", "\(pt.dateKey) · No data")
+                    tone = "neutral"
+                }
+
+                var bar: [String: Any] = [
+                    "id": "bar-\(pt.dateKey)",
+                    "label": label,
+                    "fraction": min(1.0, max(0.0, Double(minutes) / maxMinutes)),
+                    "valueText": valueText,
+                    "tone": tone,
+                ]
+                if capabilities.chartRawScale {
+                    bar["value"] = hours
+                    bar["highlight"] = isHighlight
+                    if !pt.isToday && minutes > 0 {
+                        bar["series"] = "series2"
+                    }
+                }
+                return bar
+            }
+
+            let title: String
+            if is90d {
+                title = summary.isOfficeWifiScoped ? locale.t("近 90 天在司亮屏", "90-Day Office Screen") : locale.t("近 90 天亮屏", "90-Day Screen On")
+            } else {
+                title = summary.isOfficeWifiScoped ? locale.t("每日在司亮屏", "Daily Office Screen") : locale.t("每日亮屏时长", "Daily Screen On")
+            }
+            let subtitle: String
+            if !hasWorkHours && chartMetric == .workHours, let avgSec = summary.averageScreenSeconds {
                 let avgDur = AttendanceTime.formatDuration(minutes: Int((avgSec / 60.0).rounded()))
                 subtitle = locale.t("日均 \(avgDur) · 打卡后切换为工时", "Avg \(avgDur) · Switches to work hours once punched")
+            } else if !activeScreenMins.isEmpty {
+                subtitle = locale.t("\(benchmarkLabel) · \(activeScreenMins.count) 天", "\(benchmarkLabel) · \(activeScreenMins.count)d")
             } else {
                 subtitle = summary.month.displayTitle(locale: locale)
             }
-        }
 
-        return [
+            return assembleBarsBlock(
+                title: title,
+                subtitle: subtitle,
+                items: items,
+                unit: "h",
+                benchmark: benchmarkHours,
+                benchmarkLabel: benchmarkLabel,
+                capabilities: capabilities
+            )
+
+        case .keystrokes:
+            let peakKeys = sourcePoints.compactMap(\.keystrokes).max() ?? 0
+            let maxKeys = max(1000.0, Double(peakKeys))
+            let nonZeroKeys = sourcePoints.compactMap(\.keystrokes).filter { $0 > 0 }
+            let avgKeys = nonZeroKeys.isEmpty ? 0.0 : Double(nonZeroKeys.reduce(0, +)) / Double(nonZeroKeys.count)
+            let avgFmt = AttendanceTime.formatCount(Int(avgKeys.rounded()))
+            let benchmarkLabel = locale.t("日均 \(avgFmt)", "Avg \(avgFmt)")
+
+            let items: [[String: Any]] = sourcePoints.map { pt in
+                let label = barAxisLabel(for: pt.date, isMultiMonth: is90d, calendar: calendar)
+                let keys = pt.keystrokes ?? 0
+                let isHighlight = pt.isToday || (peakKeys > 0 && keys == peakKeys)
+                let valueText: String = keys > 0
+                    ? locale.t("\(pt.dateKey) · 敲击 \(AttendanceTime.formatCount(keys)) 次", "\(pt.dateKey) · \(AttendanceTime.formatCount(keys)) keys")
+                    : locale.t("\(pt.dateKey) · 无记录", "\(pt.dateKey) · No data")
+                let tone = pt.isToday ? "accent" : "neutral"
+
+                var bar: [String: Any] = [
+                    "id": "bar-\(pt.dateKey)",
+                    "label": label,
+                    "fraction": min(1.0, max(0.0, Double(keys) / maxKeys)),
+                    "valueText": valueText,
+                    "tone": tone,
+                ]
+                if capabilities.chartRawScale {
+                    bar["value"] = Double(keys)
+                    bar["highlight"] = isHighlight
+                    if !pt.isToday && keys > 0 {
+                        bar["series"] = "series3"
+                    }
+                }
+                return bar
+            }
+
+            let title = is90d ? locale.t("近 90 天敲击", "90-Day Keystrokes") : locale.t("每日敲击", "Daily Keystrokes")
+            let subtitle = nonZeroKeys.isEmpty
+                ? summary.month.displayTitle(locale: locale)
+                : locale.t("\(benchmarkLabel) · 峰值 \(AttendanceTime.formatCount(peakKeys))", "\(benchmarkLabel) · Peak \(AttendanceTime.formatCount(peakKeys))")
+
+            return assembleBarsBlock(
+                title: title,
+                subtitle: subtitle,
+                items: items,
+                unit: locale.isEnglish ? "" : "次",
+                benchmark: avgKeys > 0 ? avgKeys.rounded() : nil,
+                benchmarkLabel: avgKeys > 0 ? benchmarkLabel : nil,
+                capabilities: capabilities
+            )
+        }
+    }
+
+    private static func barAxisLabel(for date: Date, isMultiMonth: Bool, calendar: Calendar) -> String {
+        let comps = calendar.dateComponents([.month, .day], from: date)
+        let d = comps.day ?? 1
+        if isMultiMonth {
+            let m = comps.month ?? 1
+            return String(format: "%02d-%02d", m, d)
+        }
+        return String(format: "%02d", d)
+    }
+
+    private static func assembleBarsBlock(
+        title: String,
+        subtitle: String,
+        items: [[String: Any]],
+        unit: String,
+        benchmark: Double?,
+        benchmarkLabel: String?,
+        capabilities: AttendanceHostCapabilities
+    ) -> [String: Any] {
+        var block: [String: Any] = [
             "type": "bars",
             "id": "attendance-daily-bars",
             "title": title,
             "subtitle": subtitle,
             "items": items,
+        ]
+        if capabilities.chartRawScale {
+            var scale: [String: Any] = [
+                "mode": "raw",
+                "min": 0.0,
+            ]
+            if !unit.isEmpty {
+                scale["unit"] = unit
+            }
+            if let benchmark, benchmark > 0 {
+                scale["benchmark"] = benchmark
+            }
+            if let benchmarkLabel {
+                scale["benchmarkLabel"] = benchmarkLabel
+            }
+            block["scale"] = scale
+            block["visual"] = [
+                "barStyle": "skyline",
+                "showGrid": true,
+                "showBenchmark": benchmark != nil,
+                "interactiveProbe": true,
+                "scale": scale,
+            ] as [String: Any]
+        }
+        return block
+    }
+
+    // MARK: - Host v2.8 Composition Block
+
+    private static func compositionBlock(
+        summary: MonthlyAttendanceSummary,
+        locale: AttendanceLocale
+    ) -> [String: Any]? {
+        let comp = summary.composition
+
+        // Mode A: When company Wi-Fi lock is active and any screen time exists in this month,
+        // visually prove how much office vs non-office (home/mobile) screen time was separated.
+        let totalScopedScreen = comp.officeScreenMinutes + comp.nonOfficeScreenMinutes
+        if summary.isOfficeWifiScoped && totalScopedScreen > 0 {
+            var segments: [[String: Any]] = []
+            if comp.officeScreenMinutes > 0 {
+                let dur = AttendanceTime.formatDuration(minutes: comp.officeScreenMinutes)
+                segments.append([
+                    "id": "seg-office-screen",
+                    "label": locale.t("在司亮屏", "Office Screen"),
+                    "value": Double(comp.officeScreenMinutes) / 60.0,
+                    "valueText": dur,
+                    "detail": locale.t("计入在司首末与一键补卡", "Eligible for office auto-fill"),
+                    "series": "series1",
+                ])
+            }
+            if comp.nonOfficeScreenMinutes > 0 {
+                let dur = AttendanceTime.formatDuration(minutes: comp.nonOfficeScreenMinutes)
+                segments.append([
+                    "id": "seg-nonoffice-screen",
+                    "label": locale.t("非司 / 居家", "Outside Office"),
+                    "value": Double(comp.nonOfficeScreenMinutes) / 60.0,
+                    "valueText": dur,
+                    "detail": locale.t("已自动剥离，不污染一键补卡", "Excluded from auto-fill"),
+                    "series": "series4",
+                ])
+            }
+            guard !segments.isEmpty else { return nil }
+            let totalHours = AttendanceTime.formatDecimalHours(minutes: Double(totalScopedScreen))
+            return [
+                "type": "composition",
+                "id": "attendance-month-composition",
+                "title": locale.t("本月在司亮屏构成", "Office vs Outside Screen"),
+                "subtitle": locale.t("按公司 Wi-Fi 范围自动隔离居家使用", "Office Wi-Fi lock isolates home usage"),
+                "totalText": totalHours,
+                "segments": segments,
+            ]
+        }
+
+        // Mode B: Workday attendance status distribution for the viewed month.
+        let totalWorkdays = comp.completedWorkdays + comp.activeOrPartialWorkdays + comp.fillableWorkdays + comp.otherWorkdays
+        guard totalWorkdays > 0 else { return nil }
+
+        var segments: [[String: Any]] = []
+        if comp.completedWorkdays > 0 {
+            segments.append([
+                "id": "seg-completed",
+                "label": locale.t("已结算", "Settled"),
+                "value": Double(comp.completedWorkdays),
+                "valueText": locale.t("\(comp.completedWorkdays) 天", "\(comp.completedWorkdays)d"),
+                "series": "series1",
+            ])
+        }
+        if comp.activeOrPartialWorkdays > 0 {
+            segments.append([
+                "id": "seg-active",
+                "label": locale.t("在岗 / 单侧", "Live / Partial"),
+                "value": Double(comp.activeOrPartialWorkdays),
+                "valueText": locale.t("\(comp.activeOrPartialWorkdays) 天", "\(comp.activeOrPartialWorkdays)d"),
+                "series": "series2",
+            ])
+        }
+        if comp.fillableWorkdays > 0 {
+            segments.append([
+                "id": "seg-fillable",
+                "label": locale.t("可一键补卡", "Fillable"),
+                "value": Double(comp.fillableWorkdays),
+                "valueText": locale.t("\(comp.fillableWorkdays) 天", "\(comp.fillableWorkdays)d"),
+                "tone": "warning",
+            ])
+        }
+        if comp.otherWorkdays > 0 {
+            segments.append([
+                "id": "seg-other",
+                "label": locale.t("未打卡 / 休假", "Off / Blank"),
+                "value": Double(comp.otherWorkdays),
+                "valueText": locale.t("\(comp.otherWorkdays) 天", "\(comp.otherWorkdays)d"),
+                "tone": "neutral",
+            ])
+        }
+        guard segments.count >= 2 else { return nil }
+
+        return [
+            "type": "composition",
+            "id": "attendance-month-composition",
+            "title": locale.t("\(summary.month.shortTitle(locale: locale))工作日构成", "\(summary.month.shortTitle(locale: locale)) Workday Breakdown"),
+            "subtitle": locale.t("周一至周五出勤覆盖概览", "Mon–Fri attendance coverage"),
+            "totalText": locale.t("\(totalWorkdays) 个工作日", "\(totalWorkdays) workdays"),
+            "segments": segments,
+        ]
+    }
+
+    // MARK: - Host v2.8 Attendance Rhythm Heatmap (16 Weeks)
+
+    private static func heatmapBlock(
+        cells: [HeatmapDayCell],
+        isOfficeWifiScoped: Bool,
+        locale: AttendanceLocale,
+        calendar: Calendar
+    ) -> [String: Any]? {
+        guard !cells.isEmpty else { return nil }
+        let activeCells = cells.filter { $0.level > 0 }
+        guard !activeCells.isEmpty else { return nil }
+
+        let scrTag = isOfficeWifiScoped ? locale.t("在司", "Office") : locale.t("亮屏", "Screen")
+        let columns = max(1, (cells.count + 6) / 7)
+        let avgActiveHours = activeCells.reduce(0.0) { $0 + $1.hoursValue } / Double(activeCells.count)
+        let avgText = String(format: "%.1fh", avgActiveHours)
+
+        let payloadCells: [[String: Any]] = cells.map { cell in
+            let dayLabel = AttendanceTime.formatDayLabel(cell.date, locale: locale, calendar: calendar)
+            let valueText: String
+            if let workMins = cell.workMinutes, workMins > 0 {
+                let workDur = AttendanceTime.formatDuration(minutes: workMins)
+                if let screen = cell.screen, screen.totalMinutes > 0 {
+                    let scrDur = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
+                    valueText = locale.t("\(cell.dateKey) · 工时 \(workDur) · \(scrTag) \(scrDur)", "\(cell.dateKey) · Work \(workDur) · \(scrTag) \(scrDur)")
+                } else {
+                    valueText = locale.t("\(cell.dateKey) · 工时 \(workDur)", "\(cell.dateKey) · Work \(workDur)")
+                }
+            } else if let screen = cell.screen, screen.totalMinutes > 0 {
+                let scrDur = AttendanceTime.formatDuration(minutes: screen.totalMinutes)
+                let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
+                let last = AttendanceTime.formatClockDate(screen.lastOnDate, calendar: calendar)
+                valueText = locale.t("\(cell.dateKey) · \(scrTag) \(scrDur)（\(first)–\(last)）", "\(cell.dateKey) · \(scrTag) \(scrDur) (\(first)–\(last))")
+            } else {
+                valueText = locale.t("\(cell.dateKey) · 无记录", "\(cell.dateKey) · No record")
+            }
+
+            return [
+                "id": "cell-\(cell.dateKey)",
+                "date": cell.dateKey,
+                "label": dayLabel,
+                "value": cell.hoursValue,
+                "valueText": valueText,
+                "level": cell.level,
+            ]
+        }
+
+        return [
+            "type": "heatmap",
+            "id": "attendance-rhythm-heatmap",
+            "title": locale.t("出勤节律", "Attendance Rhythm"),
+            "subtitle": locale.t("近 \(columns) 周工时与亮屏热力矩阵", "Past \(columns) weeks work & screen intensity"),
+            "summary": locale.t("活跃 \(activeCells.count) 天 · 均 \(avgText)", "\(activeCells.count) active days · Avg \(avgText)"),
+            "columns": columns,
+            "rows": 7,
+            "cells": payloadCells,
         ]
     }
 
@@ -1416,9 +2087,13 @@ public enum AttendancePresenter {
     private static func dayRow(
         _ day: DayAttendanceSnapshot,
         isOfficeWifiScoped: Bool,
+        maxDurationMinutes: Int,
+        isRecentlyFilled: Bool,
+        capabilities: AttendanceHostCapabilities,
         locale: AttendanceLocale,
         calendar: Calendar,
-        includeEditAction: Bool
+        includeEditAction: Bool,
+        allowWash: Bool
     ) -> [String: Any] {
         let dayLabel = AttendanceTime.formatDayLabel(day.date, locale: locale, calendar: calendar)
         let title = day.isToday ? locale.t("\(dayLabel) · 今日", "\(dayLabel) · Today") : dayLabel
@@ -1494,6 +2169,18 @@ public enum AttendancePresenter {
         ]
         if let badge {
             row["badge"] = badge
+        }
+        if capabilities.activityState && isRecentlyFilled {
+            row["state"] = AttendanceActivityState.done.rawValue
+        }
+        // Subtle Host v2.8 `wash` background duration fill (strictly gated on `ui.chartStyles` so legacy hosts
+        // never degrade `progress` into an extra 2pt track that inflates row height).
+        if allowWash && capabilities.chartStyles && maxDurationMinutes > 0,
+           let durationMins = day.effectiveWorkMinutes ?? day.screen?.totalMinutes,
+           durationMins > 0 {
+            let denom = max(Double(maxDurationMinutes), 480.0)
+            row["progress"] = min(1.0, max(0.05, Double(durationMins) / denom))
+            row["visual"] = ["form": "wash"]
         }
         if includeEditAction {
             row["action"] = editActionForDay(
