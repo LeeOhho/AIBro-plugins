@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T08:56:22Z",
+  "updatedAt": "2026-12-11T09:16:41Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -106,15 +106,15 @@
       "id": "com.aibro.plugin.mac-monitor",
       "name": "AI 环境",
       "nameEn": "AI Environment",
-      "version": "2.2.9",
+      "version": "2.2.10",
       "minHostVersion": "1.1.0",
       "summary": "Mac 硬件遥测、AI 软件与 CLI 更新、屏幕常亮/关外屏、一键清理 AI 垃圾及 AI 空间治理。",
       "summaryEn": "Real-time Mac telemetry with AI app & CLI updates, Keep Awake, external display control, one-click AI junk cleanup, and AI storage governance.",
       "icon": "cpu",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.2.9/mac-monitor-2.2.9-darwin-arm64.tar.gz",
-      "sha256": "cff5c7bd51062626e24d8350beeb2b12bcd956e3cdd00f6a7f532a6322b48741",
-      "sizeBytes": 884761,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.2.10/mac-monitor-2.2.10-darwin-arm64.tar.gz",
+      "sha256": "4048135d82cadf7ebad580369de0df8176b613d221509c184a9de31bf31e6806",
+      "sizeBytes": 893230,
       "capabilities": [
         "companion",
         "ui.page",
