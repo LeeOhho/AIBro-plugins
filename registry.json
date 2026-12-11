@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T05:48:47Z",
+  "updatedAt": "2026-12-11T06:03:12Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -362,15 +362,15 @@
       "id": "com.aibro.plugin.google-translate",
       "name": "谷歌翻译",
       "nameEn": "Google Translate",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "minHostVersion": "2.1.0",
       "summary": "菜单栏与侧栏谷歌翻译，支持划词/剪贴板一键送译（⌘⇧V）、中英双语联动与深度主题自适应。",
       "summaryEn": "Google Translate in menu bar and sidebar with ⌘⇧V clipboard & selection lookup, bilingual locale sync, and full theme adaptation.",
       "icon": "character.book.closed",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/google-translate-v1.3.0/google-translate-1.3.0-darwin-arm64.tar.gz",
-      "sha256": "d1bf2bbbc5e4aaf1e4cb01e651ce35e9068617ca03b188beaee8e36fc3e8cc5a",
-      "sizeBytes": 3695,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/google-translate-v1.4.0/google-translate-1.4.0-darwin-arm64.tar.gz",
+      "sha256": "1830aa49ffeb620070bb1e63c950ad37cc27e9983f68b624281dfa5ce2b0deaf",
+      "sizeBytes": 5569,
       "capabilities": [
         "ui.webView"
       ],
