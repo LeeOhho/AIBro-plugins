@@ -3,10 +3,12 @@ import Foundation
 enum AITaskPhase: String, Equatable, Sendable {
     case running
     case waiting
-    /// The turn is blocked on a person: an approval or a question.
+    /// The turn is blocked on a person: an approval, question, or paused workflow.
     case attention
-    /// The current turn failed and the session is still the live one.
+    /// The current turn failed recently and the session is still relevant.
     case failed
+    /// The turn just finished; kept in memory briefly (10s) for green-check confirmation only.
+    case done
 }
 
 struct TaskFacts: Equatable, Sendable {
@@ -37,6 +39,8 @@ struct AITask: Equatable, Sendable, Identifiable {
     /// Short session name from a status index. Prompts are never stored here.
     var title: String? = nil
     var facts: TaskFacts = .empty
+    /// True when backed by a verified status database/lease rather than raw process heuristics.
+    var indexed: Bool = false
 
     var id: String { "pid-\(pid)" }
 }
@@ -44,8 +48,10 @@ struct AITask: Equatable, Sendable, Identifiable {
 struct AITaskSnapshot: Equatable, Sendable {
     var collectedAt: Date
     var tasks: [AITask]
+    /// True when at least one known AI desktop/CLI host process is running on this machine.
+    var hasOpenAIHosts: Bool = false
 
-    static let empty = AITaskSnapshot(collectedAt: .distantPast, tasks: [])
+    static let empty = AITaskSnapshot(collectedAt: .distantPast, tasks: [], hasOpenAIHosts: false)
 }
 
 struct ListedProcess: Equatable, Sendable {
@@ -55,6 +61,10 @@ struct ListedProcess: Equatable, Sendable {
     let state: String
     let cpuPercent: Double
     let command: String
+    /// Short name of an active non-daemon working child tool (e.g. `swift`, `pytest`, `git`).
+    var activeChildTool: String? = nil
+    /// True when kernel `rusage` (logical writes / wakeups / child CPU) or session stat shows active I/O.
+    var hasLiveIOActivity: Bool = false
 }
 
 struct AgentIdentity: Equatable, Sendable {
@@ -90,14 +100,39 @@ struct ResidentMemory: Equatable, Sendable {
     var lastRunningAt: Date
 }
 
+struct ProgressRecord: Equatable, Sendable {
+    var stepCount: Int?
+    var currentTool: String?
+    var fileCount: Int?
+    var additions: Int?
+    var deletions: Int?
+    var lastObservedChangeAt: Date
+}
+
+struct CompletedConfirmation: Equatable, Sendable {
+    var task: AITask
+    var completedAt: Date
+}
+
+struct TaskLifecycleState: Equatable, Sendable {
+    var residentMemory: [Int32: ResidentMemory] = [:]
+    var progressMemory: [String: ProgressRecord] = [:]
+    var previousRunning: [String: AITask] = [:]
+    var recentlyDone: [String: CompletedConfirmation] = [:]
+}
+
 enum TaskSession {
     static let runningCPUThreshold = 3.0
-    static let residentGrace: TimeInterval = 12
+    static let residentGrace: TimeInterval = 20
 
     /// Maximum silence before an indexed turn is considered abandoned / crashed.
     static let runningInactivityLimit: TimeInterval = 45 * 60
     static let attentionInactivityLimit: TimeInterval = 2 * 60 * 60
-    static let failedRetentionLimit: TimeInterval = 30 * 60
+    static let failedRetentionLimit: TimeInterval = 15 * 60
+    /// In-memory green-check confirmation window after a running turn completes (never persisted).
+    static let doneConfirmationWindow: TimeInterval = 10
+    /// Minimum observed duration (for non-indexed process tasks) before showing a `done` confirmation.
+    static let minimumProcessSecondsForDoneConfirmation = 3
     /// Tolerance for clock / `ps etime` rounding when comparing activity against host process start.
     static let hostStartSlack: TimeInterval = 120
     /// Tolerance for minor forward clock skew; timestamps beyond this or before 2020 are invalid.
@@ -159,6 +194,24 @@ enum TaskSession {
 
     private static let systemPrefixes = [
         "/usr/bin/", "/bin/", "/sbin/", "/usr/sbin/", "/System/", "/usr/libexec/",
+    ]
+
+    private static let shellNames: Set<String> = [
+        "sh", "bash", "zsh", "fish", "dash", "csh", "tcsh", "ksh", "login",
+    ]
+
+    private static let ignoredChildSubstrings: [String] = [
+        "mcp", "language-server", "language_server", "lsp", "crashpad",
+        "daemon", "relay", "sidecar", "extension-host", "host-local",
+        "code-mode-host", "caffeinate", "ssh-agent", "gpg-agent",
+        "fseventsd", "watchman", "playwright", "chromedriver", "helper",
+    ]
+
+    /// Command-line flags/subcommands indicating a one-shot non-interactive CLI run
+    /// that exits upon completion (should remain visible until exit even during silent LLM pauses).
+    private static let oneShotTokens: Set<String> = [
+        "exec", "-p", "--print", "--prompt", "--message", "-m",
+        "--non-interactive", "--batch", "--headless",
     ]
 
     static func parseProcessList(_ text: String) -> [ListedProcess] {
@@ -281,6 +334,65 @@ enum TaskSession {
         return lowered.contains("@openai/codex")
     }
 
+    /// Returns true if a CLI command line is an explicit one-shot run (exits after finishing)
+    /// rather than a persistent interactive REPL.
+    static func isOneShotCLICommand(_ command: String) -> Bool {
+        let tokens = command.split(whereSeparator: \.isWhitespace).dropFirst()
+        for raw in tokens {
+            let token = String(raw).lowercased()
+            if oneShotTokens.contains(token) { return true }
+            if token.hasPrefix("--prompt=") || token.hasPrefix("--message=") { return true }
+        }
+        return false
+    }
+
+    /// Evaluates whether a non-agent child process represents active tool work spawned by an AI agent.
+    /// Filters out idle interactive shells and persistent MCP/LSP/crashpad/helper daemons.
+    static func workingChildToolName(
+        command: String,
+        elapsedSeconds: Int,
+        state: String,
+        cpuPercent: Double,
+        hasLiveIOActivity: Bool
+    ) -> String? {
+        let lowered = command.lowercased()
+        if lowered.contains(".app/") { return nil }
+        for ignored in ignoredChildSubstrings where lowered.contains(ignored) {
+            return nil
+        }
+        let tool = basename(firstToken(command))
+        guard !tool.isEmpty, tool.count <= 32 else { return nil }
+
+        let activelyWorking = state.uppercased().hasPrefix("R")
+            || cpuPercent >= 1.0
+            || hasLiveIOActivity
+
+        if shellNames.contains(tool) {
+            return activelyWorking ? tool : nil
+        }
+        if activelyWorking || elapsedSeconds <= 1800 {
+            return tool
+        }
+        return nil
+    }
+
+    /// Maps raw Codex `thread_items.item_type` tokens into short canonical tool/step labels.
+    static func normalizeCodexItemType(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "commandExecution": return "Shell"
+        case "fileChange": return "Edit"
+        case "mcpToolCall": return "MCP"
+        case "webSearch": return "Web"
+        case "reasoning": return "Thinking"
+        case "agentMessage": return "Writing"
+        case "contextCompaction": return "Compacting"
+        case "subAgentActivity", "collabAgentToolCall": return "Subagent"
+        case "imageGeneration", "imageView": return "Image"
+        case "sleep": return "Sleep"
+        default: return nil
+        }
+    }
+
     /// Returns the earliest start date among all live host processes matching `predicate`.
     static func earliestHostStart(
         in processes: [ListedProcess],
@@ -340,25 +452,34 @@ enum TaskSession {
         if blob.contains(".app/") || blob.contains("aibro-plugin") || blob.contains("language-server") {
             return nil
         }
+        let isResidentCLI = !isOneShotCLICommand(command)
         let executableBase = basename(executable)
         if let name = strictNames[executableBase] {
-            return AgentIdentity(name: name, resident: name == "Cursor Agent")
+            return AgentIdentity(name: name, resident: name == "Cursor Agent" || isResidentCLI)
         }
         let argv0 = basename(firstToken(command))
         if let name = strictNames[argv0] {
-            return AgentIdentity(name: name, resident: name == "Cursor Agent")
+            return AgentIdentity(name: name, resident: name == "Cursor Agent" || isResidentCLI)
         }
         if let marker = markers.first(where: { blob.contains($0.0) }) {
-            return AgentIdentity(name: marker.1, resident: marker.1 == "Cursor Agent")
+            return AgentIdentity(name: marker.1, resident: marker.1 == "Cursor Agent" || isResidentCLI)
         }
         guard executable.contains("/"), !isSystemExecutable(executable), let name = shortNames[executableBase] else {
             return nil
         }
-        return AgentIdentity(name: name, resident: false)
+        return AgentIdentity(name: name, resident: isResidentCLI)
     }
 
-    static func phase(state: String, cpuPercent: Double) -> AITaskPhase {
-        if state.uppercased().hasPrefix("R") || cpuPercent >= runningCPUThreshold {
+    static func phase(
+        state: String,
+        cpuPercent: Double,
+        activeChildTool: String? = nil,
+        hasLiveIOActivity: Bool = false
+    ) -> AITaskPhase {
+        if state.uppercased().hasPrefix("R")
+            || cpuPercent >= runningCPUThreshold
+            || activeChildTool != nil
+            || hasLiveIOActivity {
             return .running
         }
         return .waiting
@@ -386,11 +507,23 @@ enum TaskSession {
             guard let identity = identify(command: process.command, executablePath: executable) else { continue }
             matched.append((process, identity))
             matchedPIDs.insert(process.pid)
-            ownPhase[process.pid] = phase(state: process.state, cpuPercent: process.cpuPercent)
+            ownPhase[process.pid] = phase(
+                state: process.state,
+                cpuPercent: process.cpuPercent,
+                activeChildTool: process.activeChildTool,
+                hasLiveIOActivity: process.hasLiveIOActivity
+            )
         }
         var runningRoots = Set<Int32>()
-        for (process, _) in matched where ownPhase[process.pid] == .running {
-            runningRoots.insert(rootPID(process.pid, parents: parentOf, matched: matchedPIDs))
+        var childToolForRoot: [Int32: String] = [:]
+        for (process, _) in matched {
+            let root = rootPID(process.pid, parents: parentOf, matched: matchedPIDs)
+            if ownPhase[process.pid] == .running {
+                runningRoots.insert(root)
+            }
+            if let tool = process.activeChildTool, childToolForRoot[root] == nil {
+                childToolForRoot[root] = tool
+            }
         }
 
         let tasks = matched.compactMap { process, identity -> AITask? in
@@ -399,13 +532,17 @@ enum TaskSession {
             }
             let project = showProject ? projectNames[process.pid] : nil
             let resolvedPhase: AITaskPhase = runningRoots.contains(process.pid) ? .running : (ownPhase[process.pid] ?? .waiting)
+            var facts = TaskFacts.empty
+            facts.currentTool = childToolForRoot[process.pid]
             return AITask(
                 pid: process.pid,
                 toolName: identity.name,
                 elapsedSeconds: process.elapsedSeconds,
                 phase: resolvedPhase,
                 project: project,
-                resident: identity.resident
+                resident: identity.resident,
+                facts: facts,
+                indexed: false
             )
         }
         return refineOrder(tasks)
@@ -413,28 +550,20 @@ enum TaskSession {
 
     /// Rejects stale, orphaned, or pre-restart rows left behind in local status databases.
     /// A long-running turn stays visible as long as its latest activity (item write, DB update,
-    /// or rollout file modification) is within the inactivity window and not older than the
-    /// earliest currently running host process.
+    /// rollout file modification, or observed progress delta) is within the inactivity window
+    /// and not older than the earliest currently running host process.
     static func filterLiveSessions(
         _ sessions: [IndexedSession],
         now: Date,
         hostEarliestStartedAt: Date? = nil,
-        enforceInactivityWindow: Bool = true
+        enforceInactivityWindow: Bool = true,
+        observedProgress: [String: Date] = [:]
     ) -> [IndexedSession] {
         sessions.filter { session in
             let validStart = validTimestamp(session.startedAt, now: now)
             let validActivity = validTimestamp(session.lastActivityAt, now: now)
-            let effectiveActivity: Date?
-            switch (validStart, validActivity) {
-            case let (start?, activity?):
-                effectiveActivity = max(start, activity)
-            case let (start?, nil):
-                effectiveActivity = start
-            case let (nil, activity?):
-                effectiveActivity = activity
-            case (nil, nil):
-                effectiveActivity = nil
-            }
+            let validObserved = validTimestamp(observedProgress[session.id], now: now)
+            let effectiveActivity = maxDate(maxDate(validStart, validActivity), validObserved)
             guard let effectiveActivity else { return false }
 
             if enforceInactivityWindow {
@@ -443,11 +572,12 @@ enum TaskSession {
                 case .running, .waiting: runningInactivityLimit
                 case .attention: attentionInactivityLimit
                 case .failed: failedRetentionLimit
+                case .done: doneConfirmationWindow
                 }
                 guard idleSeconds <= limit else { return false }
             }
 
-            if let hostEarliestStartedAt {
+            if let hostEarliestStartedAt, session.phase != .failed {
                 let floor = hostEarliestStartedAt.addingTimeInterval(-hostStartSlack)
                 guard effectiveActivity >= floor else { return false }
             }
@@ -473,10 +603,16 @@ enum TaskSession {
         sessions: [IndexedSession]?,
         now: Date,
         hostEarliestStartedAt: Date? = nil,
-        showProject: Bool = true
+        showProject: Bool = true,
+        observedProgress: [String: Date] = [:]
     ) -> [AITask] {
         guard let sessions else { return tasks }
-        let live = filterLiveSessions(sessions, now: now, hostEarliestStartedAt: hostEarliestStartedAt)
+        let live = filterLiveSessions(
+            sessions,
+            now: now,
+            hostEarliestStartedAt: hostEarliestStartedAt,
+            observedProgress: observedProgress
+        )
         let kept = tasks.filter { !($0.toolName == "AntiGravity" && $0.resident) }
         let extras = live.map { session in
             makeTask(
@@ -497,10 +633,16 @@ enum TaskSession {
         sessions: [IndexedSession]?,
         now: Date,
         hostEarliestStartedAt: Date? = nil,
-        showProject: Bool = true
+        showProject: Bool = true,
+        observedProgress: [String: Date] = [:]
     ) -> [AITask] {
         guard let sessions else { return tasks }
-        let live = filterLiveSessions(sessions, now: now, hostEarliestStartedAt: hostEarliestStartedAt)
+        let live = filterLiveSessions(
+            sessions,
+            now: now,
+            hostEarliestStartedAt: hostEarliestStartedAt,
+            observedProgress: observedProgress
+        )
         let kept = tasks.filter { $0.toolName != "Codex" }
         let extras = live.map { session in
             makeTask(
@@ -514,26 +656,39 @@ enum TaskSession {
         return refineOrder(kept + extras)
     }
 
-    /// A session index replaces that tool's process rows. An empty index removes them
-    /// only when `replaceWhenEmpty` is set; otherwise the process row stays.
+    /// A session index replaces that tool's process rows.
+    /// - When `replaceWhenEmpty` is true, an empty index clears all process rows of `toolName`.
+    /// - When `replaceResidentWhenEmpty` is true, an empty index clears resident desktop shell rows
+    ///   (preventing Electron UI repaint CPU spikes from creating ghost tasks) while keeping non-resident one-shot CLIs.
     static func applyingToolSessions(
         tasks: [AITask],
         toolName: String,
         sessions: [IndexedSession]?,
         now: Date,
         replaceWhenEmpty: Bool,
+        replaceResidentWhenEmpty: Bool = false,
         hostEarliestStartedAt: Date? = nil,
         enforceInactivityWindow: Bool = true,
-        showProject: Bool = true
+        showProject: Bool = true,
+        observedProgress: [String: Date] = [:]
     ) -> [AITask] {
         guard let sessions else { return tasks }
         let live = filterLiveSessions(
             sessions,
             now: now,
             hostEarliestStartedAt: hostEarliestStartedAt,
-            enforceInactivityWindow: enforceInactivityWindow
+            enforceInactivityWindow: enforceInactivityWindow,
+            observedProgress: observedProgress
         )
-        if live.isEmpty, !replaceWhenEmpty { return tasks }
+        if live.isEmpty {
+            if replaceWhenEmpty {
+                return refineOrder(tasks.filter { $0.toolName != toolName })
+            }
+            if replaceResidentWhenEmpty {
+                return refineOrder(tasks.filter { !($0.toolName == toolName && $0.resident) })
+            }
+            return tasks
+        }
         let kept = tasks.filter { $0.toolName != toolName }
         let extras = live.map { session in
             makeTask(
@@ -562,14 +717,14 @@ enum TaskSession {
             phase: session.phase,
             project: showProject ? session.project : nil,
             title: session.title,
-            facts: session.facts
+            facts: session.facts,
+            indexed: true
         )
     }
 
-    /// Parses live Codex turn rows returned by `thread_turns`.
-    /// Supports both legacy 3-column (`thread_id`, `started_at`, `status`) and extended
-    /// 4/5-column (`thread_id`, `started_at`, `status`, `last_item_at_ms`, `rollout_ordinal`) outputs.
-    /// Each thread keeps only its newest turn by `(rollout_ordinal, started_at)`.
+    /// Parses live or recently failed Codex turn rows returned by `thread_turns`.
+    /// Supports 3-column (`thread_id`, `started_at`, `status`), 4/5-column (+ `last_item_at_ms`, `rollout_ordinal`),
+    /// and 6/7-column (+ `latest_item_type`, `completed_at`).
     static func parseCodexTurns(_ text: String) -> [IndexedSession] {
         let rows = text.split(whereSeparator: \.isNewline).map {
             $0.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
@@ -581,8 +736,10 @@ enum TaskSession {
         struct Row {
             var startedAt: Date?
             var lastItemAt: Date?
+            var completedAt: Date?
             var status: String
             var ordinal: Int64?
+            var itemType: String?
             var stamp: TimeInterval
         }
         var latest: [String: Row] = [:]
@@ -594,6 +751,8 @@ enum TaskSession {
             let startedAt = parseUnixTimestamp(fields[1])
             let lastItemAt = fields.count >= 4 ? parseUnixTimestamp(fields[3]) : nil
             let ordinal = fields.count >= 5 ? Int64(fields[4].trimmingCharacters(in: .whitespacesAndNewlines)) : nil
+            let itemType = fields.count >= 6 ? normalizeCodexItemType(fields[5]) : nil
+            let completedAt = fields.count >= 7 ? parseUnixTimestamp(fields[6]) : nil
             let stamp = startedAt?.timeIntervalSince1970 ?? -1
             if let existing = latest[id] {
                 if let existingOrd = existing.ordinal, let newOrd = ordinal {
@@ -603,12 +762,41 @@ enum TaskSession {
                     continue
                 }
             }
-            latest[id] = Row(startedAt: startedAt, lastItemAt: lastItemAt, status: status, ordinal: ordinal, stamp: stamp)
+            latest[id] = Row(
+                startedAt: startedAt,
+                lastItemAt: lastItemAt,
+                completedAt: completedAt,
+                status: status,
+                ordinal: ordinal,
+                itemType: itemType,
+                stamp: stamp
+            )
         }
         return latest.compactMap { id, row in
-            guard row.status == "inProgress" else { return nil }
-            let activity = maxDate(row.startedAt, row.lastItemAt)
-            return IndexedSession(id: id, project: nil, startedAt: row.startedAt, lastActivityAt: activity)
+            let phase: AITaskPhase
+            let activity: Date?
+            switch row.status {
+            case "inProgress":
+                phase = .running
+                activity = maxDate(row.startedAt, row.lastItemAt)
+            case "failed":
+                phase = .failed
+                activity = maxDate(row.completedAt, maxDate(row.lastItemAt, row.startedAt))
+            default:
+                return nil
+            }
+            var facts = TaskFacts.empty
+            if phase == .running {
+                facts.currentTool = row.itemType
+            }
+            return IndexedSession(
+                id: id,
+                project: nil,
+                startedAt: row.startedAt,
+                lastActivityAt: activity,
+                phase: phase,
+                facts: facts
+            )
         }.sorted { $0.id < $1.id }
     }
 
@@ -619,14 +807,18 @@ enum TaskSession {
         facts: [String: TaskFacts] = [:]
     ) -> [IndexedSession] {
         sessions.map { session in
-            IndexedSession(
+            var mergedFacts = facts[session.id] ?? session.facts
+            if mergedFacts.currentTool == nil {
+                mergedFacts.currentTool = session.facts.currentTool
+            }
+            return IndexedSession(
                 id: session.id,
                 project: projects[session.id] ?? session.project,
                 startedAt: session.startedAt,
                 lastActivityAt: session.lastActivityAt,
                 title: titles[session.id] ?? session.title,
                 phase: session.phase,
-                facts: facts[session.id] ?? session.facts
+                facts: mergedFacts
             )
         }
     }
@@ -638,7 +830,9 @@ enum TaskSession {
         _ sessions: [IndexedSession],
         byThreadID: [String: CodexThreadMetadata],
         stateIndexAvailable: Bool,
-        rolloutMtimes: [String: Date] = [:]
+        rolloutMtimes: [String: Date] = [:],
+        activeLockIDs: Set<String> = [],
+        now: Date = .now
     ) -> [IndexedSession] {
         sessions.compactMap { session in
             guard let meta = byThreadID[session.id] else {
@@ -646,7 +840,14 @@ enum TaskSession {
             }
             guard !meta.archived else { return nil }
             let mtime = meta.rolloutPath.flatMap { rolloutMtimes[$0] }
-            let activity = maxDate(maxDate(session.lastActivityAt, session.startedAt), maxDate(meta.updatedAt, mtime))
+            var activity = maxDate(maxDate(session.lastActivityAt, session.startedAt), maxDate(meta.updatedAt, mtime))
+            if session.phase == .running, activeLockIDs.contains(session.id) {
+                activity = maxDate(activity, now)
+            }
+            var mergedFacts = meta.facts
+            if mergedFacts.currentTool == nil {
+                mergedFacts.currentTool = session.facts.currentTool
+            }
             return IndexedSession(
                 id: session.id,
                 project: meta.project ?? session.project,
@@ -654,7 +855,7 @@ enum TaskSession {
                 lastActivityAt: activity,
                 title: meta.title ?? session.title,
                 phase: session.phase,
-                facts: meta.facts
+                facts: mergedFacts
             )
         }
     }
@@ -791,6 +992,8 @@ enum TaskSession {
                 facts.nested = fields[6].trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             }
             let modifiedAt = fields.count >= 8 ? parseFlexibleTimestamp(fields[7]) : nil
+            let statusToken = fields.count >= 9 ? fields[8].trimmingCharacters(in: .whitespacesAndNewlines).uppercased() : ""
+            let phase: AITaskPhase = (statusToken.contains("WAITING") || statusToken.contains("APPROVAL")) ? .attention : .running
             let lastActivity = maxDate(startedAt, modifiedAt)
             sessions.append(IndexedSession(
                 id: id,
@@ -798,6 +1001,7 @@ enum TaskSession {
                 startedAt: startedAt,
                 lastActivityAt: lastActivity,
                 title: title,
+                phase: phase,
                 facts: facts
             ))
         }
@@ -814,8 +1018,8 @@ enum TaskSession {
         return value == Int32.min ? -1 : value
     }
 
-    /// Resident helpers stay alive between turns. Count one only while it is
-    /// actually running, and measure that busy streak instead of process uptime.
+    /// Resident helpers and interactive CLI REPLs stay alive between turns. Count one only
+    /// while it is actually busy, and measure that busy streak instead of process uptime.
     static func refineResident(
         tasks: [AITask],
         now: Date,
@@ -839,7 +1043,8 @@ enum TaskSession {
                     project: task.project,
                     resident: true,
                     title: task.title,
-                    facts: task.facts
+                    facts: task.facts,
+                    indexed: task.indexed
                 ))
             } else if let previous = memory[task.pid],
                       now.timeIntervalSince(previous.lastRunningAt) <= residentGrace {
@@ -852,12 +1057,97 @@ enum TaskSession {
                     project: task.project,
                     resident: true,
                     title: task.title,
-                    facts: task.facts
+                    facts: task.facts,
+                    indexed: task.indexed
                 ))
             }
         }
         memory = next
         return refineOrder(refined)
+    }
+
+    /// Full lifecycle refinement:
+    /// 1. Refines resident helpers & interactive CLI streaks (`residentGrace`).
+    /// 2. Tracks per-task progress advances (`stepCount`, `currentTool`, file counts).
+    /// 3. Emits a brief in-memory `done` green-check confirmation (`doneConfirmationWindow`, 10s)
+    ///    when a verified or sustained running turn cleanly completes, then lets it disappear.
+    static func refineLifecycle(
+        tasks: [AITask],
+        now: Date,
+        state: inout TaskLifecycleState
+    ) -> [AITask] {
+        let active = refineResident(tasks: tasks, now: now, memory: &state.residentMemory)
+        let activeIDs = Set(active.map(\.id))
+
+        // Update observed progress memory for currently active tasks.
+        var nextProgress: [String: ProgressRecord] = [:]
+        for task in active {
+            let current = ProgressRecord(
+                stepCount: task.facts.stepCount,
+                currentTool: task.facts.currentTool,
+                fileCount: task.facts.fileCount,
+                additions: task.facts.additions,
+                deletions: task.facts.deletions,
+                lastObservedChangeAt: now
+            )
+            if let prev = state.progressMemory[task.id],
+               prev.stepCount == current.stepCount,
+               prev.currentTool == current.currentTool,
+               prev.fileCount == current.fileCount,
+               prev.additions == current.additions,
+               prev.deletions == current.deletions {
+                nextProgress[task.id] = prev
+            } else {
+                nextProgress[task.id] = current
+            }
+        }
+        state.progressMemory = nextProgress
+
+        // Detect running turns that just finished cleanly (not replaced by attention/failed).
+        for (id, prevTask) in state.previousRunning where !activeIDs.contains(id) {
+            let qualified = prevTask.indexed
+                || (prevTask.elapsedSeconds ?? 0) >= minimumProcessSecondsForDoneConfirmation
+            guard qualified else { continue }
+            let completedTask = AITask(
+                pid: prevTask.pid,
+                toolName: prevTask.toolName,
+                elapsedSeconds: prevTask.elapsedSeconds,
+                phase: .done,
+                project: prevTask.project,
+                resident: false,
+                title: prevTask.title,
+                facts: TaskFacts(
+                    model: prevTask.facts.model,
+                    effort: prevTask.facts.effort,
+                    branch: prevTask.facts.branch,
+                    fileCount: prevTask.facts.fileCount,
+                    additions: prevTask.facts.additions,
+                    deletions: prevTask.facts.deletions,
+                    currentTool: nil,
+                    openTodos: prevTask.facts.openTodos,
+                    stepCount: prevTask.facts.stepCount,
+                    nested: prevTask.facts.nested,
+                    agentName: prevTask.facts.agentName
+                ),
+                indexed: prevTask.indexed
+            )
+            state.recentlyDone[id] = CompletedConfirmation(task: completedTask, completedAt: now)
+        }
+
+        // Prune expired or restarted `done` confirmations.
+        state.recentlyDone = state.recentlyDone.filter { id, entry in
+            !activeIDs.contains(id) && now.timeIntervalSince(entry.completedAt) < doneConfirmationWindow
+        }
+
+        // Record current running tasks for next tick's transition detection.
+        var nextRunning: [String: AITask] = [:]
+        for task in active where task.phase == .running {
+            nextRunning[task.id] = task
+        }
+        state.previousRunning = nextRunning
+
+        let doneTasks = state.recentlyDone.values.map(\.task)
+        return refineOrder(active + doneTasks)
     }
 
     private static func refineOrder(_ tasks: [AITask]) -> [AITask] {
@@ -902,6 +1192,18 @@ enum TaskSession {
         let days = seconds / 86_400
         let hours = (seconds % 86_400) / 3_600
         return hours == 0 ? "\(days)d" : "\(days)d \(hours)h"
+    }
+
+    /// Returns a trailing unit token when `formatElapsed` renders a single-unit value (e.g. `12m` -> `"m"`),
+    /// enabling crisp v2.8 optical value/unit baseline splitting without touching compound strings like `1h 5m`.
+    static func singleElapsedUnit(_ seconds: Int?) -> String? {
+        guard let seconds, seconds >= 0 else { return nil }
+        if seconds < 60 { return "s" }
+        if seconds < 3_600 { return "m" }
+        if seconds < 86_400 {
+            return (seconds % 3_600) / 60 == 0 ? "h" : nil
+        }
+        return (seconds % 86_400) / 3_600 == 0 ? "d" : nil
     }
 
     static func parseLsofCwd(_ text: String) -> [Int32: String] {
@@ -1027,6 +1329,7 @@ enum TaskSession {
         case .failed: return 1
         case .running: return 2
         case .waiting: return 3
+        case .done: return 4
         }
     }
 

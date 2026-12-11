@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.ai-tasks",
   "name": "AI 任务",
   "nameEn": "AI Tasks",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "minHostVersion": "1.3.1",
-  "summary": "只读列出正在进行的 AI 回合：短标题、时长、模型、分支、文件计数和当前工具。待决定和出错单独标出。不读正文，不审批。",
-  "summaryEn": "Read-only list of live AI turns: short title, elapsed time, model, branch, file counts, and the current tool. Decisions and failures are marked. No prompts, no approvals.",
+  "summary": "精准监测本机正在进行的 AI 回合：识别活跃进程树与状态索引，过滤空闲驻留窗口，实时展示短标题、耗时、当前工具、待决定与近期出错。不读正文，不审批。",
+  "summaryEn": "Accurately tracks live local AI turns across status indexes and active process trees while hiding idle REPLs: short title, elapsed time, current tool, decisions, and recent failures. No prompts, no approvals.",
   "icon": "timer",
   "runtime": {
     "kind": "executable",
@@ -35,7 +35,7 @@
   "permissions": [
     {
       "kind": "process.aiSessions",
-      "reason": "只读识别正在运行的 AI 代理进程、会话短标题、回合状态与工作目录名，不读取对话正文或项目文件。"
+      "reason": "只读识别正在运行的 AI 代理进程树、会话短标题、回合状态与工作目录名，不读取对话正文或项目文件。"
     }
   ],
   "optionsSchema": []

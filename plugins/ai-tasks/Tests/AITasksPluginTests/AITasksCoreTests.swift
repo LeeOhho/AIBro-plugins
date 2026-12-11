@@ -139,7 +139,15 @@ func matchAgents() {
     #expect(TaskSession.identify(
         command: "/opt/homebrew/bin/agy",
         executablePath: "/opt/homebrew/bin/agy"
-    ) == AgentIdentity(name: "AntiGravity", resident: false))
+    ) == AgentIdentity(name: "AntiGravity", resident: true))
+    #expect(TaskSession.identify(
+        command: "/opt/homebrew/bin/claude -p \"fix tests\"",
+        executablePath: "/opt/homebrew/bin/claude"
+    ) == AgentIdentity(name: "Claude Code", resident: false))
+    #expect(TaskSession.identify(
+        command: "/opt/homebrew/bin/codex exec \"run build\"",
+        executablePath: "/opt/homebrew/bin/codex"
+    ) == AgentIdentity(name: "Codex", resident: false))
 
     // Desktop & CLI host matchers for session index overlays.
     #expect(TaskSession.opencodeHostIsOpen(command: "/Applications/OpenCode.app/Contents/MacOS/OpenCode"))
@@ -205,15 +213,16 @@ func menuBarCopy() {
         AITask(pid: 7, toolName: "Codex", elapsedSeconds: 720, phase: .running, project: "AIBro"),
     ])
     let payload = TaskPresenter.menuBarPayload(snapshot: snapshot, options: TaskOptions())
-    #expect(payload["compactText"] as? String == "Codex 12m")
+    #expect(payload["compactText"] as? String == "CDX 12m")
     #expect(payload["standardText"] as? String == "Codex 12m · AIBro")
     #expect(payload["tone"] as? String == "healthy")
+    #expect(payload["gaugeFraction"] as? Double == 1.0)
 
     let unknownElapsed = AITaskSnapshot(collectedAt: .now, tasks: [
         AITask(pid: 9, toolName: "AntiGravity", elapsedSeconds: nil, phase: .running, project: "AIBro"),
     ])
     let unknownPayload = TaskPresenter.menuBarPayload(snapshot: unknownElapsed, options: TaskOptions())
-    #expect(unknownPayload["compactText"] as? String == "AntiGravity")
+    #expect(unknownPayload["compactText"] as? String == "AG")
     #expect(unknownPayload["standardText"] as? String == "AntiGravity · AIBro")
 
     let many = AITaskSnapshot(collectedAt: .now, tasks: [
@@ -283,9 +292,9 @@ func residentCursorHelper() {
     #expect(later.map(\.elapsedSeconds) == [9])
 
     let paused = AITask(pid: 5, toolName: "Cursor Agent", elapsedSeconds: 1_200, phase: .waiting, project: "AIBro", resident: true)
-    let grace = TaskSession.refineResident(tasks: [paused], now: now.addingTimeInterval(15), memory: &memory)
+    let grace = TaskSession.refineResident(tasks: [paused], now: now.addingTimeInterval(25), memory: &memory)
     #expect(grace.map(\.phase) == [.waiting])
-    let gone = TaskSession.refineResident(tasks: [paused], now: now.addingTimeInterval(30), memory: &memory)
+    let gone = TaskSession.refineResident(tasks: [paused], now: now.addingTimeInterval(35), memory: &memory)
     #expect(gone.isEmpty)
 }
 
@@ -776,8 +785,9 @@ func sessionFactsAndGroups() {
     #expect(rows.first?["badge"] as? String == "出错")
     #expect(rows.first?["badgeTone"] as? String == "critical")
     #expect(rows.first?["indentLevel"] == nil)
+    #expect(rows.first?["secondaryValue"] as? String == "Bash")
     let subtitle = rows.first?["subtitle"] as? String ?? ""
-    #expect(subtitle.contains("Bash"))
+    #expect(!subtitle.contains("Bash"))
     #expect(subtitle.contains("gpt-5.2"))
     #expect(subtitle.contains("+12 -3"))
     let items = ((page["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "task-summary" }?["items"] as? [[String: Any]]) ?? []
@@ -805,24 +815,35 @@ func handshakeLocaleAndAdaptivePolling() {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "plugin.handshake",
-        "params": ["protocolVersion": 1, "locale": "zh-Hans", "options": ["refreshSeconds": "5"]],
+        "params": [
+            "protocolVersion": 1,
+            "locale": "zh-Hans",
+            "options": ["refreshSeconds": "5"],
+            "hostCapabilities": ["ui.visual", "ui.activityState", "ui.chartStyles", "ui.chartRawScale", "ui.composition"],
+        ],
     ], now: baseNow)
     let handshake = box.messages.first { $0["id"] as? Int == 1 }
     let result = handshake?["result"] as? [String: Any]
     #expect(result?["protocolVersion"] as? Int == 1)
     #expect(result?["pluginID"] as? String == "com.aibro.plugin.ai-tasks")
     #expect(result?["pluginVersion"] as? String == TaskPresenter.pluginVersion)
-    #expect(server.scheduledPollInterval == AITasksServer.idlePollInterval)
+    #expect(server.negotiatedCapabilities == .allV28)
+    #expect(server.scheduledPollInterval == AITasksServer.deepIdlePollInterval)
 
     // Repeated idle poll with unchanged state must emit zero redundant pushes.
     box.clear()
     server.pollOnceSync(now: baseNow.addingTimeInterval(8))
     #expect(box.messages.isEmpty)
 
+    // Open AI host with 0 tasks -> switches from 15s deep-idle to 8s idle-host cadence.
+    collector.snapshot = AITaskSnapshot(collectedAt: baseNow.addingTimeInterval(12), tasks: [], hasOpenAIHosts: true)
+    server.pollOnceSync(now: baseNow.addingTimeInterval(12))
+    #expect(server.scheduledPollInterval == AITasksServer.idleHostPollInterval)
+
     // Active task appears -> immediately pushes and accelerates to active poll cadence (3s).
     collector.snapshot = AITaskSnapshot(collectedAt: baseNow.addingTimeInterval(16), tasks: [
         AITask(pid: 4, toolName: "Codex", elapsedSeconds: 10, phase: .waiting, project: "AIBro"),
-    ])
+    ], hasOpenAIHosts: true)
     server.pollOnceSync(now: baseNow.addingTimeInterval(16))
     #expect(box.messages.contains { ($0["method"] as? String) == "host.menubar.push" })
     #expect(server.scheduledPollInterval == AITasksServer.activePollInterval)
@@ -837,7 +858,8 @@ func handshakeLocaleAndAdaptivePolling() {
     let pushed = box.messages.first { ($0["method"] as? String) == "host.menubar.push" }
     let params = pushed?["params"] as? [String: Any]
     #expect(params?["pluginName"] as? String == "AI Tasks")
-    #expect(params?["compactText"] as? String == "Codex 10s")
+    #expect(params?["compactText"] as? String == "CDX 10s")
+    #expect(params?["standardText"] as? String == "Codex 10s · AIBro")
     #expect(params?["tone"] as? String == "neutral")
 
     box.clear()
@@ -850,12 +872,290 @@ func handshakeLocaleAndAdaptivePolling() {
     #expect(page?["title"] as? String == "AI Tasks")
     #expect(page?["subtitle"] as? String == "1 waiting")
 
-    // Tasks clear -> stays on active cadence during 15s grace, then backs off to idle cadence.
-    collector.snapshot = AITaskSnapshot(collectedAt: baseNow.addingTimeInterval(20), tasks: [])
+    // Tasks clear -> stays on active cadence during 15s grace, then backs off to idle-host (8s) or deep-idle (15s).
+    collector.snapshot = AITaskSnapshot(collectedAt: baseNow.addingTimeInterval(20), tasks: [], hasOpenAIHosts: true)
     server.pollOnceSync(now: baseNow.addingTimeInterval(20))
     #expect(server.scheduledPollInterval == AITasksServer.activePollInterval)
     server.pollOnceSync(now: baseNow.addingTimeInterval(40))
-    #expect(server.scheduledPollInterval == AITasksServer.idlePollInterval)
+    #expect(server.scheduledPollInterval == AITasksServer.idleHostPollInterval)
+    collector.snapshot = AITaskSnapshot(collectedAt: baseNow.addingTimeInterval(50), tasks: [], hasOpenAIHosts: false)
+    server.pollOnceSync(now: baseNow.addingTimeInterval(50))
+    #expect(server.scheduledPollInterval == AITasksServer.deepIdlePollInterval)
+}
+
+@Test("working child tools, I/O activity, and interactive REPL hiding accurately track CLI turns")
+func cliAccuracyAndChildTools() {
+    // Persistent MCP/LSP daemons and idle shells must NOT mark an agent running.
+    #expect(TaskSession.workingChildToolName(command: "zcode-mcp-documents", elapsedSeconds: 5, state: "S", cpuPercent: 0.1, hasLiveIOActivity: false) == nil)
+    #expect(TaskSession.workingChildToolName(command: "copilot-language-server", elapsedSeconds: 5, state: "R", cpuPercent: 10, hasLiveIOActivity: false) == nil)
+    #expect(TaskSession.workingChildToolName(command: "/bin/zsh", elapsedSeconds: 10, state: "S", cpuPercent: 0.0, hasLiveIOActivity: false) == nil)
+    #expect(TaskSession.workingChildToolName(command: "/usr/bin/swift test", elapsedSeconds: 12, state: "S", cpuPercent: 0.2, hasLiveIOActivity: false) == "swift")
+    #expect(TaskSession.workingChildToolName(command: "/bin/zsh -c make", elapsedSeconds: 3, state: "R", cpuPercent: 8.0, hasLiveIOActivity: false) == "zsh")
+
+    // Interactive Claude REPL sitting idle (0% CPU, no child tool, no I/O) is hidden by refineLifecycle.
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let idleClaude = ListedProcess(pid: 100, ppid: 1, elapsedSeconds: 18_000, state: "S", cpuPercent: 0.0, command: "/opt/homebrew/bin/claude")
+    let busyClaude = ListedProcess(
+        pid: 101,
+        ppid: 1,
+        elapsedSeconds: 18_000,
+        state: "S",
+        cpuPercent: 0.2,
+        command: "/opt/homebrew/bin/claude",
+        activeChildTool: "swift",
+        hasLiveIOActivity: false
+    )
+    let streamingGemini = ListedProcess(
+        pid: 102,
+        ppid: 1,
+        elapsedSeconds: 9_000,
+        state: "S",
+        cpuPercent: 0.6,
+        command: "/opt/homebrew/bin/gemini",
+        activeChildTool: nil,
+        hasLiveIOActivity: true
+    )
+    let oneShotClaude = ListedProcess(pid: 103, ppid: 1, elapsedSeconds: 25, state: "S", cpuPercent: 0.1, command: "/opt/homebrew/bin/claude -p summarize")
+    let paths: [Int32: String] = [
+        100: "/opt/homebrew/bin/claude",
+        101: "/opt/homebrew/bin/claude",
+        102: "/opt/homebrew/bin/gemini",
+        103: "/opt/homebrew/bin/claude",
+    ]
+    let assembled = TaskSession.assemble(
+        processes: [idleClaude, busyClaude, streamingGemini, oneShotClaude],
+        executablePaths: paths,
+        projectNames: [100: "Old", 101: "AIBro", 102: "Docs", 103: "Batch"],
+        showProject: true,
+        selfPID: 1
+    )
+    var lifecycle = TaskLifecycleState()
+    let refined = TaskSession.refineLifecycle(tasks: assembled, now: now, state: &lifecycle)
+    // Idle 5-hour Claude REPL (pid 100) is hidden; tool-running Claude (101), streaming Gemini (102), and one-shot Claude (103) stay!
+    #expect(refined.contains { $0.pid == 100 } == false)
+    #expect(refined.contains { $0.pid == 101 && $0.phase == .running && $0.facts.currentTool == "swift" && $0.elapsedSeconds == 0 })
+    #expect(refined.contains { $0.pid == 102 && $0.phase == .running && $0.elapsedSeconds == 0 })
+    #expect(refined.contains { $0.pid == 103 && $0.phase == .waiting && $0.elapsedSeconds == 25 })
+}
+
+@Test("Claude read-only session stat probe detects fresh transcript growth without reading content")
+func claudeSessionStatActivity() throws {
+    let dir = try makeScratchDirectory(name: "claude-stat")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let now = Date()
+    let sessionsDir = dir.appendingPathComponent(".claude/sessions", isDirectory: true)
+    let projectDir = dir.appendingPathComponent(".claude/projects/-Users-lee-work", isDirectory: true)
+    try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+    let sessionMeta = #"{"pid":4242,"sessionId":"sess_abc123","cwd":"/Users/lee/work"}"#
+    try Data(sessionMeta.utf8).write(to: sessionsDir.appendingPathComponent("4242.json"))
+    let transcript = projectDir.appendingPathComponent("sess_abc123.jsonl")
+    try Data("{\"type\":\"turn\"}\n".utf8).write(to: transcript)
+    try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-120)], ofItemAtPath: transcript.path)
+
+    // Old untouched transcript -> idle (false).
+    #expect(ClaudeSessionActivityStore.isRecentlyActive(home: dir.path, pid: 4242, now: now) == false)
+
+    // Appending bytes -> immediately detected via stat size growth (true).
+    try Data("{\"type\":\"turn\"}\n{\"type\":\"step\"}\n".utf8).write(to: transcript)
+    #expect(ClaudeSessionActivityStore.isRecentlyActive(home: dir.path, pid: 4242, now: now) == true)
+}
+
+@Test("completed running turns stay 10s as done confirmation then vanish, and restart clears done")
+func doneConfirmationLifecycle() {
+    let t0 = Date(timeIntervalSince1970: 1_796_500_000)
+    var state = TaskLifecycleState()
+    let liveTurn = AITask(pid: -101, toolName: "Codex", elapsedSeconds: 95, phase: .running, project: "AIBro", title: "Fix Bug", indexed: true)
+    let step1 = TaskSession.refineLifecycle(tasks: [liveTurn], now: t0, state: &state)
+    #expect(step1.map(\.phase) == [.running])
+
+    // Turn finishes cleanly at t0 + 3s -> enters 10s `.done` green-check state.
+    let step2 = TaskSession.refineLifecycle(tasks: [], now: t0.addingTimeInterval(3), state: &state)
+    #expect(step2.count == 1)
+    #expect(step2[0].phase == .done)
+    #expect(step2[0].title == "Fix Bug")
+
+    // Menu bar immediately returns to Idle while popover/page briefly shows the green check.
+    let menu = TaskPresenter.menuBarPayload(snapshot: AITaskSnapshot(collectedAt: t0.addingTimeInterval(3), tasks: step2), options: TaskOptions())
+    #expect(menu["compactText"] as? String == "空闲")
+
+    // Still present at +12s (9s since completion), gone at +14s (11s since completion).
+    let step3 = TaskSession.refineLifecycle(tasks: [], now: t0.addingTimeInterval(12), state: &state)
+    #expect(step3.map(\.phase) == [.done])
+    let step4 = TaskSession.refineLifecycle(tasks: [], now: t0.addingTimeInterval(14), state: &state)
+    #expect(step4.isEmpty)
+}
+
+@Test("Codex item_type, recent failed turn, zCode workflow_run, OpenCode job/suspended, and Hermes worker_executions")
+func extendedL1SessionStores() throws {
+    let dir = try makeScratchDirectory(name: "extended-l1")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let now = Date()
+    let nowSec = Int64(now.timeIntervalSince1970)
+    let nowMs = nowSec * 1000
+
+    // 1. Codex: item_type -> currentTool ("Shell") + recent failed turn (5m ago) vs old failed turn (2h ago).
+    let historyPath = dir.appendingPathComponent(".codex/thread_history_1.sqlite").path
+    let statePath = dir.appendingPathComponent(".codex/state_5.sqlite").path
+    try execSQLite(at: historyPath, sql: """
+    CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT, started_at INTEGER, completed_at INTEGER, rollout_end_ordinal INTEGER);
+    CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_type TEXT);
+    INSERT INTO thread_turns VALUES ('01a24713-53a8-7323-aa5b-86a30c6df5ce', 't1', 10, 'inProgress', \(nowSec - 40), NULL, NULL);
+    INSERT INTO thread_items VALUES ('01a24713-53a8-7323-aa5b-86a30c6df5ce', 't1', 'i1', 11, \((nowSec - 5) * 1000), 'commandExecution');
+    INSERT INTO thread_turns VALUES ('01a24715-8e03-7221-b4d6-8f77ee6f550e', 't2', 10, 'failed', \(nowSec - 360), \(nowSec - 300), 15);
+    INSERT INTO thread_turns VALUES ('01a00009-8e03-7221-b4d6-8f77ee6f550e', 't3', 10, 'failed', \(nowSec - 7200), \(nowSec - 7100), 15);
+    """)
+    try execSQLite(at: statePath, sql: """
+    CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, updated_at INTEGER, archived INTEGER, cwd TEXT, name TEXT, model TEXT, reasoning_effort TEXT, git_branch TEXT);
+    INSERT INTO threads VALUES ('01a24713-53a8-7323-aa5b-86a30c6df5ce', '', \(nowSec - 5), 0, '/Users/lee/Desktop/work/AIBro', 'Build', 'gpt-5.2', 'high', 'main');
+    INSERT INTO threads VALUES ('01a24715-8e03-7221-b4d6-8f77ee6f550e', '', \(nowSec - 300), 0, '/Users/lee/Desktop/work/AIBro', 'Broken', 'gpt-5.2', 'high', 'main');
+    INSERT INTO threads VALUES ('01a00009-8e03-7221-b4d6-8f77ee6f550e', '', \(nowSec - 7100), 0, '/Users/lee/Desktop/work/AIBro', 'OldFail', 'gpt-5.2', 'high', 'main');
+    """)
+    let codexRaw = try #require(CodexSessionStore.load(home: dir.path, now: now))
+    let codexTasks = TaskSession.applyingCodexSessions(tasks: [], sessions: codexRaw, now: now, hostEarliestStartedAt: now.addingTimeInterval(-3600))
+    #expect(codexTasks.count == 2)
+    #expect(codexTasks.contains { $0.title == "Build" && $0.phase == .running && $0.facts.currentTool == "Shell" })
+    #expect(codexTasks.contains { $0.title == "Broken" && $0.phase == .failed })
+    #expect(codexTasks.contains { $0.title == "OldFail" } == false)
+
+    // 2. zCode: workflow_run paused -> attention, AND replaceResidentWhenEmpty clears idle Electron shell.
+    let zcodePath = dir.appendingPathComponent(".zcode/cli/db/db.sqlite").path
+    try execSQLite(at: zcodePath, sql: """
+    CREATE TABLE session_runtime_presence (session_id TEXT, owner_id TEXT, process_id INTEGER);
+    CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, summary_files INTEGER, summary_additions INTEGER, summary_deletions INTEGER, time_updated INTEGER, time_archived INTEGER DEFAULT 0, time_deleted INTEGER DEFAULT 0);
+    CREATE TABLE turn_usage (session_id TEXT, status TEXT, started_at INTEGER, completed_at INTEGER);
+    CREATE TABLE workflow_run (id TEXT PRIMARY KEY, name TEXT, cwd TEXT, status TEXT, current_phase TEXT, time_created INTEGER, time_started INTEGER, time_updated INTEGER);
+    INSERT INTO workflow_run VALUES ('run001', 'Nightly Release', '/Users/lee/Desktop/work/AIBro', 'paused', 'approve', \(nowMs - 60_000), \(nowMs - 50_000), \(nowMs - 5_000));
+    """)
+    let zcodeSessions = try #require(ZCodeSessionStore.load(home: dir.path, livePIDs: []))
+    #expect(zcodeSessions.count == 1)
+    #expect(zcodeSessions[0].phase == .attention)
+    #expect(zcodeSessions[0].title == "Nightly Release")
+
+    let idleElectron = AITask(pid: 88, toolName: "zCode", elapsedSeconds: 5, phase: .running, project: nil, resident: true)
+    let clearedElectron = TaskSession.applyingToolSessions(
+        tasks: [idleElectron],
+        toolName: "zCode",
+        sessions: [],
+        now: now,
+        replaceWhenEmpty: false,
+        replaceResidentWhenEmpty: true
+    )
+    #expect(clearedElectron.isEmpty)
+
+    // 3. OpenCode: suspended session excluded, recent failed outcome + active job included.
+    let opencodePath = dir.appendingPathComponent(".local/share/opencode/opencode.db").path
+    try execSQLite(at: opencodePath, sql: """
+    CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, model TEXT, agent TEXT, summary_files INTEGER, summary_additions INTEGER, summary_deletions INTEGER, time_updated INTEGER, time_idle INTEGER, time_archived INTEGER, time_suspended INTEGER, time_busy INTEGER, idle_outcome TEXT);
+    CREATE TABLE job (notification_id TEXT PRIMARY KEY, id TEXT, session_id TEXT, kind TEXT, title TEXT, status TEXT, time_created INTEGER, time_updated INTEGER);
+    INSERT INTO session_v2 VALUES ('oc_susp01', 'Paused', '/Users/lee/Desktop/work/AIBro', 'gpt-5', 'coder', 0, 0, 0, \(nowMs - 5000), NULL, NULL, \(nowMs - 4000), \(nowMs - 10000), NULL);
+    INSERT INTO session_v2 VALUES ('oc_fail02', 'Build Fail', '/Users/lee/Desktop/work/AIBro', 'gpt-5', 'coder', 0, 0, 0, \(nowMs - 60_000), \(nowMs - 60_000), NULL, NULL, \(nowMs - 90_000), 'failed');
+    INSERT INTO job VALUES ('n1', 'bg001', 'oc_fail02', 'subagent', 'Index Repo', 'running', \(nowMs - 30_000), \(nowMs - 2000));
+    """)
+    let ocSessions = try #require(OpenCodeSessionStore.load(home: dir.path))
+    #expect(ocSessions.contains { $0.id == "oc_susp01" } == false)
+    #expect(ocSessions.contains { $0.id == "oc_fail02" && $0.phase == .failed })
+    #expect(ocSessions.contains { $0.id == "job_bg001" && $0.phase == .running })
+
+    // 4. Hermes: active worker_executions surfaced alongside turn leases.
+    let hermesPath = dir.appendingPathComponent(".hermes/state.db").path
+    try execSQLite(at: hermesPath, sql: """
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, model TEXT, git_branch TEXT, ended_at REAL, archived INTEGER DEFAULT 0, last_activity_at REAL);
+    CREATE TABLE session_turn_leases (conversation_id TEXT PRIMARY KEY, holder TEXT, acquired_at REAL, expires_at REAL);
+    CREATE TABLE worker_executions (execution_id TEXT PRIMARY KEY, session_id TEXT, kind TEXT, status TEXT);
+    INSERT INTO sessions VALUES ('h_sess01', 'Cron Sync', '/Users/lee/Desktop/work/AIBro', 'claude-4', 'main', NULL, 0, \(Double(nowSec - 15)));
+    INSERT INTO worker_executions VALUES ('exec001', 'h_sess01', 'cron', 'running');
+    """)
+    let hermesSessions = try #require(HermesSessionStore.load(home: dir.path, now: now))
+    #expect(hermesSessions.count == 1)
+    #expect(hermesSessions[0].id == "wk_exec001")
+    #expect(hermesSessions[0].facts.currentTool == "cron")
+}
+
+@Test("v2.8 UI emits activityState, wash rows, 3-col concurrency sparkline, composition, filter bar, and degrades cleanly on legacy hosts")
+func v28PrimitivesAndLegacyDegradation() throws {
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let tasks = [
+        AITask(pid: -1, toolName: "Codex", elapsedSeconds: 300, phase: .attention, project: "AIBro", title: "Approve PR", facts: TaskFacts(model: "gpt-5.2", currentTool: "Shell"), indexed: true),
+        AITask(pid: -2, toolName: "AntiGravity", elapsedSeconds: 720, phase: .running, project: "AIBro", title: "Refactor", facts: TaskFacts(stepCount: 42), indexed: true),
+        AITask(pid: -3, toolName: "Claude Code", elapsedSeconds: 90, phase: .running, project: "Docs", title: nil, facts: TaskFacts(currentTool: "swift"), indexed: false),
+        AITask(pid: -4, toolName: "zCode", elapsedSeconds: 45, phase: .done, project: "Watch", title: "Tests", indexed: true),
+    ]
+    let snapshot = AITaskSnapshot(collectedAt: now, tasks: tasks, hasOpenAIHosts: true)
+
+    // 1. Legacy host (HostCapabilities.none): zero v2.7/v2.8 fields emitted.
+    let legacyPage = TaskPresenter.pageDocument(snapshot: snapshot, options: TaskOptions(), capabilities: .none, concurrencyHistory: [1, 2, 3])
+    let legacyBlocks = try #require(legacyPage["blocks"] as? [[String: Any]])
+    #expect(!legacyBlocks.contains { ($0["type"] as? String) == "composition" })
+    let legacyList = try #require(legacyBlocks.first { ($0["id"] as? String) == "task-list" })
+    let legacyRows = try #require(legacyList["rows"] as? [[String: Any]])
+    #expect(legacyRows.allSatisfy { $0["state"] == nil && $0["visual"] == nil })
+
+    // 2. Host v2.8 (HostCapabilities.allV28): full progressive enhancement.
+    let v28Page = TaskPresenter.pageDocument(
+        snapshot: snapshot,
+        options: TaskOptions(),
+        capabilities: .allV28,
+        filter: .all,
+        concurrencyHistory: [1, 2, 3, 3]
+    )
+    let blocks = try #require(v28Page["blocks"] as? [[String: Any]])
+    let summary = try #require(blocks.first { ($0["id"] as? String) == "task-summary" })
+    let summaryItems = try #require(summary["items"] as? [[String: Any]])
+    #expect(summaryItems.count == 3)
+    // Row weight parity (v2.8.1): all 3 KPI cards in row 1 are pure-readout cards (no mixed tall chart).
+    #expect(summaryItems.allSatisfy { $0["sparkline"] == nil })
+    #expect(summaryItems[0]["state"] as? String == "running")
+    #expect(summaryItems[1]["unit"] as? String == "m")
+    #expect(summaryItems[2]["value"] as? String == "3")
+
+    // Single-tool active page with >= 3 samples renders a dedicated full-width span:3 trend row.
+    let singleToolPage = TaskPresenter.pageDocument(
+        snapshot: AITaskSnapshot(collectedAt: now, tasks: [tasks[1]], hasOpenAIHosts: true),
+        options: TaskOptions(),
+        capabilities: .allV28,
+        concurrencyHistory: [1, 2, 1]
+    )
+    let singleBlocks = try #require(singleToolPage["blocks"] as? [[String: Any]])
+    let trend = try #require(singleBlocks.first { ($0["id"] as? String) == "task-trend" })
+    let trendItems = try #require(trend["items"] as? [[String: Any]])
+    #expect(trendItems.first?["span"] as? Int == 3)
+    #expect(((trendItems.first?["visual"] as? [String: Any])?["curveStyle"] as? String) == "step")
+
+    let composition = try #require(blocks.first { ($0["type"] as? String) == "composition" })
+    let segments = try #require(composition["segments"] as? [[String: Any]])
+    #expect(segments.count == 3) // excludes `.done` from live agent split
+
+    let filterBar = try #require(blocks.first { ($0["id"] as? String) == "task-filter" })
+    let filterActions = try #require(filterBar["actions"] as? [[String: Any]])
+    #expect(filterActions.count == 3)
+    #expect(filterActions[0]["style"] as? String == "primary")
+    #expect(filterActions[1]["style"] as? String == "quiet")
+
+    let list = try #require(blocks.first { ($0["id"] as? String) == "task-list" })
+    let rows = try #require(list["rows"] as? [[String: Any]])
+    // Child row without title under grouped Claude Code uses project ("Docs") instead of repeating "Claude Code".
+    let claudeRow = try #require(rows.first { ($0["id"] as? String) == "pid--3" })
+    #expect(claudeRow["title"] as? String == "Docs")
+    #expect(claudeRow["state"] as? String == "running")
+    #expect(claudeRow["secondaryValue"] as? String == "swift")
+    #expect(((claudeRow["visual"] as? [String: Any])?["form"] as? String) == "wash")
+
+    // Done row has state == "done" and NO wash bar.
+    let doneRow = try #require(rows.first { ($0["id"] as? String) == "pid--4" })
+    #expect(doneRow["state"] as? String == "done")
+    #expect(doneRow["visual"] == nil)
+
+    // Popover with 4 distinct single-task tools stays flat (no group headers stealing rows) and <= 6 rows.
+    let popover = TaskPresenter.popoverDocument(snapshot: snapshot, options: TaskOptions(), capabilities: .allV28)
+    let popBlocks = try #require(popover["blocks"] as? [[String: Any]])
+    #expect(popBlocks.count == 2) // compact 2-block budget for 380pt zero-scroll
+    let popRows = try #require(popBlocks[1]["rows"] as? [[String: Any]])
+    #expect(popRows.count == 4)
+    #expect(popRows.allSatisfy { ($0["indentLevel"] as? Int) == nil })
 }
 
 @Test("native Darwin KERN_PROCARGS2 parser and PROC_PIDVNODEPATHINFO cwd work without subprocesses")

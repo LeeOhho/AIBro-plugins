@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -84,6 +85,29 @@ final class ReadOnlySQLite {
             return nil
         }
         return ReadOnlySQLite(handle: handle)
+    }
+
+    func schemaVersion() -> Int64? {
+        guard let rows = queryRows("PRAGMA schema_version;", limit: 1),
+              let raw = rows.first?.first else {
+            return nil
+        }
+        return Int64(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Strictly read-only kernel check (`fcntl(F_GETLK)`) for whether another live process
+    /// currently holds a POSIX write lock on `path`. Never acquires or modifies any lock.
+    static func isFileLockedByOtherProcess(path: String) -> Bool {
+        let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+        var lock = flock()
+        lock.l_type = Int16(F_WRLCK)
+        lock.l_whence = Int16(SEEK_SET)
+        lock.l_start = 0
+        lock.l_len = 0
+        guard fcntl(fd, F_GETLK, &lock) == 0 else { return false }
+        return lock.l_type != Int16(F_UNLCK) && lock.l_pid > 0 && lock.l_pid != getpid()
     }
 
     func tableExists(_ table: String) -> Bool {

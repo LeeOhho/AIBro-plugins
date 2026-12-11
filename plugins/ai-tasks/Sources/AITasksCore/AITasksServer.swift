@@ -2,13 +2,16 @@ import Darwin
 import Foundation
 
 /// Resident JSON-RPC 2.0 stdio server for `com.aibro.plugin.ai-tasks`.
-/// Stdin stays responsive so `plugin.shutdown` is not blocked by a process probe.
+/// Stdin stays responsive so `plugin.shutdown` and cached renders are never blocked by collection.
 public final class AITasksServer: @unchecked Sendable {
     public typealias LineWriter = @Sendable ([String: Any]) -> Void
 
     static let activePollInterval: TimeInterval = 3.0
-    static let idlePollInterval: TimeInterval = 8.0
+    static let idleHostPollInterval: TimeInterval = 8.0
+    static let deepIdlePollInterval: TimeInterval = 15.0
     static let activeGraceWindow: TimeInterval = 15.0
+    static let concurrencySampleInterval: TimeInterval = 30.0
+    static let maxConcurrencySamples = 60
 
     private let writeLock = NSLock()
     private let stateLock = NSLock()
@@ -18,8 +21,12 @@ public final class AITasksServer: @unchecked Sendable {
     private let enableTimer: Bool
 
     private var options = TaskOptions()
+    private var hostCapabilities = HostCapabilities.none
+    private var activeFilter = TaskFilter.all
     private var latest = AITaskSnapshot.empty
-    private var residentMemory: [Int32: ResidentMemory] = [:]
+    private var lifecycleState = TaskLifecycleState()
+    private var concurrencyHistory: [Double] = []
+    private var lastConcurrencySampleAt: Date = .distantPast
     private var lastPushedFingerprint: TaskRenderFingerprint?
     private var lastActiveAt: Date?
     private var currentPollInterval: TimeInterval = 0
@@ -50,9 +57,19 @@ public final class AITasksServer: @unchecked Sendable {
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
             }
-            if (object["method"] as? String) == "plugin.shutdown" {
+            let method = object["method"] as? String
+            if method == "plugin.shutdown" {
                 beginShutdown()
                 break
+            }
+            // Fast-path cached read-only renders directly off the stdin reader once initial
+            // handshake collection has populated `latest`, so startup pipelining stays ordered.
+            if method == "menubar.render", let requestID = object["id"] {
+                let (snapshot, current) = stateLock.withLock { (latest, options) }
+                if snapshot.collectedAt != .distantPast {
+                    sendResponse(id: requestID, result: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
+                    continue
+                }
             }
             let box = UncheckedJSONBox(object)
             workQueue.async { [weak self] in
@@ -66,13 +83,17 @@ public final class AITasksServer: @unchecked Sendable {
         handleMessage(message, now: now)
     }
 
-    /// Exposed for unit tests verifying deduplication and adaptive poll intervals.
+    /// Exposed for unit tests verifying deduplication, lifecycle transitions, and 3-tier poll cadence.
     func pollOnceSync(now: Date = .now) {
         refreshAndPush(now: now, forcePush: false)
     }
 
     var scheduledPollInterval: TimeInterval {
         stateLock.withLock { currentPollInterval }
+    }
+
+    var negotiatedCapabilities: HostCapabilities {
+        stateLock.withLock { hostCapabilities }
     }
 
     private func beginShutdown() {
@@ -94,6 +115,9 @@ public final class AITasksServer: @unchecked Sendable {
                 }
                 if let raw = params["options"] as? [String: Any] {
                     options.apply(raw: raw)
+                }
+                if let rawCaps = params["hostCapabilities"] as? [String] {
+                    hostCapabilities = HostCapabilities(rawList: rawCaps)
                 }
             }
             sendResponse(id: requestID, result: [
@@ -121,26 +145,79 @@ public final class AITasksServer: @unchecked Sendable {
 
         case "popover.render":
             let snapshot = snapshotForUI(now: now)
-            let current = stateLock.withLock { options }
-            sendResponse(id: requestID, result: TaskPresenter.popoverDocument(snapshot: snapshot, options: current))
+            let (current, caps) = stateLock.withLock { (options, hostCapabilities) }
+            sendResponse(
+                id: requestID,
+                result: TaskPresenter.popoverDocument(snapshot: snapshot, options: current, capabilities: caps)
+            )
 
         case "page.render":
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
             let snapshot = snapshotForUI(now: now, forceRefresh: forceRefresh)
-            let current = stateLock.withLock { options }
+            let (current, caps, filter, history, previousFP) = stateLock.withLock {
+                (options, hostCapabilities, activeFilter, concurrencyHistory, lastPushedFingerprint)
+            }
             if forceRefresh {
-                let fingerprint = TaskPresenter.fingerprint(snapshot: snapshot, options: current)
-                stateLock.withLock { lastPushedFingerprint = fingerprint }
-                sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
-                sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+                let fp = TaskPresenter.fingerprint(
+                    snapshot: snapshot,
+                    options: current,
+                    capabilities: caps,
+                    filter: filter,
+                    concurrencyHistory: history
+                )
+                if fp != previousFP {
+                    stateLock.withLock { lastPushedFingerprint = fp }
+                    sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
+                    sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
+                }
                 updateTimerCadence(now: now)
             }
-            sendResponse(id: requestID, result: TaskPresenter.pageDocument(snapshot: snapshot, options: current))
+            sendResponse(
+                id: requestID,
+                result: TaskPresenter.pageDocument(
+                    snapshot: snapshot,
+                    options: current,
+                    capabilities: caps,
+                    filter: filter,
+                    concurrencyHistory: history
+                )
+            )
 
         case "page.action":
+            let actionID = (params["actionID"] as? String) ?? (params["id"] as? String) ?? ""
+            if actionID.hasPrefix("filter:"),
+               let selected = TaskFilter(rawValue: String(actionID.dropFirst("filter:".count))) {
+                stateLock.withLock { activeFilter = selected }
+                let snapshot = snapshotForUI(now: now)
+                let (current, caps, filter, history) = stateLock.withLock {
+                    (options, hostCapabilities, activeFilter, concurrencyHistory)
+                }
+                sendResponse(
+                    id: requestID,
+                    result: TaskPresenter.pageDocument(
+                        snapshot: snapshot,
+                        options: current,
+                        capabilities: caps,
+                        filter: filter,
+                        concurrencyHistory: history
+                    )
+                )
+                return
+            }
             refreshAndPush(now: now, forcePush: true)
-            let (snapshot, current) = stateLock.withLock { (latest, options) }
-            sendResponse(id: requestID, result: TaskPresenter.pageDocument(snapshot: snapshot, options: current))
+            let (snapshot, current, caps, filter, history) = stateLock.withLock {
+                (latest, options, hostCapabilities, activeFilter, concurrencyHistory)
+            }
+            sendResponse(
+                id: requestID,
+                result: TaskPresenter.pageDocument(
+                    snapshot: snapshot,
+                    options: current,
+                    capabilities: caps,
+                    filter: filter,
+                    concurrencyHistory: history
+                )
+            )
 
         case "plugin.shutdown":
             beginShutdown()
@@ -154,7 +231,7 @@ public final class AITasksServer: @unchecked Sendable {
 
     private func snapshotForUI(now: Date, forceRefresh: Bool = false) -> AITaskSnapshot {
         let cached = stateLock.withLock { latest }
-        if !forceRefresh, cached.collectedAt != .distantPast, now.timeIntervalSince(cached.collectedAt) <= 1 {
+        if !forceRefresh, cached.collectedAt != .distantPast, now.timeIntervalSince(cached.collectedAt) <= 1.5 {
             return cached
         }
         return collect(now: now) ?? cached
@@ -168,8 +245,16 @@ public final class AITasksServer: @unchecked Sendable {
     }
 
     private func pushCurrent(force: Bool) {
-        let (snapshot, current, previous) = stateLock.withLock { (latest, options, lastPushedFingerprint) }
-        let fingerprint = TaskPresenter.fingerprint(snapshot: snapshot, options: current)
+        let (snapshot, current, caps, filter, history, previous) = stateLock.withLock {
+            (latest, options, hostCapabilities, activeFilter, concurrencyHistory, lastPushedFingerprint)
+        }
+        let fingerprint = TaskPresenter.fingerprint(
+            snapshot: snapshot,
+            options: current,
+            capabilities: caps,
+            filter: filter,
+            concurrencyHistory: history
+        )
         guard force || fingerprint != previous else { return }
         stateLock.withLock { lastPushedFingerprint = fingerprint }
         sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
@@ -180,26 +265,47 @@ public final class AITasksServer: @unchecked Sendable {
     private func collect(now: Date) -> AITaskSnapshot? {
         let showProject = stateLock.withLock { options.showProject }
         guard let snapshot = collector.collect(showProject: showProject) else { return nil }
-        var memory = stateLock.withLock { residentMemory }
-        let tasks = TaskSession.refineResident(tasks: snapshot.tasks, now: now, memory: &memory)
-        let stamped = AITaskSnapshot(collectedAt: now, tasks: tasks)
+        var state = stateLock.withLock { lifecycleState }
+        let tasks = TaskSession.refineLifecycle(tasks: snapshot.tasks, now: now, state: &state)
+        let stamped = AITaskSnapshot(
+            collectedAt: now,
+            tasks: tasks,
+            hasOpenAIHosts: snapshot.hasOpenAIHosts
+        )
+        let activeCount = Double(tasks.filter { $0.phase != .done }.count)
         stateLock.withLock {
-            residentMemory = memory
+            lifecycleState = state
             latest = stamped
             if !tasks.isEmpty {
                 lastActiveAt = now
+            }
+            if activeCount > 0 || !concurrencyHistory.isEmpty {
+                let countChanged = concurrencyHistory.last != activeCount
+                let intervalElapsed = now.timeIntervalSince(lastConcurrencySampleAt) >= Self.concurrencySampleInterval
+                if countChanged || intervalElapsed {
+                    concurrencyHistory.append(activeCount)
+                    if concurrencyHistory.count > Self.maxConcurrencySamples {
+                        concurrencyHistory.removeFirst(concurrencyHistory.count - Self.maxConcurrencySamples)
+                    }
+                    lastConcurrencySampleAt = now
+                }
+            }
+            if activeFilter != .all, !tasks.contains(where: { activeFilter.matches($0.phase) }) {
+                activeFilter = .all
             }
         }
         return stamped
     }
 
     private func desiredPollInterval(now: Date) -> TimeInterval {
-        let (hasTasks, lastActive) = stateLock.withLock { (!latest.tasks.isEmpty, lastActiveAt) }
+        let (hasTasks, hasHosts, lastActive) = stateLock.withLock {
+            (!latest.tasks.isEmpty, latest.hasOpenAIHosts, lastActiveAt)
+        }
         if hasTasks { return Self.activePollInterval }
         if let lastActive, now.timeIntervalSince(lastActive) <= Self.activeGraceWindow {
             return Self.activePollInterval
         }
-        return Self.idlePollInterval
+        return hasHosts ? Self.idleHostPollInterval : Self.deepIdlePollInterval
     }
 
     private func updateTimerCadence(now: Date) {
@@ -218,8 +324,11 @@ public final class AITasksServer: @unchecked Sendable {
 
     private func startTimer(interval: TimeInterval) {
         stopTimer()
+        let leeway: DispatchTimeInterval = interval >= Self.deepIdlePollInterval
+            ? .seconds(2)
+            : (interval >= Self.idleHostPollInterval ? .seconds(1) : .milliseconds(250))
         let source = DispatchSource.makeTimerSource(queue: workQueue)
-        source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(250))
+        source.schedule(deadline: .now() + interval, repeating: interval, leeway: leeway)
         source.setEventHandler { [weak self] in
             self?.refreshAndPush(now: .now, forcePush: false)
         }
