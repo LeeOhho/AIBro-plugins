@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T08:45:01Z",
+  "updatedAt": "2026-12-11T08:45:23Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -236,52 +236,6 @@
         {
           "kind": "system.networkControl",
           "reason": "读取本机 Wi-Fi 开关状态，并仅在命中的定时计划或用户手动操作时自动关闭/开启本机 Wi-Fi，不触碰有线网络、不修改代理或密码。"
-        },
-        {
-          "kind": "host.notifications",
-          "reason": "在即将自动断网前推送预警，并在自动开关 Wi-Fi 后发送低频桌面提醒。"
-        }
-      ]
-    },
-    {
-      "id": "com.aibro.plugin.wifi-schedule",
-      "name": "定时断网",
-      "nameEn": "Wi-Fi Schedule",
-      "version": "1.1.2",
-      "minHostVersion": "1.2.4",
-      "summary": "按自定义工作日、自定义时间与限定 Wi-Fi 名单自动关闭和开启本机 Wi-Fi（支持当前 Wi-Fi 一键加入名单，非名单内 Wi-Fi 定时不生效），支持跨夜恢复、延后 30 分钟、跳过今日及手动接管保护。",
-      "summaryEn": "Automatically turn local Wi-Fi off and on by custom workdays, schedules, and allowed Wi-Fi SSIDs (1-click add current Wi-Fi; inactive outside listed Wi-Fi), with overnight recovery, 30-min snooze, skip-today, and manual-override protection.",
-      "icon": "wifi.slash",
-      "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/wifi-schedule-v1.1.2/wifi-schedule-1.1.2-darwin-arm64.tar.gz",
-      "sha256": "6749c7ed451bd5677bfe59567f541b0a93a87d7b7843ff34d5d3ce8ede492eb9",
-      "sizeBytes": 292121,
-      "capabilities": [
-        "companion",
-        "ui.page",
-        "ui.popover",
-        "host.events"
-      ],
-      "slots": {
-        "menuBarMetrics": true,
-        "overviewCard": false,
-        "popoverCard": true,
-        "sidebarPage": {
-          "id": "wifi-schedule",
-          "title": "定时断网",
-          "titleEn": "Wi-Fi Schedule",
-          "systemImage": "wifi.slash",
-          "order": 28
-        }
-      },
-      "permissions": [
-        {
-          "kind": "system.networkControl",
-          "reason": "读取本机 Wi-Fi 开关状态，并仅在命中的定时计划或手动操作时自动关闭/开启本机 Wi-Fi，不触碰有线网络、不修改代理或密码。"
-        },
-        {
-          "kind": "system.wifiSSID",
-          "reason": "经由基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表以匹配生效名单（需用户主动授予定位服务，绝不记录或上传地理位置）。"
         },
         {
           "kind": "host.notifications",
