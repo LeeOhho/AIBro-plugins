@@ -1,0 +1,31 @@
+/* 02-trim.css
+ * Hide redundant Google web chrome, header spacer (.VjFXz), feedback, desktop-unused
+ * handwriting sprite, host-denied microphone button (v2.7.2 .deny contract), and low-value actions.
+ */
+header,
+#gb,
+[role="banner"],
+.VjFXz,
+.hgbeOc,
+nav.U0xwnf,
+nav.VlPnLc,
+footer,
+[role="contentinfo"],
+.cJ1Ndf,
+[aria-label="Send feedback"],
+[aria-label="发送反馈"],
+.ita-kd-inputtools-div,
+.nidPne,
+button[jsname="Sz6qce"],
+.jNeWz,
+button[jsname="vLv7Lb"],
+button[jsname="IOOiDc"],
+button[jsname="ymIaV"],
+.mZD5Ae,
+.TvSze img {
+  display: none !important;
+  height: 0 !important;
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}

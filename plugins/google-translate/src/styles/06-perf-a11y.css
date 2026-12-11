@@ -1,0 +1,65 @@
+/* 06-perf-a11y.css
+ * Scroll containment, virtualized paint for 130+ language rows, Reduce Motion, and slim scrollbars.
+ */
+html,
+body,
+.pEyuac {
+  overscroll-behavior: contain !important;
+}
+
+.qSb8Pe {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 28px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after,
+  [role="tab"],
+  [role="tab"] .VfPpkd-jY41G-V67aGc,
+  .VfPpkd-AznF2e-wEcVzc-OWXEXe-NowJzb,
+  .ooArgc,
+  button[jsname="dnDxad"] svg,
+  button[jsname="dnDxad"] .material-icons-extended,
+  c-wiz.rm1UF,
+  c-wiz.rm1UF .QFw9Te::after,
+  .jCAhz.ChMk0b,
+  .ToWKne .VfPpkd-Bz112c-LgbsSe,
+  .s0ijVb .QcsUad.Bljmlb:not(.sMVRZe),
+  .hX7wnb .ydsGXd button.VfPpkd-LgbsSe,
+  .U8K5nb,
+  span.wQegqc,
+  [role="option"],
+  [role="menuitem"],
+  .qSb8Pe,
+  [data-language-code] {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  .ooArgc:active,
+  .VfPpkd-Bz112c-LgbsSe:active,
+  button[jsname="dnDxad"]:active svg,
+  button[jsname="dnDxad"]:active .material-icons-extended,
+  .hX7wnb .ydsGXd button.VfPpkd-LgbsSe:active,
+  .U8K5nb:active,
+  span.wQegqc:active {
+    transform: none !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--aibro-border);
+  border-radius: 2px;
+}

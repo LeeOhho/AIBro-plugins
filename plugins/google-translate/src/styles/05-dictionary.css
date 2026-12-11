@@ -1,0 +1,383 @@
+/* 05-dictionary.css
+ * Tight alternative translations, mask-faded synonyms, dictionary sub-view,
+ * word-alternatives popovers, and compact frosted Language Picker with damped motion.
+ */
+
+@keyframes aibro-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes aibro-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Compact alternative translations module */
+.hX7wnb {
+  margin-top: 6px !important;
+  background: var(--aibro-surface) !important;
+  border: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
+  border-radius: var(--aibro-radius, 8px) !important;
+  overflow: hidden !important;
+  box-shadow: var(--aibro-shadow, none) !important;
+  animation: aibro-reveal 240ms var(--gt-ease-out) both;
+}
+
+.hX7wnb .QcsUad,
+.s0ijVb .QcsUad {
+  background: transparent !important;
+  border: none !important;
+  border-top: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.hX7wnb .QcsUad.BDJ8fb.sMVRZe {
+  padding: 8px 0 0 !important;
+  min-height: 0 !important;
+  align-items: stretch !important;
+}
+
+.hX7wnb .QcsUad.BDJ8fb.sMVRZe .KkbLmb {
+  animation: aibro-text-in 200ms var(--gt-ease-out) both;
+}
+
+.QcsUad.sMVRZe .ebT7ne,
+.QcsUad.sMVRZe .F0pQVc {
+  flex-wrap: wrap !important;
+  row-gap: 3px !important;
+}
+
+.s0ijVb .QcsUad.Bljmlb:not(.sMVRZe) {
+  min-height: 32px !important;
+  height: auto !important;
+  padding: 3px 6px 3px 12px !important;
+  align-items: center !important;
+  transition: background-color 120ms var(--gt-ease-snap) !important;
+}
+
+.s0ijVb .QcsUad.Bljmlb:not(.sMVRZe):hover {
+  background: var(--aibro-control-hovered, var(--aibro-well)) !important;
+}
+
+.s0ijVb .QcsUad.Bljmlb:not(.sMVRZe) .lRu31 {
+  padding: 0 !important;
+}
+
+.s0ijVb .QcsUad.Bljmlb:not(.sMVRZe) .ebT7ne {
+  padding: 0 0 0 8px !important;
+}
+
+.hX7wnb .ydsGXd {
+  background: transparent !important;
+  color: var(--aibro-secondary-text) !important;
+  border-bottom: none !important;
+  padding: 2px 8px 2px 12px !important;
+  height: auto !important;
+  min-height: 28px !important;
+  align-items: center !important;
+}
+
+.hX7wnb .ydsGXd h3 {
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  line-height: 20px !important;
+  color: var(--aibro-secondary-text) !important;
+}
+
+.hX7wnb .ydsGXd .VfPpkd-dgl2Hf-ppHlrf-sM5MNb {
+  height: 24px !important;
+}
+
+.hX7wnb .ydsGXd button.VfPpkd-LgbsSe {
+  height: 24px !important;
+  min-height: 24px !important;
+  margin: 0 !important;
+  padding: 0 6px !important;
+  font-size: 12px !important;
+  border-radius: var(--aibro-control-radius, 4px) !important;
+  transition: background-color 120ms var(--gt-ease-snap), transform 120ms var(--gt-ease-snap) !important;
+}
+
+.hX7wnb .ydsGXd button.VfPpkd-LgbsSe:active {
+  transform: scale(0.96) !important;
+}
+
+.hX7wnb .ydsGXd .VfPpkd-Jh9lGc,
+.hX7wnb .ydsGXd .VfPpkd-RLmnJb {
+  height: 24px !important;
+}
+
+.hX7wnb .ryNqvb,
+.hX7wnb .HwtZe {
+  font-size: 14.5px !important;
+  line-height: 1.45 !important;
+}
+
+.hX7wnb .eDXd3b,
+.hX7wnb .eGol3e,
+.vvvYne,
+.pwKYW,
+.nMhadf {
+  color: var(--aibro-text) !important;
+}
+
+/* Synonym keycaps + vibrancyGlass-safe mask fade */
+.U8K5nb {
+  background: var(--aibro-well) !important;
+  color: var(--aibro-text) !important;
+  border-radius: var(--aibro-control-radius, 4px) !important;
+  margin-right: 5px !important;
+  font-size: 12px !important;
+  transition: background-color 120ms var(--gt-ease-snap), transform 120ms var(--gt-ease-snap) !important;
+}
+
+.U8K5nb:active {
+  transform: scale(0.965) !important;
+}
+
+.GAyS9e {
+  display: none !important;
+}
+
+.s0ijVb .KkbLmb {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%) !important;
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%) !important;
+}
+
+/* Dictionary detail blocks smooth reveal */
+.FpSDVb,
+.pRq29d {
+  animation: aibro-text-in 200ms var(--gt-ease-out) both;
+}
+
+/* Secondary labels across dictionary, expanded examples & icons */
+.dWI6ed,
+.T1hxS,
+.FpSDVb,
+.EesCWb,
+.EesCWb q,
+.jq25U,
+.azoIfb,
+.zWhQbb,
+.mDTU0c,
+.uRVWye,
+.tz3Tp,
+.W5CUef,
+.VfPpkd-vQzf8d,
+.material-icons-extended,
+.VfPpkd-kBDsod,
+.VfPpkd-Bz112c-kBDsod {
+  color: var(--aibro-secondary-text) !important;
+}
+
+.hX7wnb p,
+.hX7wnb q,
+.hX7wnb blockquote,
+.hX7wnb [lang] {
+  color: var(--aibro-secondary-text) !important;
+}
+
+.hX7wnb .ryNqvb,
+.hX7wnb .ryNqvb *,
+.hX7wnb .U8K5nb,
+.hX7wnb .U8K5nb * {
+  color: var(--aibro-text) !important;
+}
+
+/* Accent links, POS labels & spellcheck suggestions */
+.WiGTJe,
+.SiAJed,
+.KFEMpb,
+.dWI6ed:hover,
+.ySES5 {
+  color: var(--aibro-accent) !important;
+}
+
+.ySES5 {
+  background: var(--aibro-well) !important;
+  border-radius: var(--aibro-control-radius, 4px) !important;
+}
+
+/* Dictionary definition index badge & synonym keycaps */
+.uRVWye {
+  border: var(--aibro-border-width, 0.75px) solid var(--aibro-border) !important;
+  font-variant-numeric: tabular-nums !important;
+}
+
+span.wQegqc {
+  background: var(--aibro-well) !important;
+  color: var(--aibro-text) !important;
+  border: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
+  border-radius: var(--aibro-control-radius, 4px) !important;
+  transition: border-color 120ms var(--gt-ease-snap), background-color 120ms var(--gt-ease-snap), color 120ms var(--gt-ease-snap), transform 120ms var(--gt-ease-snap) !important;
+}
+
+span.wQegqc:hover {
+  background: var(--aibro-control-hovered, var(--aibro-well)) !important;
+  border-color: var(--aibro-border) !important;
+  color: var(--aibro-accent) !important;
+}
+
+span.wQegqc:active {
+  transform: scale(0.965) !important;
+}
+
+/* Word-alternatives / context menus */
+[role="listbox"],
+[role="menu"] {
+  background: var(--aibro-surface) !important;
+  color: var(--aibro-text) !important;
+  border: var(--aibro-border-width, 0.75px) solid var(--aibro-border) !important;
+  border-radius: var(--aibro-radius, 8px) !important;
+  box-shadow: var(--aibro-shadow, none) !important;
+  animation: aibro-popover-in 160ms var(--gt-ease-snap) both;
+}
+
+[role="option"],
+[role="menuitem"] {
+  transition: background-color 100ms var(--gt-ease-snap) !important;
+}
+
+[role="option"]:hover,
+[role="menuitem"]:hover {
+  background: var(--aibro-control-hovered, var(--aibro-well)) !important;
+}
+
+/* Language Picker overlay (compact rows + single-layer frosted glass + damped entrance) */
+c-wiz.bvzp8c {
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.ykTHSe,
+.pEyuac {
+  background: transparent !important;
+  color: var(--aibro-text) !important;
+  border-color: var(--aibro-border) !important;
+  box-shadow: none !important;
+}
+
+c-wiz.bvzp8c.DlHcnf,
+.fMHXgc,
+.qkH7ie {
+  background: var(--aibro-surface) !important;
+  color: var(--aibro-text) !important;
+  border-color: var(--aibro-border) !important;
+  box-shadow: none !important;
+}
+
+c-wiz.bvzp8c.DlHcnf {
+  border: var(--aibro-border-width, 0.75px) solid var(--aibro-border) !important;
+  border-radius: var(--aibro-radius, 8px) !important;
+  box-shadow: var(--aibro-shadow, none) !important;
+  overflow: hidden !important;
+  -webkit-backdrop-filter: blur(18px) saturate(1.15) !important;
+  backdrop-filter: blur(18px) saturate(1.15) !important;
+  animation: aibro-sheet-in 200ms var(--gt-ease-out) both;
+}
+
+.fMHXgc,
+.qkH7ie {
+  height: 40px !important;
+  min-height: 40px !important;
+  padding: 0 4px !important;
+  align-items: center !important;
+  box-sizing: border-box !important;
+  border-bottom: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
+}
+
+input.yFQBKb {
+  height: 36px !important;
+  padding: 6px 10px !important;
+  font-size: 13.5px !important;
+  line-height: 24px !important;
+  box-sizing: border-box !important;
+  background: transparent !important;
+  color: var(--aibro-text) !important;
+  caret-color: var(--aibro-accent) !important;
+  font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
+}
+
+input.yFQBKb::placeholder {
+  color: var(--aibro-tertiary-text, var(--aibro-secondary-text)) !important;
+}
+
+.vSUSRc {
+  padding: 4px 0 !important;
+}
+
+.F29iQc {
+  padding: 0 0 4px !important;
+  margin: 0 0 4px !important;
+}
+
+.T1hxS {
+  height: 26px !important;
+  min-height: 26px !important;
+  line-height: 26px !important;
+  padding: 0 12px !important;
+  font-size: 11.5px !important;
+}
+
+.qSb8Pe,
+[data-language-code] {
+  color: var(--aibro-text) !important;
+  border-radius: var(--aibro-control-radius, 4px) !important;
+  transition: background-color 100ms var(--gt-ease-snap), color 100ms var(--gt-ease-snap) !important;
+}
+
+.qSb8Pe {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 8px !important;
+  align-items: center !important;
+  box-sizing: border-box !important;
+}
+
+.l7O9Dc {
+  width: 24px !important;
+  padding: 0 6px 0 2px !important;
+  height: 18px !important;
+  display: flex !important;
+  align-items: center !important;
+  box-sizing: border-box !important;
+}
+
+.l7O9Dc .material-icons-extended {
+  font-size: 16px !important;
+  width: 16px !important;
+  height: 16px !important;
+  line-height: 16px !important;
+}
+
+.Llmcnf {
+  height: auto !important;
+  line-height: 1.35 !important;
+  font-size: 13px !important;
+}
+
+.qSb8Pe:hover,
+.pEyuac [data-language-code]:hover {
+  background: var(--aibro-control-hovered, var(--aibro-well)) !important;
+}
+
+.pEyuac [aria-selected="true"],
+.qSb8Pe[aria-selected="true"],
+.qSb8Pe.KKjvXb {
+  background: var(--aibro-well) !important;
+  color: var(--aibro-accent) !important;
+}

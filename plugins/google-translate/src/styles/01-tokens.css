@@ -1,0 +1,73 @@
+/* 01-tokens.css
+ * Single-point GM3 -> AI Bro 19-variable token bridge (avoids 28x c-wiz cascade recalc)
+ * + single-layer vibrancyGlass-safe canvas stack.
+ */
+:root,
+.v1vOZe {
+  --gm3-sys-color-background: var(--aibro-canvas) !important;
+  --gm3-sys-color-surface: var(--aibro-canvas) !important;
+  --gm3-sys-color-surface-bright: var(--aibro-surface) !important;
+  --gm3-sys-color-surface-container-lowest: var(--aibro-surface) !important;
+  --gm3-sys-color-surface-container-low: var(--aibro-surface) !important;
+  --gm3-sys-color-surface-container: var(--aibro-surface) !important;
+  --gm3-sys-color-surface-container-high: var(--aibro-well) !important;
+  --gm3-sys-color-surface-container-highest: var(--aibro-well) !important;
+  --gm3-sys-color-surface-variant: var(--aibro-well) !important;
+  --gm3-sys-color-on-background: var(--aibro-text) !important;
+  --gm3-sys-color-on-surface: var(--aibro-text) !important;
+  --gm3-sys-color-on-surface-variant: var(--aibro-secondary-text) !important;
+  --gm3-sys-color-outline: var(--aibro-border) !important;
+  --gm3-sys-color-outline-variant: var(--aibro-separator) !important;
+  --gm3-sys-color-primary: var(--aibro-accent) !important;
+  --gm3-sys-color-on-primary: var(--aibro-on-accent) !important;
+  --gm3-sys-color-primary-container: var(--aibro-well) !important;
+  --gm3-sys-color-on-primary-container: var(--aibro-text) !important;
+  --gm3-sys-color-secondary-container: var(--aibro-well) !important;
+  --gm3-sys-color-on-secondary-container: var(--aibro-text) !important;
+  --gm-blue-600-dm-compat: var(--aibro-accent) !important;
+  --gm-blue-500-dm-compat: var(--aibro-accent) !important;
+  --gm-blue-300-dm-compat: var(--aibro-accent) !important;
+  --gt-ease-snap: cubic-bezier(0.23, 1, 0.32, 1);
+  --gt-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Paint --aibro-canvas ONCE on html so translucent vibrancyGlass never stacks alpha */
+html {
+  background: var(--aibro-canvas) !important;
+  color: var(--aibro-text) !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow-x: hidden !important;
+  font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
+  -webkit-font-smoothing: antialiased !important;
+}
+
+body {
+  background: transparent !important;
+  color: var(--aibro-text) !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow-x: hidden !important;
+  font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
+}
+
+.T4LgNb,
+.ToWKne,
+.MOkH4e,
+.OlSOob,
+.ccvoYb,
+.OPPzxe,
+.n4sEPd,
+c-wiz.sciAJc,
+c-wiz.kHGNJd,
+.zXU7Rb,
+.akczyd {
+  background: transparent !important;
+  color: var(--aibro-text) !important;
+  box-shadow: none !important;
+}
+
+::selection {
+  background: var(--aibro-accent) !important;
+  color: var(--aibro-on-accent) !important;
+}
