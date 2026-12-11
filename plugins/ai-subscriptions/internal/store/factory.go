@@ -3,7 +3,8 @@ package store
 const (
 	FactoryLocalID                 = "droid" // Preserve old menu pins and cached local subscriptions.
 	FactoryStorageKey              = "factory.accounts.v1"
-	FactorySelectAuto              = "auto" // Explicit action value to re-enable auto-following the active local account.
+	FactorySchemaVersionV2         = 2 // v1.9.0: pure Droid login snapshots (old fk- API key records wiped on upgrade)
+	FactorySelectAuto              = "auto"
 	FactoryFollowAuto              = ""
 	FactoryFollowManual            = "manual"
 	FactoryUnmatchedBackupVaultKey = "factory_auth_snap:backup_last_unmatched"
@@ -40,10 +41,12 @@ type FactoryAccount struct {
 }
 
 type FactoryState struct {
-	Selected    string                `json:"selected,omitempty"`
-	FollowMode  string                `json:"followMode,omitempty"` // "" (auto-follow active local account) | "manual"
-	Accounts    []FactoryAccount      `json:"accounts,omitempty"`
-	LocalActive *FactoryActiveSession `json:"-"` // ephemeral live detection from non-Keychain local metadata
+	SchemaVersion     int                   `json:"schemaVersion,omitempty"`     // 2 = v1.9.0 pure login-snapshot mode
+	AutoImportedLocal bool                  `json:"autoImportedLocal,omitempty"` // true once local ~/.factory login was auto-imported
+	Selected          string                `json:"selected,omitempty"`
+	FollowMode        string                `json:"followMode,omitempty"` // "" (auto-follow active local account) | "manual"
+	Accounts          []FactoryAccount      `json:"accounts,omitempty"`
+	LocalActive       *FactoryActiveSession `json:"-"` // ephemeral live detection from local metadata / decrypted blob identity
 }
 
 func (s FactoryState) Index(id string) int {

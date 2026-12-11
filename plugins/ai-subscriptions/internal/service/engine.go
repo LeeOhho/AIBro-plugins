@@ -97,6 +97,7 @@ type Engine struct {
 	localAPIScanner LocalAPIScanner
 	factoryClient          localsubs.FactoryClient
 	factoryActiveReader    localsubs.FactoryActiveReader
+	factoryKeyProvider     *localsubs.CachedDroidKeyProvider
 	factoryEnv             localsubs.Env
 	factoryLoginLauncher   func(accountLabel string, en bool) (*localsubs.DroidLoginSession, error)
 	factoryBindPollEvery   time.Duration
@@ -205,6 +206,13 @@ func (e *Engine) SetFactoryActiveReader(reader localsubs.FactoryActiveReader) {
 func (e *Engine) SetFactoryEnv(env localsubs.Env) {
 	e.mu.Lock()
 	e.factoryEnv = env
+	e.mu.Unlock()
+}
+
+// SetFactoryKeyProvider overrides the Droid AES-256 encryption key provider (used in unit tests).
+func (e *Engine) SetFactoryKeyProvider(loader localsubs.DroidKeyProvider) {
+	e.mu.Lock()
+	e.factoryKeyProvider = localsubs.NewCachedDroidKeyProvider(loader)
 	e.mu.Unlock()
 }
 
@@ -739,6 +747,7 @@ func (e *Engine) loadInitialState(ctx context.Context) {
 		e.refreshFactoryLocalActive(true)
 		e.seedSavedSignatures(st)
 		e.loadedFlag.Store(true)
+		e.migrateFactoryToLoginSnapshots(ctx)
 		e.markLoaded()
 	} else if e.host != nil {
 		e.host.Log("warning", "加载插件状态失败，已暂停写入以保护现有配置，将在下次重试："+err.Error())
@@ -1893,8 +1902,9 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		e.banner = nil
 		e.mu.Unlock()
 
-	case "factory.add", "factory.select", "factory.remove", "factory.refresh",
-		"factory.switchLocal", "factory.captureCurrent", "factory.bindLogin", "factory.cancelBind":
+	case "factory.add", "factory.addLogin", "factory.importCurrent", "factory.select",
+		"factory.remove", "factory.refresh", "factory.switchLocal", "factory.captureCurrent",
+		"factory.bindLogin", "factory.cancelBind":
 		e.handleFactoryAction(ctx, actionID, p)
 
 	case "scan.localAPIs":

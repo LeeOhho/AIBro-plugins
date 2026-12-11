@@ -307,36 +307,9 @@ func SwapDroidAuthSnapshot(env Env, targetBlob []byte, beforeSwap func(prevBlob 
 	}
 
 	// Atomic write: unique temp file (0600) in same directory -> fsync -> rename over auth.v2.loginkeychain.
-	tmpToken, err := newRandomUUIDv4()
-	if err != nil {
+	if err := atomicWriteAuthFile(factoryRoot, authPath, targetBlob); err != nil {
 		return "", err
 	}
-	tmpPath := filepath.Join(factoryRoot, fmt.Sprintf(".%s.aibro.%s.tmp", droidAuthFileName, tmpToken[:8]))
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return "", err
-	}
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := f.Write(targetBlob); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpPath, authPath); err != nil {
-		return "", err
-	}
-	cleanupTmp = false
 	return HashAuthBlob(targetBlob), nil
 }
 
@@ -370,11 +343,17 @@ func LaunchIsolatedDroidLogin(accountLabel string, en bool) (*DroidLoginSession,
 	missingMarker := filepath.Join(rootDir, ".droid-missing")
 	scriptPath := filepath.Join(rootDir, "droid-login.command")
 
-	banner := fmt.Sprintf("AI 订阅 · 绑定 Factory 账号「%s」：完成浏览器登录后在 Droid 内输入 /quit 退出，将自动收录加密登录快照。", accountLabel)
+	banner := "AI 订阅 · 添加 Factory 账号：请在终端完成 Droid 登录（支持在本机或手机/其他设备浏览器确认设备码），登录完成后在 Droid 内输入 /quit 退出，将自动收录该账号与额度。"
 	missingMsg := "未找到 droid CLI，请先安装 Factory Droid CLI 后重试。"
 	doneMsg := "已完成，可关闭此终端窗口。"
+	if accountLabel != "" {
+		banner = fmt.Sprintf("AI 订阅 · 登录 Factory 账号「%s」：请在终端完成 Droid 登录（支持在本机或手机/其他设备浏览器确认设备码），完成后输入 /quit 退出，将自动收录加密登录快照。", accountLabel)
+	}
 	if en {
-		banner = fmt.Sprintf("AI Subscriptions · Bind Factory account '%s': complete browser login, then type /quit in Droid to save the encrypted snapshot.", accountLabel)
+		banner = "AI Subscriptions · Add Factory account: complete Droid login (confirm device code on this or another device's browser), then type /quit in Droid to save the account."
+		if accountLabel != "" {
+			banner = fmt.Sprintf("AI Subscriptions · Sign into Factory account '%s': complete Droid login, then type /quit in Droid to update its encrypted login snapshot.", accountLabel)
+		}
 		missingMsg = "droid CLI was not found. Install Factory Droid CLI and try again."
 		doneMsg = "Done. You may close this Terminal window."
 	}

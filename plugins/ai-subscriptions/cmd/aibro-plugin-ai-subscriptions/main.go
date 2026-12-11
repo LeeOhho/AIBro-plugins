@@ -104,6 +104,7 @@ func main() {
 	engine.SetLocalScanner(localsubs.NewDefaultScanner())
 	engine.SetLocalAPIScanner(localsubs.NewDefaultAPIScanner())
 	engine.SetFactoryActiveReader(localsubs.DefaultFactoryActiveReader)
+	engine.SetFactoryKeyProvider(localsubs.DefaultDroidKeychainKey)
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer func() {

@@ -44,11 +44,11 @@
   "permissions": [
     {
       "kind": "local.codexRuntime",
-      "reason": "监测本机已登录 AI 工具的非钥匙串本地额度；在用户主动触发时只读扫描本机 AI 工具已配置的自定义 API，或经 Droid 凭证锁原子收录/切换 ~/.factory/auth.v2.loginkeychain 加密登录快照（不解密、不触碰系统钥匙串）"
+      "reason": "监测本机已登录 AI 工具额度；在用户主动触发时只读扫描自定义 API，并通过 macOS 登录钥匙串中 Droid 密钥在内存中读取 Factory 加密登录快照以并行查询额度，及经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不落盘明文令牌）"
     },
     {
       "kind": "network.userConfiguredOrigins",
-      "reason": "向支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，调用诊断由用户触发。不支持本机回环 API 地址。"
+      "reason": "向 Factory 额度与 OAuth 续期接口（api.factory.ai、api.eu.factory.ai、api.workos.com）、支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，不支持本机回环地址。"
     },
     {
       "kind": "secrets.pluginVault",
@@ -67,7 +67,7 @@
     {
       "key": "enableLocalAutoDetect",
       "title": "本机 AI 工具自动探测",
-      "description": "只读扫描本机已登录工具与 Codex 额度，不触碰钥匙串",
+      "description": "自动探测本机已登录工具、Factory 与 Codex 额度",
       "kind": "toggle",
       "defaultValue": true
     }

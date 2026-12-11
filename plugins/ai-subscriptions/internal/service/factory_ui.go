@@ -286,7 +286,7 @@ func factoryWindow(w string, en bool) string {
 
 func factoryErrorTone(status string) string {
 	switch status {
-	case "invalid_key", "identity_changed", "missing_key":
+	case "session_expired", "invalid_key", "identity_changed", "missing_snapshot", "missing_key":
 		return "critical"
 	default:
 		return "warning"
@@ -378,8 +378,12 @@ func factoryCardStatus(status string, en bool) string {
 	switch status {
 	case "no_limits":
 		return tr(en, "无周期额度", "No limits")
-	case "invalid_key":
-		return tr(en, "Key 已失效", "Invalid key")
+	case "session_expired", "invalid_key":
+		return tr(en, "登录已过期", "Expired")
+	case "missing_snapshot", "missing_key":
+		return tr(en, "缺少登录", "No login")
+	case "keychain_unavailable":
+		return tr(en, "钥匙串不可读", "Keychain err")
 	case "forbidden":
 		return tr(en, "无权读取", "No access")
 	case "rate_limited":
@@ -388,8 +392,6 @@ func factoryCardStatus(status string, en bool) string {
 		return tr(en, "身份未确认", "Unverified")
 	case "identity_changed":
 		return tr(en, "身份已变化", "ID changed")
-	case "missing_key":
-		return tr(en, "凭据缺失", "Key missing")
 	case "vault_unavailable":
 		return tr(en, "凭据仓异常", "Vault error")
 	default:
@@ -590,13 +592,29 @@ func factoryMenuBar(s store.LocalSubSnapshot, isActive, en bool) MenuBarPayload 
 }
 
 func factoryAddAction(en bool, style string) UIAction {
-	title := tr(en, "添加 Factory 账号", "Add Factory account")
-	return UIAction{ID: "factory.add", Title: title, SystemImage: "person.badge.plus", Style: style, Form: &UIFormSpec{Title: title,
-		Subtitle: tr(en, "用 API Key 监测额度（存入加密凭据仓）；添加后可绑定本机登录以一键切换 Factory 账号。", "Monitor quota with an API key (stored in vault); bind local login afterward for 1-click Factory switching."), SubmitTitle: tr(en, "添加", "Add"), Fields: []UIFormField{
-			{Key: "label", Label: tr(en, "账号名称", "Account name"), Kind: "text", Required: true},
-			{Key: "apiKey", Label: "Factory API Key", Kind: "secret", Required: true},
-			{Key: "region", Label: tr(en, "区域", "Region"), Kind: "choice", DefaultValue: "global", Choices: []OptionChoice{{Value: "global", Label: tr(en, "全球", "Global")}, {Value: "eu", Label: tr(en, "欧盟", "EU")}}},
-		}}}
+	return UIAction{
+		ID:          "factory.addLogin",
+		Title:       tr(en, "添加 Factory 账号", "Add Factory account"),
+		SystemImage: "person.badge.plus",
+		Style:       style,
+	}
+}
+
+func factoryPageAddAction(en bool, bindingID string) UIAction {
+	if bindingID == factoryAddLoginPendingID {
+		return UIAction{
+			ID:          "factory.cancelBind",
+			Title:       tr(en, "取消登录", "Cancel login"),
+			SystemImage: "xmark",
+			Style:       "quiet",
+		}
+	}
+	return UIAction{
+		ID:          "factory.addLogin",
+		Title:       tr(en, "添加账号", "Add account"),
+		SystemImage: "person.badge.plus",
+		Style:       "primary",
+	}
 }
 
 func factoryIdentityLabel(id store.FactoryIdentity, en bool) string {
@@ -714,19 +732,15 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	accounts, a := view.Accounts, view.Selected
 
 	var savedAccounts []store.FactoryAccount
-	hasAnyLocalAuth := false
 	for _, entry := range accounts {
 		if entry.ID != store.FactoryLocalID {
 			savedAccounts = append(savedAccounts, entry)
-			if entry.HasLocalAuth {
-				hasAnyLocalAuth = true
-			}
 		}
 	}
 
 	subtitle := ""
 	switch {
-	case len(savedAccounts) >= 2 && hasAnyLocalAuth:
+	case len(savedAccounts) >= 2:
 		subtitle = tr(en, "点「切换」直接切换本机新开 Droid CLI 账号", "Click Switch to change the active account for new Droid CLI sessions")
 		if view.LocalActive != nil {
 			if tier := formatFactoryTier(view.LocalActive.Tier); tier != "" {
@@ -744,8 +758,8 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 		subtitle = tr(en, "手动查看中 · 点「切换」可切换本机登录", "Viewing manually · Click Switch to change local login")
 	}
 
-	doc := PageDocument{Title: "Factory", Subtitle: subtitle, HeaderActions: []UIAction{back, factoryAddAction(en, "primary")}, RefreshedAt: a.CheckedAt, Blocks: blocks}
-	if view.LocalActive != nil && view.LocalActive.Identity.UserID != "" && view.ActiveAccountID == "" {
+	doc := PageDocument{Title: "Factory", Subtitle: subtitle, HeaderActions: []UIAction{back, factoryPageAddAction(en, activity.bindingFactoryID)}, RefreshedAt: a.CheckedAt, Blocks: blocks}
+	if view.LocalActive != nil && view.ActiveAccountID == "" && (view.LocalActive.Identity.UserID != "" || view.LocalActive.AuthBlobSHA256 != "") && len(savedAccounts) > 0 {
 		tierSuffix := ""
 		if tier := formatFactoryTier(view.LocalActive.Tier); tier != "" {
 			tierSuffix = "（" + tier + "）"
@@ -757,12 +771,40 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 			Type:    "callout",
 			ID:      "factory-local-unmatched",
 			Tone:    "neutral",
-			Title:   tr(en, "检测到本机当前使用其他 Factory 账号"+tierSuffix, "Another Factory account is active locally"+tierSuffix),
-			Message: tr(en, "添加该账号的 Factory API Key 后即可自动跟随并查看额度。", "Add this account's Factory API key to auto-follow and monitor its quota."),
+			Title:   tr(en, "检测到本机当前登录其他 Factory 账号"+tierSuffix, "Another Factory account is active locally"+tierSuffix),
+			Message: tr(en, "可一键收录本机当前加密登录快照，立即查看额度并支持切回。", "Import the current local encrypted login snapshot to track its quota and switch back anytime."),
+			Action: &UIAction{
+				ID:          "factory.importCurrent",
+				Title:       tr(en, "收录当前账号", "Import Current"),
+				Style:       "secondary",
+				SystemImage: "arrow.down.doc",
+			},
 		})
 	}
 	if len(accounts) == 0 {
-		doc.Blocks = append(doc.Blocks, UIBlock{Type: "empty", ID: "factory-empty", Title: tr(en, "尚无 Factory 账号", "No Factory accounts"), Message: tr(en, "添加账号后即可查看额度。", "Add an account to view its quota."), SystemImage: "person.crop.circle"})
+		if view.LocalActive != nil && (view.LocalActive.Identity.UserID != "" || view.LocalActive.AuthBlobSHA256 != "") {
+			doc.Blocks = append(doc.Blocks, UIBlock{
+				Type:        "empty",
+				ID:          "factory-empty",
+				Title:       tr(en, "发现本机已登录 Factory 账号", "Local Factory login detected"),
+				Message:     tr(en, "可直接收录本机当前账号，或点击「添加账号」在终端登录更多账号。", "Import the current local account directly, or click Add account to sign into more accounts."),
+				SystemImage: "person.crop.circle.badge.checkmark",
+				Action: &UIAction{
+					ID:          "factory.importCurrent",
+					Title:       tr(en, "收录本机账号", "Import Local Account"),
+					Style:       "secondary",
+					SystemImage: "arrow.down.doc",
+				},
+			})
+		} else {
+			doc.Blocks = append(doc.Blocks, UIBlock{
+				Type:        "empty",
+				ID:          "factory-empty",
+				Title:       tr(en, "尚无 Factory 账号", "No Factory accounts"),
+				Message:     tr(en, "点击「添加账号」，在终端完成 Droid 登录并输入 /quit 即可自动收录账号与额度。", "Click Add account, complete Droid login in Terminal, and type /quit to add the account."),
+				SystemImage: "person.crop.circle",
+			})
+		}
 		return doc
 	}
 	labelCounts := map[string]int{}
@@ -773,6 +815,7 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	for _, entry := range accounts {
 		isActive := entry.ID == view.ActiveAccountID
 		isBinding := activity.bindingFactoryID == entry.ID
+		needsRelogin := entry.Status == "session_expired" || entry.Status == "missing_snapshot" || entry.Status == "invalid_key"
 		symbol := "person.crop.circle"
 		if isActive {
 			symbol = "person.crop.circle.fill"
@@ -796,18 +839,25 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 				SystemImage: "xmark",
 				Payload:     map[string]any{"accountId": entry.ID},
 			}
+		case needsRelogin && entry.ID != store.FactoryLocalID:
+			if isActive {
+				r.Badge = tr(en, "当前", "Active")
+				r.BadgeTone = "success"
+			} else {
+				r.Badge = tr(en, "已过期", "Expired")
+				r.BadgeTone = "critical"
+			}
+			r.Action = &UIAction{
+				ID:          "factory.addLogin",
+				Title:       tr(en, "重新登录", "Sign in"),
+				Style:       "secondary",
+				SystemImage: "terminal",
+				Payload:     map[string]any{"accountId": entry.ID},
+			}
 		case isActive:
 			r.Badge = tr(en, "当前", "Active")
 			r.BadgeTone = "success"
-			if !entry.HasLocalAuth && entry.ID != store.FactoryLocalID {
-				r.Action = &UIAction{
-					ID:          "factory.captureCurrent",
-					Title:       tr(en, "收录登录", "Save Login"),
-					Style:       "quiet",
-					SystemImage: "arrow.down.doc",
-					Payload:     map[string]any{"accountId": entry.ID},
-				}
-			} else if entry.ID != a.ID {
+			if entry.ID != a.ID {
 				r.Action = &UIAction{
 					ID:      "factory.select",
 					Title:   tr(en, "恢复跟随", "Follow"),
@@ -815,20 +865,12 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 					Payload: map[string]any{"accountId": entry.ID},
 				}
 			}
-		case entry.ID != store.FactoryLocalID && entry.HasLocalAuth:
+		case entry.ID != store.FactoryLocalID:
 			r.Action = &UIAction{
 				ID:          "factory.switchLocal",
 				Title:       tr(en, "切换", "Switch"),
 				Style:       "secondary",
 				SystemImage: "arrow.left.arrow.right",
-				Payload:     map[string]any{"accountId": entry.ID},
-			}
-		case entry.ID != store.FactoryLocalID:
-			r.Action = &UIAction{
-				ID:          "factory.bindLogin",
-				Title:       tr(en, "绑定登录", "Bind Login"),
-				Style:       "secondary",
-				SystemImage: "terminal",
 				Payload:     map[string]any{"accountId": entry.ID},
 			}
 		default:
@@ -893,40 +935,6 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	if st.Focus.Kind != "local" || st.Focus.LocalID != store.FactoryLocalID {
 		actions = append(actions, UIAction{ID: "focus.set", Title: tr(en, "菜单栏盯盘", "Pin to menu bar"), Style: "quiet", SystemImage: "menubar.rectangle", Payload: map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}})
 	}
-	if hasAnyLocalAuth && activity.bindingFactoryID == "" && len(savedAccounts) > 0 {
-		if len(savedAccounts) == 1 {
-			actions = append(actions, UIAction{
-				ID:          "factory.bindLogin",
-				Title:       tr(en, "重新绑定登录", "Rebind Login"),
-				Style:       "quiet",
-				SystemImage: "terminal",
-				Payload:     map[string]any{"accountId": savedAccounts[0].ID},
-			})
-		} else {
-			choices := make([]OptionChoice, 0, len(savedAccounts))
-			for _, acc := range savedAccounts {
-				choices = append(choices, OptionChoice{Value: acc.ID, Label: acc.Label})
-			}
-			defaultID := a.ID
-			if defaultID == store.FactoryLocalID {
-				defaultID = savedAccounts[0].ID
-			}
-			actions = append(actions, UIAction{
-				ID:          "factory.bindLogin",
-				Title:       tr(en, "重新绑定登录", "Rebind Login"),
-				Style:       "quiet",
-				SystemImage: "terminal",
-				Form: &UIFormSpec{
-					Title:       tr(en, "重新绑定 Factory 登录", "Rebind Factory Login"),
-					Subtitle:    tr(en, "在独立终端完成 Droid 浏览器登录后输入 /quit，更新该账号的加密登录快照。", "Sign in with Droid in an isolated Terminal and type /quit to update this account's encrypted snapshot."),
-					SubmitTitle: tr(en, "打开终端绑定", "Open Terminal"),
-					Fields: []UIFormField{
-						{Key: "accountId", Label: tr(en, "目标账号", "Account"), Kind: "choice", DefaultValue: defaultID, Required: true, Choices: choices},
-					},
-				},
-			})
-		}
-	}
 	if len(savedAccounts) == 1 {
 		target := savedAccounts[0]
 		actions = append(actions, UIAction{
@@ -936,7 +944,7 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 			Payload: map[string]any{"accountId": target.ID},
 			Form: &UIFormSpec{
 				Title:       tr(en, fmt.Sprintf("移除「%s」", target.Label), "Remove "+target.Label),
-				Subtitle:    tr(en, "从 AI 订阅移除该账号、保存的 Key 与加密登录快照。", "Remove this account, its saved key, and its encrypted login snapshot from AI Subscriptions."),
+				Subtitle:    tr(en, "从 AI 订阅移除该账号及保存的加密登录快照（不影响本机当前 Droid 登录）。", "Remove this account and its saved login snapshot from AI Subscriptions (does not affect local Droid login)."),
 				SubmitTitle: tr(en, "移除", "Remove"),
 				Fields:      []UIFormField{{Key: "confirm", Label: tr(en, "确认移除", "Confirm removal"), Kind: "toggle", DefaultValue: false}},
 			},
@@ -956,7 +964,7 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 			Style: "destructive",
 			Form: &UIFormSpec{
 				Title:       tr(en, "移除 Factory 账号", "Remove Factory account"),
-				Subtitle:    tr(en, "从 AI 订阅移除所选账号、保存的 Key 与加密登录快照（不影响本机 Droid 登录）。", "Remove the selected account, its saved key, and encrypted login snapshot (does not affect local Droid login)."),
+				Subtitle:    tr(en, "从 AI 订阅移除所选账号及保存的加密登录快照（不影响本机 Droid 登录）。", "Remove the selected account and its encrypted login snapshot (does not affect local Droid login)."),
 				SubmitTitle: tr(en, "移除", "Remove"),
 				Fields: []UIFormField{
 					{Key: "accountId", Label: tr(en, "选择账号", "Account"), Kind: "choice", DefaultValue: defaultID, Required: true, Choices: choices},

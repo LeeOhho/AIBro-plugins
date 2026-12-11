@@ -173,6 +173,7 @@ func NewDefaultState() State {
 		Codex:         CodexSnapshot{Status: "idle"},
 		LocalSubs:     []LocalSubSnapshot{},
 		Providers:     []ProviderRecord{},
+		Factory:       FactoryState{SchemaVersion: FactorySchemaVersionV2},
 		Focus:         FocusTarget{Kind: "codex"},
 	}
 }
@@ -204,8 +205,15 @@ func LoadState(ctx context.Context, host hostrpc.HostClient) (State, error) {
 	if !exists {
 		st = NewDefaultState()
 	}
-	if _, err := host.StorageGet(ctx, FactoryStorageKey, &st.Factory); err != nil {
+	var loadedFactory FactoryState
+	factoryExists, err := host.StorageGet(ctx, FactoryStorageKey, &loadedFactory)
+	if err != nil {
 		return st, err
+	}
+	if factoryExists {
+		st.Factory = loadedFactory
+	} else {
+		st.Factory = FactoryState{SchemaVersion: FactorySchemaVersionV2}
 	}
 	if st.SchemaVersion == 0 {
 		st.SchemaVersion = 1
