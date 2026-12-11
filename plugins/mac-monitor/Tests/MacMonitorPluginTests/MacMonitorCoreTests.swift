@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.9")
+    #expect(obj["version"] as? String == "2.2.10")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -672,11 +672,15 @@ func serverEmitsSparklinesAndGatesBarsByHostVersion() throws {
     #expect(newBlocks.first { ($0["id"] as? String) == "page-disks-grid" } == nil)
     #expect(newBlocks.first { ($0["id"] as? String) == "page-bluetooth-grid" } == nil)
 
-    // Compact lists: top processes (with smart SF Symbols + 2pt relative load tracks) + peripherals (Bluetooth)
+    // Compact lists: top processes (with smart SF Symbols + 2pt relative load tracks + anchored sort footer row) + peripherals (Bluetooth)
     let procsBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-processes" })
     let procRows = try #require(procsBlock["rows"] as? [[String: Any]])
     #expect(procRows.allSatisfy { ($0["symbol"] as? String)?.isEmpty == false })
-    #expect(procRows.allSatisfy { ($0["progress"] as? Double) != nil && (($0["visual"] as? [String: Any])?["form"] as? String) == "track" })
+    let procDataRows = procRows.filter { ($0["id"] as? String) != "proc-toggle-sort" && ($0["id"] as? String) != "proc-zombies" }
+    #expect(!procDataRows.isEmpty)
+    #expect(procDataRows.allSatisfy { ($0["progress"] as? Double) != nil && (($0["visual"] as? [String: Any])?["form"] as? String) == "track" })
+    let sortFooterRow = try #require(procRows.first { ($0["id"] as? String) == "proc-toggle-sort" })
+    #expect((sortFooterRow["action"] as? [String: Any])?["id"] as? String == "toggle-sort")
     let periphBlock = try #require(newBlocks.first { ($0["id"] as? String) == "page-peripherals" })
     #expect(periphBlock["type"] as? String == "list")
     #expect(periphBlock["layout"] as? String == "compact")
@@ -2297,33 +2301,35 @@ func serverKeepAwakeAndExternalDisplayFlows() throws {
 
     server.handleMessageSync(["id": "h1", "method": "plugin.handshake", "params": ["hostVersion": "1.3.7", "locale": "zh-Hans"]], now: t0)
 
-    // 1. Toggle Keep Awake ON -> page subtitle + quick controls + popover Signal Orange keycap + menu bar tooltip update
+    // 1. Toggle Keep Awake ON -> page subtitle + anchored headerAction + popover filled icon (keeping Optimize primary) + menu bar tooltip
     server.handleMessageSync(["id": "ka1", "method": "page.action", "params": ["actionId": "toggle-keep-awake"]], now: t0)
     let pageAwake = try #require(captured.all().first { ($0["id"] as? String) == "ka1" }?["result"] as? [String: Any])
     #expect((pageAwake["subtitle"] as? String)?.contains("屏幕常亮中") == true)
     let blocksAwake = try #require(pageAwake["blocks"] as? [[String: Any]])
-    let quickBar = try #require(blocksAwake.first { ($0["id"] as? String) == "page-quick-controls" })
-    let quickItems = try #require(quickBar["items"] as? [[String: Any]])
-    let kaBtn = try #require(quickItems.first { ($0["id"] as? String) == "toggle-keep-awake" })
+    #expect(blocksAwake.contains { ($0["type"] as? String) == "actions" } == false, "v2.8.1 Principle 4: zero floating actions blocks on main page")
+
+    // Visual spec check: at most 1 primary button on entire main page, and Keep Awake is anchored in `headerActions`
+    let headerActions = try #require(pageAwake["headerActions"] as? [[String: Any]])
+    #expect(headerActions.count == 2)
+    let kaBtn = try #require(headerActions.first { ($0["id"] as? String) == "toggle-keep-awake" })
     #expect(kaBtn["systemImage"] as? String == "cup.and.saucer.fill")
     #expect((kaBtn["title"] as? String)?.contains("常亮中") == true)
-
-    // Visual spec check: at most 1 primary button on entire main page
-    let headerActions = try #require(pageAwake["headerActions"] as? [[String: Any]])
-    #expect(headerActions.count <= 2)
+    #expect(kaBtn["style"] as? String == "secondary")
     let allPagePrimaryCount = headerActions.filter { ($0["style"] as? String) == "primary" }.count
-        + quickItems.filter { ($0["style"] as? String) == "primary" }.count
-    #expect(allPagePrimaryCount <= 1)
+    #expect(allPagePrimaryCount == 1)
 
-    // Popover shows lit Signal Orange primary Keep Awake keycap + external display off keycap
+    // Popover shows filled `cup.and.saucer.fill` Keep Awake keycap while Optimize remains permanently anchored as single `primary`
     server.handleMessageSync(["id": "pop1", "method": "popover.render", "params": [:]], now: t0.addingTimeInterval(0.05))
     let pop1 = try #require(captured.all().first { ($0["id"] as? String) == "pop1" }?["result"] as? [String: Any])
     let popBlocks = try #require(pop1["blocks"] as? [[String: Any]])
     let popActionBar = try #require(popBlocks.first { ($0["id"] as? String) == "pop-actions" })
     let popButtons = try #require(popActionBar["items"] as? [[String: Any]])
     let popAwake = try #require(popButtons.first { ($0["id"] as? String) == "toggle-keep-awake" })
-    #expect(popAwake["style"] as? String == "primary")
+    #expect(popAwake["style"] as? String == "secondary")
+    #expect(popAwake["systemImage"] as? String == "cup.and.saucer.fill")
     #expect(popAwake["title"] as? String == "常亮中")
+    let popOpt = try #require(popButtons.first { ($0["id"] as? String) == "optimize-now" })
+    #expect(popOpt["style"] as? String == "primary")
     let popExtOff = try #require(popButtons.first { ($0["id"] as? String) == "toggle-external-display" })
     #expect(popExtOff["title"] as? String == "关外屏")
 
@@ -2332,13 +2338,14 @@ func serverKeepAwakeAndExternalDisplayFlows() throws {
     let mb1 = try #require(captured.all().first { ($0["id"] as? String) == "mb1" }?["result"] as? [String: Any])
     #expect((mb1["tooltip"] as? String)?.contains("屏幕常亮：已开启（持续 10m）") == true)
 
-    // 2. Toggle External Display OFF -> shows restore callout & flips button to "开启外接屏"
+    // 2. Toggle External Display OFF -> shows restore callout & flips anchored peripherals row action to "开启外接屏"
     server.handleMessageSync(["id": "ext1", "method": "page.action", "params": ["actionId": "toggle-external-display"]], now: t0.addingTimeInterval(1))
     let pageExtOff = try #require(captured.all().first { ($0["id"] as? String) == "ext1" }?["result"] as? [String: Any])
     let extOffBlocks = try #require(pageExtOff["blocks"] as? [[String: Any]])
     #expect(extOffBlocks.contains { ($0["id"] as? String) == "page-ext-display-off" } == true)
-    let extOffQuick = try #require(extOffBlocks.first { ($0["id"] as? String) == "page-quick-controls" }?["items"] as? [[String: Any]])
-    #expect(extOffQuick.first { ($0["id"] as? String) == "toggle-external-display" }?["title"] as? String == "开启外接屏")
+    let extOffPeriphRows = try #require(extOffBlocks.first { ($0["id"] as? String) == "page-peripherals" }?["rows"] as? [[String: Any]])
+    let extOffRow = try #require(extOffPeriphRows.first { ($0["id"] as? String) == "periph-external-display" })
+    #expect((extOffRow["action"] as? [String: Any])?["title"] as? String == "开启外接屏")
 
     // 3. Toggle External Display back ON -> clears restore callout
     server.handleMessageSync(["id": "ext2", "method": "page.action", "params": ["actionId": "toggle-external-display"]], now: t0.addingTimeInterval(2))
@@ -2546,19 +2553,18 @@ func exhaustiveLayoutMatrixAndAntiBloat() throws {
                         #expect(headerW <= 275.0, "Header actions too wide (\(headerW)pt) for locale=\(locale)")
 
                         let pageBlocks = try #require(page["blocks"] as? [[String: Any]])
-                        var primaryCount = headerActions.filter { ($0["style"] as? String) == "primary" }.count
-                        for block in pageBlocks where (block["type"] as? String) == "actions" {
-                            let items = try #require(block["items"] as? [[String: Any]])
-                            #expect(items.count <= 3)
-                            let estWidth = MacMonitorPresenter.estimatedActionBarWidth(items: items, compact: false)
-                            #expect(estWidth <= 460.0, "Page action bar too wide (\(estWidth)pt) for locale=\(locale)")
-                            primaryCount += items.filter { ($0["style"] as? String) == "primary" }.count
-                            if (block["id"] as? String) == "page-quick-controls" {
-                                let hasExtBtn = items.contains { ($0["id"] as? String) == "toggle-external-display" }
-                                #expect(hasExtBtn == disp.hasAnyExternalDisplay)
-                            }
-                        }
+                        // v2.8.1 Principle 4: zero floating `actions` blocks anywhere on the main page!
+                        #expect(pageBlocks.contains { ($0["type"] as? String) == "actions" } == false)
+                        let primaryCount = headerActions.filter { ($0["style"] as? String) == "primary" }.count
                         #expect(primaryCount <= 1)
+
+                        let periphRows = (pageBlocks.first { ($0["id"] as? String) == "page-peripherals" }?["rows"] as? [[String: Any]]) ?? []
+                        let hasExtRow = periphRows.contains { (($0["action"] as? [String: Any])?["id"] as? String) == "toggle-external-display" }
+                        #expect(hasExtRow == disp.hasAnyExternalDisplay)
+
+                        let hasKeepAwake = headerActions.contains { ($0["id"] as? String) == "toggle-keep-awake" }
+                            || periphRows.contains { (($0["action"] as? [String: Any])?["id"] as? String) == "toggle-keep-awake" }
+                        #expect(hasKeepAwake == true, "Keep Awake must stay accessible in headerActions or page-peripherals")
                     }
                 }
             }
@@ -2579,7 +2585,7 @@ func exhaustiveLayoutMatrixAndAntiBloat() throws {
     #expect(blocksPendingCollapsed.contains { ($0["id"] as? String) == "page-updates-summary" } == true)
     #expect(blocksPendingCollapsed.contains { ($0["id"] as? String) == "page-updates" } == false)
 
-    // Expanded shows tree-grouped list (2 group headers: AI Apps + CLIs, plus 15 indented item rows = 17)
+    // Expanded shows tree-grouped list (2 group headers: AI Apps + CLIs, 15 indented item rows, plus 2 anchored footer rows = 19)
     let expandedWithPending = MacMonitorPresenter.pageDocument(
         snapshot: snap,
         options: opts,
@@ -2590,12 +2596,15 @@ func exhaustiveLayoutMatrixAndAntiBloat() throws {
         now: t0
     )
     let blocksPendingExpanded = try #require(expandedWithPending["blocks"] as? [[String: Any]])
+    #expect(blocksPendingExpanded.contains { ($0["id"] as? String) == "page-updates-controls" } == false)
     let expandedList = try #require(blocksPendingExpanded.first { ($0["id"] as? String) == "page-updates" })
     let expandedRows = try #require(expandedList["rows"] as? [[String: Any]])
-    #expect(expandedRows.count == 17)
+    #expect(expandedRows.count == 19)
     #expect(expandedRows.contains { ($0["id"] as? String) == "env-group-ai-apps" && ($0["indentLevel"] as? Int) == 0 })
     #expect(expandedRows.contains { ($0["id"] as? String) == "env-group-cli" && ($0["indentLevel"] as? Int) == 0 })
     #expect(expandedRows.filter { ($0["indentLevel"] as? Int) == 1 }.count == 15)
+    #expect(expandedRows.contains { ($0["id"] as? String) == "env-recheck-row" })
+    #expect(expandedRows.contains { ($0["id"] as? String) == "env-collapse-row" })
 
     // All up-to-date collapsed renders ONE quiet summary row at the very bottom (after page-processes)
     let collapsedAllLatest = MacMonitorPresenter.pageDocument(
@@ -3656,10 +3665,11 @@ func popoverOneScreenRules() throws {
     #expect(mem["progress"] as? Double == snapshot.memory.usedFraction)
     #expect(disk["progress"] as? Double == snapshot.disks.first?.usedFraction)
 
-    // 全页恰好一个 primary（常亮开启时由常亮占用，优化降级）。
+    // 全页恰好一个 primary，且始终固定在「一键优化」上；常亮开启通过实心图标 + 文案表达，不抢主按钮位导致橙色跳位。
     let actions = try #require(blocks.first { ($0["id"] as? String) == "pop-actions" })
     let actionItems = try #require(actions["items"] as? [[String: Any]])
     #expect(actionItems.filter { ($0["style"] as? String) == "primary" }.count == 1)
+    #expect(actionItems.first { ($0["id"] as? String) == "optimize-now" }?["style"] as? String == "primary")
 
     let awakeOn = DisplayPowerState(keepAwakeEnabled: true, keepAwakeAssertionActive: true)
     let awakePopover = MacMonitorPresenter.popoverDocument(
@@ -3668,8 +3678,9 @@ func popoverOneScreenRules() throws {
     )
     let awakeActions = try #require((awakePopover["blocks"] as? [[String: Any]])?
         .first { ($0["id"] as? String) == "pop-actions" }?["items"] as? [[String: Any]])
-    #expect(awakeActions.filter { ($0["style"] as? String) == "primary" }.count == 1,
-            "常亮已占用 primary 时优化必须降级，否则一页出现两个主按钮")
+    #expect(awakeActions.filter { ($0["style"] as? String) == "primary" }.count == 1)
+    #expect(awakeActions.first { ($0["id"] as? String) == "optimize-now" }?["style"] as? String == "primary")
+    #expect(awakeActions.first { ($0["id"] as? String) == "toggle-keep-awake" }?["style"] as? String == "secondary")
 
     // 示波线必须归一化到 0...1 且保留共享对数刻度（不再把 0.4 的闲时曲线强拉到 1.0 满格）。
     let hero = try #require(blocks.first { $0["id"] as? String == "pop-hero" })
@@ -4275,8 +4286,9 @@ func hostV271ActivityStateAndPolishInvariants() throws {
     let popDesktopAct = try #require((popDesktop["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-actions" }?["items"] as? [[String: Any]])
     #expect(popDesktopAct.first { ($0["id"] as? String) == "toggle-external-display" }?["title"] as? String == "息屏")
     let pageDesktop = MacMonitorPresenter.pageDocument(snapshot: snapshot, options: opts, locale: .zhHans, displayPower: singleDesktop, now: t0)
-    let pageDesktopAct = try #require((pageDesktop["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-quick-controls" }?["items"] as? [[String: Any]])
-    #expect(pageDesktopAct.first { ($0["id"] as? String) == "toggle-external-display" }?["title"] as? String == "关闭屏幕")
+    let pageDesktopPeriphRows = try #require((pageDesktop["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-peripherals" }?["rows"] as? [[String: Any]])
+    let pageDesktopExtRow = try #require(pageDesktopPeriphRows.first { ($0["id"] as? String) == "periph-external-display" })
+    #expect((pageDesktopExtRow["action"] as? [String: Any])?["title"] as? String == "关闭屏幕")
 
     // 4. CJK-aware display-width truncation prevents wide Chinese BT names from crushing the card label
     #expect(MacMonitorPresenter.truncateDisplayWidth("小米蓝牙语音遥控器", maxUnits: 12) == "小米蓝牙语音…")
@@ -4395,17 +4407,20 @@ func holisticLayoutLocalAIAndAdaptivePopoverInvariants() throws {
         now: t0
     )
 
-    // Steady-state headerActions has ONLY 1 primary button (`optimize-now`), no parked `check-updates`
+    // Steady-state headerActions anchors `[optimize-now (primary), toggle-keep-awake (secondary)]` (zero floating quick-controls bar)
     let headerActions = try #require(page["headerActions"] as? [[String: Any]])
-    #expect(headerActions.count == 1)
+    #expect(headerActions.count == 2)
     #expect(headerActions[0]["id"] as? String == "optimize-now")
     #expect(headerActions[0]["style"] as? String == "primary")
+    #expect(headerActions[1]["id"] as? String == "toggle-keep-awake")
+    #expect(headerActions[1]["style"] as? String == "secondary")
 
-    // Verify strict 4-layer progressive block order:
-    // Layer 1 (alerts -> quick controls) -> Layer 2 (metrics -> local-ai -> processes) -> Layer 3 (ai-storage -> updates) -> Layer 4 (cpu-cores -> peripherals)
+    // Verify strict 4-layer progressive block order with zero floating action strips:
+    // Layer 1 (alerts) -> Layer 2 (metrics -> local-ai -> processes) -> Layer 3 (ai-storage -> updates) -> Layer 4 (cpu-cores -> peripherals)
     let blockIDs = try #require(page["blocks"] as? [[String: Any]]).compactMap { $0["id"] as? String }
+    #expect(!blockIDs.contains("page-quick-controls"))
+    #expect(!blockIDs.contains("page-processes-controls"))
     let idxAlert = try #require(blockIDs.firstIndex(of: "alert-power-drain"))
-    let idxQuick = try #require(blockIDs.firstIndex(of: "page-quick-controls"))
     let idxMetrics = try #require(blockIDs.firstIndex(of: "page-metrics"))
     let idxLocalAI = try #require(blockIDs.firstIndex(of: "page-local-ai"))
     let idxProcs = try #require(blockIDs.firstIndex(of: "page-processes"))
@@ -4413,8 +4428,7 @@ func holisticLayoutLocalAIAndAdaptivePopoverInvariants() throws {
     let idxUpdates = try #require(blockIDs.firstIndex(of: "page-updates"))
     let idxBars = try #require(blockIDs.firstIndex(of: "page-cpu-cores"))
     let idxPeriph = try #require(blockIDs.firstIndex(of: "page-peripherals"))
-    #expect(idxAlert < idxQuick)
-    #expect(idxQuick < idxMetrics)
+    #expect(idxAlert < idxMetrics)
     #expect(idxMetrics < idxLocalAI)
     #expect(idxLocalAI < idxProcs)
     #expect(idxProcs < idxStorage)
@@ -4422,13 +4436,15 @@ func holisticLayoutLocalAIAndAdaptivePopoverInvariants() throws {
     #expect(idxUpdates < idxBars)
     #expect(idxBars < idxPeriph)
 
-    // Processes title includes AI tools total footprint & sort button nudges memory sort on pressure >= 2
+    // Processes title includes AI tools total footprint & anchored footer row nudges memory sort on pressure >= 2
     let procsBlock = try #require((page["blocks"] as? [[String: Any]])?[idxProcs])
     #expect((procsBlock["title"] as? String)?.contains("AI 工具") == true)
-    let sortCtrl = try #require((page["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-processes-controls" })
-    let sortBtn = try #require((sortCtrl["items"] as? [[String: Any]])?.first)
-    #expect(sortBtn["style"] as? String == "secondary")
-    #expect((sortBtn["title"] as? String)?.contains("内存") == true)
+    let procRows = try #require(procsBlock["rows"] as? [[String: Any]])
+    let sortRow = try #require(procRows.first { ($0["id"] as? String) == "proc-toggle-sort" })
+    let sortAction = try #require(sortRow["action"] as? [String: Any])
+    #expect(sortAction["id"] as? String == "toggle-sort")
+    #expect(sortAction["style"] as? String == "secondary")
+    #expect((sortAction["title"] as? String)?.contains("内存") == true)
 
     // Unchecked updates row lives in Layer 3 with direct `check-updates` entry
     let updBlock = try #require((page["blocks"] as? [[String: Any]])?[idxUpdates])
@@ -4768,4 +4784,210 @@ func serverV280FixesTargetedInvalidatesAndScheduleMissedSlots() throws {
     let invAfterSleep = captured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }.count
     #expect(invAfterSleep == invBeforeSleep, "display-asleep must skip host.ui.invalidate")
     #expect(collector.lastContext?.isUIActive == false)
+}
+
+@Test("Host v2.8.1 audit polish: display topology TTL cache, cold-start em-dash unknowns, Row 2 weight parity, coherent polarity, deduped memory detail, aligned lists, and wash peripherals")
+func v281AuditPolishTopologyCacheColdStartParityAndPolarity() throws {
+    let t0 = Date(timeIntervalSince1970: 9_900_000)
+    let base = makeFixtureSnapshot(now: t0)
+    let opts = MonitorOptions()
+
+    // 1. LiveDisplayPowerController topology cache hits within TTL, expires after TTL, and clears on invalidate/toggle
+    final class CountingDisplayBackend: DisplayHardwareBackend, @unchecked Sendable {
+        private let lock = NSLock()
+        var inspectCalls = 0
+        var topology = DisplayTopologySnapshot(
+            allOnlineIDs: [1, 42],
+            hasBuiltinActive: true,
+            activeExternalIDs: [42],
+            inactiveExternalIDs: [],
+            externalNames: ["Studio Display"],
+            mainDisplayID: 1
+        )
+        func inspectTopology(trackedDisabledIDs: Set<CGDirectDisplayID>) -> DisplayTopologySnapshot {
+            lock.withLock {
+                inspectCalls += 1
+                return topology
+            }
+        }
+        func setDisplaysEnabled(_ ids: [CGDirectDisplayID], enabled: Bool) -> [CGDirectDisplayID] { ids }
+        func sleepDisplaysNow() -> Bool { true }
+        func currentBootTimeSeconds() -> Int64 { 1_700_000_000 }
+    }
+    let countingBackend = CountingDisplayBackend()
+    let cachedCtrl = LiveDisplayPowerController(backend: countingBackend, topologyCacheTTL: 3.0)
+    _ = cachedCtrl.currentState(now: t0)
+    _ = cachedCtrl.currentState(now: t0.addingTimeInterval(0.5))
+    _ = cachedCtrl.currentState(now: t0.addingTimeInterval(2.9))
+    #expect(countingBackend.inspectCalls == 1, "repeated renders within 3s TTL must reuse cached topology")
+
+    // Advancing past 3s TTL refreshes topology once
+    _ = cachedCtrl.currentState(now: t0.addingTimeInterval(3.1))
+    #expect(countingBackend.inspectCalls == 2)
+
+    // Explicit `invalidateTopologyCache()` forces immediate re-probe on next call
+    cachedCtrl.invalidateTopologyCache()
+    _ = cachedCtrl.currentState(now: t0.addingTimeInterval(3.2))
+    #expect(countingBackend.inspectCalls == 3)
+
+    // Toggling external display immediately invalidates cache and bypasses cache during grace window
+    _ = cachedCtrl.toggleOrSleepExternalDisplay(now: t0.addingTimeInterval(3.3))
+    #expect(countingBackend.inspectCalls == 4)
+    _ = cachedCtrl.currentState(now: t0.addingTimeInterval(3.5))
+    #expect(countingBackend.inspectCalls == 5, "grace window must bypass topology cache to track WindowServer teardown")
+    cachedCtrl.shutdown()
+
+    // 2. Cold-start `!hasLiveDelta` outputs `"—"` (zero fake `0%` / `0 KB/s`) across Menu Bar, Popover, and Main Page
+    let coldSnap = MacSystemSnapshot(
+        timestamp: t0,
+        hasLiveDelta: false,
+        hardware: base.hardware,
+        cpu: CPUSnapshot(usagePercent: 0, perCoreUsage: [], load1: 1.2, load5: 1.1, load15: 1.0, logicalCores: 10),
+        memory: base.memory,
+        gpu: base.gpu,
+        network: NetworkSnapshot(interfaceName: "en0", interfaceDisplayName: "Wi-Fi", ipAddress: "192.168.1.10", rxBytesPerSec: 0, txBytesPerSec: 0),
+        diskIO: .zero,
+        disks: base.disks,
+        power: base.power,
+        sensors: base.sensors,
+        bluetoothDevices: base.bluetoothDevices,
+        topProcesses: [],
+        history: .empty
+    )
+    let coldMB = MacMonitorPresenter.menuBarPayload(snapshot: coldSnap, options: opts, locale: .zhHans, now: t0)
+    #expect(coldMB["compactText"] as? String == "—")
+    #expect(coldMB["standardText"] as? String == "↓— ↑—")
+    #expect(coldMB["gaugeFraction"] == nil)
+
+    let coldPop = MacMonitorPresenter.popoverDocument(snapshot: coldSnap, options: opts, hostCapabilities: .v280, now: t0)
+    let coldPopBlocks = try #require(coldPop["blocks"] as? [[String: Any]])
+    let coldPopHero = try #require(coldPopBlocks.first { ($0["id"] as? String) == "pop-hero" })
+    #expect(coldPopHero["value"] as? String == "—")
+    #expect(coldPopHero["unit"] == nil)
+    #expect(coldPopHero["sparkline"] == nil)
+    let coldPopCPU = try #require((coldPopBlocks.first { ($0["id"] as? String) == "pop-metrics" }?["items"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pm-cpu" })
+    #expect(coldPopCPU["value"] as? String == "—")
+    #expect(coldPopCPU["progress"] == nil)
+
+    let coldPage = MacMonitorPresenter.pageDocument(snapshot: coldSnap, options: opts, hostCapabilities: .v280, locale: .zhHans, now: t0)
+    let coldPageMetrics = try #require((coldPage["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-metrics" }?["items"] as? [[String: Any]])
+    let coldNet = try #require(coldPageMetrics.first { ($0["id"] as? String) == "m-net" })
+    #expect(coldNet["value"] as? String == "—")
+    #expect(coldNet["sparkline"] == nil)
+    let coldCPU = try #require(coldPageMetrics.first { ($0["id"] as? String) == "m-cpu" })
+    #expect(coldCPU["value"] as? String == "—")
+    #expect(coldCPU["sparkline"] == nil)
+
+    // 3. v2.8.1 Row 2 weight parity, coherent polarity, deduped memory detail, aligned lists, and wash peripherals
+    let richHistory = TelemetryHistorySnapshot(
+        netRx: [0.1, 0.5, 0.8], netTx: [0.05, 0.2, 0.3], cpu: [0.2, 0.4, 0.5], gpu: [0.1, 0.2, 0.3],
+        powerWatts: [0.2, 0.3, 0.4],
+        rawNetRxBytesPerSec: [500_000, 1_500_000, 3_000_000],
+        rawNetTxBytesPerSec: [100_000, 400_000, 800_000],
+        rawCPUPercent: [20, 40, 50],
+        rawGPUPercent: [10, 20, 30],
+        rawPowerWatts: [18.0, 24.0, 30.0],
+        sampleSpanSeconds: 180
+    )
+    let warnMem = MemorySnapshot(
+        usedBytes: 13_500_000_000, totalBytes: 16_000_000_000, usedFraction: 0.84,
+        appBytes: 7_000_000_000, wiredBytes: 3_500_000_000, compressedBytes: 3_000_000_000,
+        cachedBytes: 1_500_000_000, swapUsedBytes: 1_200_000_000, swapTotalBytes: 2_000_000_000,
+        pressureLabel: "偏高", pressureLevel: 2
+    )
+    let auditSnap = MacSystemSnapshot(
+        timestamp: t0,
+        hardware: base.hardware,
+        cpu: base.cpu,
+        memory: warnMem,
+        gpu: base.gpu,
+        network: base.network,
+        diskIO: base.diskIO,
+        disks: base.disks,
+        power: base.power, // desktop with systemPowerWatts: 4.8
+        sensors: base.sensors,
+        bluetoothDevices: [BluetoothDeviceSnapshot(name: "Magic Mouse", typeLabel: "鼠标", batteryPercent: 20, batteryDetail: nil, rssi: -55)],
+        topProcesses: base.topProcesses,
+        processCollectedAt: t0,
+        zombieCount: 2,
+        zombieParents: [ZombieParentSnapshot(pid: 88, name: "zsh", count: 2)],
+        history: richHistory,
+        localAIRuntimes: [LocalAIRuntimeSnapshot(id: "ollama", name: "Ollama", symbol: "cpu", port: 11434, rssBytes: 4_000_000_000, cpuPercent: 14.5)],
+        aiProcessFootprint: AIProcessFootprint(appCount: 1, totalRSSBytes: 4_000_000_000, totalCPUPercent: 14.5)
+    )
+
+    let page281 = MacMonitorPresenter.pageDocument(snapshot: auditSnap, options: opts, hostCapabilities: .v280, locale: .zhHans, now: t0)
+    let blocks281 = try #require(page281["blocks"] as? [[String: Any]])
+    #expect(blocks281.contains { ($0["type"] as? String) == "actions" } == false)
+
+    let metrics281 = try #require(blocks281.first { ($0["id"] as? String) == "page-metrics" }?["items"] as? [[String: Any]])
+    // Desktop m-power on v2.8.0+ uses compact segments (no tall 46pt sparkline stretching Row 2!)
+    let desktopPower = try #require(metrics281.first { ($0["id"] as? String) == "m-power" })
+    #expect(desktopPower["sparkline"] == nil)
+    #expect((desktopPower["visual"] as? [String: Any])?["form"] as? String == "segments")
+    #expect((desktopPower["visual"] as? [String: Any])?["segments"] as? String == "auto")
+    #expect((desktopPower["progress"] as? Double) != nil)
+
+    // Memory pressure 2 has coherent `warning` polarity AND omits duplicate Swap from `m-mem.detail` when composition renders
+    let mem281 = try #require(metrics281.first { ($0["id"] as? String) == "m-mem" })
+    #expect(mem281["tone"] as? String == "warning")
+    #expect(mem281["badgeTone"] as? String == "warning")
+    #expect((mem281["detail"] as? String)?.contains("Swap") == false)
+
+    // Local AI keeps single aligned right column (no `secondaryValue`) and folds CPU into `subtitle`
+    let localAIRow = try #require((blocks281.first { ($0["id"] as? String) == "page-local-ai" }?["rows"] as? [[String: Any]])?.first)
+    #expect(localAIRow["secondaryValue"] == nil)
+    #expect((localAIRow["subtitle"] as? String)?.contains("CPU 15%") == true)
+
+    // Zombie row aligns `secondaryValue: "Z 状态"` and stays quiet (no badge) when count < 5
+    let procRows281 = try #require(blocks281.first { ($0["id"] as? String) == "page-processes" }?["rows"] as? [[String: Any]])
+    let zombieRow = try #require(procRows281.first { ($0["id"] as? String) == "proc-zombies" })
+    #expect(zombieRow["secondaryValue"] as? String == "Z 状态")
+    #expect(zombieRow["badge"] == nil)
+
+    // Peripherals Bluetooth row adopts `wash` on v2.8.0+
+    let periphRows281 = try #require(blocks281.first { ($0["id"] as? String) == "page-peripherals" }?["rows"] as? [[String: Any]])
+    let btRow281 = try #require(periphRows281.first { ($0["id"] as? String) == "bt-Magic Mouse" })
+    #expect((btRow281["visual"] as? [String: Any])?["form"] as? String == "wash")
+
+    // Popover: 28pt `pop-hero` omits bottom `scale.labels`, `pm-mem` & `pm-bt` have coherent warning polarity,
+    // and zero-BT desktop `pm-power` has `track` + `progress` matching `pm-disk` height!
+    let pop281 = MacMonitorPresenter.popoverDocument(snapshot: auditSnap, options: opts, hostCapabilities: .v280, now: t0)
+    let pop281Blocks = try #require(pop281["blocks"] as? [[String: Any]])
+    let pop281Hero = try #require(pop281Blocks.first { ($0["id"] as? String) == "pop-hero" })
+    let pop281Scale = try #require((pop281Hero["visual"] as? [String: Any])?["scale"] as? [String: Any])
+    #expect(pop281Scale["labels"] == nil, "28pt popover waveform must omit cramped bottom time labels")
+    let pop281Metrics = try #require(pop281Blocks.first { ($0["id"] as? String) == "pop-metrics" }?["items"] as? [[String: Any]])
+    let popMem281 = try #require(pop281Metrics.first { ($0["id"] as? String) == "pm-mem" })
+    #expect(popMem281["tone"] as? String == "warning")
+    let popBT281 = try #require(pop281Metrics.first { ($0["id"] as? String) == "pm-bt" })
+    #expect(popBT281["tone"] as? String == "warning")
+
+    let zeroBTDesktopSnap = MacSystemSnapshot(
+        timestamp: t0, hardware: base.hardware, cpu: base.cpu, memory: base.memory, gpu: base.gpu,
+        network: base.network, diskIO: base.diskIO, disks: base.disks, power: base.power,
+        sensors: base.sensors, bluetoothDevices: [], topProcesses: base.topProcesses, history: richHistory
+    )
+    let popDesktop281 = MacMonitorPresenter.popoverDocument(snapshot: zeroBTDesktopSnap, options: opts, hostCapabilities: .v280, now: t0)
+    let popDesktopMetrics = try #require((popDesktop281["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-metrics" }?["items"] as? [[String: Any]])
+    let popDesktopPower = try #require(popDesktopMetrics.first { ($0["id"] as? String) == "pm-power" })
+    #expect((popDesktopPower["visual"] as? [String: Any])?["form"] as? String == "track")
+    #expect((popDesktopPower["progress"] as? Double) != nil)
+
+    // AI Storage expand row copy deduplication ("其余 N 项..." + "展开全部")
+    let sevenStorageItems: [AIStorageGovernanceItem] = (1...7).map { i in
+        AIStorageGovernanceItem(
+            id: "s-\(i)", category: .codexSessions, titleZh: "项 \(i)", titleEn: "Item \(i)",
+            detailZh: "详情", detailEn: "Detail", symbol: "doc.text",
+            bytes: 100_000_000, itemCount: 1, rootPath: "/tmp/s\(i)", actionMode: .cleanableWhole
+        )
+    }
+    let stBlocks = MacMonitorPresenter.aiStorageGovernanceBlocks(
+        state: AIStorageGovernanceUIState(items: sevenStorageItems),
+        expanded: false, supportsFormAction: true, supportsWashRows: true, locale: .zhHans, now: t0
+    )
+    let stRows = try #require((stBlocks.first { ($0["id"] as? String) == "page-ai-storage" })?["rows"] as? [[String: Any]])
+    let expandRow = try #require(stRows.first { ($0["id"] as? String) == "ai-storage-toggle-expand" })
+    #expect((expandRow["title"] as? String)?.contains("其余 2 项") == true)
+    #expect((expandRow["action"] as? [String: Any])?["title"] as? String == "展开全部")
 }

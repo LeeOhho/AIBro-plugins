@@ -236,14 +236,29 @@ public final class MacMonitorServer: @unchecked Sendable {
                 }
             }
             if enableTimer {
-                // Warm process table asynchronously right after handshake so first popover/page render is < 8ms
+                // Warm process table asynchronously right after handshake so first popover/page render is < 10ms.
+                // Coalesce startup invalidation with the +0.85s live-delta warm-up push instead of bursting twice.
                 collector.triggerProcessRefreshAsync(minAgeSeconds: 0) { [weak self] in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     self.workQueue.async { [weak self] in
-                        self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: false)
+                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        let curOpts = self.currentOptions()
+                        let nowAfter = Date.now
+                        let refreshed = self.collector.collect(
+                            mode: .fast,
+                            processSort: curOpts.processSort,
+                            context: TelemetryCollectionContext(isUIActive: true, menuBarMetric: curOpts.menuBarMetric)
+                        )
+                        self.stateLock.withLock {
+                            self.latestSnapshot = refreshed
+                            self.latestSnapshotAt = nowAfter
+                        }
+                        if self.collector.hasLiveDeltaSample {
+                            self.refreshAndPush(now: nowAfter, forceProcesses: false, forceInvalidate: false)
+                        }
                     }
                 }
-                // Warm-up push ~0.85s after startup for live CPU/network/disk deltas
+                // Single unified warm-up push ~0.85s after startup once live CPU/network/disk deltas + processes are ready
                 workQueue.asyncAfter(deadline: .now() + 0.85) { [weak self] in
                     self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
                 }
@@ -256,7 +271,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 workQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     self.aiStorage.refreshIfNeeded(now: .now, force: false) { [weak self] state in
-                        guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        guard let self, !state.isScanning, !state.items.isEmpty, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                         self.requestUIInvalidate(target: "page")
                     }
                 }
@@ -347,6 +362,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
             if forceRefresh {
                 collector.triggerSlowCacheRefresh()
+                displayPower.invalidateTopologyCache()
             }
             if enableTimer {
                 aiStorage.refreshIfNeeded(now: now, force: forceRefresh) { [weak self] state in
@@ -672,6 +688,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 let resorted = collector.sortCachedProcesses(sortBy: opts.processSort, limit: 8)
                 snap = MacSystemSnapshot(
                     timestamp: existing.timestamp,
+                    hasLiveDelta: existing.hasLiveDelta,
                     hardware: existing.hardware,
                     cpu: existing.cpu,
                     memory: existing.memory,
@@ -866,8 +883,9 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
 
         // Stale-while-revalidate: never synchronously block `popover.render`/`page.render` on `/bin/ps`
-        // once an initial process sample exists (unless explicit `forceRefresh` was requested).
-        let canServeAsyncProcesses = !forceRefresh && enableTimer && processAge < .infinity
+        // (including on cold startup, where handshake already kicked off `triggerProcessRefreshAsync`),
+        // unless explicit `forceRefresh` was requested or timer-off deterministic unit tests are running.
+        let canServeAsyncProcesses = !forceRefresh && enableTimer
         let mode: TelemetryCollectionMode = (forceRefresh || (!canServeAsyncProcesses && processAge >= 5.0)) ? .withProcesses : .fast
         let context = TelemetryCollectionContext(isUIActive: true, menuBarMetric: options.menuBarMetric)
         let fresh = collector.collect(mode: mode, processSort: options.processSort, context: context)
@@ -957,16 +975,34 @@ public final class MacMonitorServer: @unchecked Sendable {
         let procAge = collector.processSnapshotAge(now: now)
 
         let mode: TelemetryCollectionMode
+        let asyncProcessMinAge: TimeInterval?
         if forceProcesses {
             mode = .withProcesses
+            asyncProcessMinAge = nil
         } else if displayAsleep {
             mode = .fast
+            asyncProcessMinAge = nil
+        } else if enableTimer {
+            // Never block `workQueue` on synchronous `/bin/ps` during live timer ticks so user `page.action`
+            // clicks queued behind a tick still answer in <5ms.
+            mode = .fast
+            if uiActive {
+                let threshold = max(5.0, opts.refreshSeconds * 1.5)
+                asyncProcessMinAge = procAge >= threshold ? threshold : nil
+            } else if opts.runawayProcessAlert {
+                asyncProcessMinAge = procAge >= 25.0 ? 25.0 : nil
+            } else {
+                asyncProcessMinAge = nil
+            }
         } else if uiActive {
             mode = procAge >= max(5.0, opts.refreshSeconds * 1.5) ? .withProcesses : .fast
+            asyncProcessMinAge = nil
         } else if opts.runawayProcessAlert {
             mode = procAge >= 25.0 ? .withProcesses : .fast
+            asyncProcessMinAge = nil
         } else {
             mode = .fast
+            asyncProcessMinAge = nil
         }
 
         let context = TelemetryCollectionContext(isUIActive: uiActive || forceInvalidate, menuBarMetric: opts.menuBarMetric)
@@ -974,6 +1010,37 @@ public final class MacMonitorServer: @unchecked Sendable {
         stateLock.withLock {
             latestSnapshot = snap
             latestSnapshotAt = now
+        }
+
+        if let minAge = asyncProcessMinAge, !busy {
+            collector.triggerProcessRefreshAsync(minAgeSeconds: minAge) { [weak self] in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    let nowAfter = Date.now
+                    let (curOpts, pAt, popAt) = self.stateLock.withLock {
+                        (self.options, self.lastPageRenderAt, self.lastPopoverRenderAt)
+                    }
+                    let pRecent = nowAfter.timeIntervalSince(pAt) <= 20.0
+                    let popRecent = nowAfter.timeIntervalSince(popAt) <= 20.0
+                    let refreshed = self.collector.collect(
+                        mode: .fast,
+                        processSort: curOpts.processSort,
+                        context: TelemetryCollectionContext(isUIActive: pRecent || popRecent, menuBarMetric: curOpts.menuBarMetric)
+                    )
+                    self.stateLock.withLock {
+                        self.latestSnapshot = refreshed
+                        self.latestSnapshotAt = nowAfter
+                    }
+                    if pRecent && popRecent {
+                        self.requestUIInvalidate(target: "all")
+                    } else if pRecent {
+                        self.requestUIInvalidate(target: "page")
+                    } else if popRecent {
+                        self.requestUIInvalidate(target: "popover")
+                    }
+                }
+            }
         }
 
         displayPower.evaluateSafetyGuards(power: snap.power, thermal: snap.cpu.thermalState, now: now)

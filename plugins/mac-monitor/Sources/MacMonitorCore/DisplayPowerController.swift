@@ -781,11 +781,13 @@ public protocol DisplayPowerControlling: AnyObject, Sendable {
     func toggleKeepAwake(now: Date) -> DisplayPowerActionResult
     func evaluateSafetyGuards(power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date)
     func toggleOrSleepExternalDisplay(now: Date) -> DisplayPowerActionResult
+    func invalidateTopologyCache()
     func shutdown()
 }
 
 public extension DisplayPowerControlling {
     func configureDataDirectory(_ path: String?) {}
+    func invalidateTopologyCache() {}
 }
 
 // MARK: - Boot-Scoped Persistence Record for Session-Disabled External Displays
@@ -814,11 +816,22 @@ private struct PersistedDisabledDisplayRecord: Codable, Sendable {
 
 // MARK: - Native IOKit & CoreGraphics Implementation (Zero Subprocess Keep-Awake, Zero Root)
 
+private func macMonitorDisplayReconfigurationCallback(
+    _ display: CGDirectDisplayID,
+    _ flags: CGDisplayChangeSummaryFlags,
+    _ userInfo: UnsafeMutableRawPointer?
+) {
+    guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
+    let controller = Unmanaged<LiveDisplayPowerController>.fromOpaque(userInfo).takeUnretainedValue()
+    controller.invalidateTopologyCache()
+}
+
 public final class LiveDisplayPowerController: DisplayPowerControlling, @unchecked Sendable {
     private let lock = NSLock()
     private let backend: any DisplayHardwareBackend
     private let disableGraceSeconds: TimeInterval
     private let enableGraceSeconds: TimeInterval
+    private let topologyCacheTTL: TimeInterval
 
     private var keepAwakeEnabled = false
     private var assertionID: IOPMAssertionID = 0
@@ -832,18 +845,43 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     private var lastEnabledAt: Date?
     private var persistenceFileURL: URL?
 
+    // Short-TTL topology cache eliminates ~15–18ms synchronous CoreGraphics/IORegistry scans on every
+    // `menubar.render`, `popover.render`, `page.render`, and `page.action` call while staying fresh
+    // via 3s TTL, explicit invalidation on toggles/forceRefresh, grace-window bypass, and CG callback.
+    private var cachedTopology: DisplayTopologySnapshot?
+    private var cachedTopologyAt: Date = .distantPast
+    private var cachedTopologyTrackedIDs: Set<CGDirectDisplayID> = []
+    private var reconfigCallbackRegistered = false
+
     public init(
         backend: any DisplayHardwareBackend = LiveDisplayHardwareBackend(),
         disableGraceSeconds: TimeInterval = 2.5,
-        enableGraceSeconds: TimeInterval = 2.0
+        enableGraceSeconds: TimeInterval = 2.0,
+        topologyCacheTTL: TimeInterval? = nil
     ) {
         self.backend = backend
         self.disableGraceSeconds = max(0, disableGraceSeconds)
         self.enableGraceSeconds = max(0, enableGraceSeconds)
+        let resolvedTTL = max(0, topologyCacheTTL ?? (backend is LiveDisplayHardwareBackend ? 3.0 : 0.0))
+        self.topologyCacheTTL = resolvedTTL
+        if resolvedTTL > 0 && backend is LiveDisplayHardwareBackend {
+            let ptr = Unmanaged.passUnretained(self).toOpaque()
+            if CGDisplayRegisterReconfigurationCallback(macMonitorDisplayReconfigurationCallback, ptr) == .success {
+                reconfigCallbackRegistered = true
+            }
+        }
     }
 
     deinit {
         shutdown()
+    }
+
+    public func invalidateTopologyCache() {
+        lock.withLock {
+            cachedTopology = nil
+            cachedTopologyAt = .distantPast
+            cachedTopologyTrackedIDs = []
+        }
     }
 
     public func configureDataDirectory(_ path: String?) {
@@ -875,6 +913,9 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 sessionDisabledNames = rec.displayNames
                 expectedTotalExternalCount = rec.expectedTotalExternalCount ?? rec.displayIDs.count
                 lastDisabledAt = rec.disabledAt
+                cachedTopology = nil
+                cachedTopologyAt = .distantPast
+                cachedTopologyTrackedIDs = []
             }
             return false
         }
@@ -885,8 +926,45 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func currentState(now: Date = .now) -> DisplayPowerState {
-        let trackedSnapshot = lock.withLock { Set(sessionDisabledExternalIDs) }
-        let topology = backend.inspectTopology(trackedDisabledIDs: trackedSnapshot)
+        let (trackedSnapshot, withinAnyGrace, reusableTopology): (Set<CGDirectDisplayID>, Bool, DisplayTopologySnapshot?) = lock.withLock {
+            let tracked = Set(sessionDisabledExternalIDs)
+            let disableGrace: Bool = {
+                guard let disabledAt = lastDisabledAt else { return false }
+                let delta = now.timeIntervalSince(disabledAt)
+                return delta >= -1.0 && delta < disableGraceSeconds
+            }()
+            let enableGrace: Bool = {
+                guard let enabledAt = lastEnabledAt else { return false }
+                let delta = now.timeIntervalSince(enabledAt)
+                return delta >= -1.0 && delta < enableGraceSeconds
+            }()
+            let inGrace = disableGrace || enableGrace
+            if topologyCacheTTL > 0,
+               !inGrace,
+               let cached = cachedTopology,
+               cachedTopologyTrackedIDs == tracked {
+                let age = now.timeIntervalSince(cachedTopologyAt)
+                if age >= -0.5 && age < topologyCacheTTL {
+                    return (tracked, inGrace, cached)
+                }
+            }
+            return (tracked, inGrace, nil)
+        }
+
+        let topology: DisplayTopologySnapshot
+        if let reusableTopology {
+            topology = reusableTopology
+        } else {
+            let fresh = backend.inspectTopology(trackedDisabledIDs: trackedSnapshot)
+            if topologyCacheTTL > 0 && !withinAnyGrace {
+                lock.withLock {
+                    cachedTopology = fresh
+                    cachedTopologyAt = now
+                    cachedTopologyTrackedIDs = trackedSnapshot
+                }
+            }
+            topology = fresh
+        }
 
         var shouldPersistChange = false
         let state: DisplayPowerState = lock.withLock {
@@ -1054,6 +1132,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func toggleOrSleepExternalDisplay(now: Date = .now) -> DisplayPowerActionResult {
+        invalidateTopologyCache()
         let trackedSnapshot = lock.withLock { Set(sessionDisabledExternalIDs) }
         let topology = backend.inspectTopology(trackedDisabledIDs: trackedSnapshot)
 
@@ -1168,6 +1247,20 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func shutdown() {
+        let shouldUnregister: Bool = lock.withLock {
+            let wasRegistered = reconfigCallbackRegistered
+            reconfigCallbackRegistered = false
+            cachedTopology = nil
+            cachedTopologyAt = .distantPast
+            cachedTopologyTrackedIDs = []
+            return wasRegistered
+        }
+        if shouldUnregister {
+            CGDisplayRemoveReconfigurationCallback(
+                macMonitorDisplayReconfigurationCallback,
+                Unmanaged.passUnretained(self).toOpaque()
+            )
+        }
         // Never leave a user's external monitor video-disabled after the plugin
         // goes away: quitting, disabling or updating the plugin would otherwise
         // leave a black screen with no in-app way back.

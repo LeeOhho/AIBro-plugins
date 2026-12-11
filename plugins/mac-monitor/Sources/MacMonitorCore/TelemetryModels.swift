@@ -750,6 +750,7 @@ public struct AIProcessFootprint: Sendable, Equatable {
 
 public struct MacSystemSnapshot: Sendable, Equatable {
     public let timestamp: Date
+    public let hasLiveDelta: Bool
     public let hardware: HardwareSnapshot
     public let cpu: CPUSnapshot
     public let memory: MemorySnapshot
@@ -771,6 +772,7 @@ public struct MacSystemSnapshot: Sendable, Equatable {
 
     public init(
         timestamp: Date,
+        hasLiveDelta: Bool = true,
         hardware: HardwareSnapshot = HardwareSnapshot(),
         cpu: CPUSnapshot,
         memory: MemorySnapshot,
@@ -791,6 +793,7 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         aiProcessFootprint: AIProcessFootprint = .empty
     ) {
         self.timestamp = timestamp
+        self.hasLiveDelta = hasLiveDelta
         self.hardware = hardware
         self.cpu = cpu
         self.memory = memory

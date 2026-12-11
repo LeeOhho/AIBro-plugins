@@ -243,10 +243,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             (cachedDisks, lastDisksCollectAt, cachedBluetooth, lastBluetoothCollectAt, cachedSMCReading, lastSMCCollectAt, hasKnownBattery)
         }
 
-        let needFreshDisks = context.isUIActive
-            || context.menuBarMetric == "disk"
-            || prevDisks.isEmpty
-            || now.timeIntervalSince(prevDiskAt) >= 60.0
+        let diskTTL: TimeInterval = (context.isUIActive || context.menuBarMetric == "disk") ? 2.0 : 60.0
+        let needFreshDisks = prevDisks.isEmpty || now.timeIntervalSince(prevDiskAt) >= diskTTL
         let disks: [DiskSnapshot]
         if needFreshDisks {
             let fresh = collectDisksFast()
@@ -259,10 +257,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             disks = prevDisks
         }
 
-        let needFreshSMC = context.isUIActive
-            || context.menuBarMetric == "power"
-            || knownBattery
-            || now.timeIntervalSince(prevSMCAt) >= 30.0
+        let smcTTL: TimeInterval = (context.isUIActive || context.menuBarMetric == "power" || knownBattery) ? 1.5 : 30.0
+        let needFreshSMC = now.timeIntervalSince(prevSMCAt) >= smcTTL
         let smcReading: (sensors: SensorThermalSnapshot, desktopWatts: Double?)
         if needFreshSMC {
             let fresh = smcClient.readTelemetry()
@@ -294,10 +290,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             triggerPowerInfoRefreshIfNeeded(force: false)
         }
 
-        let needFreshBT = context.isUIActive
-            || context.menuBarMetric == "bluetooth"
-            || prevBT.isEmpty
-            || now.timeIntervalSince(prevBTAt) >= 30.0
+        let btTTL: TimeInterval = (context.isUIActive || context.menuBarMetric == "bluetooth") ? 2.5 : 30.0
+        let needFreshBT = prevBTAt == .distantPast || now.timeIntervalSince(prevBTAt) >= btTTL
         let bluetooth: [BluetoothDeviceSnapshot]
         if needFreshBT {
             let fresh = collectBluetoothDevices()
@@ -355,8 +349,10 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         )
         let aiProcessFootprint = TelemetryAlgorithms.computeAIProcessFootprint(from: allProcs)
 
+        let measuredLiveDelta = lock.withLock { hasMeasuredLiveDelta }
         return MacSystemSnapshot(
             timestamp: now,
+            hasLiveDelta: measuredLiveDelta,
             hardware: hardware,
             cpu: cpu,
             memory: memory,
