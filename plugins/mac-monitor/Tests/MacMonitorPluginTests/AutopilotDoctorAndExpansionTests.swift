@@ -709,3 +709,148 @@ func autopilotAndInstantToolchainInventory() throws {
     #expect(recordedProbeTimestamp == true)
     #expect(cleanAutopilot.currentState().autoCleanRuns == 0)
 }
+
+@Test("LocalDoctorProbe ignores disabled TOML/JSON MCPs, resolves Codex computer-use relative paths, parses multi-line TOML & JSONC, and skips inactive provider profiles")
+func localDoctorZeroFalsePositivesOnRealWorldConfigs() throws {
+    let fakeHome = try makeAutopilotTempDir("doctor-no-fp")
+    defer { try? FileManager.default.removeItem(at: fakeHome) }
+    let fm = FileManager.default
+
+    let binDir = fakeHome.appendingPathComponent("bin", isDirectory: true)
+    try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+    let npxExe = binDir.appendingPathComponent("npx")
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: npxExe)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: npxExe.path)
+
+    // 1. Real-world Codex `~/.codex/config.toml`:
+    //    - `computer-use` with relative path `./Codex Computer Use.app/...` and `enabled = false` AFTER `command`
+    //    - `computer-use-active` with relative path `./Codex Computer Use.app/...` and `enabled = true`, binary living in `~/.codex/computer-use-active/`
+    //    - multi-line `args = [\n ... \n]`, multi-line `"""..."""` developer_instructions, quoted project keys, `.env` sub-table
+    //    - inactive `[model_providers.ollama]` (`127.0.0.1:11434`) while `model_provider = "openai"`
+    //    - on-demand HTTP MCP `figma` (`http://127.0.0.1:3845/mcp`) when Figma is closed
+    let codexDir = fakeHome.appendingPathComponent(".codex", isDirectory: true)
+    let activeAppBinDir = codexDir
+        .appendingPathComponent("computer-use-active/Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS", isDirectory: true)
+    try fm.createDirectory(at: activeAppBinDir, withIntermediateDirectories: true)
+    let skyClient = activeAppBinDir.appendingPathComponent("SkyComputerUseClient")
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: skyClient)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: skyClient.path)
+
+    let codexTOML = """
+    model = "gpt-5.4"
+    model_provider = "openai"
+    developer_instructions = \"\"\"
+    Always run unit tests first.
+    Keep changes focused.
+    \"\"\"
+
+    [projects."/Users/demo/Desktop/work/app=v2"]
+    trust_level = "trusted"
+
+    [model_providers.ollama]
+    name = "Ollama"
+    base_url = "http://127.0.0.1:11434/v1"
+
+    [mcp_servers.computer-use]
+    command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+    enabled = false
+
+    [mcp_servers.computer-use-active]
+    command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+    enabled = true
+
+    [mcp_servers.playwright]
+    command = "npx"
+    args = [
+      "-y",
+      "@playwright/mcp@latest",
+      "--headless",
+    ]
+
+    [mcp_servers.playwright.env]
+    command = "/nonexistent/env/var/must/not/override/server/command"
+    url = "http://127.0.0.1:19999"
+
+    [mcp_servers.figma]
+    url = "http://127.0.0.1:3845/mcp"
+    """
+    try Data(codexTOML.utf8).write(to: codexDir.appendingPathComponent("config.toml"))
+
+    // 2. OpenCode `~/.config/opencode/opencode.json` with JSONC comments, trailing commas, direct `"mcp"` map, and `enabled: false`
+    let openCodeDir = fakeHome.appendingPathComponent(".config/opencode", isDirectory: true)
+    try fm.createDirectory(at: openCodeDir, withIntermediateDirectories: true)
+    let openCodeJSONC = """
+    {
+      // OpenCode supports JSONC comments & trailing commas
+      "$schema": "https://opencode.ai/config.json",
+      "mcp": {
+        "disabled-broken": {
+          "type": "local",
+          "command": ["/definitely/missing/binary"],
+          "enabled": false,
+        },
+        "active-npx": {
+          "type": "local",
+          "command": ["npx", "-y", "some-mcp"],
+          "enabled": true,
+        },
+      },
+    }
+    """
+    try Data(openCodeJSONC.utf8).write(to: openCodeDir.appendingPathComponent("opencode.json"))
+
+    // 3. Claude Code `~/.claude.json` with `disabledMcpServers` array, `${CLAUDE_PLUGIN_ROOT}` variable, and workspace-relative `.venv/bin/python`
+    let claudeGlobalJSON = """
+    {
+      "disabledMcpServers": ["toggled-off-server"],
+      "mcpServers": {
+        "toggled-off-server": {
+          "command": "/deleted/nvm/node/v18/bin/npx"
+        },
+        "plugin-templated": {
+          "command": "${CLAUDE_PLUGIN_ROOT}/bin/mcp-helper"
+        },
+        "workspace-relative": {
+          "command": ".venv/bin/python"
+        }
+      }
+    }
+    """
+    try Data(claudeGlobalJSON.utf8).write(to: fakeHome.appendingPathComponent(".claude.json"))
+
+    let proxyOff = ProxySnapshot(enabled: false, kind: "None", host: "", isTunnel: false)
+    let doc = LocalDoctorProbe.inspect(
+        homeDirectory: fakeHome,
+        proxy: proxyOff,
+        hasActiveLocalAIRuntime: false,
+        environment: ["HTTP_PROXY": "http://127.0.0.1:7890"], // No active local AI runtime -> must NOT warn NO_PROXY
+        searchDirectories: [binDir.path],
+        portChecker: { _ in false }
+    )
+
+    #expect(doc.corruptedConfigFiles.isEmpty)
+    #expect(doc.brokenMCPCommands.isEmpty)
+    #expect(doc.deadLocalGateways.isEmpty)
+    #expect(doc.noProxyLoopbackHijack == false)
+    // Active MCPs: computer-use-active (1) + playwright (1) + figma (1) + active-npx (1) + plugin-templated (1) + workspace-relative (1) = 6
+    #expect(doc.configuredMCPCount == 6)
+
+    // Verify explicit `cwd` pointing to a directory where the relative binary is genuinely missing DOES report broken MCP
+    let explicitBrokenTOML = """
+    [mcp_servers.broken-explicit-cwd]
+    command = "./missing-client"
+    cwd = "\(codexDir.path)"
+    enabled = true
+    """
+    try Data(explicitBrokenTOML.utf8).write(to: codexDir.appendingPathComponent("config.toml"))
+    let docBroken = LocalDoctorProbe.inspect(
+        homeDirectory: fakeHome,
+        proxy: proxyOff,
+        hasActiveLocalAIRuntime: false,
+        environment: [:],
+        searchDirectories: [binDir.path],
+        portChecker: { _ in false }
+    )
+    #expect(docBroken.brokenMCPCommands.count == 1)
+    #expect(docBroken.brokenMCPCommands.first?.serverName == "broken-explicit-cwd")
+}

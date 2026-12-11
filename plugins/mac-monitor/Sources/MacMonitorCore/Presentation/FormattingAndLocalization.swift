@@ -41,7 +41,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.3.0"
+    public static let pluginVersion = "2.3.1"
 
     internal static func formatISO8601(_ date: Date) -> String {
         date.formatted(.iso8601)
