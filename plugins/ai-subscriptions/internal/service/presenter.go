@@ -134,6 +134,7 @@ func (e *Engine) RenderPage() PageDocument {
 	if e.refreshFactoryLocalActive(false) {
 		e.pushMenuBarIfChanged()
 		e.pushBadgeIfChanged()
+		e.invalidateUI("popover", false)
 	}
 	e.mu.RLock()
 	st := e.displayStateLocked()
@@ -282,14 +283,21 @@ func buildSubscriptionCards(
 	factoryView := resolveFactoryView(st, opts, en)
 	for _, ls := range visibleLocalSubscriptions(st, opts, en) {
 		if ls.ID == store.FactoryLocalID {
-			card := factorySummary(ls, supportsRings, compact, factoryView.FollowingActive, en)
+			card := factorySummaryWithMode(ls, supportsRings, compact, factoryView.FollowingActive, factoryView.ManualOverride, en)
 			if st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID {
 				card.Badge, card.BadgeTone = tr(en, "盯盘", "Pinned"), "accent"
-				if factoryView.FollowingActive && !strings.Contains(card.Detail, tr(en, "使用中", "Active")) {
-					if card.Detail != "" {
-						card.Detail = tr(en, "使用中 · ", "Active · ") + card.Detail
+				marker := ""
+				if factoryView.FollowingActive {
+					marker = tr(en, "使用中", "Active")
+				} else if factoryView.ManualOverride {
+					marker = tr(en, "手动", "Manual")
+				}
+				if marker != "" && !strings.Contains(card.Detail, marker) {
+					detail := strings.Replace(card.Detail, "Droid Core ", "Core ", 1)
+					if detail != "" {
+						card.Detail = marker + " · " + detail
 					} else {
-						card.Detail = tr(en, "使用中", "Active")
+						card.Detail = marker
 					}
 				}
 			}
@@ -2033,6 +2041,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	if e.refreshFactoryLocalActive(false) {
 		e.pushMenuBarIfChanged()
 		e.pushBadgeIfChanged()
+		e.invalidateUI("page", false)
 	}
 	e.mu.RLock()
 	st := e.displayStateLocked()
@@ -2041,7 +2050,11 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	supportsVisual := e.hostCapabilities["ui.visual"]
 	activity := e.snapshotActivityLocked()
 	en := isEnglishLocale(e.locale)
+	factoryPinUntil := e.factoryPopoverPinUntil
 	e.mu.RUnlock()
+
+	fView := resolveFactoryView(st, opts, en)
+	promoteFactory := fView.ManualOverride || (!factoryPinUntil.IsZero() && e.now().Before(factoryPinUntil))
 
 	blocks := make([]UIBlock, 0, 4)
 
@@ -2059,7 +2072,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		// Fit cleanly into host v2.7.x 380pt one-screen budget (<= 460pt recommended, <= 516pt zero-scroll):
 		// top 4 prioritized Bento cards (~198pt) + optional compact overflow list (<= 4 single-line rows, ~150pt)
 		// + quick action bar (28pt) = <= 392pt zero-scroll.
-		selectedCards, overflowCards := partitionPopoverMetricCards(metricCards, st, 4)
+		selectedCards, overflowCards := partitionPopoverMetricCardsWithPromote(metricCards, st, 4, promoteFactory)
 		if supportsRings && len(selectedCards) > 1 {
 			selectedCards = orderRingCardsFirst(selectedCards)
 		}
@@ -2095,7 +2108,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Style:       "secondary",
 		})
 	}
-	if fView := resolveFactoryView(st, opts, en); len(fView.Accounts) > 1 {
+	if len(fView.Accounts) > 1 {
 		quickActions = append(quickActions, factorySwitchAction(fView, en))
 	}
 	if len(quickActions) > 0 {
@@ -2147,7 +2160,7 @@ func buildPopoverOverflowList(overflow []UIMetricItem, en bool) UIBlock {
 			BadgeTone: tone,
 			State:     item.State,
 		}
-		if item.Badge != "" && item.Badge != row.Value && (item.BadgeTone == "warning" || item.BadgeTone == "critical" || item.BadgeTone == "accent") {
+		if item.Badge != "" && item.Badge != row.Value && (item.BadgeTone == "warning" || item.BadgeTone == "critical" || item.BadgeTone == "accent" || item.ID == "card-local-"+store.FactoryLocalID) {
 			row.Badge = item.Badge
 			row.BadgeTone = item.BadgeTone
 		}
@@ -2177,6 +2190,10 @@ func selectPopoverMetricCards(cards []UIMetricItem, st store.State, limit int) [
 }
 
 func partitionPopoverMetricCards(cards []UIMetricItem, st store.State, limit int) ([]UIMetricItem, []UIMetricItem) {
+	return partitionPopoverMetricCardsWithPromote(cards, st, limit, st.Factory.FollowMode == store.FactoryFollowManual)
+}
+
+func partitionPopoverMetricCardsWithPromote(cards []UIMetricItem, st store.State, limit int, promoteFactory bool) ([]UIMetricItem, []UIMetricItem) {
 	if len(cards) <= limit {
 		return cards, nil
 	}
@@ -2199,7 +2216,7 @@ func partitionPopoverMetricCards(cards []UIMetricItem, st store.State, limit int
 	items := make([]ranked, 0, len(cards))
 	for i, c := range cards {
 		tier := 3
-		if isFocusedCard(c) {
+		if isFocusedCard(c) || (promoteFactory && c.ID == "card-local-"+store.FactoryLocalID) {
 			tier = 0
 		} else if c.Tone == "critical" || c.BadgeTone == "critical" {
 			tier = 1
@@ -2274,7 +2291,10 @@ func countSwitchableFocusTargets(st store.State, opts Options) int {
 // MARK: - Menu Bar Payload (`menubar.render` & `host.menubar.push`)
 
 func (e *Engine) RenderMenuBar() MenuBarPayload {
-	e.refreshFactoryLocalActive(false)
+	if e.refreshFactoryLocalActive(false) {
+		e.pushBadgeIfChanged()
+		e.invalidateUI("all", false)
+	}
 	e.mu.RLock()
 	st := e.displayStateLocked()
 	opts := e.options

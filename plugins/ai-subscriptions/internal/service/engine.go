@@ -69,6 +69,7 @@ type editTarget struct {
 const (
 	hostScheduleRefreshID    = "quota-refresh"
 	invalidateCoalesceWindow = 180 * time.Millisecond
+	factoryPopoverPinWindow  = 10 * time.Minute
 )
 
 // ScheduleFiredEvent carries host v2.0.0+ / v2.7.1+ plugin.scheduleFired metadata.
@@ -92,6 +93,7 @@ type Engine struct {
 	factoryMu           sync.Mutex // serialize Factory vault and metadata commits, never network probes
 	busyFactory         map[string]bool
 	factoryActiveAt     time.Time
+	factoryPopoverPinUntil time.Time
 	now                 func() time.Time
 
 	mu                   sync.RWMutex
@@ -203,7 +205,11 @@ func (e *Engine) refreshFactoryLocalActive(force bool) bool {
 
 	next := reader()
 	e.mu.Lock()
-	changed := !sameFactoryActiveSession(e.state.Factory.LocalActive, next)
+	prevActive := e.state.Factory.LocalActive
+	changed := !sameFactoryActiveSession(prevActive, next)
+	if prevActive != nil && next != nil && prevActive.Identity != next.Identity {
+		e.factoryPopoverPinUntil = now.Add(factoryPopoverPinWindow)
+	}
 	e.state.Factory.LocalActive = next
 	e.factoryActiveAt = now
 	e.mu.Unlock()
@@ -894,6 +900,9 @@ func (e *Engine) pushPageProgress() {
 }
 
 func (e *Engine) pushMenuBarIfChanged() {
+	if e.host == nil {
+		return
+	}
 	mb := e.RenderMenuBar()
 	raw, err := json.Marshal(mb)
 	sig := string(raw)
@@ -908,6 +917,9 @@ func (e *Engine) pushMenuBarIfChanged() {
 }
 
 func (e *Engine) pushBadgeIfChanged() {
+	if e.host == nil {
+		return
+	}
 	badge := e.ComputeBadge()
 	var sig string
 	if badge == nil {

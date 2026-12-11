@@ -381,7 +381,7 @@ func TestFactoryModeAAutoFollowActiveAccountAndManualOverride(t *testing.T) {
 	clock = clock.Add(5 * time.Second)
 
 	pop := e.RenderPopover()
-	jsonContainsAll(t, pop, []string{"Factory · Studio", "使用中", "自动跟随本机账号（Studio）"})
+	jsonContainsAll(t, pop, []string{"Factory · Studio", "使用中", "Studio（使用中）", "选择「使用中」账号将自动跟随本机"})
 	if mb := e.RenderMenuBar(); mb.CompactText != "30%" || !strings.Contains(mb.DetailedText, "Studio") {
 		t.Fatalf("expected auto-follow switch to Studio on menu bar, got %+v", mb)
 	}
@@ -441,4 +441,269 @@ func TestFactoryModeAAutoFollowActiveAccountAndManualOverride(t *testing.T) {
 	unmatchedPage := e.RenderPage()
 	jsonContainsAll(t, unmatchedPage, []string{"factory-local-unmatched", "检测到本机当前使用其他 Factory 账号（Enterprise）"})
 	_ = idA
+}
+
+func TestFactorySwitchPopoverRetentionFormDedupAndCrossSurfaceSync(t *testing.T) {
+	host := newFakeHost()
+	api := newFactoryFixture(t)
+	e := api.engine(host)
+	e.EnsureLoaded(context.Background())
+	e.ApplyHostCapabilities([]string{"ui.rings", "ui.visual", "ui.activityState"})
+	clock := time.Date(2026, 12, 11, 3, 0, 0, 0, time.UTC)
+	e.now = func() time.Time { return clock }
+
+	// Seed realistic 5-subscription setup:
+	// Codex Pro (pinned, ring), Factory (2 email accounts, ring), openkodo (0% critical, ring),
+	// plus 2 numeric API cards.
+	var activeMu sync.Mutex
+	active := &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "u0", OrgID: "org-shared"},
+		Tier:     "pro",
+		Source:   "feature_flags",
+	}
+	e.SetFactoryActiveReader(func() *store.FactoryActiveSession {
+		activeMu.Lock()
+		defer activeMu.Unlock()
+		if active == nil {
+			return nil
+		}
+		cp := *active
+		return &cp
+	})
+	e.ApplyOptions(map[string]any{"enableLocalAutoDetect": true})
+
+	sevenD := 89.0
+	e.mu.Lock()
+	e.state.Focus = store.FocusTarget{Kind: "codex"}
+	e.state.Codex = store.CodexSnapshot{Status: "available", PlanType: "pro", SevenDayPercent: &sevenD}
+	e.state.Providers = []store.ProviderRecord{
+		{
+			ID: "p-kodo", Name: "openkodo", BaseURL: "https://api.openkodo.dev/v1", Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{{
+				ID: "c-k1", Label: "Key 1", MaskedHint: "ok_•••tkmQ", Enabled: true, ConnectionState: "connected",
+				Quotas: []store.QuotaItem{
+					{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 100},
+					{Kind: store.QuotaKindPercent, Window: "sevenDay", Amount: 0},
+					{Kind: store.QuotaKindPercent, Window: "monthly", Amount: 60},
+				},
+			}},
+		},
+		{
+			ID: "p-hi", Name: "Hi Models", BaseURL: "https://hi.example/v1", Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{{
+				ID: "c-h1", Label: "Key 1", MaskedHint: "sk-•••70a6", Enabled: true, ConnectionState: "connected",
+				Quotas: []store.QuotaItem{{Kind: store.QuotaKindPoints, Amount: 1_650_000}},
+			}},
+		},
+		{
+			ID: "p-wo", Name: "WOYAO.PRO", BaseURL: "https://woyao.example/v1", Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{{
+				ID: "c-w1", Label: "Key 1", MaskedHint: "sk-•••1111", Enabled: true, ConnectionState: "connected",
+				Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 808.82}},
+			}},
+		},
+	}
+	e.state.Factory = store.FactoryState{
+		Selected: "fa0",
+		Accounts: []store.FactoryAccount{
+			{
+				ID: "fa0", Label: "longaccountone@example.com", Region: "global",
+				Identity: store.FactoryIdentity{UserID: "u0", OrgID: "org-shared"}, Status: "available",
+				Quotas: []store.QuotaItem{
+					{Kind: store.QuotaKindPercent, Pool: "standard", Window: "fiveHour", Amount: 100},
+					{Kind: store.QuotaKindPercent, Pool: "standard", Window: "sevenDay", Amount: 52},
+					{Kind: store.QuotaKindPercent, Pool: "standard", Window: "monthly", Amount: 86},
+					{Kind: store.QuotaKindPercent, Pool: "core", Window: "sevenDay", Amount: 11},
+				},
+			},
+			{
+				ID: "fa1", Label: "longaccounttwo@example.com", Region: "global",
+				Identity: store.FactoryIdentity{UserID: "u1", OrgID: "org-shared"}, Status: "available",
+				Quotas: []store.QuotaItem{
+					{Kind: store.QuotaKindPercent, Pool: "standard", Window: "fiveHour", Amount: 100},
+					{Kind: store.QuotaKindPercent, Pool: "standard", Window: "sevenDay", Amount: 100},
+					{Kind: store.QuotaKindPercent, Pool: "standard", Window: "monthly", Amount: 100},
+					{Kind: store.QuotaKindPercent, Pool: "core", Window: "monthly", Amount: 99},
+				},
+			},
+		},
+	}
+	e.mu.Unlock()
+	e.refreshFactoryLocalActive(true)
+
+	// 1. Popover switch form must NOT contain a redundant 3rd "auto-follow (email)" duplicate choice.
+	pop0 := e.RenderPopover()
+	var switchAct *UIAction
+	for _, b := range pop0.Blocks {
+		if b.ID == "pop-quick-actions" {
+			for i := range b.Items.([]UIAction) {
+				act := b.Items.([]UIAction)[i]
+				if act.ID == "factory.select" {
+					switchAct = &act
+				}
+			}
+		}
+	}
+	if switchAct == nil || switchAct.Form == nil || len(switchAct.Form.Fields) != 1 {
+		t.Fatalf("expected factory.select form in popover, got %+v", switchAct)
+	}
+	choices := switchAct.Form.Fields[0].Choices
+	if len(choices) != 2 || choices[0].Value != "fa0" || !strings.Contains(choices[0].Label, "使用中") || choices[1].Value != "fa1" {
+		t.Fatalf("expected exactly 2 deduplicated account choices, got %+v", choices)
+	}
+	if switchAct.Form.Subtitle == "" {
+		t.Fatal("expected explanatory subtitle on factory switch form")
+	}
+
+	// 2. Switching to healthy fa1 via Popover form MUST keep Factory in pop-bento-cards (not vanish into overflow!)
+	//    and label the card with neutral "手动" badge so the user immediately sees the switched account.
+	factoryAction(t, e, "factory.select", map[string]any{"values": map[string]any{"accountId": "fa1"}})
+	popManual := e.RenderPopover()
+	bento := popManual.Blocks[0].Items.([]UIMetricItem)
+	var factoryCard *UIMetricItem
+	for i := range bento {
+		if bento[i].ID == "card-local-droid" {
+			factoryCard = &bento[i]
+		}
+	}
+	if factoryCard == nil {
+		t.Fatalf("Factory card vanished from pop-bento-cards right after manual switch: %+v", bento)
+	}
+	if factoryCard.Value != "100%" || factoryCard.Badge != "手动" || factoryCard.Detail != "Droid Core 99%" {
+		t.Fatalf("unexpected Factory card after manual switch to fa1: %+v", *factoryCard)
+	}
+
+	// 3. Logged-out + manual override exposes explicit "恢复自动跟随本机账号" recovery option.
+	activeMu.Lock()
+	active = nil
+	activeMu.Unlock()
+	clock = clock.Add(5 * time.Second)
+	popLoggedOut := e.RenderPopover()
+	for _, b := range popLoggedOut.Blocks {
+		if b.ID == "pop-quick-actions" {
+			for _, act := range b.Items.([]UIAction) {
+				if act.ID == "factory.select" {
+					c := act.Form.Fields[0].Choices
+					if len(c) != 3 || c[0].Value != store.FactorySelectAuto {
+						t.Fatalf("expected auto-follow recovery choice when logged out in manual mode, got %+v", c)
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Cross-surface sync: restore local active -> switch to fa1 locally ->
+	//    RenderPopover detects switch, promotes Factory into Bento, AND invalidates "page" without looping.
+	activeMu.Lock()
+	active = &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "u0", OrgID: "org-shared"},
+		Tier:     "pro",
+		Source:   "feature_flags",
+	}
+	activeMu.Unlock()
+	clock = clock.Add(5 * time.Second)
+	factoryAction(t, e, "factory.select", map[string]any{"values": map[string]any{"accountId": "fa0"}})
+	if e.factoryCopy().FollowMode != store.FactoryFollowAuto {
+		t.Fatalf("selecting active account must restore auto-follow, got %q", e.factoryCopy().FollowMode)
+	}
+
+	host.mu.Lock()
+	host.invalidateTargets = nil
+	host.mu.Unlock()
+
+	activeMu.Lock()
+	active = &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "u1", OrgID: "org-shared"},
+		Tier:     "max",
+		Source:   "feature_flags",
+	}
+	activeMu.Unlock()
+	clock = clock.Add(5 * time.Second)
+
+	popAuto1 := e.RenderPopover()
+	host.mu.Lock()
+	targetsAfterPop := append([]string(nil), host.invalidateTargets...)
+	host.invalidateTargets = nil
+	host.mu.Unlock()
+	if len(targetsAfterPop) != 1 || targetsAfterPop[0] != "page" {
+		t.Fatalf("expected RenderPopover local switch to invalidate 'page', got %v", targetsAfterPop)
+	}
+	// Immediately rendering page after invalidate must NOT emit a ping-pong invalidate!
+	_ = e.RenderPage()
+	host.mu.Lock()
+	targetsAfterPage := append([]string(nil), host.invalidateTargets...)
+	host.mu.Unlock()
+	if len(targetsAfterPage) != 0 {
+		t.Fatalf("expected zero ping-pong invalidates after syncing page, got %v", targetsAfterPage)
+	}
+	// Healthy fa1 stays promoted in Bento right after auto-switch.
+	foundInBento := false
+	for _, it := range popAuto1.Blocks[0].Items.([]UIMetricItem) {
+		if it.ID == "card-local-droid" && it.Value == "100%" && it.Badge == "使用中" {
+			foundInBento = true
+		}
+	}
+	if !foundInBento {
+		t.Fatalf("expected newly auto-followed healthy Factory card to stay visible in pop-bento-cards, got %+v", popAuto1.Blocks[0].Items)
+	}
+
+	// 5. After 10m pin window expires, normal severity ordering resumes AND overflow row preserves "使用中" badge.
+	clock = clock.Add(15 * time.Minute)
+	popExpired := e.RenderPopover()
+	var overflowFactory *UIRowItem
+	for _, b := range popExpired.Blocks {
+		if b.ID == "pop-more-subscriptions" {
+			for i := range b.Rows {
+				if b.Rows[i].ID == "pop-more-card-local-droid" {
+					overflowFactory = &b.Rows[i]
+				}
+			}
+		}
+	}
+	if overflowFactory == nil || overflowFactory.Badge != "使用中" || overflowFactory.Subtitle != "" {
+		t.Fatalf("expected expired healthy Factory in overflow list to keep single-line '使用中' badge, got %+v", overflowFactory)
+	}
+
+	// 6. RenderPage detecting local switch invalidates "popover"; RenderMenuBar detecting switch invalidates "all".
+	host.mu.Lock()
+	host.invalidateTargets = nil
+	host.mu.Unlock()
+	activeMu.Lock()
+	active = &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "u0", OrgID: "org-shared"},
+		Source:   "feature_flags",
+	}
+	activeMu.Unlock()
+	clock = clock.Add(5 * time.Second)
+	_ = e.RenderPage()
+	host.mu.Lock()
+	tPage := append([]string(nil), host.invalidateTargets...)
+	host.invalidateTargets = nil
+	host.mu.Unlock()
+	if len(tPage) != 1 || tPage[0] != "popover" {
+		t.Fatalf("expected RenderPage local switch to invalidate 'popover', got %v", tPage)
+	}
+
+	activeMu.Lock()
+	active = &store.FactoryActiveSession{
+		Identity: store.FactoryIdentity{UserID: "u1", OrgID: "org-shared"},
+		Source:   "feature_flags",
+	}
+	activeMu.Unlock()
+	clock = clock.Add(5 * time.Second)
+	_ = e.RenderMenuBar()
+	host.mu.Lock()
+	tMB := append([]string(nil), host.invalidateTargets...)
+	host.mu.Unlock()
+	if len(tMB) != 1 || tMB[0] != "all" {
+		t.Fatalf("expected RenderMenuBar local switch to invalidate 'all', got %v", tMB)
+	}
+
+	// 7. Short email prefix appears cleanly on Bento card; long email prefix stays "Factory".
+	if got := factoryCardLabel("Factory · alice@example.com", true); got != "Factory · alice" {
+		t.Fatalf("expected short email prefix on Factory card, got %q", got)
+	}
+	if got := factoryCardLabel("Factory · longaccountone@example.com", true); got != "Factory" {
+		t.Fatalf("expected long email prefix to simplify to 'Factory', got %q", got)
+	}
 }

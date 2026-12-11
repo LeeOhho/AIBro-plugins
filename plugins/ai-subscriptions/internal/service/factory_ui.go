@@ -12,6 +12,7 @@ type factoryResolvedView struct {
 	Selected        store.FactoryAccount
 	ActiveAccountID string                      // ID of the account currently active on this Mac, or ""
 	LocalActive     *store.FactoryActiveSession // non-secret local active session, if detected
+	FollowMode      string                      // persisted follow mode ("" auto | "manual")
 	FollowingActive bool                        // true when Selected matches ActiveAccountID
 	ManualOverride  bool                        // true when FollowMode == manual and ActiveAccountID != Selected.ID
 }
@@ -141,6 +142,7 @@ func resolveFactoryView(st store.State, opts Options, en bool) factoryResolvedVi
 		Accounts:        list,
 		ActiveAccountID: activeID,
 		LocalActive:     localActive,
+		FollowMode:      st.Factory.FollowMode,
 	}
 	if len(list) == 0 {
 		return view
@@ -285,7 +287,16 @@ func positiveMoneyQuotas(items []store.QuotaItem) []store.QuotaItem {
 
 func factoryCardLabel(fullName string, compact bool) string {
 	acct := strings.TrimSpace(strings.TrimPrefix(fullName, "Factory · "))
-	if acct == "" || strings.Contains(acct, "@") || displayWidth(acct) > 8 {
+	if acct == "" {
+		return "Factory"
+	}
+	if at := strings.IndexByte(acct, '@'); at >= 0 {
+		prefix := strings.TrimSpace(acct[:at])
+		if prefix == "" || displayWidth(prefix) > 7 {
+			return "Factory"
+		}
+		acct = prefix
+	} else if displayWidth(acct) > 8 {
 		return "Factory"
 	}
 	label := "Factory · " + acct
@@ -343,6 +354,10 @@ func factoryCardStatus(status string, en bool) string {
 }
 
 func factorySummary(s store.LocalSubSnapshot, rings, compact, isActive, en bool) UIMetricItem {
+	return factorySummaryWithMode(s, rings, compact, isActive, false, en)
+}
+
+func factorySummaryWithMode(s store.LocalSubSnapshot, rings, compact, isActive, manualOverride, en bool) UIMetricItem {
 	label := factoryCardLabel(s.Name, compact)
 	item := UIMetricItem{ID: "card-local-" + store.FactoryLocalID, Label: label, Symbol: s.Symbol, Tone: "neutral", Value: "—"}
 	if s.Status != "available" {
@@ -351,6 +366,8 @@ func factorySummary(s store.LocalSubSnapshot, rings, compact, isActive, en bool)
 		item.Detail = factoryCardStatus(s.Status, en)
 		if isActive {
 			item.Detail = tr(en, "使用中 · ", "Active · ") + item.Detail
+		} else if manualOverride {
+			item.Detail = tr(en, "手动 · ", "Manual · ") + item.Detail
 		}
 		if tone == "critical" {
 			item.Badge = tr(en, "失效", "Invalid")
@@ -399,7 +416,7 @@ func factorySummary(s store.LocalSubSnapshot, rings, compact, isActive, en bool)
 		}
 		for _, p := range pools[1:] {
 			secLabel := p.label
-			if isActive && item.Badge != "" && secLabel == "Droid Core" {
+			if (isActive || manualOverride) && item.Badge != "" && secLabel == "Droid Core" {
 				secLabel = "Core"
 			}
 			details = append(details, secLabel+" "+factoryLeft(factoryLowest(p.windows)))
@@ -432,6 +449,13 @@ func factorySummary(s store.LocalSubSnapshot, rings, compact, isActive, en bool)
 			item.BadgeTone = "neutral"
 		} else {
 			details = append([]string{tr(en, "使用中", "Active")}, details...)
+		}
+	} else if manualOverride {
+		if item.Badge == "" {
+			item.Badge = tr(en, "手动", "Manual")
+			item.BadgeTone = "neutral"
+		} else {
+			details = append([]string{tr(en, "手动", "Manual")}, details...)
 		}
 	}
 	item.Detail = strings.Join(details, " · ")
@@ -526,22 +550,18 @@ func factoryAddAction(en bool, style string) UIAction {
 func factorySwitchAction(view factoryResolvedView, en bool) UIAction {
 	choices := make([]OptionChoice, 0, len(view.Accounts)+1)
 	counts := map[string]int{}
-	activeLabel := ""
 	for _, a := range view.Accounts {
 		counts[a.Label]++
-		if a.ID == view.ActiveAccountID {
-			activeLabel = a.Label
-		}
 	}
 	defaultChoice := view.Selected.ID
-	if view.ActiveAccountID != "" && activeLabel != "" {
+	// Selecting the currently active account already restores Mode A auto-follow in handleFactoryAction,
+	// so avoid duplicating an extra verbose "auto-follow (email)" option when the active account is listed.
+	// Only surface an explicit recovery option when no active local account matches while manual mode is locked.
+	if view.ActiveAccountID == "" && view.FollowMode == store.FactoryFollowManual {
 		choices = append(choices, OptionChoice{
 			Value: store.FactorySelectAuto,
-			Label: tr(en, fmt.Sprintf("自动跟随本机账号（%s）", activeLabel), fmt.Sprintf("Auto-follow active (%s)", activeLabel)),
+			Label: tr(en, "恢复自动跟随本机账号", "Resume auto-follow"),
 		})
-		if !view.ManualOverride {
-			defaultChoice = store.FactorySelectAuto
-		}
 	}
 	for _, a := range view.Accounts {
 		label := a.Label
@@ -553,8 +573,24 @@ func factorySwitchAction(view factoryResolvedView, en bool) UIAction {
 		}
 		choices = append(choices, OptionChoice{Value: a.ID, Label: label})
 	}
+	subtitle := tr(en, "选择要查看额度的 Factory 账号。", "Choose which Factory account to display.")
+	if view.ActiveAccountID != "" {
+		subtitle = tr(en, "选择「使用中」账号将自动跟随本机；其他账号为临时查看。", "Selecting the active account resumes auto-follow; others switch manually.")
+	}
 	return UIAction{ID: "factory.select", Title: tr(en, "切换账号", "Account"), Style: "secondary", SystemImage: "person.2",
-		Form: &UIFormSpec{Title: tr(en, "查看 Factory 账号", "View Factory account"), SubmitTitle: tr(en, "查看", "View"), Fields: []UIFormField{{Key: "accountId", Label: tr(en, "账号", "Account"), Kind: "choice", DefaultValue: defaultChoice, Choices: choices, Required: true}}}}
+		Form: &UIFormSpec{
+			Title:       tr(en, "查看 Factory 账号", "View Factory account"),
+			Subtitle:    subtitle,
+			SubmitTitle: tr(en, "查看", "View"),
+			Fields: []UIFormField{{
+				Key:          "accountId",
+				Label:        tr(en, "账号", "Account"),
+				Kind:         "choice",
+				DefaultValue: defaultChoice,
+				Choices:      choices,
+				Required:     true,
+			}},
+		}}
 }
 
 func factoryIdentityLabel(id store.FactoryIdentity, en bool) string {

@@ -56,6 +56,9 @@ func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actio
 				next.Selected = view.ActiveAccountID
 			}
 			if e.commitFactory(ctx, next) {
+				e.mu.Lock()
+				e.factoryPopoverPinUntil = e.now().Add(factoryPopoverPinWindow)
+				e.mu.Unlock()
 				e.setBanner(nil)
 			} else {
 				e.factoryNotice("未能保存账号选择。", "Could not save the account selection.")
@@ -71,6 +74,9 @@ func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actio
 						next.FollowMode = store.FactoryFollowManual
 					}
 					if e.commitFactory(ctx, next) {
+						e.mu.Lock()
+						e.factoryPopoverPinUntil = e.now().Add(factoryPopoverPinWindow)
+						e.mu.Unlock()
 						e.setBanner(nil)
 					} else {
 						e.factoryNotice("未能保存账号选择。", "Could not save the account selection.")
