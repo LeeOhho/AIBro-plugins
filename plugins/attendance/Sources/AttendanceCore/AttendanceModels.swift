@@ -681,6 +681,12 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     /// Lossless daily rollups compacted from historical raw intervals older than 45 days.
     public var archivedDailyScreen: [String: ArchivedDailyScreen]
     public var archivedDailyWifiScreen: [String: [ArchivedWifiDayEntry]]
+    /// Shared ISO weekdays (1=Mon ... 7=Sun) governing both attendance workday auto-fill/composition and Wi-Fi schedules.
+    public var workdays: [Int]
+    /// Embedded Wi-Fi scheduling rules, runtime overrides, recovery checkpoints, and execution logs.
+    public var wifiSchedule: WifiScheduleState
+    /// One-time migration revision (1 = checked & imported legacy `com.aibro.plugin.wifi-schedule/schedule.json`).
+    public var migratedWifiScheduleVersion: Int
 
     public init(
         schemaVersion: Int = 1,
@@ -700,7 +706,10 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         chartMetric: AttendanceChartMetric? = nil,
         chartRange: AttendanceChartRange? = nil,
         archivedDailyScreen: [String: ArchivedDailyScreen] = [:],
-        archivedDailyWifiScreen: [String: [ArchivedWifiDayEntry]] = [:]
+        archivedDailyWifiScreen: [String: [ArchivedWifiDayEntry]] = [:],
+        workdays: [Int] = ScheduleWeekdays.defaultWorkdays,
+        wifiSchedule: WifiScheduleState = WifiScheduleState(),
+        migratedWifiScheduleVersion: Int = 0
     ) {
         self.schemaVersion = schemaVersion
         self.records = records
@@ -720,6 +729,10 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         self.chartRange = chartRange
         self.archivedDailyScreen = archivedDailyScreen
         self.archivedDailyWifiScreen = archivedDailyWifiScreen
+        let sanitizedWorkdays = ScheduleWeekdays.sanitize(workdays)
+        self.workdays = sanitizedWorkdays.isEmpty ? ScheduleWeekdays.defaultWorkdays : sanitizedWorkdays
+        self.wifiSchedule = wifiSchedule
+        self.migratedWifiScheduleVersion = migratedWifiScheduleVersion
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -728,6 +741,7 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         case installedDateKey, preInstallCleanupVersion, autoFillExcludedDates
         case companySSIDs, wifiScreenIntervals
         case chartMetric, chartRange, archivedDailyScreen, archivedDailyWifiScreen
+        case workdays, wifiSchedule, migratedWifiScheduleVersion
     }
 
     public init(from decoder: any Decoder) throws {
@@ -750,6 +764,12 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         chartRange = try c.decodeIfPresent(AttendanceChartRange.self, forKey: .chartRange)
         archivedDailyScreen = try c.decodeIfPresent([String: ArchivedDailyScreen].self, forKey: .archivedDailyScreen) ?? [:]
         archivedDailyWifiScreen = try c.decodeIfPresent([String: [ArchivedWifiDayEntry]].self, forKey: .archivedDailyWifiScreen) ?? [:]
+        let decodedWorkdays = ScheduleWeekdays.sanitize(
+            try c.decodeIfPresent([Int].self, forKey: .workdays) ?? ScheduleWeekdays.defaultWorkdays
+        )
+        workdays = decodedWorkdays.isEmpty ? ScheduleWeekdays.defaultWorkdays : decodedWorkdays
+        wifiSchedule = try c.decodeIfPresent(WifiScheduleState.self, forKey: .wifiSchedule) ?? WifiScheduleState()
+        migratedWifiScheduleVersion = try c.decodeIfPresent(Int.self, forKey: .migratedWifiScheduleVersion) ?? 0
     }
 }
 

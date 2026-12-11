@@ -36,6 +36,7 @@ public final class AttendanceServer: @unchecked Sendable {
     private let enableTimers: Bool
 
     private var locale: AttendanceLocale = .zhHans
+    private var alertMode: DisconnectAlertMode = .warnAndNotify
     private var selectedMonth: YearMonth
     private var lastObservedDateKey: String
     private var lastObservedMonth: YearMonth
@@ -50,6 +51,7 @@ public final class AttendanceServer: @unchecked Sendable {
     private var lastQuickAddedCompanySSID: String?
     private var sampleTimer: DispatchSourceTimer?
     private var currentTimerIntervalSeconds: TimeInterval = 0
+    private var nextScheduleWakeupSeconds: TimeInterval = 30.0
     private var backfillInFlight = false
     private var backfillActivityState: AttendanceActivityState = .idle
     private var doneResetWorkItem: DispatchWorkItem?
@@ -121,6 +123,11 @@ public final class AttendanceServer: @unchecked Sendable {
         handleMessage(message, now: now)
     }
 
+    /// Synchronous Wi-Fi schedule tick evaluation entrypoint for deterministic unit tests.
+    public func runScheduleTickSync(now: Date = .now) {
+        evaluateWifiSchedule(now: now, refreshHardware: true, pushIfUnchanged: false)
+    }
+
     /// Runs a synchronous historical screen-on backfill (used by tests or explicit sync).
     public func runBackfillSync(now: Date = .now, fullLookback: Bool = false) {
         let needsUpgrade = stateLock.withLock { store.needsBackfillUpgrade }
@@ -170,11 +177,14 @@ public final class AttendanceServer: @unchecked Sendable {
         case "plugin.handshake":
             let incomingLocale = AttendanceLocale(raw: params["locale"] as? String)
             let dataDirectory = params["dataDirectory"] as? String
+            let options = params["options"] as? [String: Any] ?? [:]
+            let incomingAlert = DisconnectAlertMode(rawOption: options["disconnectAlert"])
             let hostCaps = params["hostCapabilities"] as? [String] ?? []
             let parsedCaps = AttendanceHostCapabilities(capabilityNames: hostCaps)
             let baseWifi = wifiProbe.currentStatus(includeSavedSSIDs: true)
-            let loadWarning: String? = stateLock.withLock {
+            let loadNote: String? = stateLock.withLock {
                 locale = incomingLocale
+                alertMode = incomingAlert
                 hostCapabilities = parsedCaps
                 wifiHardwareStatus = applyHostWifiCapabilityFallback(baseWifi, supportsHostWifi: parsedCaps.hostWifi)
                 lastWifiRefreshAt = .distantPast
@@ -185,7 +195,18 @@ public final class AttendanceServer: @unchecked Sendable {
                 selectedMonth = currentMonth
                 lastObservedMonth = currentMonth
                 lastObservedDateKey = AttendanceTime.dateKey(for: now, calendar: store.calendar)
-                return store.configure(dataDirectory: dataDirectory, now: now)
+                let note = store.configure(dataDirectory: dataDirectory, now: now)
+                if let note, note.hasPrefix("已自动从原「定时断网」插件迁移") {
+                    banner = StatusBanner(
+                        title: incomingLocale.t("已自动吸收原「定时断网」配置", "Migrated Wi-Fi Schedule Settings"),
+                        message: incomingLocale.t(
+                            "\(note)。原定时规则、自定义工作日与 Wi-Fi 名单已无缝合并至传音工作助手。",
+                            "Imported your previous Wi-Fi Schedule rules, custom workdays, and Wi-Fi allowlist seamlessly."
+                        ),
+                        tone: "success"
+                    )
+                }
+                return note
             }
 
             // Reply to handshake immediately before issuing any outbound Host RPC (`host.wifi.status` / `host.schedule.set`).
@@ -216,30 +237,34 @@ public final class AttendanceServer: @unchecked Sendable {
                 return store.isOfficeWifiScoped
             }
 
-            if let loadWarning {
-                sendLog(level: "warning", message: loadWarning)
+            if let loadNote {
+                let level = loadNote.hasPrefix("已自动从原「定时断网」插件迁移") ? "info" : "warning"
+                sendLog(level: level, message: loadNote)
             }
             sendLog(
                 level: "info",
                 message: incomingLocale.t(
-                    "考勤助手 v\(AttendancePresenter.pluginVersion) 已就绪",
-                    "Attendance v\(AttendancePresenter.pluginVersion) ready"
+                    "传音工作助手 v\(AttendancePresenter.pluginVersion) 已就绪",
+                    "Transsion Work v\(AttendancePresenter.pluginVersion) ready"
                 )
             )
+            evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
             pushUpdates(now: now, target: "all", forceMenuBar: true)
 
             if enableTimers {
                 wifiProbe.startMonitoring { [weak self] in
                     guard let self else { return }
                     self.workQueue.async {
+                        let eventNow = Date()
                         self.sampleLiveScreen(
-                            now: .now,
+                            now: eventNow,
                             shouldPush: true,
                             refreshWifi: true,
                             forceWifiRefresh: true,
                             includeSavedSSIDs: false,
                             isBackgroundTick: false
                         )
+                        self.evaluateWifiSchedule(now: eventNow, refreshHardware: false, pushIfUnchanged: false)
                     }
                 }
                 if !isOfficeScoped {
@@ -254,11 +279,15 @@ public final class AttendanceServer: @unchecked Sendable {
             pushUpdates(now: now, target: "all", forceMenuBar: true)
 
         case "plugin.optionsChanged":
+            let rawOptions = (params["options"] as? [String: Any]) ?? params
+            let incomingAlert = DisconnectAlertMode(rawOption: rawOptions["disconnectAlert"])
+            stateLock.withLock { alertMode = incomingAlert }
             pushUpdates(now: now, target: "all", forceMenuBar: true)
 
         case "plugin.scheduleFired":
             // Host v2.0+/v2.7.1 sleep-aware midnight rollover trigger (coalesced after overnight sleep).
-            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: false, includeSavedSSIDs: false)
+            sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true, forceWifiRefresh: true, includeSavedSSIDs: false)
+            evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
             pushUpdates(now: now, target: "all", forceMenuBar: true)
 
         case "menubar.render":
@@ -267,10 +296,15 @@ public final class AttendanceServer: @unchecked Sendable {
                 syncCalendarRolloverLocked(now: now)
                 let summary = store.menuBarSummary(now: now)
                 let wifiScope = currentWifiScopeLocked()
+                let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
                 return AttendancePresenter.menuBarPayload(
                     summary: summary,
                     wifiScope: wifiScope,
+                    workdays: store.workdays,
+                    wifiSchedule: store.wifiSchedule,
+                    scheduleSnapshot: snap,
                     locale: locale,
+                    now: now,
                     calendar: store.calendar
                 )
             }
@@ -286,14 +320,19 @@ public final class AttendanceServer: @unchecked Sendable {
                     includeFallbackScreens: false
                 )
                 let wifiScope = currentWifiScopeLocked()
+                let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
                 return AttendancePresenter.popoverDocument(
                     summary: summary,
                     wifiScope: wifiScope,
+                    workdays: store.workdays,
+                    wifiSchedule: store.wifiSchedule,
+                    scheduleSnapshot: snap,
                     banner: banner,
                     isBackfilling: backfillInFlight,
                     backfillState: backfillActivityState,
                     capabilities: hostCapabilities,
                     locale: locale,
+                    now: now,
                     calendar: store.calendar
                 )
             }
@@ -309,6 +348,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 includeSavedSSIDs: true
             )
             if forceRefresh {
+                evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
                 if enableTimers {
                     triggerAsyncBackfill(now: now, fullLookback: true)
                 }
@@ -560,7 +600,7 @@ public final class AttendanceServer: @unchecked Sendable {
         case "remove-current-wifi":
             handleRemoveCurrentCompanyWifi(requestID: requestID, payload: payload, now: now)
 
-        case "undo-add-company-wifi":
+        case "undo-add-company-wifi", "undo-add-current-wifi":
             handleUndoAddCompanyWifi(requestID: requestID, now: now)
 
         case "edit-company-wifis":
@@ -571,8 +611,73 @@ public final class AttendanceServer: @unchecked Sendable {
 
         case "refresh-wifi":
             sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true, forceWifiRefresh: true)
+            evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
             pushUpdates(now: now, target: "popover")
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        case "edit-workdays":
+            handleEditWorkdays(requestID: requestID, payload: payload, now: now)
+
+        case "wifi-off":
+            handleManualWifiToggle(enable: false, requestID: requestID, now: now)
+
+        case "wifi-on":
+            handleManualWifiToggle(enable: true, requestID: requestID, now: now)
+
+        case "apply-preset":
+            handleApplyWifiPreset(requestID: requestID, now: now)
+
+        case "add-rule":
+            handleAddWifiRule(requestID: requestID, payload: payload, now: now)
+
+        case "snooze-30":
+            handleSnoozeWifi(addMinutes: 30, requestID: requestID, now: now)
+
+        case "cancel-snooze":
+            let loc = stateLock.withLock { () -> AttendanceLocale in
+                store.clearWifiSnooze()
+                banner = nil
+                return locale
+            }
+            sendLog(level: "info", message: loc.t("已取消延后断网", "Cancelled Wi-Fi snooze"))
+            rearmScheduleAndRespond(now: now, requestID: requestID)
+
+        case "toggle-skip-today":
+            let (skipped, loc) = stateLock.withLock { () -> (Bool, AttendanceLocale) in
+                let isSkipped = store.toggleWifiSkipToday(now: now)
+                banner = isSkipped
+                    ? StatusBanner(
+                        title: locale.t("已跳过今日定时断网", "Skipped Today's Wi-Fi Schedule"),
+                        message: locale.t(
+                            "今天不再自动开关 Wi-Fi，明日 00:00 自动恢复正常计划。",
+                            "Today's Wi-Fi schedules are skipped and will automatically resume tomorrow at 00:00."
+                        ),
+                        tone: "neutral"
+                    )
+                    : nil
+                return (isSkipped, locale)
+            }
+            sendLog(
+                level: "info",
+                message: skipped
+                    ? loc.t("已跳过今日定时断网", "Skipped today's Wi-Fi schedules")
+                    : loc.t("已恢复今日定时断网", "Resumed today's Wi-Fi schedules")
+            )
+            rearmScheduleAndRespond(now: now, requestID: requestID)
+
+        case "toggle-pause":
+            let (paused, loc) = stateLock.withLock { () -> (Bool, AttendanceLocale) in
+                let isPaused = store.toggleWifiGlobalPaused(now: now)
+                banner = nil
+                return (isPaused, locale)
+            }
+            sendLog(
+                level: "info",
+                message: paused
+                    ? loc.t("已暂停全部定时断网计划", "Paused all Wi-Fi schedules")
+                    : loc.t("已恢复定时断网计划", "Resumed Wi-Fi schedules")
+            )
+            rearmScheduleAndRespond(now: now, requestID: requestID)
 
         case "edit-any-day":
             handleEditAction(requestID: requestID, payload: payload, explicitDate: nil, now: now)
@@ -582,6 +687,12 @@ public final class AttendanceServer: @unchecked Sendable {
                 let explicitDate = payload["date"] as? String
                     ?? (actionID.hasPrefix("edit-day-") ? String(actionID.dropFirst("edit-day-".count)) : nil)
                 handleEditAction(requestID: requestID, payload: payload, explicitDate: explicitDate, now: now)
+            } else if actionID.hasPrefix("edit-rule-") {
+                let ruleID = (payload["ruleId"] as? String) ?? String(actionID.dropFirst("edit-rule-".count))
+                handleEditWifiRule(ruleID: ruleID, payload: payload, requestID: requestID, now: now)
+            } else if actionID.hasPrefix("toggle-rule-") {
+                let ruleID = (payload["ruleId"] as? String) ?? String(actionID.dropFirst("toggle-rule-".count))
+                handleToggleWifiRule(ruleID: ruleID, requestID: requestID, now: now)
             } else {
                 sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
             }
@@ -720,7 +831,7 @@ public final class AttendanceServer: @unchecked Sendable {
             syncCalendarRolloverLocked(now: now)
             lastAutoFillUndo = nil
             let target = wifiHardwareStatus.currentSSID ?? explicitSSID
-            guard let target, let info = store.addCompanySSID(target) else {
+            guard let target, let info = store.addCompanySSID(target, now: now) else {
                 banner = StatusBanner(
                     title: locale.t("无法获取当前 Wi-Fi 名称", "Current Wi-Fi Unavailable"),
                     message: locale.t(
@@ -774,7 +885,7 @@ public final class AttendanceServer: @unchecked Sendable {
             lastQuickAddedCompanySSID = nil
             let wasScoped = store.isOfficeWifiScoped
             let target = explicitSSID ?? wifiHardwareStatus.currentSSID
-            guard let target, store.removeCompanySSID(target) else {
+            guard let target, store.removeCompanySSID(target, now: now) else {
                 return (nil, locale, false)
             }
             banner = StatusBanner(
@@ -803,7 +914,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 return (nil, locale, false)
             }
             let wasScoped = store.isOfficeWifiScoped
-            _ = store.removeCompanySSID(target)
+            _ = store.removeCompanySSID(target, now: now)
             lastQuickAddedCompanySSID = nil
             banner = nil
             return (target, locale, wasScoped && !store.isOfficeWifiScoped)
@@ -825,6 +936,9 @@ public final class AttendanceServer: @unchecked Sendable {
         let addCurrent = boolValue(values["addCurrentWifi"])
         let pickSaved = (values["pickSavedWifi"] as? String) ?? ""
         let clearAll = boolValue(values["clearCompanyWifis"])
+        let respectScheduleOpt: Bool? = values["respectCompanySSIDsForSchedule"] != nil
+            ? boolValue(values["respectCompanySSIDsForSchedule"])
+            : nil
 
         let (updated, loc, becameUnrestricted) = stateLock.withLock { () -> ([String], AttendanceLocale, Bool) in
             syncCalendarRolloverLocked(now: now)
@@ -836,24 +950,26 @@ public final class AttendanceServer: @unchecked Sendable {
                 addCurrentSSID: addCurrent,
                 pickSavedSSID: pickSaved,
                 clearAll: clearAll,
-                currentSSID: wifiHardwareStatus.currentSSID
+                currentSSID: wifiHardwareStatus.currentSSID,
+                respectCompanySSIDsForSchedule: respectScheduleOpt,
+                now: now
             )
             if next.isEmpty {
                 banner = StatusBanner(
                     title: locale.t("已清空公司 Wi-Fi 名单", "Office Wi-Fi List Cleared"),
                     message: locale.t(
-                        "已恢复记录本机全部亮屏时长与首末亮屏时间。",
-                        "Restored tracking for all local screen-on activity."
+                        "已恢复全网记录亮屏时长，定时断网现已在全部 Wi-Fi 下生效。",
+                        "Restored tracking for all screen time; Wi-Fi schedules now apply on all networks."
                     ),
                     tone: "neutral"
                 )
             } else {
+                let scheduleDetail = store.wifiSchedule.respectCompanySSIDs
+                    ? locale.t("在司亮屏、一键补卡与定时断网均仅在名单内 Wi-Fi 生效。", "Office screen, auto-fill & Wi-Fi schedules all scope to listed Wi-Fi.")
+                    : locale.t("仅在司亮屏与一键补卡限定在名单内 Wi-Fi（定时断网仍全网生效）。", "Office screen & auto-fill scope to listed Wi-Fi (Wi-Fi schedules run on all networks).")
                 banner = StatusBanner(
                     title: locale.t("已保存公司 Wi-Fi 名单（\(next.count) 个）", "Office Wi-Fi List Saved (\(next.count))"),
-                    message: locale.t(
-                        "仅连接名单内 Wi-Fi 才计入在司亮屏与一键补考勤，带回家用电脑不再污染补卡。",
-                        "Only screen activity on listed office Wi-Fi counts toward office presence & auto-fill."
-                    ),
+                    message: scheduleDetail,
                     tone: "success"
                 )
             }
@@ -927,6 +1043,577 @@ public final class AttendanceServer: @unchecked Sendable {
         sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
     }
 
+    // MARK: - Wi-Fi Schedule Actions & Shared Workdays
+
+    private func handleEditWorkdays(requestID: Any?, payload: [String: Any], now: Date) {
+        let values = payload["values"] as? [String: Any] ?? payload
+        let keys = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        var selected: [Int] = []
+        for (idx, key) in keys.enumerated() where boolValue(values[key]) {
+            selected.append(idx + 1)
+        }
+
+        let (result, loc) = stateLock.withLock { () -> (Result<[Int], ScheduleValidationError>, AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            let res = store.updateWorkdays(selected, now: now)
+            switch res {
+            case let .success(days):
+                let summary = ScheduleWeekdays.summary(days, locale: locale)
+                banner = StatusBanner(
+                    title: locale.t("已更新共享工作日", "Shared Workdays Updated"),
+                    message: locale.t(
+                        "当前工作日：\(summary)，已同步应用于考勤补卡、工作日构成与定时断网规则。",
+                        "Active workdays: \(summary). Synced across attendance auto-fill, breakdown, and Wi-Fi rules."
+                    ),
+                    tone: "success"
+                )
+            case let .failure(err):
+                banner = StatusBanner(
+                    title: locale.t("无法保存工作日", "Could Not Save Workdays"),
+                    message: err.localizedMessage(locale: locale),
+                    tone: "warning"
+                )
+            }
+            return (res, locale)
+        }
+
+        if case let .success(days) = result {
+            let summary = ScheduleWeekdays.summary(days, locale: loc)
+            sendLog(level: "info", message: loc.t("共享工作日已更新为：\(summary)", "Updated shared workdays: \(summary)"))
+        }
+        rearmScheduleAndRespond(now: now, requestID: requestID)
+    }
+
+    private func handleApplyWifiPreset(requestID: Any?, now: Date) {
+        let (rule, loc) = stateLock.withLock { () -> (WifiScheduleRule, AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            let created = store.applyRecommendedWifiPreset(locale: locale, now: now)
+            let workdaysText = ScheduleWeekdays.summary(store.workdays, locale: locale)
+            banner = StatusBanner(
+                title: locale.t("已启用推荐断网计划", "Workday Wi-Fi Plan Added"),
+                message: locale.t(
+                    "工作日（\(workdaysText)）将在 22:30 自动关闭 Wi-Fi，次日 08:30 自动恢复开启。",
+                    "Wi-Fi will turn off at 22:30 and restore at 08:30 next morning on workdays (\(workdaysText))."
+                ),
+                tone: "success"
+            )
+            return (created, locale)
+        }
+        sendLog(level: "info", message: loc.t("已启用推荐断网计划：\(rule.displayName(locale: loc))", "Applied Wi-Fi preset: \(rule.displayName(locale: loc))"))
+        rearmScheduleAndRespond(now: now, requestID: requestID)
+    }
+
+    private func handleManualWifiToggle(enable: Bool, requestID: Any?, now: Date) {
+        let action: WifiActionKind = enable ? .turnOn : .turnOff
+        let result = wifiProbe.setPower(enable)
+
+        let (loc, errOpt) = stateLock.withLock { () -> (AttendanceLocale, WifiControlError?) in
+            syncCalendarRolloverLocked(now: now)
+            switch result {
+            case let .success(status):
+                wifiHardwareStatus = applyHostWifiCapabilityFallback(status, supportsHostWifi: hostCapabilities.hostWifi)
+                lastWifiRefreshAt = now
+                banner = nil
+                if enable {
+                    store.clearPendingAllowedWifiDisconnect()
+                }
+                store.appendWifiLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: action,
+                        source: .manual,
+                        outcome: .succeeded
+                    )
+                )
+                return (locale, nil)
+            case let .failure(err):
+                wifiHardwareStatus = AttendanceWifiStatus(
+                    interfaceName: wifiHardwareStatus.interfaceName,
+                    isPowerOn: wifiHardwareStatus.isPowerOn,
+                    currentSSID: wifiHardwareStatus.currentSSID,
+                    savedSSIDs: wifiHardwareStatus.savedSSIDs,
+                    locationAuthStatus: wifiHardwareStatus.locationAuthStatus,
+                    hasActiveEthernet: wifiHardwareStatus.hasActiveEthernet,
+                    lastError: err
+                )
+                let outcome: WifiLogOutcome = {
+                    if case .authorizationRequired = err { return .failedPermission }
+                    return .failedError
+                }()
+                store.appendWifiLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: action,
+                        source: .manual,
+                        outcome: outcome,
+                        detail: err.localizedTitle(locale: locale)
+                    )
+                )
+                return (locale, err)
+            }
+        }
+
+        if errOpt == nil && enable {
+            refreshWifiStatus(requestAuthorization: false, force: true, includeSavedSSIDs: false, now: now)
+        }
+
+        if let errOpt {
+            sendLog(level: "warning", message: errOpt.localizedMessage(locale: loc))
+        } else {
+            sendLog(
+                level: "info",
+                message: enable
+                    ? loc.t("已手动开启本机 Wi-Fi", "Manually turned Wi-Fi on")
+                    : loc.t("已手动关闭本机 Wi-Fi", "Manually turned Wi-Fi off")
+            )
+        }
+        rearmScheduleAndRespond(now: now, requestID: requestID)
+    }
+
+    private func handleAddWifiRule(requestID: Any?, payload: [String: Any], now: Date) {
+        let values = payload["values"] as? [String: Any] ?? payload
+        let nameRaw = (values["name"] as? String) ?? ""
+        let offRaw = (values["offTime"] as? String) ?? ""
+        let onRaw = (values["onTime"] as? String) ?? ""
+        let scopeRaw = (values["dayScope"] as? String) ?? RuleDayScope.workdays.rawValue
+        let customDaysRaw = (values["customWeekdays"] as? String) ?? ""
+        let enabled = values["enabled"] == nil ? true : boolValue(values["enabled"])
+
+        let (result, loc) = stateLock.withLock { () -> (Result<WifiScheduleRule, ScheduleValidationError>, AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            let res = store.addWifiRule(
+                nameRaw: nameRaw,
+                offTimeRaw: offRaw,
+                onTimeRaw: onRaw,
+                dayScopeRaw: scopeRaw,
+                customWeekdaysRaw: customDaysRaw,
+                enabled: enabled,
+                now: now
+            )
+            switch res {
+            case let .success(created):
+                banner = StatusBanner(
+                    title: locale.t("已保存定时断网规则", "Wi-Fi Schedule Saved"),
+                    message: locale.t(
+                        "「\(created.displayName(locale: locale))」(\(created.timeRangeText(locale: locale))) 已加入调度队列。",
+                        "\(created.displayName(locale: locale)) (\(created.timeRangeText(locale: locale))) is now scheduled."
+                    ),
+                    tone: "success"
+                )
+            case let .failure(err):
+                banner = StatusBanner(
+                    title: locale.t("无法保存规则", "Could Not Save Rule"),
+                    message: err.localizedMessage(locale: locale),
+                    tone: "warning"
+                )
+            }
+            return (res, locale)
+        }
+
+        if case let .success(rule) = result {
+            sendLog(level: "info", message: loc.t("已新增定时断网规则：\(rule.displayName(locale: loc))", "Added Wi-Fi rule: \(rule.displayName(locale: loc))"))
+        }
+        rearmScheduleAndRespond(now: now, requestID: requestID)
+    }
+
+    private func handleEditWifiRule(ruleID: String, payload: [String: Any], requestID: Any?, now: Date) {
+        let values = payload["values"] as? [String: Any] ?? payload
+        let nameRaw = (values["name"] as? String) ?? ""
+        let offRaw = (values["offTime"] as? String) ?? ""
+        let onRaw = (values["onTime"] as? String) ?? ""
+        let scopeRaw = (values["dayScope"] as? String) ?? RuleDayScope.workdays.rawValue
+        let customDaysRaw = (values["customWeekdays"] as? String) ?? ""
+        let enabled = values["enabled"] == nil ? true : boolValue(values["enabled"])
+        let deleteRule = boolValue(values["deleteRule"])
+
+        let (result, loc) = stateLock.withLock { () -> (Result<WifiScheduleRule?, ScheduleValidationError>, AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            let res = store.updateWifiRule(
+                id: ruleID,
+                nameRaw: nameRaw,
+                offTimeRaw: offRaw,
+                onTimeRaw: onRaw,
+                dayScopeRaw: scopeRaw,
+                customWeekdaysRaw: customDaysRaw,
+                enabled: enabled,
+                deleteRule: deleteRule,
+                now: now
+            )
+            switch res {
+            case .success(nil):
+                banner = StatusBanner(
+                    title: locale.t("已删除定时规则", "Schedule Deleted"),
+                    message: locale.t("该规则已从本地调度移除。", "The schedule has been removed."),
+                    tone: "neutral"
+                )
+            case .success(.some):
+                banner = nil
+            case let .failure(err):
+                banner = StatusBanner(
+                    title: locale.t("无法更新规则", "Could Not Update Rule"),
+                    message: err.localizedMessage(locale: locale),
+                    tone: "warning"
+                )
+            }
+            return (res, locale)
+        }
+
+        if case let .success(updated) = result {
+            if let updated {
+                sendLog(level: "info", message: loc.t("已更新定时规则：\(updated.displayName(locale: loc))", "Updated Wi-Fi rule: \(updated.displayName(locale: loc))"))
+            } else {
+                sendLog(level: "info", message: loc.t("已删除定时规则：\(ruleID)", "Deleted Wi-Fi rule: \(ruleID)"))
+            }
+        }
+        rearmScheduleAndRespond(now: now, requestID: requestID)
+    }
+
+    private func handleToggleWifiRule(ruleID: String, requestID: Any?, now: Date) {
+        let (toggled, loc) = stateLock.withLock { () -> (WifiScheduleRule?, AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            let updated = store.toggleWifiRule(id: ruleID, now: now)
+            banner = nil
+            return (updated, locale)
+        }
+        if let toggled {
+            sendLog(
+                level: "info",
+                message: toggled.enabled
+                    ? loc.t("已启用定时规则：\(toggled.displayName(locale: loc))", "Enabled Wi-Fi rule: \(toggled.displayName(locale: loc))")
+                    : loc.t("已停用定时规则：\(toggled.displayName(locale: loc))", "Disabled Wi-Fi rule: \(toggled.displayName(locale: loc))")
+            )
+        }
+        rearmScheduleAndRespond(now: now, requestID: requestID)
+    }
+
+    private func handleSnoozeWifi(addMinutes: Int, requestID: Any?, now: Date) {
+        let (snoozed, loc) = stateLock.withLock { () -> (WifiSnoozeState?, AttendanceLocale) in
+            syncCalendarRolloverLocked(now: now)
+            let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
+            guard let nextOff = snap.nextTurnOff else {
+                return (nil, locale)
+            }
+            let state = store.snoozeNextWifiTurnOff(event: nextOff, addMinutes: addMinutes, now: now)
+            let newClock = AttendanceTime.formatClockDate(state.delayedUntil, calendar: store.calendar)
+            banner = StatusBanner(
+                title: locale.t("已延后自动断网", "Disconnect Snoozed"),
+                message: locale.t(
+                    "「\(state.ruleName)」本次自动关闭已推迟至 \(newClock)（累计延后 \(state.addedMinutes) 分钟）。",
+                    "\(state.ruleName) delayed until \(newClock) (+\(state.addedMinutes)m total)."
+                ),
+                tone: "accent",
+                actionID: "cancel-snooze",
+                actionTitle: locale.t("撤销延后", "Undo")
+            )
+            return (state, locale)
+        }
+        if let snoozed {
+            let clock = AttendanceTime.formatClockDate(snoozed.delayedUntil, calendar: store.calendar)
+            sendLog(level: "info", message: loc.t("已将「\(snoozed.ruleName)」延后至 \(clock)", "Snoozed \(snoozed.ruleName) until \(clock)"))
+        }
+        rearmScheduleAndRespond(now: now, requestID: requestID)
+    }
+
+    private func rearmScheduleAndRespond(now: Date, requestID: Any?) {
+        let nextWakeup = stateLock.withLock { () -> TimeInterval in
+            let tick = WifiScheduleEngine.evaluateTick(
+                state: store.wifiSchedule,
+                workdays: store.workdays,
+                companySSIDs: store.companySSIDs,
+                hardware: wifiHardwareStatus,
+                now: now,
+                alertMode: alertMode,
+                locale: locale,
+                calendar: store.calendar
+            )
+            nextScheduleWakeupSeconds = tick.nextWakeupSeconds
+            return tick.nextWakeupSeconds
+        }
+        if enableTimers {
+            scheduleTimer(active: screenProbe.isScreenActivelyOn(), scheduleWakeupSeconds: nextWakeup)
+        }
+        pushUpdates(now: now, target: "all")
+        sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+    }
+
+    // MARK: - Wi-Fi Schedule Evaluation & Execution
+
+    private func evaluateWifiSchedule(now: Date, refreshHardware: Bool, pushIfUnchanged: Bool) {
+        if refreshHardware {
+            refreshWifiStatus(requestAuthorization: false, force: true, includeSavedSSIDs: false, now: now)
+        }
+
+        let (outcome, loc, currentAlertMode, currentHardware) = stateLock.withLock {
+            () -> (ScheduleTickOutcome, AttendanceLocale, DisconnectAlertMode, AttendanceWifiStatus) in
+            syncCalendarRolloverLocked(now: now)
+            let tick = WifiScheduleEngine.evaluateTick(
+                state: store.wifiSchedule,
+                workdays: store.workdays,
+                companySSIDs: store.companySSIDs,
+                hardware: wifiHardwareStatus,
+                now: now,
+                alertMode: alertMode,
+                locale: locale,
+                calendar: store.calendar
+            )
+            nextScheduleWakeupSeconds = tick.nextWakeupSeconds
+            if tick.shouldClearExpiredSnooze || tick.shouldClearExpiredSkipDate {
+                store.clearExpiredWifiOverrides(
+                    clearSnooze: tick.shouldClearExpiredSnooze,
+                    clearSkipDate: tick.shouldClearExpiredSkipDate
+                )
+            }
+            if !tick.eventKeysToMarkFired.isEmpty {
+                store.markWifiEventsFired(tick.eventKeysToMarkFired, at: now)
+            }
+            for missed in tick.missedOffEventsToLog {
+                store.appendWifiLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: .turnOff,
+                        source: .scheduled,
+                        outcome: .skippedSleep,
+                        ruleName: missed.ruleName,
+                        detail: locale.t(
+                            "原定 \(AttendanceTime.formatClockDate(missed.scheduledAt, calendar: store.calendar))",
+                            "Planned \(AttendanceTime.formatClockDate(missed.scheduledAt, calendar: store.calendar))"
+                        )
+                    )
+                )
+            }
+            for skipped in tick.skippedByWifiFilterEvents {
+                let outcomeKind: WifiLogOutcome
+                let detail: String
+                switch tick.wifiMatchStatus {
+                case .unavailable:
+                    outcomeKind = .skippedWifiUnreadable
+                    detail = locale.t("需授予定位服务读取当前 Wi-Fi 名称", "Location permission needed to read Wi-Fi SSID")
+                case let .notMatched(current):
+                    outcomeKind = .skippedOutsideAllowedWifi
+                    detail = current.map { locale.t("当前 Wi-Fi：\($0)", "Current Wi-Fi: \($0)") }
+                        ?? locale.t("当前未连接 Wi-Fi", "Not connected to Wi-Fi")
+                case .unrestricted, .matched:
+                    outcomeKind = .skippedOutsideAllowedWifi
+                    detail = ""
+                }
+                store.appendWifiLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: skipped.action,
+                        source: .scheduled,
+                        outcome: outcomeKind,
+                        ruleName: skipped.ruleName,
+                        detail: detail
+                    )
+                )
+            }
+            if let warn = tick.warningEvent {
+                store.markWifiEventWarned(warn.key, at: now)
+            }
+            return (tick, locale, alertMode, wifiHardwareStatus)
+        }
+
+        for skipped in outcome.skippedByWifiFilterEvents {
+            let verb = skipped.action == .turnOff ? loc.t("关闭", "off") : loc.t("开启", "on")
+            sendLog(
+                level: "info",
+                message: loc.t(
+                    "到达预定时间但当前 Wi-Fi 未命中公司名单，已跳过自动\(verb)（\(skipped.ruleName)）",
+                    "Current Wi-Fi outside office list; skipped auto-\(verb) (\(skipped.ruleName))"
+                )
+            )
+        }
+
+        var didMutateUI = !outcome.missedOffEventsToLog.isEmpty
+            || !outcome.skippedByWifiFilterEvents.isEmpty
+            || outcome.shouldClearExpiredSnooze
+            || outcome.shouldClearExpiredSkipDate
+
+        if let warn = outcome.warningEvent {
+            didMutateUI = true
+            let clock = AttendanceTime.formatClockDate(warn.scheduledAt, calendar: store.calendar)
+            sendNotify(
+                title: loc.t("即将自动关闭 Wi-Fi", "Wi-Fi Turning Off Soon"),
+                body: loc.t(
+                    "规则「\(warn.ruleName)」将在 1 分钟后（\(clock)）关闭本机 Wi-Fi，可在菜单栏延后 30 分钟或跳过今日。",
+                    "\(warn.ruleName) will turn off Wi-Fi at \(clock). Open the menu bar to snooze 30m or skip today."
+                ),
+                tone: "warning",
+                dedupeKey: "warn-\(warn.key)",
+                cooldownSeconds: 60
+            )
+        }
+
+        if let event = outcome.actionToExecute {
+            didMutateUI = true
+            executeScheduledWifiEvent(
+                event,
+                source: outcome.actionSource,
+                wifiMatchStatus: outcome.wifiMatchStatus,
+                currentHardware: currentHardware,
+                alertMode: currentAlertMode,
+                locale: loc,
+                now: now
+            )
+        }
+
+        if enableTimers {
+            scheduleTimer(active: screenProbe.isScreenActivelyOn(), scheduleWakeupSeconds: outcome.nextWakeupSeconds)
+        }
+
+        if didMutateUI || pushIfUnchanged {
+            pushUpdates(now: now, target: "all")
+        }
+    }
+
+    private func executeScheduledWifiEvent(
+        _ event: ScheduledWifiEvent,
+        source: WifiLogSource,
+        wifiMatchStatus: AttendanceWifiMatchStatus,
+        currentHardware: AttendanceWifiStatus,
+        alertMode: DisconnectAlertMode,
+        locale: AttendanceLocale,
+        now: Date
+    ) {
+        let targetOn = (event.action == .turnOn)
+        let matchedWifiDetail: String? = {
+            if case let .matched(ssid) = wifiMatchStatus {
+                return locale.t("命中 Wi-Fi：\(ssid)", "Matched Wi-Fi: \(ssid)")
+            }
+            return nil
+        }()
+
+        if !currentHardware.hasWifiInterface {
+            stateLock.withLock {
+                store.appendWifiLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: event.action,
+                        source: source,
+                        outcome: .failedError,
+                        ruleName: event.ruleName,
+                        detail: WifiControlError.noInterface.localizedTitle(locale: locale)
+                    )
+                )
+            }
+            return
+        }
+
+        if currentHardware.isPowerOn == targetOn {
+            stateLock.withLock {
+                if store.wifiSchedule.snooze?.eventKey == event.key {
+                    store.clearWifiSnooze()
+                }
+                store.appendWifiLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: event.action,
+                        source: source,
+                        outcome: .alreadyInState,
+                        ruleName: event.ruleName,
+                        detail: matchedWifiDetail
+                    )
+                )
+            }
+            return
+        }
+
+        let result = wifiProbe.setPower(targetOn)
+        switch result {
+        case let .success(updatedStatus):
+            stateLock.withLock {
+                wifiHardwareStatus = applyHostWifiCapabilityFallback(updatedStatus, supportsHostWifi: hostCapabilities.hostWifi)
+                lastWifiRefreshAt = now
+                if store.wifiSchedule.snooze?.eventKey == event.key {
+                    store.clearWifiSnooze()
+                }
+                if !targetOn && wifiMatchStatus.isMatched {
+                    store.recordAllowedWifiDisconnect(windowEndKey: event.windowEndKey, at: now)
+                } else if targetOn {
+                    store.clearPendingAllowedWifiDisconnect(matchingEventKey: event.key)
+                }
+                store.appendWifiLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: event.action,
+                        source: source,
+                        outcome: .succeeded,
+                        ruleName: event.ruleName,
+                        detail: matchedWifiDetail
+                    )
+                )
+            }
+            sendLog(
+                level: "info",
+                message: targetOn
+                    ? locale.t("已按计划开启 Wi-Fi（\(event.ruleName)）", "Turned Wi-Fi on per schedule (\(event.ruleName))")
+                    : locale.t("已按计划关闭 Wi-Fi（\(event.ruleName)）", "Turned Wi-Fi off per schedule (\(event.ruleName))")
+            )
+            if alertMode.notifiesOnSwitch {
+                let title = targetOn
+                    ? locale.t("已自动开启 Wi-Fi", "Wi-Fi Turned On")
+                    : locale.t("已自动关闭 Wi-Fi", "Wi-Fi Turned Off")
+                let body = targetOn
+                    ? locale.t(
+                        source == .wakeRecovery
+                            ? "休眠唤醒后已按「\(event.ruleName)」自动恢复本机 Wi-Fi。"
+                            : "已按规则「\(event.ruleName)」自动开启本机 Wi-Fi。",
+                        source == .wakeRecovery
+                            ? "Restored local Wi-Fi after wake per \(event.ruleName)."
+                            : "Turned local Wi-Fi on per \(event.ruleName)."
+                    )
+                    : locale.t(
+                        "已按规则「\(event.ruleName)」自动关闭本机 Wi-Fi；如需临时用网，手动重新打开后不会被再次强制断开。",
+                        "Turned local Wi-Fi off per \(event.ruleName). Turning it back on manually will not be overridden."
+                    )
+                sendNotify(
+                    title: title,
+                    body: body,
+                    tone: targetOn ? "success" : "neutral",
+                    dedupeKey: "exec-\(event.key)",
+                    cooldownSeconds: 60
+                )
+            }
+
+        case let .failure(err):
+            let outcome: WifiLogOutcome = {
+                if case .authorizationRequired = err { return .failedPermission }
+                return .failedError
+            }()
+            stateLock.withLock {
+                wifiHardwareStatus = AttendanceWifiStatus(
+                    interfaceName: wifiHardwareStatus.interfaceName,
+                    isPowerOn: wifiHardwareStatus.isPowerOn,
+                    currentSSID: wifiHardwareStatus.currentSSID,
+                    savedSSIDs: wifiHardwareStatus.savedSSIDs,
+                    locationAuthStatus: wifiHardwareStatus.locationAuthStatus,
+                    hasActiveEthernet: wifiHardwareStatus.hasActiveEthernet,
+                    lastError: err
+                )
+                store.appendWifiLog(
+                    WifiExecutionLogEntry(
+                        timestamp: now,
+                        action: event.action,
+                        source: source,
+                        outcome: outcome,
+                        ruleName: event.ruleName,
+                        detail: err.localizedTitle(locale: locale)
+                    )
+                )
+            }
+            sendLog(level: "warning", message: err.localizedMessage(locale: locale))
+            if alertMode.notifiesOnSwitch {
+                sendNotify(
+                    title: err.localizedTitle(locale: locale),
+                    body: err.localizedMessage(locale: locale),
+                    tone: "critical",
+                    dedupeKey: "err-\(event.key)",
+                    cooldownSeconds: 120
+                )
+            }
+        }
+    }
+
     // MARK: - Background Sampling, Wi-Fi Refresh, Host Schedule & Backfill
 
     private func registerMidnightSchedule() {
@@ -949,19 +1636,20 @@ public final class AttendanceServer: @unchecked Sendable {
         skipHostRPCIfUnscoped: Bool = false,
         now: Date = .now
     ) {
-        let (supportsHost, isFresh, isScoped): (Bool, Bool, Bool) = stateLock.withLock {
+        let (supportsHost, isFresh, isScoped, hasScheduleRules): (Bool, Bool, Bool, Bool) = stateLock.withLock {
             let elapsed = now.timeIntervalSince(lastWifiRefreshAt)
             let fresh = !requestAuthorization && !force && elapsed >= 0 && elapsed < ttlSeconds
-            return (hostCapabilities.hostWifi, fresh, store.isOfficeWifiScoped)
+            return (hostCapabilities.hostWifi, fresh, store.isOfficeWifiScoped, !store.wifiSchedule.rules.isEmpty)
         }
         guard !isFresh else { return }
-        if skipHostRPCIfUnscoped && !isScoped && !requestAuthorization && !force {
+        if skipHostRPCIfUnscoped && !isScoped && !hasScheduleRules && !requestAuthorization && !force {
             return
         }
 
         let base = wifiProbe.currentStatus(includeSavedSSIDs: includeSavedSSIDs)
+        let shouldCallHostRPC = supportsHost && (!skipHostRPCIfUnscoped || isScoped || requestAuthorization || force)
         let merged: AttendanceWifiStatus
-        if supportsHost,
+        if shouldCallHostRPC,
            let hostResult = callHostSync(
                method: requestAuthorization ? "host.wifi.requestAuthorization" : "host.wifi.status",
                params: [:]
@@ -977,14 +1665,31 @@ public final class AttendanceServer: @unchecked Sendable {
                 isPowerOn: hostPower,
                 currentSSID: hostSSID ?? base.currentSSID,
                 savedSSIDs: hostSaved.isEmpty ? base.savedSSIDs : hostSaved,
-                locationAuthStatus: (hostSSID != nil || base.currentSSID != nil) ? .authorized : hostAuth
+                locationAuthStatus: (hostSSID != nil || base.currentSSID != nil) ? .authorized : hostAuth,
+                hasActiveEthernet: base.hasActiveEthernet,
+                lastError: base.lastError
             )
         } else {
             merged = applyHostWifiCapabilityFallback(base, supportsHostWifi: supportsHost)
         }
 
         stateLock.withLock {
-            wifiHardwareStatus = merged
+            if merged.isPowerOn && !wifiHardwareStatus.isPowerOn {
+                store.clearPendingAllowedWifiDisconnect()
+            }
+            if merged.lastError == nil, wifiHardwareStatus.lastError != nil, merged.isPowerOn == wifiHardwareStatus.isPowerOn {
+                wifiHardwareStatus = AttendanceWifiStatus(
+                    interfaceName: merged.interfaceName,
+                    isPowerOn: merged.isPowerOn,
+                    currentSSID: merged.currentSSID,
+                    savedSSIDs: merged.savedSSIDs,
+                    locationAuthStatus: merged.locationAuthStatus,
+                    hasActiveEthernet: merged.hasActiveEthernet,
+                    lastError: wifiHardwareStatus.lastError
+                )
+            } else {
+                wifiHardwareStatus = merged
+            }
             lastWifiRefreshAt = now
         }
     }
@@ -1001,7 +1706,9 @@ public final class AttendanceServer: @unchecked Sendable {
             isPowerOn: status.isPowerOn,
             currentSSID: status.currentSSID,
             savedSSIDs: status.savedSSIDs,
-            locationAuthStatus: .hostUpgradeRequired
+            locationAuthStatus: .hostUpgradeRequired,
+            hasActiveEthernet: status.hasActiveEthernet,
+            lastError: status.lastError
         )
     }
 
@@ -1172,12 +1879,20 @@ public final class AttendanceServer: @unchecked Sendable {
         workQueue.asyncAfter(deadline: .now() + Self.doneStateHoldSeconds, execute: item)
     }
 
-    private func scheduleTimer(active: Bool) {
-        let interval = active ? Self.activeSampleIntervalSeconds : Self.idleSampleIntervalSeconds
-        let leeway: DispatchTimeInterval = active ? .seconds(2) : .seconds(5)
+    private func scheduleTimer(active: Bool, scheduleWakeupSeconds: TimeInterval? = nil) {
+        let baseInterval = active ? Self.activeSampleIntervalSeconds : Self.idleSampleIntervalSeconds
+        let effectiveScheduleWakeup: TimeInterval = stateLock.withLock {
+            let candidate = scheduleWakeupSeconds ?? nextScheduleWakeupSeconds
+            let hasActiveRules = !store.wifiSchedule.globalPaused && store.wifiSchedule.rules.contains(where: \.enabled)
+            return hasActiveRules ? candidate : baseInterval
+        }
+        let interval = max(1.0, min(baseInterval, effectiveScheduleWakeup))
+        let leeway: DispatchTimeInterval = interval <= 5.0
+            ? .milliseconds(250)
+            : (active ? .seconds(2) : .seconds(5))
         let shouldRebuild = stateLock.withLock { () -> Bool in
             guard !isShuttingDown else { return false }
-            if sampleTimer != nil && currentTimerIntervalSeconds == interval {
+            if sampleTimer != nil && abs(currentTimerIntervalSeconds - interval) < 0.5 {
                 return false
             }
             return true
@@ -1198,6 +1913,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 includeSavedSSIDs: false,
                 isBackgroundTick: true
             )
+            self.evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
             let shouldPeriodicBackfill = self.stateLock.withLock {
                 !self.isShuttingDown
                     && !self.store.isOfficeWifiScoped
@@ -1232,6 +1948,7 @@ public final class AttendanceServer: @unchecked Sendable {
             let currentMonth = YearMonth(date: now, calendar: store.calendar)
             let summary = store.monthlySummary(for: selectedMonth, now: now, includeFallbackScreens: true)
             let wifiScope = currentWifiScopeLocked()
+            let scheduleSnap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
             let chartMetric = store.chartMetric
             let chartRange = store.chartRange
             let trendDays: [TrendDayPoint] = (hostCapabilities.chartRawScale && chartRange == .last90Days)
@@ -1243,6 +1960,9 @@ public final class AttendanceServer: @unchecked Sendable {
             return AttendancePresenter.pageDocument(
                 summary: summary,
                 wifiScope: wifiScope,
+                workdays: store.workdays,
+                wifiSchedule: store.wifiSchedule,
+                scheduleSnapshot: scheduleSnap,
                 currentMonth: currentMonth,
                 banner: banner,
                 isBackfilling: backfillInFlight,
@@ -1265,10 +1985,15 @@ public final class AttendanceServer: @unchecked Sendable {
             syncCalendarRolloverLocked(now: now)
             let summary = store.menuBarSummary(now: now)
             let wifiScope = currentWifiScopeLocked()
+            let scheduleSnap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
             let built = AttendancePresenter.menuBarPayload(
                 summary: summary,
                 wifiScope: wifiScope,
+                workdays: store.workdays,
+                wifiSchedule: store.wifiSchedule,
+                scheduleSnapshot: scheduleSnap,
                 locale: locale,
+                now: now,
                 calendar: store.calendar
             )
             let signature = menuBarSignature(for: built)
@@ -1365,6 +2090,19 @@ public final class AttendanceServer: @unchecked Sendable {
             return lower == "true" || lower == "1" || lower == "yes"
         }
         return false
+    }
+
+    private func sendNotify(title: String, body: String, tone: String, dedupeKey: String, cooldownSeconds: Int) {
+        sendNotification(
+            method: "host.notify",
+            params: [
+                "title": title,
+                "body": body,
+                "tone": tone,
+                "dedupeKey": dedupeKey,
+                "cooldownSeconds": cooldownSeconds,
+            ]
+        )
     }
 
     private func sendLog(level: String, message: String) {

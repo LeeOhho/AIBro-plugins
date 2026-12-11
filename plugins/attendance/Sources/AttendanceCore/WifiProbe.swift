@@ -1,7 +1,8 @@
 import CoreWLAN
+import Darwin
 import Foundation
 
-// MARK: - Wi-Fi Location Auth & SSID Matching
+// MARK: - Wi-Fi Location Auth, Control Errors & SSID Matching
 
 public enum AttendanceWifiAuthStatus: String, Codable, Equatable, Hashable, Sendable {
     case authorized
@@ -23,25 +24,65 @@ public enum AttendanceWifiAuthStatus: String, Codable, Equatable, Hashable, Send
     }
 }
 
+public enum WifiControlError: Error, Equatable, Hashable, Sendable {
+    case noInterface
+    case authorizationRequired(String)
+    case commandFailed(String)
+
+    public func localizedTitle(locale: AttendanceLocale) -> String {
+        switch self {
+        case .noInterface:
+            return locale.t("未检测到本机 Wi-Fi 网卡", "No Wi-Fi Interface Detected")
+        case .authorizationRequired:
+            return locale.t("系统已锁定 Wi-Fi 开关权限", "Administrator Authorization Required")
+        case .commandFailed:
+            return locale.t("Wi-Fi 切换失败", "Wi-Fi Switch Failed")
+        }
+    }
+
+    public func localizedMessage(locale: AttendanceLocale) -> String {
+        switch self {
+        case .noInterface:
+            return locale.t(
+                "当前 Mac 未发现可用 Wi-Fi 硬件接口，自动断网功能无法执行。",
+                "No Wi-Fi hardware interface was found on this Mac."
+            )
+        case .authorizationRequired:
+            return locale.t(
+                "检测到 macOS 开启了「开关 Wi-Fi 需要管理员密码」。为避免打扰，插件不弹密码框；请在系统设置中关闭该限制后重试。",
+                "macOS requires administrator authorization to toggle Wi-Fi. Disable this restriction in System Settings to allow silent scheduled switching."
+            )
+        case let .commandFailed(detail):
+            return locale.t("系统返回错误：\(detail)", "System returned an error: \(detail)")
+        }
+    }
+}
+
 public struct AttendanceWifiStatus: Equatable, Hashable, Sendable {
     public let interfaceName: String?
     public let isPowerOn: Bool
     public let currentSSID: String?
     public let savedSSIDs: [String]
     public let locationAuthStatus: AttendanceWifiAuthStatus
+    public let hasActiveEthernet: Bool
+    public let lastError: WifiControlError?
 
     public init(
         interfaceName: String? = nil,
         isPowerOn: Bool = false,
         currentSSID: String? = nil,
         savedSSIDs: [String] = [],
-        locationAuthStatus: AttendanceWifiAuthStatus = .notDetermined
+        locationAuthStatus: AttendanceWifiAuthStatus = .notDetermined,
+        hasActiveEthernet: Bool = false,
+        lastError: WifiControlError? = nil
     ) {
         self.interfaceName = interfaceName
         self.isPowerOn = isPowerOn
         self.currentSSID = AttendanceWifiSSIDMatcher.normalize(currentSSID)
         self.savedSSIDs = savedSSIDs
         self.locationAuthStatus = locationAuthStatus
+        self.hasActiveEthernet = hasActiveEthernet
+        self.lastError = lastError
     }
 
     public var hasWifiInterface: Bool {
@@ -53,7 +94,9 @@ public struct AttendanceWifiStatus: Equatable, Hashable, Sendable {
         isPowerOn: false,
         currentSSID: nil,
         savedSSIDs: [],
-        locationAuthStatus: .notDetermined
+        locationAuthStatus: .notDetermined,
+        hasActiveEthernet: false,
+        lastError: nil
     )
 }
 
@@ -71,6 +114,13 @@ public enum AttendanceWifiMatchStatus: Equatable, Hashable, Sendable {
     public var isUnavailable: Bool {
         if case .unavailable = self { return true }
         return false
+    }
+
+    public var isAllowedForScheduledOff: Bool {
+        switch self {
+        case .unrestricted, .matched: true
+        case .notMatched, .unavailable: false
+        }
     }
 }
 
@@ -156,11 +206,12 @@ public enum AttendanceWifiSSIDMatcher {
     }
 }
 
-// MARK: - Read-Only CoreWLAN Probe
+// MARK: - Unified CoreWLAN Probe & Power Controller
 
 public protocol WifiStateProbing: Sendable {
     func currentStatus() -> AttendanceWifiStatus
     func currentStatus(includeSavedSSIDs: Bool) -> AttendanceWifiStatus
+    func setPower(_ enabled: Bool) -> Result<AttendanceWifiStatus, WifiControlError>
     func startMonitoring(onChange: @escaping @Sendable () -> Void)
     func stopMonitoring()
 }
@@ -169,9 +220,28 @@ public extension WifiStateProbing {
     func currentStatus(includeSavedSSIDs: Bool) -> AttendanceWifiStatus {
         currentStatus()
     }
+
+    func setPower(_ enabled: Bool) -> Result<AttendanceWifiStatus, WifiControlError> {
+        let current = currentStatus()
+        guard current.hasWifiInterface else {
+            return .failure(.noInterface)
+        }
+        let next = AttendanceWifiStatus(
+            interfaceName: current.interfaceName,
+            isPowerOn: enabled,
+            currentSSID: enabled ? current.currentSSID : nil,
+            savedSSIDs: current.savedSSIDs,
+            locationAuthStatus: current.locationAuthStatus,
+            hasActiveEthernet: current.hasActiveEthernet,
+            lastError: nil
+        )
+        return .success(next)
+    }
 }
 
-/// Strictly read-only macOS CoreWLAN probe (never toggles Wi-Fi power).
+/// Unified macOS CoreWLAN probe & power controller with `/usr/sbin/networksetup` fallback,
+/// debounced `CWEventDelegate` power/link/SSID monitoring, lazy `savedSSIDs` fetching,
+/// and active wired Ethernet detection.
 /// When running under a Host advertising `host.wifi`, `AttendanceServer` overlays the
 /// CoreLocation-authorized SSID returned by `host.wifi.status` / `host.wifi.requestAuthorization`.
 public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
@@ -183,6 +253,7 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
     private var delegateProxy: AttendanceWifiEventProxy?
     private var cachedInterfaceName: String?
     private var cachedSavedSSIDs: [String] = []
+    private var lastError: WifiControlError?
     private var pendingDebounceWork: DispatchWorkItem?
     private var pendingSettleWork: DispatchWorkItem?
 
@@ -193,33 +264,117 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
     }
 
     public func currentStatus(includeSavedSSIDs: Bool) -> AttendanceWifiStatus {
-        guard let iface = resolvePrimaryInterface() else {
-            return .unavailable
-        }
-        let name = iface.interfaceName
-        let isPowerOn = iface.powerOn()
-        let directSSID = isPowerOn ? AttendanceWifiSSIDMatcher.normalize(iface.ssid()) : nil
-        let saved: [String]
-        if includeSavedSSIDs {
-            let fresh = extractSavedSSIDs(from: iface)
-            lock.withLock {
-                cachedInterfaceName = name
-                cachedSavedSSIDs = fresh
+        let err = lock.withLock { lastError }
+
+        if let iface = resolvePrimaryInterface() {
+            let name = iface.interfaceName
+            let isPowerOn = iface.powerOn()
+            let directSSID = isPowerOn ? AttendanceWifiSSIDMatcher.normalize(iface.ssid()) : nil
+            let saved: [String]
+            if includeSavedSSIDs {
+                let fresh = extractSavedSSIDs(from: iface)
+                lock.withLock {
+                    cachedInterfaceName = name
+                    cachedSavedSSIDs = fresh
+                }
+                saved = fresh
+            } else {
+                saved = lock.withLock {
+                    cachedInterfaceName = name
+                    return cachedSavedSSIDs
+                }
             }
-            saved = fresh
-        } else {
-            saved = lock.withLock {
-                cachedInterfaceName = name
-                return cachedSavedSSIDs
-            }
+            return AttendanceWifiStatus(
+                interfaceName: name,
+                isPowerOn: isPowerOn,
+                currentSSID: directSSID,
+                savedSSIDs: saved,
+                locationAuthStatus: directSSID != nil ? .authorized : .notDetermined,
+                hasActiveEthernet: detectActiveEthernet(excluding: name),
+                lastError: err
+            )
         }
+
+        if let fallbackName = discoverInterfaceNameViaNetworksetup() {
+            let powerOn = readPowerViaNetworksetup(interfaceName: fallbackName) ?? false
+            let saved: [String]
+            if includeSavedSSIDs {
+                let fresh = listPreferredNetworksViaNetworksetup(interfaceName: fallbackName)
+                lock.withLock {
+                    cachedInterfaceName = fallbackName
+                    cachedSavedSSIDs = fresh
+                }
+                saved = fresh
+            } else {
+                saved = lock.withLock {
+                    cachedInterfaceName = fallbackName
+                    return cachedSavedSSIDs
+                }
+            }
+            return AttendanceWifiStatus(
+                interfaceName: fallbackName,
+                isPowerOn: powerOn,
+                currentSSID: nil,
+                savedSSIDs: saved,
+                locationAuthStatus: .notDetermined,
+                hasActiveEthernet: detectActiveEthernet(excluding: fallbackName),
+                lastError: err
+            )
+        }
+
         return AttendanceWifiStatus(
-            interfaceName: name,
-            isPowerOn: isPowerOn,
-            currentSSID: directSSID,
-            savedSSIDs: saved,
-            locationAuthStatus: directSSID != nil ? .authorized : .notDetermined
+            interfaceName: nil,
+            isPowerOn: false,
+            currentSSID: nil,
+            savedSSIDs: [],
+            locationAuthStatus: .notDetermined,
+            hasActiveEthernet: detectActiveEthernet(excluding: nil),
+            lastError: err ?? .noInterface
         )
+    }
+
+    public func setPower(_ enabled: Bool) -> Result<AttendanceWifiStatus, WifiControlError> {
+        if let iface = resolvePrimaryInterface() {
+            let name = iface.interfaceName
+            lock.withLock { cachedInterfaceName = name }
+            do {
+                try iface.setPower(enabled)
+                lock.withLock { lastError = nil }
+                let isPowerOn = iface.powerOn()
+                let directSSID = isPowerOn ? AttendanceWifiSSIDMatcher.normalize(iface.ssid()) : nil
+                let saved = lock.withLock { cachedSavedSSIDs }
+                return .success(
+                    AttendanceWifiStatus(
+                        interfaceName: name,
+                        isPowerOn: isPowerOn,
+                        currentSSID: directSSID,
+                        savedSSIDs: saved,
+                        locationAuthStatus: directSSID != nil ? .authorized : .notDetermined,
+                        hasActiveEthernet: detectActiveEthernet(excluding: name),
+                        lastError: nil
+                    )
+                )
+            } catch {
+                let nsError = error as NSError
+                if Self.isAuthorizationError(nsError) {
+                    let mapped = WifiControlError.authorizationRequired(nsError.localizedDescription)
+                    lock.withLock { lastError = mapped }
+                    return .failure(mapped)
+                }
+                if let bsdName = name {
+                    return setPowerViaNetworksetup(interfaceName: bsdName, enabled: enabled)
+                }
+                let mapped = WifiControlError.commandFailed(nsError.localizedDescription)
+                lock.withLock { lastError = mapped }
+                return .failure(mapped)
+            }
+        }
+
+        guard let fallbackName = discoverInterfaceNameViaNetworksetup() else {
+            lock.withLock { lastError = .noInterface }
+            return .failure(.noInterface)
+        }
+        return setPowerViaNetworksetup(interfaceName: fallbackName, enabled: enabled)
     }
 
     public func startMonitoring(onChange: @escaping @Sendable () -> Void) {
@@ -276,6 +431,8 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
         callbackQueue.asyncAfter(deadline: .now() + Self.eventSettleFollowUpSeconds, execute: settleItem)
     }
 
+    // MARK: - Private CoreWLAN & networksetup Helpers
+
     private func resolvePrimaryInterface() -> CWInterface? {
         let client = CWWiFiClient.shared()
         if let primary = client.interface() {
@@ -305,6 +462,149 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
             if result.count >= 25 { break }
         }
         return result
+    }
+
+    private func discoverInterfaceNameViaNetworksetup() -> String? {
+        let result = runNetworksetup(["-listallhardwareports"])
+        guard result.exitCode == 0 else { return nil }
+        var sawWifiPort = false
+        for rawLine in result.stdout.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("Hardware Port:") {
+                let lower = line.lowercased()
+                sawWifiPort = lower.contains("wi-fi") || lower.contains("wifi") || lower.contains("airport")
+            } else if sawWifiPort && line.hasPrefix("Device:") {
+                let dev = line.dropFirst("Device:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !dev.isEmpty { return dev }
+                sawWifiPort = false
+            }
+        }
+        return nil
+    }
+
+    private func listPreferredNetworksViaNetworksetup(interfaceName: String) -> [String] {
+        let result = runNetworksetup(["-listpreferredwirelessnetworks", interfaceName])
+        guard result.exitCode == 0 else { return [] }
+        var out: [String] = []
+        var seen: Set<String> = []
+        for rawLine in result.stdout.split(whereSeparator: \.isNewline).dropFirst() {
+            guard let clean = AttendanceWifiSSIDMatcher.normalize(String(rawLine)) else { continue }
+            if seen.insert(clean.lowercased()).inserted {
+                out.append(clean)
+            }
+            if out.count >= 25 { break }
+        }
+        return out
+    }
+
+    private func readPowerViaNetworksetup(interfaceName: String) -> Bool? {
+        let result = runNetworksetup(["-getairportpower", interfaceName])
+        guard result.exitCode == 0 else { return nil }
+        let lower = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasSuffix(": on") { return true }
+        if lower.hasSuffix(": off") { return false }
+        return nil
+    }
+
+    private func setPowerViaNetworksetup(interfaceName: String, enabled: Bool) -> Result<AttendanceWifiStatus, WifiControlError> {
+        let result = runNetworksetup(["-setairportpower", interfaceName, enabled ? "on" : "off"])
+        if result.exitCode == 0 {
+            lock.withLock { lastError = nil }
+            let actualOn = readPowerViaNetworksetup(interfaceName: interfaceName) ?? enabled
+            let saved = lock.withLock { cachedSavedSSIDs }
+            return .success(
+                AttendanceWifiStatus(
+                    interfaceName: interfaceName,
+                    isPowerOn: actualOn,
+                    currentSSID: nil,
+                    savedSSIDs: saved,
+                    locationAuthStatus: .notDetermined,
+                    hasActiveEthernet: detectActiveEthernet(excluding: interfaceName),
+                    lastError: nil
+                )
+            )
+        }
+
+        let detail = [result.stderr, result.stdout]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "exit \(result.exitCode)"
+        let lower = detail.lowercased()
+        let mapped: WifiControlError
+        if lower.contains("admin") || lower.contains("authoriz") || lower.contains("privilege") || lower.contains("permission") {
+            mapped = .authorizationRequired(detail)
+        } else {
+            mapped = .commandFailed(detail)
+        }
+        lock.withLock { lastError = mapped }
+        return .failure(mapped)
+    }
+
+    private func runNetworksetup(_ arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.standardInput = FileHandle.nullDevice
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+
+        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        return (
+            process.terminationStatus,
+            String(data: outData, encoding: .utf8) ?? "",
+            String(data: errData, encoding: .utf8) ?? ""
+        )
+    }
+
+    private func detectActiveEthernet(excluding wifiName: String?) -> Bool {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return false }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+            let name = String(cString: current.pointee.ifa_name)
+            guard name.hasPrefix("en"), name != wifiName else { continue }
+
+            let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
+            let isLinkLocal = (ip & 0xFFFF_0000) == 0xA9FE_0000
+            if ip != 0 && !isLinkLocal {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isAuthorizationError(_ error: NSError) -> Bool {
+        if [-3930, -3908, -60005, -60006, 1, 13].contains(error.code) {
+            return true
+        }
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("authoriz")
+            || lower.contains("permission")
+            || lower.contains("not permitted")
+            || lower.contains("administrator")
+            || lower.contains("privilege")
     }
 }
 

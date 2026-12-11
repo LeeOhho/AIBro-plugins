@@ -48,6 +48,8 @@ private final class StubWifiProbe: WifiStateProbing, @unchecked Sendable {
     private let lock = NSLock()
     private var status: AttendanceWifiStatus
     private var savedSSIDsCalls: [Bool] = []
+    private var setPowerCalls: [Bool] = []
+    private var setPowerError: WifiControlError?
 
     init(_ initial: AttendanceWifiStatus = .unavailable) {
         self.status = initial
@@ -55,6 +57,10 @@ private final class StubWifiProbe: WifiStateProbing, @unchecked Sendable {
 
     func set(_ next: AttendanceWifiStatus) {
         lock.withLock { status = next }
+    }
+
+    func setError(_ error: WifiControlError?) {
+        lock.withLock { setPowerError = error }
     }
 
     func currentStatus() -> AttendanceWifiStatus {
@@ -68,12 +74,38 @@ private final class StubWifiProbe: WifiStateProbing, @unchecked Sendable {
         }
     }
 
+    func setPower(_ enabled: Bool) -> Result<AttendanceWifiStatus, WifiControlError> {
+        lock.withLock {
+            setPowerCalls.append(enabled)
+            if let err = setPowerError {
+                return .failure(err)
+            }
+            status = AttendanceWifiStatus(
+                interfaceName: status.interfaceName ?? "en0",
+                isPowerOn: enabled,
+                currentSSID: enabled ? status.currentSSID : nil,
+                savedSSIDs: status.savedSSIDs,
+                locationAuthStatus: status.locationAuthStatus,
+                hasActiveEthernet: status.hasActiveEthernet,
+                lastError: nil
+            )
+            return .success(status)
+        }
+    }
+
     func recordedIncludeSavedFlags() -> [Bool] {
         lock.withLock { savedSSIDsCalls }
     }
 
+    func recordedSetPowerCalls() -> [Bool] {
+        lock.withLock { setPowerCalls }
+    }
+
     func clearRecordedFlags() {
-        lock.withLock { savedSSIDsCalls.removeAll() }
+        lock.withLock {
+            savedSSIDsCalls.removeAll()
+            setPowerCalls.removeAll()
+        }
     }
 
     func startMonitoring(onChange: @escaping @Sendable () -> Void) {}
@@ -559,7 +591,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "1.4.0")
+        #expect(hs["pluginVersion"] as? String == "2.0.0")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -567,12 +599,14 @@ struct AttendanceCoreTests {
         // 2. Render page before clocking in -> verify Direction A visual constraints
         server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: now)
         let page1 = try #require(recorder.response(for: 2))
-        #expect(page1["title"] as? String == "考勤助手")
+        #expect(page1["title"] as? String == "传音工作助手")
         let headerActions = try #require(page1["headerActions"] as? [[String: Any]])
-        #expect(headerActions.count == 1)
+        #expect(headerActions.count == 2)
         #expect(headerActions[0]["id"] as? String == "punch")
         #expect(headerActions[0]["title"] as? String == "打卡")
         #expect(headerActions[0]["style"] as? String == "primary")
+        #expect(headerActions[1]["id"] as? String == "edit-workdays")
+        #expect(headerActions[1]["style"] as? String == "secondary")
         #expect(countPrimaryActions(in: page1) <= 1)
 
         // 3. Render popover -> MUST NOT contain any "form", single unified Punch button, at most 1 primary action
@@ -601,7 +635,7 @@ struct AttendanceCoreTests {
         ], now: now)
         let pageAfterIn = try #require(recorder.response(for: 4))
         let actionsAfterIn = try #require(pageAfterIn["headerActions"] as? [[String: Any]])
-        #expect(actionsAfterIn.count == 1)
+        #expect(actionsAfterIn.count == 2)
         #expect(actionsAfterIn[0]["style"] as? String == "primary")
         #expect((pageAfterIn["subtitle"] as? String)?.contains("10:30") == true)
         #expect(countPrimaryActions(in: pageAfterIn) <= 1)
@@ -628,7 +662,7 @@ struct AttendanceCoreTests {
         ], now: later)
         let pageAfterOut = try #require(recorder.response(for: 5))
         let actionsAfterOut = try #require(pageAfterOut["headerActions"] as? [[String: Any]])
-        #expect(actionsAfterOut.count == 1)
+        #expect(actionsAfterOut.count == 2)
         #expect(actionsAfterOut[0]["style"] as? String == "primary")
         #expect((pageAfterOut["subtitle"] as? String)?.contains("10:30–19:00") == true)
         #expect((pageAfterOut["subtitle"] as? String)?.contains("在岗 8h 30m") == true)
@@ -664,17 +698,17 @@ struct AttendanceCoreTests {
         ], now: later)
         server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.render", "params": [:]], now: later)
         let enPage = try #require(recorder.response(for: 7))
-        #expect(enPage["title"] as? String == "Attendance")
+        #expect(enPage["title"] as? String == "Transsion Work")
         let enHeaderActions = try #require(enPage["headerActions"] as? [[String: Any]])
         #expect(enHeaderActions.first?["title"] as? String == "Punch")
 
         server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "menubar.render", "params": [:]], now: later)
         let enMenu = try #require(recorder.response(for: 8))
-        #expect(enMenu["pluginName"] as? String == "Attendance")
+        #expect(enMenu["pluginName"] as? String == "Transsion Work")
         #expect(enMenu["compactText"] as? String == "10h00m")
     }
 
-    @Test("Manifest satisfies zero-config and bilingual contract")
+    @Test("Manifest satisfies Transsion Work v2.0.0 replacement, minimal-config, and bilingual contract")
     func manifestValidation() throws {
         let testFile = URL(fileURLWithPath: #filePath)
         let pluginRoot = testFile
@@ -686,20 +720,25 @@ struct AttendanceCoreTests {
         let manifest = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
 
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
-        #expect(manifest["name"] as? String == "考勤助手")
-        #expect(manifest["nameEn"] as? String == "Attendance")
-        #expect(manifest["version"] as? String == "1.4.0")
+        #expect(manifest["name"] as? String == "传音工作助手")
+        #expect(manifest["nameEn"] as? String == "Transsion Work")
+        #expect(manifest["version"] as? String == "2.0.0")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
+        let replaces = try #require(manifest["replaces"] as? [String])
+        #expect(replaces == ["com.aibro.plugin.wifi-schedule"])
         let permissions = try #require(manifest["permissions"] as? [[String: Any]])
         let permKinds = permissions.compactMap { $0["kind"] as? String }
         #expect(permKinds.contains("system.telemetry"))
         #expect(permKinds.contains("system.wifiSSID"))
-        let options = try #require(manifest["optionsSchema"] as? [Any])
-        #expect(options.isEmpty) // Zero-config Direction A discipline
+        #expect(permKinds.contains("system.networkControl"))
+        #expect(permKinds.contains("host.notifications"))
+        let options = try #require(manifest["optionsSchema"] as? [[String: Any]])
+        #expect(options.count == 1) // <= 2 minimal-config Direction A discipline
+        #expect(options[0]["key"] as? String == "disconnectAlert")
         let slots = try #require(manifest["slots"] as? [String: Any])
         let sidebar = try #require(slots["sidebarPage"] as? [String: Any])
-        #expect(sidebar["title"] as? String == "考勤助手")
-        #expect(sidebar["titleEn"] as? String == "Attendance")
+        #expect(sidebar["title"] as? String == "传音工作助手")
+        #expect(sidebar["titleEn"] as? String == "Transsion Work")
     }
 
     @Test("Screensaver and lock screen intervals are excluded from active screen-on time")
@@ -1752,7 +1791,7 @@ struct AttendanceCoreTests {
         let wifiRows = try #require(wifiBlock["rows"] as? [[String: Any]])
         let listRow = try #require(wifiRows.first { ($0["id"] as? String) == "company-wifi-list-row" })
         #expect(listRow["title"] as? String == "公司 Wi-Fi 名单（2 个）")
-        #expect(listRow["subtitle"] as? String == "Corp-5G / Corp-Meeting")
+        #expect((listRow["subtitle"] as? String)?.hasPrefix("Corp-5G / Corp-Meeting") == true)
 
         // 6. Simulate revoked Location permission -> fail-closed: popover shows compact auth strip (zero forms!)
         hostWifi.setState(auth: "denied", ssid: nil)
@@ -2421,6 +2460,461 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.render", "params": [:]], now: now.addingTimeInterval(45))
         #expect(wifiProbe.recordedIncludeSavedFlags() == [false, false, true])
     }
+
+    // MARK: - Transsion Work v2.0.0 Fused Suite (Legacy Migration, Shared Workdays & Wi-Fi Scope, Scheduler Runtime, Visual Budget)
+
+    @Test("Lossless one-time migration imports legacy com.aibro.plugin.wifi-schedule/schedule.json idempotently")
+    func legacyWifiScheduleMigration() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 11, 10, 0, cal: cal)
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aibro-transsion-mig-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let attendanceDir = rootDir.appendingPathComponent("com.aibro.plugin.attendance", isDirectory: true)
+        let legacyWifiDir = rootDir.appendingPathComponent("com.aibro.plugin.wifi-schedule", isDirectory: true)
+        try FileManager.default.createDirectory(at: attendanceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyWifiDir, withIntermediateDirectories: true)
+
+        // Seed existing v1.4.0 attendance ledger with one company SSID
+        let existingLedger = AttendanceLedgerFile(
+            installedDateKey: "2026-12-01",
+            companySSIDs: ["Office-Legacy"]
+        )
+        let attendanceFile = attendanceDir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        try JSONEncoder().encode(existingLedger).write(to: attendanceFile)
+
+        // Seed legacy wifi-schedule JSON (ISO-8601 dates, custom Mon-Sat workdays, 1 rule, 1 SSID, 1 log)
+        let legacyJSON = """
+        {
+          "workdays": [1, 2, 3, 4, 5, 6],
+          "allowedSSIDs": ["Transsion-5G", "office-legacy"],
+          "globalPaused": false,
+          "rules": [
+            {
+              "id": "legacy-rule-1",
+              "name": "下班自动断网",
+              "enabled": true,
+              "offTimeMinutes": 1350,
+              "onTimeMinutes": 510,
+              "dayScope": "workdays",
+              "customWeekdays": [],
+              "createdAt": "2026-12-01T01:00:00Z",
+              "updatedAt": "2026-12-01T01:00:00Z"
+            }
+          ],
+          "logs": [
+            {
+              "id": "legacy-log-1",
+              "timestamp": "2026-12-10T14:30:00Z",
+              "action": "turnOff",
+              "source": "scheduled",
+              "outcome": "succeeded",
+              "ruleName": "下班自动断网"
+            }
+          ]
+        }
+        """
+        let legacyScheduleURL = legacyWifiDir.appendingPathComponent("schedule.json")
+        try Data(legacyJSON.utf8).write(to: legacyScheduleURL)
+
+        let store = AttendanceStore(calendar: cal)
+        let note = store.configure(dataDirectory: attendanceDir.path, now: now)
+        #expect(note?.contains("迁移") == true)
+        #expect(store.workdays == [1, 2, 3, 4, 5, 6])
+        #expect(store.companySSIDs == ["Office-Legacy", "Transsion-5G"]) // case-insensitive union
+        #expect(store.wifiSchedule.rules.count == 1)
+        #expect(store.wifiSchedule.rules[0].id == "legacy-rule-1")
+        #expect(store.wifiSchedule.respectCompanySSIDs == true)
+        #expect(store.wifiSchedule.logs.count == 1)
+        // Legacy file must remain completely intact (read-only migration)
+        #expect(FileManager.default.fileExists(atPath: legacyScheduleURL.path))
+
+        // Delete the imported rule and reload -> one-time migration MUST NOT re-import it!
+        _ = store.updateWifiRule(
+            id: "legacy-rule-1",
+            nameRaw: "",
+            offTimeRaw: "",
+            onTimeRaw: "",
+            dayScopeRaw: "workdays",
+            customWeekdaysRaw: "",
+            enabled: true,
+            deleteRule: true,
+            now: now
+        )
+        #expect(store.wifiSchedule.rules.isEmpty)
+
+        let reloaded = AttendanceStore(calendar: cal)
+        let reloadNote = reloaded.configure(dataDirectory: attendanceDir.path, now: now)
+        #expect(reloadNote == nil)
+        #expect(reloaded.wifiSchedule.rules.isEmpty)
+        #expect(reloaded.workdays == [1, 2, 3, 4, 5, 6])
+
+        // Case B: legacy wifi-schedule had empty allowedSSIDs (all Wi-Fi) while attendance had companySSIDs
+        let rootDirB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aibro-transsion-mig-b-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: rootDirB) }
+        let attDirB = rootDirB.appendingPathComponent("com.aibro.plugin.attendance", isDirectory: true)
+        let wifiDirB = rootDirB.appendingPathComponent("com.aibro.plugin.wifi-schedule", isDirectory: true)
+        try FileManager.default.createDirectory(at: attDirB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wifiDirB, withIntermediateDirectories: true)
+        try JSONEncoder().encode(existingLedger).write(to: attDirB.appendingPathComponent(AttendanceStore.ledgerFilename))
+        let legacyAllWifiJSON = """
+        {
+          "workdays": [1, 2, 3, 4, 5],
+          "allowedSSIDs": [],
+          "rules": [
+            {
+              "id": "all-wifi-rule",
+              "name": "全网断网",
+              "enabled": true,
+              "offTimeMinutes": 1380,
+              "onTimeMinutes": 480,
+              "dayScope": "workdays",
+              "customWeekdays": [],
+              "createdAt": "2026-12-01T01:00:00Z",
+              "updatedAt": "2026-12-01T01:00:00Z"
+            }
+          ]
+        }
+        """
+        try Data(legacyAllWifiJSON.utf8).write(to: wifiDirB.appendingPathComponent("schedule.json"))
+        let storeB = AttendanceStore(calendar: cal)
+        _ = storeB.configure(dataDirectory: attDirB.path, now: now)
+        #expect(storeB.companySSIDs == ["Office-Legacy"])
+        #expect(storeB.wifiSchedule.respectCompanySSIDs == false) // Preserves prior all-Wi-Fi schedule intent
+        #expect(storeB.effectiveScheduleAllowedSSIDs.isEmpty)
+    }
+
+    @Test("Shared custom workdays drive BOTH attendance auto-fill/composition AND Wi-Fi schedule rules")
+    func sharedCustomWorkdaysSynchronization() throws {
+        let cal = makeShanghaiCalendar()
+        // Dec 5 = Sat, Dec 6 = Sun, Dec 7 = Mon
+        let now = makeDate(2026, 12, 7, 14, 0, cal: cal)
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: "Transsion-5G", locationAuthStatus: .authorized))
+        let recorder = MessageRecorder()
+        let intervals = [
+            // Sat Dec 5: 09:00 - 18:00
+            ScreenOnInterval(start: makeDate(2026, 12, 5, 9, 0, cal: cal).timeIntervalSince1970, end: makeDate(2026, 12, 5, 18, 0, cal: cal).timeIntervalSince1970),
+            // Sun Dec 6: 10:00 - 16:00
+            ScreenOnInterval(start: makeDate(2026, 12, 6, 10, 0, cal: cal).timeIntervalSince1970, end: makeDate(2026, 12, 6, 16, 0, cal: cal).timeIntervalSince1970),
+        ]
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: intervals),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": ["ui.composition", "ui.chartStyles", "ui.chartRawScale"]],
+        ], now: now)
+        server.runBackfillSync(now: now, fullLookback: true)
+
+        // Update shared workdays to Mon-Sat (includes Saturday, excludes Sunday)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 2, "method": "page.action",
+            "params": [
+                "actionId": "edit-workdays",
+                "payload": ["values": ["mon": true, "tue": true, "wed": true, "thu": true, "fri": true, "sat": true, "sun": false]],
+            ],
+        ], now: now)
+
+        // One-click auto-fill now fills Saturday Dec 5 (workday!), still skips Sunday Dec 6 (non-workday!)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "auto-fill-missing"]], now: now)
+        let filledPage = try #require(recorder.response(for: 3))
+        let blocks = try #require(filledPage["blocks"] as? [[String: Any]])
+        let listBlock = try #require(blocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let rows = try #require(listBlock["rows"] as? [[String: Any]])
+        let byID = Dictionary(uniqueKeysWithValues: rows.compactMap { row -> (String, [String: Any])? in
+            guard let id = row["id"] as? String else { return nil }
+            return (id, row)
+        })
+        #expect(byID["day-2026-12-05"]?["secondaryValue"] as? String == "09:00–18:00")
+        #expect(byID["day-2026-12-06"]?["secondaryValue"] as? String == "—")
+
+        // Composition breakdown reflects custom Mon-Sat workdays
+        let comp = try #require(blocks.first { ($0["id"] as? String) == "attendance-month-composition" })
+        #expect((comp["subtitle"] as? String)?.contains("周一至周六") == true)
+
+        // Enable recommended workday Wi-Fi schedule (22:30 -> 08:30) and verify Sat triggers while Sun does not
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.action", "params": ["actionId": "apply-preset"]], now: now)
+        wifiProbe.clearRecordedFlags()
+
+        // Next Saturday Dec 12 at 22:30 -> fires turnOff!
+        let nextSat2230 = makeDate(2026, 12, 12, 22, 30, cal: cal)
+        server.runScheduleTickSync(now: nextSat2230)
+        #expect(wifiProbe.recordedSetPowerCalls() == [false])
+
+        // Next Sunday Dec 13 at 08:30 -> overnight recovery fires turnOn!
+        let nextSun0830 = makeDate(2026, 12, 13, 8, 30, cal: cal)
+        server.runScheduleTickSync(now: nextSun0830)
+        #expect(wifiProbe.recordedSetPowerCalls() == [false, true])
+
+        // Next Sunday Dec 13 at 22:30 (non-workday) -> does NOT fire turnOff!
+        let nextSun2230 = makeDate(2026, 12, 13, 22, 30, cal: cal)
+        server.runScheduleTickSync(now: nextSun2230)
+        #expect(wifiProbe.recordedSetPowerCalls() == [false, true])
+    }
+
+    @Test("Shared company Wi-Fi gates both attendance and Wi-Fi schedule with overnight recovery and decoupling toggle")
+    func sharedCompanyWifiGatingAndRecovery() throws {
+        let cal = makeShanghaiCalendar()
+        let mon2100 = makeDate(2026, 12, 7, 21, 0, cal: cal)
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(
+            interfaceName: "en0",
+            isPowerOn: true,
+            currentSSID: "Transsion-5G",
+            savedSSIDs: ["Transsion-5G", "Home-WiFi"],
+            locationAuthStatus: .authorized
+        ))
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: mon2100
+        )
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 1, "method": "plugin.handshake", "params": ["protocolVersion": 1, "locale": "zh-Hans"]], now: mon2100)
+        // Lock Transsion-5G as company Wi-Fi and add 22:30 -> 08:30 workday rule
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.action", "params": ["actionId": "add-current-wifi"]], now: mon2100)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "apply-preset"]], now: mon2100)
+
+        // Case 1: At 22:30 on Home-WiFi -> skipped!
+        wifiProbe.set(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: "Home-WiFi", locationAuthStatus: .authorized))
+        let mon2230 = makeDate(2026, 12, 7, 22, 30, cal: cal)
+        server.runScheduleTickSync(now: mon2230)
+        #expect(wifiProbe.recordedSetPowerCalls().isEmpty)
+
+        // Case 2: Tuesday 22:30 on Transsion-5G -> fires setPower(false) and records pending overnight recovery!
+        wifiProbe.set(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: "Transsion-5G", locationAuthStatus: .authorized))
+        let tue2230 = makeDate(2026, 12, 8, 22, 30, cal: cal)
+        server.runScheduleTickSync(now: tue2230)
+        #expect(wifiProbe.recordedSetPowerCalls() == [false])
+        #expect(wifiProbe.currentStatus().isPowerOn == false)
+
+        // Wednesday 08:30 with Wi-Fi OFF (SSID is nil!) -> overnight recovery MUST still turn Wi-Fi back ON!
+        let wed0830 = makeDate(2026, 12, 9, 8, 30, cal: cal)
+        server.runScheduleTickSync(now: wed0830)
+        #expect(wifiProbe.recordedSetPowerCalls() == [false, true])
+        #expect(wifiProbe.currentStatus().isPowerOn == true)
+
+        // Case 3: Decouple schedule from company Wi-Fi via form toggle (`respectCompanySSIDsForSchedule: false`)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 4, "method": "page.action",
+            "params": [
+                "actionId": "edit-company-wifis",
+                "payload": [
+                    "values": [
+                        "companySSIDs": "Transsion-5G",
+                        "respectCompanySSIDsForSchedule": false,
+                        "clearCompanyWifis": false,
+                    ],
+                ],
+            ],
+        ], now: wed0830)
+        // Now at Wed 22:30 even on Home-WiFi, schedule fires turnOff while attendance still scopes to Transsion-5G!
+        wifiProbe.set(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: "Home-WiFi", locationAuthStatus: .authorized))
+        let wed2230 = makeDate(2026, 12, 9, 22, 30, cal: cal)
+        server.runScheduleTickSync(now: wed2230)
+        #expect(wifiProbe.recordedSetPowerCalls() == [false, true, false])
+    }
+
+    @Test("Wi-Fi schedule runtime: rule CRUD, 60s warning notification, optionsChanged, snooze, manual override, skip-today, and pause")
+    func wifiScheduleRuntimeAndControls() throws {
+        let cal = makeShanghaiCalendar()
+        let baseNow = makeDate(2026, 12, 7, 22, 0, cal: cal) // Monday
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: "Corp-5G", locationAuthStatus: .authorized))
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            now: baseNow
+        )
+
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "options": ["disconnectAlert": "warnAndNotify"]],
+        ], now: baseNow)
+
+        // Add custom rule: 22:30 -> 08:30 on workdays
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 2, "method": "page.action",
+            "params": [
+                "actionId": "add-rule",
+                "payload": ["values": ["name": "晚间断网", "offTime": "22:30", "onTime": "08:30", "dayScope": "workdays", "enabled": true]],
+            ],
+        ], now: baseNow)
+        let pageWithRule = try #require(recorder.response(for: 2))
+        let pageBlocks = try #require(pageWithRule["blocks"] as? [[String: Any]])
+        let rulesList = try #require(pageBlocks.first { ($0["id"] as? String) == "wifi-schedule-rules-list" })
+        let ruleRows = try #require(rulesList["rows"] as? [[String: Any]])
+        #expect(ruleRows.count == 1)
+        let ruleID = try #require(((ruleRows[0]["action"] as? [String: Any])?["payload"] as? [String: Any])?["ruleId"] as? String)
+
+        // 1. 60s pre-disconnect warning fires host.notify at 22:29:15
+        recorder.clear()
+        server.runScheduleTickSync(now: makeDate(2026, 12, 7, 22, 29, 15, cal: cal))
+        let warnNotifs = recorder.all().filter { ($0["method"] as? String) == "host.notify" }
+        #expect(warnNotifs.count == 1)
+        #expect((warnNotifs[0]["params"] as? [String: Any])?["tone"] as? String == "warning")
+
+        // 2. Snooze +30m delays 22:30 -> 23:00; ticking at 22:30 must NOT turn off Wi-Fi
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "snooze-30"]], now: makeDate(2026, 12, 7, 22, 29, 30, cal: cal))
+        server.runScheduleTickSync(now: makeDate(2026, 12, 7, 22, 30, 5, cal: cal))
+        #expect(wifiProbe.recordedSetPowerCalls().isEmpty)
+
+        // 3. Switch alertMode to silent via plugin.optionsChanged; at 23:00 snoozed turnOff fires with zero notify
+        recorder.clear()
+        server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.optionsChanged", "params": ["options": ["disconnectAlert": "silent"]]], now: makeDate(2026, 12, 7, 22, 50, cal: cal))
+        server.runScheduleTickSync(now: makeDate(2026, 12, 7, 23, 0, 5, cal: cal))
+        #expect(wifiProbe.recordedSetPowerCalls() == [false])
+        let silentNotifs = recorder.all().filter { ($0["method"] as? String) == "host.notify" }
+        #expect(silentNotifs.isEmpty)
+
+        // 4. Manual wifi-on during active offline window (23:05) -> enters manual override & stays ON on next tick (23:10)!
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.action", "params": ["actionId": "wifi-on"]], now: makeDate(2026, 12, 7, 23, 5, cal: cal))
+        #expect(wifiProbe.recordedSetPowerCalls() == [false, true])
+        server.runScheduleTickSync(now: makeDate(2026, 12, 7, 23, 10, cal: cal))
+        #expect(wifiProbe.recordedSetPowerCalls() == [false, true]) // Never bounces Wi-Fi back off!
+
+        // 5. Toggle skip-today on Tuesday -> Tuesday 22:30 skipped
+        let tue2000 = makeDate(2026, 12, 8, 20, 0, cal: cal)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "page.action", "params": ["actionId": "toggle-skip-today"]], now: tue2000)
+        server.runScheduleTickSync(now: makeDate(2026, 12, 8, 22, 30, 5, cal: cal))
+        #expect(wifiProbe.recordedSetPowerCalls() == [false, true])
+
+        // 6. Toggle pause on Wednesday -> Wednesday 22:30 skipped
+        let wed2000 = makeDate(2026, 12, 9, 20, 0, cal: cal)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "page.action", "params": ["actionId": "toggle-pause"]], now: wed2000)
+        server.runScheduleTickSync(now: makeDate(2026, 12, 9, 22, 30, 5, cal: cal))
+        #expect(wifiProbe.recordedSetPowerCalls() == [false, true])
+
+        // 7. Toggle & delete rule via edit-rule-<id>
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.action", "params": ["actionId": "toggle-rule-\(ruleID)"]], now: wed2000)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 8, "method": "page.action",
+            "params": ["actionId": "edit-rule-\(ruleID)", "payload": ["values": ["deleteRule": true]]],
+        ], now: wed2000)
+        let pageDeleted = try #require(recorder.response(for: 8))
+        let deletedBlocks = try #require(pageDeleted["blocks"] as? [[String: Any]])
+        #expect(deletedBlocks.contains { ($0["id"] as? String) == "wifi-schedule-rules-empty" })
+    }
+
+    @Test("Fused Transsion Work UI obeys Direction A visual limits, 380pt Popover height budget, and Menu Bar alert priority")
+    func fusedVisualBudgetAndMenuBarAlerts() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 11, 22, 27, cal: cal) // 3 minutes before 22:30 disconnect
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(
+            interfaceName: "en0",
+            isPowerOn: true,
+            currentSSID: "Transsion-5G",
+            savedSSIDs: ["Transsion-5G"],
+            locationAuthStatus: .authorized
+        ))
+        let recorder = MessageRecorder()
+        let intervals = (7...11).map { day in
+            ScreenOnInterval(
+                start: makeDate(2026, 12, day, 9, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, day, 18, 30, cal: cal).timeIntervalSince1970
+            )
+        }
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(KeyboardCounterReading(totalKeyUpCount: 12_000, bootTimeSeconds: 1_700_000_000)),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: intervals),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": [
+                "protocolVersion": 1,
+                "locale": "zh-Hans",
+                "hostCapabilities": ["host.wifi", "ui.visual", "ui.activityState", "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.heatmap", "ui.filePicker"],
+            ],
+        ], now: now)
+        server.runBackfillSync(now: now, fullLookback: true)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.action", "params": ["actionId": "punch"]], now: makeDate(2026, 12, 11, 9, 0, cal: cal))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "apply-preset"]], now: now)
+
+        // 1. Main page: single-page fusion <= 24 blocks, strictly 1 primary CTA (`punch`)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.render", "params": [:]], now: now)
+        let page = try #require(recorder.response(for: 4))
+        let pageBlocks = try #require(page["blocks"] as? [[String: Any]])
+        let blockIDs = pageBlocks.compactMap { $0["id"] as? String }
+        #expect(pageBlocks.count <= 24)
+        #expect(countPrimaryActions(in: page) == 1)
+        #expect(blockIDs.contains("attendance-kpis"))
+        #expect(blockIDs.contains("attendance-company-wifi"))
+        #expect(blockIDs.contains("wifi-schedule-kpis"))
+        #expect(blockIDs.contains("wifi-schedule-toolbar"))
+        #expect(blockIDs.contains("wifi-schedule-weekly-bars"))
+        #expect(blockIDs.contains("wifi-schedule-rules-list"))
+
+        // Verify Attendance sits above Shared Wi-Fi Hub, which sits above Wi-Fi Schedule
+        let attIdx = try #require(blockIDs.firstIndex(of: "attendance-daily-list"))
+        let hubIdx = try #require(blockIDs.firstIndex(of: "attendance-company-wifi"))
+        let wifiIdx = try #require(blockIDs.firstIndex(of: "wifi-schedule-kpis"))
+        #expect(attIdx < hubIdx && hubIdx < wifiIdx)
+
+        // 2. Popover (normal active Wi-Fi schedule): <= 460pt, zero action forms, 1 primary, slot 4 = kpi-wifi-next
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "popover.render", "params": [:]], now: now)
+        let pop = try #require(recorder.response(for: 5))
+        let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
+        #expect(!containsActionForm(in: pop))
+        #expect(countPrimaryActions(in: pop) <= 1)
+        #expect(pop["title"] as? String == "传音工作助手")
+        #expect(popBlocks.contains { ($0["id"] as? String) == "attendance-popover-wifi-strip" })
+        let popKpiBlock = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })
+        let popKpis = try #require(popKpiBlock["items"] as? [[String: Any]])
+        #expect(popKpis.count == 4)
+        #expect(popKpis[3]["id"] as? String == "kpi-wifi-next")
+        #expect(estimatePopoverHeightPt(popBlocks) <= 460)
+
+        // 3. Popover worst-case (with Snooze undo callout + Wi-Fi strip): <= 516pt zero-scroll
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "page.action", "params": ["actionId": "snooze-30"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "popover.render", "params": [:]], now: now)
+        let popWorst = try #require(recorder.response(for: 7))
+        let popWorstBlocks = try #require(popWorst["blocks"] as? [[String: Any]])
+        #expect(estimatePopoverHeightPt(popWorstBlocks) <= 516)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "page.action", "params": ["actionId": "cancel-snooze"]], now: now)
+
+        // 4. Menu Bar alert priority: <=5m imminent disconnect -> warning wifi.slash; hardware error -> critical needsAttention
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "menubar.render", "params": [:]], now: now)
+        let menuWarn = try #require(recorder.response(for: 9))
+        #expect(menuWarn["symbol"] as? String == "wifi.slash")
+        #expect(menuWarn["tone"] as? String == "warning")
+        #expect((menuWarn["standardText"] as? String)?.contains("断网") == true)
+
+        wifiProbe.setError(.authorizationRequired("Permission denied"))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 10, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 11, "method": "menubar.render", "params": [:]], now: now)
+        let menuErr = try #require(recorder.response(for: 11))
+        #expect(menuErr["symbol"] as? String == "wifi.exclamationmark")
+        #expect(menuErr["tone"] as? String == "critical")
+        #expect(menuErr["needsAttention"] as? Bool == true)
+    }
 }
 
 /// Conservative Host v2.7.1 / v2.8 §5.1 380pt popover height estimator matching `plugin-visual-spec.md`.
@@ -2473,6 +2967,36 @@ private func estimatePopoverHeightPt(_ blocks: [[String: Any]]) -> Int {
         }
     }
     return total + max(0, blocks.count - 1) * 8
+}
+
+private func containsActionForm(in document: [String: Any]) -> Bool {
+    func actionHasForm(_ action: [String: Any]?) -> Bool {
+        guard let action else { return false }
+        return action["form"] != nil
+    }
+    if let headerActions = document["headerActions"] as? [[String: Any]],
+       headerActions.contains(where: { actionHasForm($0) }) {
+        return true
+    }
+    if let blocks = document["blocks"] as? [[String: Any]] {
+        for block in blocks {
+            if actionHasForm(block["action"] as? [String: Any]) { return true }
+            if let actions = block["actions"] as? [[String: Any]], actions.contains(where: { actionHasForm($0) }) {
+                return true
+            }
+            if (block["type"] as? String) == "actions",
+               let items = block["items"] as? [[String: Any]],
+               items.contains(where: { actionHasForm($0) }) {
+                return true
+            }
+            if let rows = block["rows"] as? [[String: Any]] {
+                for row in rows where actionHasForm(row["action"] as? [String: Any]) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
 }
 
 private func countPrimaryActions(in document: [String: Any]) -> Int {

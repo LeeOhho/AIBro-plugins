@@ -2,7 +2,11 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "1.4.0"
+    public static let pluginVersion = "2.0.0"
+
+    public static func pluginDisplayName(locale: AttendanceLocale) -> String {
+        locale.t("传音工作助手", "Transsion Work")
+    }
 
     private static let isoFormatterLock = NSLock()
     private nonisolated(unsafe) static let sharedISOFormatter = ISO8601DateFormatter()
@@ -38,13 +42,21 @@ public enum AttendancePresenter {
     public static func menuBarPayload(
         summary: MonthlyAttendanceSummary,
         wifiScope: AttendanceWifiScopeState = .unrestricted,
+        workdays: [Int] = ScheduleWeekdays.defaultWorkdays,
+        wifiSchedule: WifiScheduleState = WifiScheduleState(),
+        scheduleSnapshot: WifiScheduleSnapshot? = nil,
         locale: AttendanceLocale,
+        now: Date = .now,
         calendar: Calendar = .current
     ) -> [String: Any] {
         menuBarPayload(
             summary: MenuBarSummary(from: summary),
             wifiScope: wifiScope,
+            workdays: workdays,
+            wifiSchedule: wifiSchedule,
+            scheduleSnapshot: scheduleSnapshot,
             locale: locale,
+            now: now,
             calendar: calendar
         )
     }
@@ -52,18 +64,24 @@ public enum AttendancePresenter {
     public static func menuBarPayload(
         summary: MenuBarSummary,
         wifiScope: AttendanceWifiScopeState = .unrestricted,
+        workdays: [Int] = ScheduleWeekdays.defaultWorkdays,
+        wifiSchedule: WifiScheduleState = WifiScheduleState(),
+        scheduleSnapshot: WifiScheduleSnapshot? = nil,
         locale: AttendanceLocale,
+        now: Date = .now,
         calendar: Calendar = .current
     ) -> [String: Any] {
         let today = summary.today
         let screen = today.screen
-        let pluginName = locale.t("考勤助手", "Attendance")
+        let pluginName = pluginDisplayName(locale: locale)
         let screenTag = summary.isOfficeWifiScoped ? locale.t("在司", "Office") : locale.t("亮屏", "Screen")
 
+        var symbol = "briefcase"
         let compact: String
         let standard: String
         let detailed: String
         let tone: String
+        var needsAttention = false
         let gaugeFraction: Double?
         var secondaryGaugeFraction: Double?
 
@@ -72,6 +90,44 @@ public enum AttendancePresenter {
         }
 
         if today.isWorking, let elapsed = today.liveWorkMinutes {
+            gaugeFraction = min(1.0, max(0.0, Double(elapsed) / 480.0))
+        } else if let overnight = summary.activeOvernight {
+            gaugeFraction = min(1.0, max(0.0, Double(overnight.liveWorkMinutes) / 480.0))
+        } else {
+            gaugeFraction = nil
+        }
+
+        let imminentTurnOff: (event: ScheduledWifiEvent, lead: TimeInterval)? = {
+            guard !wifiSchedule.globalPaused,
+                  wifiScope.hardware.hasWifiInterface,
+                  wifiScope.hardware.isPowerOn,
+                  let snap = scheduleSnapshot,
+                  snap.wifiMatchStatus.isAllowedForScheduledOff,
+                  let nextOff = snap.nextTurnOff else {
+                return nil
+            }
+            let lead = nextOff.scheduledAt.timeIntervalSince(now)
+            return (lead > 0 && lead <= 300) ? (nextOff, lead) : nil
+        }()
+
+        if let err = wifiScope.hardware.lastError {
+            symbol = "wifi.exclamationmark"
+            compact = locale.t("受限", "Err")
+            standard = err == .noInterface
+                ? locale.t("无 Wi-Fi", "No Wi-Fi")
+                : locale.t("Wi-Fi 受限", "Wi-Fi Error")
+            detailed = err.localizedTitle(locale: locale)
+            tone = "critical"
+            needsAttention = true
+        } else if let imminent = imminentTurnOff {
+            let cd = ScheduleTime.formatCompactCountdown(seconds: imminent.lead)
+            let clock = AttendanceTime.formatClockDate(imminent.event.scheduledAt, calendar: calendar)
+            symbol = "wifi.slash"
+            compact = locale.t("\(cd) 断", "\(cd)")
+            standard = locale.t("\(cd) 后断网", "Off in \(cd)")
+            detailed = locale.t("\(clock) 自动断网（\(cd) 后）", "Auto-off \(clock) (in \(cd))")
+            tone = "warning"
+        } else if today.isWorking, let elapsed = today.liveWorkMinutes {
             let durCompact = AttendanceTime.formatDuration(minutes: elapsed, compact: true)
             compact = durCompact
             standard = locale.t("在岗 \(durCompact)", "In \(durCompact)")
@@ -85,14 +141,12 @@ public enum AttendancePresenter {
                 detailed = standard
             }
             tone = "healthy"
-            gaugeFraction = min(1.0, max(0.0, Double(elapsed) / 480.0))
         } else if let overnight = summary.activeOvernight {
             let durCompact = AttendanceTime.formatDuration(minutes: overnight.liveWorkMinutes, compact: true)
             compact = durCompact
             standard = locale.t("跨夜 \(durCompact)", "Late \(durCompact)")
             detailed = locale.t("昨日跨夜 \(durCompact)", "Overnight \(durCompact)")
             tone = "healthy"
-            gaugeFraction = min(1.0, max(0.0, Double(overnight.liveWorkMinutes) / 480.0))
         } else {
             compact = locale.t("未打卡", "Off")
             if let screen, screen.totalMinutes > 0 {
@@ -105,21 +159,29 @@ public enum AttendancePresenter {
                 detailed = locale.t("今日未打卡", "Not clocked in today")
             }
             tone = "neutral"
-            gaugeFraction = nil
         }
 
-        let tooltip = buildTooltip(summary: summary, wifiScope: wifiScope, locale: locale, calendar: calendar)
+        let tooltip = buildTooltip(
+            summary: summary,
+            wifiScope: wifiScope,
+            workdays: workdays,
+            wifiSchedule: wifiSchedule,
+            scheduleSnapshot: scheduleSnapshot,
+            locale: locale,
+            now: now,
+            calendar: calendar
+        )
 
         var payload: [String: Any] = [
             "pluginID": pluginID,
             "pluginName": pluginName,
-            "symbol": "clock.badge.checkmark",
+            "symbol": symbol,
             "compactText": compact,
             "standardText": standard,
             "detailedText": detailed,
             "tone": tone,
             "tooltip": tooltip,
-            "needsAttention": false,
+            "needsAttention": needsAttention,
         ]
         if let gaugeFraction {
             payload["gaugeFraction"] = gaugeFraction
@@ -133,7 +195,11 @@ public enum AttendancePresenter {
     private static func buildTooltip(
         summary: MenuBarSummary,
         wifiScope: AttendanceWifiScopeState,
+        workdays: [Int],
+        wifiSchedule: WifiScheduleState,
+        scheduleSnapshot: WifiScheduleSnapshot?,
         locale: AttendanceLocale,
+        now: Date,
         calendar: Calendar
     ) -> String {
         var lines: [String] = []
@@ -206,6 +272,35 @@ public enum AttendancePresenter {
             }
         }
 
+        if let snap = scheduleSnapshot, (!wifiSchedule.rules.isEmpty || !wifiScope.hardware.isPowerOn || wifiScope.hardware.lastError != nil) {
+            let hw = wifiScope.hardware
+            if hw.hasWifiInterface {
+                let stateStr = hw.isPowerOn ? locale.t("已开启", "On") : locale.t("已关闭", "Off")
+                let ssidSuffix = hw.currentSSID.map { " · \($0)" } ?? ""
+                lines.append(locale.t("本机 Wi-Fi：\(stateStr)\(ssidSuffix)", "Local Wi-Fi: \(stateStr)\(ssidSuffix)"))
+            }
+            if wifiSchedule.globalPaused {
+                lines.append(locale.t("定时断网：已暂停", "Wi-Fi Schedule: Paused"))
+            } else if snap.isTodaySkipped {
+                lines.append(locale.t("定时断网：今日已跳过", "Wi-Fi Schedule: Skipped today"))
+            } else if snap.isManualOverride {
+                lines.append(locale.t("定时断网：手动接管中", "Wi-Fi Schedule: Manual override"))
+            } else if let next = snap.nextEvent {
+                let rel = ScheduleTime.relativeDayLabel(for: next.scheduledAt, now: now, locale: locale, calendar: calendar)
+                let clock = AttendanceTime.formatClockDate(next.scheduledAt, calendar: calendar)
+                let verb = next.action == .turnOff ? locale.t("自动关闭", "Auto-Off") : locale.t("自动开启", "Auto-On")
+                lines.append(locale.t("定时断网：\(rel) \(clock) \(verb)（\(next.ruleName)）", "Wi-Fi Schedule: \(rel) \(clock) \(verb) (\(next.ruleName))"))
+            }
+            if let err = hw.lastError {
+                lines.append(err.localizedTitle(locale: locale))
+            }
+        }
+
+        if workdays != ScheduleWeekdays.defaultWorkdays || !wifiSchedule.rules.isEmpty {
+            let workSummary = ScheduleWeekdays.summary(workdays, locale: locale)
+            lines.append(locale.t("自定义工作日：\(workSummary)", "Workdays: \(workSummary)"))
+        }
+
         if let keys = today.keystrokes {
             let formatted = AttendanceTime.formatCount(keys)
             lines.append(locale.t("今日敲击：\(formatted) 次", "Keystrokes: \(formatted)"))
@@ -219,16 +314,29 @@ public enum AttendancePresenter {
     public static func popoverDocument(
         summary: MonthlyAttendanceSummary,
         wifiScope: AttendanceWifiScopeState = .unrestricted,
+        workdays: [Int] = ScheduleWeekdays.defaultWorkdays,
+        wifiSchedule: WifiScheduleState = WifiScheduleState(),
+        scheduleSnapshot: WifiScheduleSnapshot? = nil,
         banner: StatusBanner? = nil,
         isBackfilling: Bool = false,
         backfillState: AttendanceActivityState? = nil,
         capabilities: AttendanceHostCapabilities = .v28,
         locale: AttendanceLocale,
+        now: Date = .now,
         calendar: Calendar = .current
     ) -> [String: Any] {
         let today = summary.today
         let isWorking = today.isWorking
         let resolvedBackfillState: AttendanceActivityState? = backfillState ?? (isBackfilling ? .running : nil)
+        let resolvedScheduleSnap = scheduleSnapshot ?? WifiScheduleEngine.buildSnapshot(
+            state: wifiSchedule,
+            workdays: workdays,
+            companySSIDs: wifiScope.companySSIDs,
+            hardware: wifiScope.hardware,
+            now: now,
+            locale: locale,
+            calendar: calendar
+        )
 
         let heroValue: String
         let heroSubtitle: String
@@ -276,6 +384,18 @@ public enum AttendancePresenter {
             heroTone = "neutral"
         }
 
+        let isDisconnectSoon30m: Bool = {
+            guard !wifiSchedule.globalPaused,
+                  wifiScope.hardware.hasWifiInterface,
+                  wifiScope.hardware.isPowerOn,
+                  resolvedScheduleSnap.wifiMatchStatus.isAllowedForScheduledOff,
+                  let nextOff = resolvedScheduleSnap.nextTurnOff else {
+                return false
+            }
+            let lead = nextOff.scheduledAt.timeIntervalSince(now)
+            return lead > 0 && lead <= 1800
+        }()
+
         let punchAction: [String: Any] = [
             "id": "punch",
             "title": locale.t("打卡", "Punch"),
@@ -291,6 +411,13 @@ public enum AttendancePresenter {
                 "systemImage": "wand.and.stars",
                 "style": "secondary",
                 "payload": ["month": summary.month.id],
+            ])
+        } else if isDisconnectSoon30m {
+            heroActions.append([
+                "id": "snooze-30",
+                "title": locale.t("延后断网", "+30m Wi-Fi"),
+                "systemImage": "clock.arrow.circlepath",
+                "style": "secondary",
             ])
         }
 
@@ -321,7 +448,16 @@ public enum AttendancePresenter {
             compact: true
         )
         let todayKeysCard = todayKeystrokesMetricCard(summary: summary, locale: locale, compact: true)
-        let avgKeysCard = averageKeystrokesMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: true)
+        let fourthCard: [String: Any] = wifiSchedule.rules.isEmpty
+            ? averageKeystrokesMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: true)
+            : popoverWifiNextMetricCard(
+                wifiSchedule: wifiSchedule,
+                hardware: wifiScope.hardware,
+                snapshot: resolvedScheduleSnap,
+                locale: locale,
+                now: now,
+                calendar: calendar
+            )
 
         var blocks: [[String: Any]] = [
             heroBlock,
@@ -329,13 +465,35 @@ public enum AttendancePresenter {
                 "type": "metrics",
                 "id": "attendance-popover-kpis",
                 "style": "bento",
-                "items": [avgCard, screenCard, todayKeysCard, avgKeysCard],
+                "items": [avgCard, screenCard, todayKeysCard, fourthCard],
             ],
         ]
 
-        if wifiScope.isRestricted, case let .unavailable(authStatus) = wifiScope.matchStatus {
+        // At most one compact 1-row Wi-Fi status/auth/control strip to keep 380pt Popover zero-scroll.
+        if let err = wifiScope.hardware.lastError {
+            blocks.append([
+                "type": "list",
+                "id": "attendance-popover-wifi-error",
+                "layout": "compact",
+                "rows": [
+                    [
+                        "id": "popover-wifi-error-row",
+                        "symbol": "wifi.exclamationmark",
+                        "title": err.localizedTitle(locale: locale),
+                        "subtitle": err.localizedMessage(locale: locale),
+                        "badge": locale.t("受限", "Error"),
+                        "badgeTone": "critical",
+                        "action": [
+                            "id": "refresh-wifi",
+                            "title": locale.t("重试", "Retry"),
+                            "style": "quiet",
+                        ],
+                    ],
+                ],
+            ])
+        } else if let unavailableStatus = popoverUnavailableWifiAuthStatus(wifiScope: wifiScope, scheduleSnapshot: resolvedScheduleSnap) {
             let authAction: [String: Any]
-            if authStatus == .hostUpgradeRequired {
+            if unavailableStatus == .hostUpgradeRequired {
                 authAction = [
                     "id": "refresh-wifi",
                     "title": locale.t("刷新", "Refresh"),
@@ -344,10 +502,10 @@ public enum AttendancePresenter {
             } else {
                 authAction = [
                     "id": "request-wifi-auth",
-                    "title": authStatus == .notDetermined
+                    "title": unavailableStatus == .notDetermined
                         ? locale.t("授权读取", "Authorize")
                         : locale.t("打开设置", "Settings"),
-                    "systemImage": authStatus == .notDetermined ? "location" : "gear",
+                    "systemImage": unavailableStatus == .notDetermined ? "location" : "gear",
                     "style": "secondary",
                 ]
             }
@@ -360,18 +518,33 @@ public enum AttendancePresenter {
                         "id": "popover-wifi-auth-row",
                         "symbol": "wifi.exclamationmark",
                         "title": locale.t("需授权读取公司 Wi-Fi", "Office Wi-Fi Auth Needed"),
-                        "subtitle": authStatus == .hostUpgradeRequired
+                        "subtitle": unavailableStatus == .hostUpgradeRequired
                             ? locale.t("请升级 AI Bro 基座以识别 Wi-Fi 名称", "Upgrade AI Bro Host to read Wi-Fi SSID")
-                            : locale.t("授予定位权限后仅记录公司 Wi-Fi 在司亮屏", "Allow Location Services to match office Wi-Fi"),
+                            : locale.t("授予定位权限后同步生效于在司亮屏与定时断网", "Allow Location Services for office tracking & Wi-Fi rules"),
                         "badge": locale.t("需授权", "Auth"),
                         "badgeTone": "warning",
                         "action": authAction,
                     ],
                 ],
             ])
+        } else if wifiScope.hardware.hasWifiInterface && (!wifiSchedule.rules.isEmpty || !wifiScope.hardware.isPowerOn) {
+            blocks.append(
+                popoverWifiQuickStripBlock(
+                    wifiSchedule: wifiSchedule,
+                    hardware: wifiScope.hardware,
+                    snapshot: resolvedScheduleSnap,
+                    isDisconnectSoon30m: isDisconnectSoon30m,
+                    locale: locale,
+                    now: now,
+                    calendar: calendar
+                )
+            )
         }
 
-        if let banner, banner.actionID == "undo-auto-fill" || banner.actionID == "undo-add-company-wifi" {
+        if let banner,
+           banner.actionID == "undo-auto-fill"
+            || banner.actionID == "undo-add-company-wifi"
+            || banner.actionID == "cancel-snooze" {
             blocks.append([
                 "type": "callout",
                 "id": "attendance-popover-banner",
@@ -387,11 +560,16 @@ public enum AttendancePresenter {
         }
 
         // Skip today (already covered by Hero + 4 KPI cards above) and adaptively cap recent rows
-        // (3 normal, 2 with 1 extra strip, 1 with 2 extra strips) so the 380pt popover stays
-        // strictly inside <=460pt normal / <=516pt worst-case zero-scroll budget.
+        // (3 normal, 1 with 1 extra strip, 0 with 2 extra strips) so the 380pt popover stays
+        // strictly inside <=460pt normal / <=516pt worst-case zero-scroll budget even with active Wi-Fi strip.
         let extraStripCount = max(0, blocks.count - 2)
-        let recentLimit = max(1, 3 - extraStripCount)
-        let recentDays = Array(summary.listDays.filter { !$0.isToday }.prefix(recentLimit))
+        let recentLimit: Int
+        switch extraStripCount {
+        case 0: recentLimit = 3
+        case 1: recentLimit = 1
+        default: recentLimit = 0
+        }
+        let recentDays = recentLimit > 0 ? Array(summary.listDays.filter { !$0.isToday }.prefix(recentLimit)) : []
         if !recentDays.isEmpty {
             blocks.append([
                 "type": "list",
@@ -415,16 +593,19 @@ public enum AttendancePresenter {
         }
 
         return [
-            "title": locale.t("考勤助手", "Attendance"),
+            "title": pluginDisplayName(locale: locale),
             "blocks": blocks,
         ]
     }
 
-    // MARK: - Main Page Document
+    // MARK: - Main Page Document (Single-Page Vertical Fusion: Attendance -> Shared Wi-Fi Hub -> Wi-Fi Schedule)
 
     public static func pageDocument(
         summary: MonthlyAttendanceSummary,
         wifiScope: AttendanceWifiScopeState = .unrestricted,
+        workdays: [Int] = ScheduleWeekdays.defaultWorkdays,
+        wifiSchedule: WifiScheduleState = WifiScheduleState(),
+        scheduleSnapshot: WifiScheduleSnapshot? = nil,
         currentMonth: YearMonth,
         banner: StatusBanner?,
         isBackfilling: Bool = false,
@@ -443,31 +624,53 @@ public enum AttendancePresenter {
         let isWorking = today.isWorking
         let resolvedBackfillState: AttendanceActivityState? = backfillState ?? (isBackfilling ? .running : nil)
         let effectiveChartRange: AttendanceChartRange = capabilities.chartRawScale ? chartRange : .month
+        let resolvedScheduleSnap = scheduleSnapshot ?? WifiScheduleEngine.buildSnapshot(
+            state: wifiSchedule,
+            workdays: workdays,
+            companySSIDs: wifiScope.companySSIDs,
+            hardware: wifiScope.hardware,
+            now: now,
+            locale: locale,
+            calendar: calendar
+        )
 
-        let subtitle: String
+        let attendanceSubtitle: String
         if isWorking, let elapsed = today.liveWorkMinutes, let inMins = today.record?.clockInMinutes {
             let dur = AttendanceTime.formatDuration(minutes: elapsed)
             if let rec = today.record, rec.clockOutMinutes != nil {
                 let range = punchRangeText(rec, locale: locale)
-                subtitle = locale.t("今日 \(range) · 在岗 \(dur)", "Today \(range) · \(dur) live")
+                attendanceSubtitle = locale.t("今日 \(range) · 在岗 \(dur)", "Today \(range) · \(dur) live")
             } else {
                 let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
-                subtitle = locale.t("今日 \(inText) 上班 · 已工作 \(dur)", "In at \(inText) · \(dur) elapsed")
+                attendanceSubtitle = locale.t("今日 \(inText) 上班 · 已工作 \(dur)", "In at \(inText) · \(dur) elapsed")
             }
         } else if let overnight = summary.activeOvernight, let inMins = overnight.record.clockInMinutes {
             let inText = AttendanceTime.formatClockMinutes(inMins, locale: locale)
             let dur = AttendanceTime.formatDuration(minutes: overnight.liveWorkMinutes)
-            subtitle = locale.t("昨日 \(inText) 上班 · 跨夜在岗 \(dur)", "Yesterday in \(inText) · \(dur) overnight")
+            attendanceSubtitle = locale.t("昨日 \(inText) 上班 · 跨夜在岗 \(dur)", "Yesterday in \(inText) · \(dur) overnight")
         } else if let screen = today.screen, screen.totalSeconds > 0 {
             let first = AttendanceTime.formatClockDate(screen.firstOnDate, calendar: calendar)
             let last = AttendanceTime.formatClockDate(screen.lastOnDate, calendar: calendar)
             let screenLabel = summary.isOfficeWifiScoped ? locale.t("在司亮屏", "Office screen") : locale.t("亮屏", "Screen")
-            subtitle = locale.t("今日未打卡 · \(screenLabel) \(first) – \(last)", "Not clocked in · \(screenLabel) \(first) – \(last)")
+            attendanceSubtitle = locale.t("今日未打卡 · \(screenLabel) \(first) – \(last)", "Not clocked in · \(screenLabel) \(first) – \(last)")
         } else {
-            subtitle = locale.t("点击打卡记录今日考勤（当日持续计时，次日按首末结算）", "Click Punch to log today (tracks live all day, settles next day)")
+            attendanceSubtitle = locale.t("考勤追踪与定时断网一体工作台", "Unified attendance & Wi-Fi schedule workspace")
         }
 
-        // Top-right headerActions: unified single Punch button (always sole primary CTA; repeated punches never stop live timing).
+        let subtitle: String = {
+            if let wifiTag = concisePageWifiSubtitleTag(
+                wifiSchedule: wifiSchedule,
+                hardware: wifiScope.hardware,
+                snapshot: resolvedScheduleSnap,
+                locale: locale,
+                calendar: calendar
+            ) {
+                return "\(attendanceSubtitle) · \(wifiTag)"
+            }
+            return attendanceSubtitle
+        }()
+
+        // Top-right headerActions: unified Punch (sole `primary` CTA on page) + shared Custom Workdays (`secondary`).
         let headerActions: [[String: Any]] = [
             [
                 "id": "punch",
@@ -475,11 +678,20 @@ public enum AttendancePresenter {
                 "systemImage": "clock.badge.checkmark",
                 "style": "primary",
             ],
+            editWorkdaysAction(workdays: workdays, locale: locale),
         ]
 
         var blocks: [[String: Any]] = []
 
-        if let banner {
+        if let hardwareErr = wifiScope.hardware.lastError {
+            blocks.append([
+                "type": "callout",
+                "id": "wifi-schedule-hardware-error",
+                "title": hardwareErr.localizedTitle(locale: locale),
+                "message": hardwareErr.localizedMessage(locale: locale),
+                "tone": hardwareErr == .noInterface ? "warning" : "critical",
+            ])
+        } else if let banner {
             blocks.append([
                 "type": "callout",
                 "id": "attendance-status-banner",
@@ -494,10 +706,14 @@ public enum AttendancePresenter {
             ])
         }
 
-        let suggestedEntryDateKey = suggestedManualEntryDateKey(summary: summary, currentMonth: currentMonth, calendar: calendar)
+        let suggestedEntryDateKey = suggestedManualEntryDateKey(
+            summary: summary,
+            currentMonth: currentMonth,
+            workdays: workdays,
+            calendar: calendar
+        )
 
-        // Month navigation + one-click auto-fill + manual arbitrary-date entry + optional CSV export
-        // (all secondary/quiet so the page strictly keeps <= 1 signal-orange primary button).
+        // Section 1: Attendance — Month toolbar, Bento KPIs, Daily/90d Bars, Composition, Heatmap, Daily Log
         blocks.append([
             "type": "actions",
             "id": "attendance-month-toolbar",
@@ -512,8 +728,6 @@ public enum AttendancePresenter {
             ),
         ])
 
-        // Unified 3-column Bento KPI grid (uses v2.8 `span: 2` on Row 2 to fill all 3 columns seamlessly,
-        // eliminating the legacy 3-col + 2-col split gap).
         var kpiItems: [[String: Any]]
         if summary.isCurrentMonth {
             kpiItems = [
@@ -549,7 +763,6 @@ public enum AttendancePresenter {
             "items": kpiItems,
         ])
 
-        // Daily / 90-day multi-metric bar chart + dimension/range controls (above Wi-Fi settings so primary telemetry sits above the fold)
         if let barsBlock = dailyBarsBlock(
             summary: summary,
             chartMetric: chartMetric,
@@ -570,12 +783,10 @@ public enum AttendancePresenter {
             blocks.append(barsBlock)
         }
 
-        // Host v2.8 monthly composition bar (office vs home screen split when Wi-Fi locked, otherwise workday status composition)
-        if capabilities.composition, let compBlock = compositionBlock(summary: summary, locale: locale) {
+        if capabilities.composition, let compBlock = compositionBlock(summary: summary, workdays: workdays, locale: locale) {
             blocks.append(compBlock)
         }
 
-        // Host v2.8 16-week attendance rhythm heatmap (unlocks 400-day ledger visibility)
         if capabilities.heatmap, let heatBlock = heatmapBlock(
             cells: heatmapDays,
             isOfficeWifiScoped: summary.isOfficeWifiScoped,
@@ -585,10 +796,6 @@ public enum AttendancePresenter {
             blocks.append(heatBlock)
         }
 
-        // Company Wi-Fi scope section (compacts to 1 row when matched & locked so daily log surfaces earlier)
-        blocks.append(companyWifiSectionBlock(wifiScope: wifiScope, locale: locale))
-
-        // Daily attendance + screen-on ledger (with Host v2.8 `wash` subtle duration bar per row)
         if summary.listDays.isEmpty {
             blocks.append([
                 "type": "empty",
@@ -623,8 +830,89 @@ public enum AttendancePresenter {
             ])
         }
 
+        // Section 2: Shared Company Wi-Fi & Scope Hub (drives both office screen-on/auto-fill & Wi-Fi schedule gating)
+        blocks.append(
+            companyWifiSectionBlock(
+                wifiScope: wifiScope,
+                wifiSchedule: wifiSchedule,
+                scheduleSnapshot: resolvedScheduleSnap,
+                locale: locale
+            )
+        )
+
+        // Section 3: Wi-Fi Schedule (KPIs, Toolbar, Weekly Coverage Bars, Rules List / Empty, Recent 6 Logs)
+        blocks.append([
+            "type": "metrics",
+            "id": "wifi-schedule-kpis",
+            "style": "bento",
+            "items": [
+                wifiStatusMetricCard(wifiSchedule: wifiSchedule, hardware: wifiScope.hardware, snapshot: resolvedScheduleSnap, locale: locale),
+                wifiNextActionMetricCard(wifiSchedule: wifiSchedule, hardware: wifiScope.hardware, snapshot: resolvedScheduleSnap, locale: locale, now: now, calendar: calendar),
+                workdaysMetricCard(workdays: workdays, wifiSchedule: wifiSchedule, snapshot: resolvedScheduleSnap, locale: locale),
+            ],
+        ])
+
+        blocks.append([
+            "type": "actions",
+            "id": "wifi-schedule-toolbar",
+            "items": wifiScheduleToolbarActions(
+                workdays: workdays,
+                wifiSchedule: wifiSchedule,
+                hardware: wifiScope.hardware,
+                snapshot: resolvedScheduleSnap,
+                locale: locale
+            ),
+        ])
+
+        let hasRules = !wifiSchedule.rules.isEmpty
+        if hasRules {
+            blocks.append(
+                wifiWeeklyCoverageBarsBlock(
+                    workdays: workdays,
+                    snapshot: resolvedScheduleSnap,
+                    capabilities: capabilities,
+                    locale: locale
+                )
+            )
+            blocks.append([
+                "type": "list",
+                "id": "wifi-schedule-rules-list",
+                "title": locale.t("定时断网规则", "Wi-Fi Schedules"),
+                "layout": "compact",
+                "rows": wifiSchedule.rules.map { wifiPageRuleRow($0, workdays: workdays, locale: locale) },
+            ])
+        } else {
+            blocks.append([
+                "type": "empty",
+                "id": "wifi-schedule-rules-empty",
+                "systemImage": "wifi.slash",
+                "title": locale.t("尚未配置定时断网规则", "No Wi-Fi Schedules Yet"),
+                "message": locale.t(
+                    "一键启用工作日 22:30 自动断网、次日 08:30 自动开启（共享上方工作日与公司 Wi-Fi 设置）。",
+                    "Enable the recommended workday plan (22:30 off, 08:30 next-day recovery) using your shared workdays and office Wi-Fi."
+                ),
+                "action": [
+                    "id": "apply-preset",
+                    "title": locale.t("一键启用工作日计划（22:30–08:30）", "Add Workday Plan (22:30–08:30)"),
+                    "systemImage": "plus",
+                    "style": "secondary",
+                ],
+            ])
+        }
+
+        let recentLogs = Array(wifiSchedule.logs.prefix(6))
+        if !recentLogs.isEmpty {
+            blocks.append([
+                "type": "list",
+                "id": "wifi-schedule-activity-log",
+                "title": locale.t("最近断网执行记录", "Recent Wi-Fi Activity"),
+                "layout": "compact",
+                "rows": recentLogs.map { wifiLogRow($0, locale: locale, calendar: calendar) },
+            ])
+        }
+
         return [
-            "title": locale.t("考勤助手", "Attendance"),
+            "title": pluginDisplayName(locale: locale),
             "subtitle": subtitle,
             "headerActions": headerActions,
             "blocks": blocks,
@@ -638,11 +926,12 @@ public enum AttendancePresenter {
     private static func suggestedManualEntryDateKey(
         summary: MonthlyAttendanceSummary,
         currentMonth: YearMonth,
+        workdays: [Int],
         calendar: Calendar
     ) -> String {
         if let missingWorkday = summary.listDays.first(where: { day in
             !day.isToday
-                && !calendar.isDateInWeekend(day.date)
+                && ScheduleWeekdays.isWorkday(day.date, workdays: workdays, calendar: calendar)
                 && day.completedWorkMinutes == nil
                 && ((day.screen?.totalSeconds ?? 0) > 0 || (day.fallbackScreen?.totalSeconds ?? 0) > 0)
         }) {
@@ -1249,22 +1538,27 @@ public enum AttendancePresenter {
         return card
     }
 
-    // MARK: - Company Wi-Fi Scope Section & Form
+    // MARK: - Shared Company Wi-Fi & Scope Hub
 
     private static func companyWifiSectionBlock(
         wifiScope: AttendanceWifiScopeState,
+        wifiSchedule: WifiScheduleState,
+        scheduleSnapshot: WifiScheduleSnapshot,
         locale: AttendanceLocale
     ) -> [String: Any] {
         let hardware = wifiScope.hardware
+        let scheduleSyncedText = wifiSchedule.respectCompanySSIDs
+            ? locale.t("考勤 + 断网同步生效", "Attendance + Wi-Fi rules")
+            : locale.t("仅考勤生效 · 断网全网生效", "Attendance only · Schedule all Wi-Fi")
 
         // Steady-state compaction: when office Wi-Fi lock is enabled AND currently matched,
-        // collapse into a single compact row so the daily attendance log surfaces higher on screen.
+        // collapse into a single compact row so the workspace stays dense and scannable.
         if wifiScope.isRestricted, case let .matched(ssid) = wifiScope.matchStatus {
             let listTitle = locale.t(
                 "公司 Wi-Fi 名单（\(wifiScope.companySSIDs.count) 个）",
                 "Office Wi-Fi List (\(wifiScope.companySSIDs.count))"
             )
-            let listSubtitle = formatCompanySSIDSummary(wifiScope.companySSIDs, locale: locale)
+            let listSubtitle = "\(formatCompanySSIDSummary(wifiScope.companySSIDs, locale: locale)) · \(scheduleSyncedText)"
             let matchedRow: [String: Any] = [
                 "id": "company-wifi-list-row",
                 "symbol": "wifi",
@@ -1273,12 +1567,12 @@ public enum AttendancePresenter {
                 "secondaryValue": locale.t("当前 \(truncateDisplayWidth(ssid, maxUnits: 16))", "On \(truncateDisplayWidth(ssid, maxUnits: 16))"),
                 "badge": locale.t("在公司", "Office"),
                 "badgeTone": "accent",
-                "action": editCompanyWifisAction(wifiScope: wifiScope, locale: locale),
+                "action": editCompanyWifisAction(wifiScope: wifiScope, wifiSchedule: wifiSchedule, locale: locale),
             ]
             return [
                 "type": "list",
                 "id": "attendance-company-wifi",
-                "title": locale.t("公司 Wi-Fi 范围", "Office Wi-Fi Scope"),
+                "title": locale.t("公司 Wi-Fi 与生效范围", "Office Wi-Fi & Scope"),
                 "layout": "compact",
                 "rows": [matchedRow],
             ]
@@ -1300,12 +1594,18 @@ public enum AttendancePresenter {
             ]
         } else if !hardware.isPowerOn {
             currentTitle = locale.t("当前 Wi-Fi：已关闭", "Current Wi-Fi: Off")
-            currentSubtitle = wifiScope.isRestricted
-                ? locale.t("已暂停记录在司亮屏；开启并连接公司 Wi-Fi 后自动恢复", "Office screen tracking paused while Wi-Fi is off")
-                : locale.t("开启并连接公司 Wi-Fi 后可一键设为公司网络", "Turn on and join office Wi-Fi to lock it in 1 click")
+            if scheduleSnapshot.isPendingWifiRecovery {
+                currentSubtitle = locale.t("已按公司 Wi-Fi 计划断网 · 到达开启时间将自动恢复", "Offline per office schedule · Will auto-restore on time")
+                currentBadge = locale.t("待恢复", "Pending On")
+            } else {
+                currentSubtitle = wifiScope.isRestricted
+                    ? locale.t("已暂停记录在司亮屏；开启并连接公司 Wi-Fi 后自动恢复", "Office screen tracking paused while Wi-Fi is off")
+                    : locale.t("开启并连接公司 Wi-Fi 后可一键设为公司网络", "Turn on and join office Wi-Fi to lock it in 1 click")
+            }
             currentAction = [
-                "id": "refresh-wifi",
-                "title": locale.t("重新检测", "Refresh"),
+                "id": "wifi-on",
+                "title": locale.t("开启 Wi-Fi", "Turn On"),
+                "systemImage": "wifi",
                 "style": "quiet",
             ]
         } else if let ssid = hardware.currentSSID {
@@ -1313,8 +1613,8 @@ public enum AttendancePresenter {
             switch wifiScope.matchStatus {
             case .unrestricted:
                 currentSubtitle = locale.t(
-                    "未限定 · 锁定后仅记录在司亮屏与补卡",
-                    "All screen time · Lock to track office only"
+                    "未限定 · 锁定后同步约束在司亮屏、补卡与定时断网",
+                    "All networks · Lock to scope office screen, auto-fill & Wi-Fi rules"
                 )
                 currentAction = [
                     "id": "add-current-wifi",
@@ -1325,8 +1625,8 @@ public enum AttendancePresenter {
                 ]
             case .matched:
                 currentSubtitle = locale.t(
-                    "已命中 · 正在记录在司首末亮屏",
-                    "Matched · Tracking office screen hours"
+                    "已命中 · \(scheduleSyncedText)",
+                    "Matched · \(scheduleSyncedText)"
                 )
                 currentBadge = locale.t("在公司", "Office")
                 currentBadgeTone = "accent"
@@ -1337,10 +1637,9 @@ public enum AttendancePresenter {
                     "payload": ["ssid": ssid],
                 ]
             case .notMatched:
-                currentSubtitle = locale.t(
-                    "非公司网络 · 回家亮屏不计入补卡",
-                    "Outside office · Excluded from auto-fill"
-                )
+                currentSubtitle = wifiSchedule.respectCompanySSIDs
+                    ? locale.t("非公司网络 · 不计入补卡且定时断网不触发", "Outside office · Excluded from auto-fill & Wi-Fi rules")
+                    : locale.t("非公司网络 · 回家亮屏不计入补卡", "Outside office · Excluded from auto-fill")
                 currentBadge = locale.t("非公司", "Other")
                 currentAction = [
                     "id": "add-current-wifi",
@@ -1431,10 +1730,10 @@ public enum AttendancePresenter {
             : locale.t("公司 Wi-Fi 名单（\(wifiScope.companySSIDs.count) 个）", "Office Wi-Fi List (\(wifiScope.companySSIDs.count))")
         let listSubtitle = wifiScope.companySSIDs.isEmpty
             ? locale.t(
-                "锁定后回家亮屏不再拉长至 23:59",
-                "Lock office Wi-Fi so home usage won't skew auto-fill"
+                "锁定后回家亮屏不再拉长至 23:59，定时断网也可同步限定在公司生效",
+                "Lock office Wi-Fi to isolate home screen time & optionally scope Wi-Fi schedules"
             )
-            : formatCompanySSIDSummary(wifiScope.companySSIDs, locale: locale)
+            : "\(formatCompanySSIDSummary(wifiScope.companySSIDs, locale: locale)) · \(scheduleSyncedText)"
 
         var listRow: [String: Any] = [
             "id": "company-wifi-list-row",
@@ -1442,16 +1741,16 @@ public enum AttendancePresenter {
             "title": listTitle,
             "subtitle": listSubtitle,
             "badgeTone": "neutral",
-            "action": editCompanyWifisAction(wifiScope: wifiScope, locale: locale),
+            "action": editCompanyWifisAction(wifiScope: wifiScope, wifiSchedule: wifiSchedule, locale: locale),
         ]
         if wifiScope.companySSIDs.isEmpty {
-            listRow["value"] = locale.t("全部亮屏", "All")
+            listRow["value"] = locale.t("全部网络", "All")
         }
 
         return [
             "type": "list",
             "id": "attendance-company-wifi",
-            "title": locale.t("公司 Wi-Fi 范围", "Office Wi-Fi Scope"),
+            "title": locale.t("公司 Wi-Fi 与生效范围", "Office Wi-Fi & Scope"),
             "layout": "compact",
             "rows": [currentRow, listRow],
         ]
@@ -1459,6 +1758,7 @@ public enum AttendancePresenter {
 
     private static func editCompanyWifisAction(
         wifiScope: AttendanceWifiScopeState,
+        wifiSchedule: WifiScheduleState,
         locale: AttendanceLocale
     ) -> [String: Any] {
         var fields: [[String: Any]] = [
@@ -1501,10 +1801,17 @@ public enum AttendancePresenter {
             ])
         }
 
+        fields.append([
+            "key": "respectCompanySSIDsForSchedule",
+            "label": locale.t("定时断网仅在公司 Wi-Fi 生效", "Limit Wi-Fi Schedule to Office Wi-Fi"),
+            "kind": "toggle",
+            "defaultValue": wifiSchedule.respectCompanySSIDs,
+        ])
+
         if !wifiScope.companySSIDs.isEmpty {
             fields.append([
                 "key": "clearCompanyWifis",
-                "label": locale.t("清空名单（恢复记录全部亮屏）", "Clear List (Track All Screen Time)"),
+                "label": locale.t("清空名单（恢复全网生效）", "Clear List (All Networks)"),
                 "kind": "toggle",
                 "defaultValue": false,
             ])
@@ -1513,13 +1820,13 @@ public enum AttendancePresenter {
         let subtitle: String = {
             if let current = wifiScope.hardware.currentSSID {
                 return locale.t(
-                    "当前连接：\(current)。锁定后仅连接名单内 Wi-Fi 才计入在司亮屏与一键补考勤；留空则记录全部亮屏。",
-                    "Connected to \(current). Only screen time on listed Wi-Fi counts toward office presence & auto-fill; leave blank for all."
+                    "当前连接：\(current)。锁定后在司亮屏与一键补考勤仅计入名单内 Wi-Fi，定时断网也可同步受此名单约束。",
+                    "Connected to \(current). Office screen & auto-fill track listed Wi-Fi only; Wi-Fi schedules can share the same allowlist."
                 )
             }
             return locale.t(
-                "每行填写一个公司 Wi-Fi 名称（支持含空格）；留空则恢复记录本机全部亮屏。",
-                "Enter one office Wi-Fi name per line (spaces supported). Leave blank to track all screen time."
+                "每行填写一个公司 Wi-Fi 名称（支持含空格）；留空则恢复全网记录全部亮屏与断网。",
+                "Enter one office Wi-Fi name per line (spaces supported). Leave blank to apply across all networks."
             )
         }()
 
@@ -1927,6 +2234,7 @@ public enum AttendancePresenter {
 
     private static func compositionBlock(
         summary: MonthlyAttendanceSummary,
+        workdays: [Int],
         locale: AttendanceLocale
     ) -> [String: Any]? {
         let comp = summary.composition
@@ -2013,11 +2321,12 @@ public enum AttendancePresenter {
         }
         guard segments.count >= 2 else { return nil }
 
+        let workdaysText = ScheduleWeekdays.summary(workdays, locale: locale)
         return [
             "type": "composition",
             "id": "attendance-month-composition",
             "title": locale.t("\(summary.month.shortTitle(locale: locale))工作日构成", "\(summary.month.shortTitle(locale: locale)) Workday Breakdown"),
-            "subtitle": locale.t("周一至周五出勤覆盖概览", "Mon–Fri attendance coverage"),
+            "subtitle": locale.t("\(workdaysText)出勤覆盖概览", "\(workdaysText) attendance coverage"),
             "totalText": locale.t("\(totalWorkdays) 个工作日", "\(totalWorkdays) workdays"),
             "segments": segments,
         ]
@@ -2199,5 +2508,737 @@ public enum AttendancePresenter {
             $0 >= 24 * 60 ? AttendanceTime.formatClockMinutes($0, locale: locale) : AttendanceTime.formatCompactClockMinutes($0)
         } ?? "—"
         return "\(inStr)–\(outStr)"
+    }
+
+    // MARK: - Wi-Fi Schedule UI Helpers (Shared Workdays & Company Wi-Fi Scope)
+
+    private static func popoverUnavailableWifiAuthStatus(
+        wifiScope: AttendanceWifiScopeState,
+        scheduleSnapshot: WifiScheduleSnapshot
+    ) -> AttendanceWifiAuthStatus? {
+        if wifiScope.isRestricted, case let .unavailable(status) = wifiScope.matchStatus {
+            return status
+        }
+        if case let .unavailable(status) = scheduleSnapshot.wifiMatchStatus {
+            return status
+        }
+        return nil
+    }
+
+    private static func popoverWifiNextMetricCard(
+        wifiSchedule: WifiScheduleState,
+        hardware: AttendanceWifiStatus,
+        snapshot: WifiScheduleSnapshot,
+        locale: AttendanceLocale,
+        now: Date,
+        calendar: Calendar
+    ) -> [String: Any] {
+        var card: [String: Any] = [
+            "id": "kpi-wifi-next",
+            "label": locale.t("定时断网", "Wi-Fi Plan"),
+            "tone": "neutral",
+        ]
+        if wifiSchedule.globalPaused {
+            card["value"] = locale.t("已暂停", "Paused")
+            card["badge"] = locale.t("暂停", "Paused")
+            card["badgeTone"] = "warning"
+            card["detail"] = locale.t("仅保留手动控制", "Manual control only")
+            return card
+        }
+        if snapshot.isTodaySkipped {
+            card["value"] = locale.t("已跳过", "Skipped")
+            card["badge"] = locale.t("今日", "Today")
+            card["badgeTone"] = "neutral"
+            card["detail"] = locale.t("明日 00:00 恢复", "Resumes 00:00")
+            return card
+        }
+        guard let next = snapshot.nextEvent else {
+            card["value"] = "—"
+            card["detail"] = locale.t("暂无待执行计划", "None scheduled")
+            return card
+        }
+
+        let clock = AttendanceTime.formatClockDate(next.scheduledAt, calendar: calendar)
+        let rel = ScheduleTime.relativeDayLabel(for: next.scheduledAt, now: now, locale: locale, calendar: calendar)
+        let lead = next.scheduledAt.timeIntervalSince(now)
+        card["value"] = clock
+
+        if !snapshot.wifiMatchStatus.isAllowedForScheduledOff && !snapshot.isPendingWifiRecovery {
+            if case .unavailable = snapshot.wifiMatchStatus {
+                card["badge"] = locale.t("需授权", "Auth")
+                card["badgeTone"] = "warning"
+                card["detail"] = locale.t("授权读 Wi-Fi 后生效", "Auth Wi-Fi to arm")
+            } else {
+                card["badge"] = locale.t("非公司", "Other")
+                card["badgeTone"] = "neutral"
+                card["detail"] = locale.t("不在公司名单，不触发", "Outside office Wi-Fi")
+            }
+            return card
+        }
+
+        if next.action == .turnOff {
+            if lead > 0 && lead <= 300 && hardware.isPowerOn {
+                card["badge"] = ScheduleTime.formatCompactCountdown(seconds: lead)
+                card["badgeTone"] = "warning"
+            } else if next.isSnoozed {
+                card["badge"] = locale.t("已延后", "Snoozed")
+                card["badgeTone"] = "accent"
+            } else {
+                card["badge"] = locale.t("关闭", "Off")
+                card["badgeTone"] = "neutral"
+            }
+        } else {
+            card["badge"] = locale.t("开启", "On")
+            card["badgeTone"] = !hardware.isPowerOn ? "accent" : "neutral"
+        }
+
+        card["detail"] = "\(rel) · \(truncateDisplayWidth(next.ruleName, maxUnits: 14))"
+        return card
+    }
+
+    private static func popoverWifiQuickStripBlock(
+        wifiSchedule: WifiScheduleState,
+        hardware: AttendanceWifiStatus,
+        snapshot: WifiScheduleSnapshot,
+        isDisconnectSoon30m: Bool,
+        locale: AttendanceLocale,
+        now: Date,
+        calendar: Calendar
+    ) -> [String: Any] {
+        let title: String
+        let subtitle: String
+        let symbol: String
+        let action: [String: Any]
+        var badge: String?
+        var badgeTone = "neutral"
+
+        if !hardware.isPowerOn {
+            symbol = "wifi.slash"
+            title = locale.t("本机 Wi-Fi 已关闭", "Local Wi-Fi Off")
+            if let nextOn = snapshot.nextTurnOn,
+               snapshot.wifiMatchStatus.isAllowedForScheduledOff || snapshot.isPendingWifiRecovery {
+                let rel = ScheduleTime.relativeDayLabel(for: nextOn.scheduledAt, now: now, locale: locale, calendar: calendar)
+                let clock = AttendanceTime.formatClockDate(nextOn.scheduledAt, calendar: calendar)
+                subtitle = locale.t("\(rel) \(clock) 自动开启", "Auto-on \(rel) \(clock)")
+            } else {
+                subtitle = locale.t("点击可立即恢复连接", "Tap to turn Wi-Fi back on")
+            }
+            action = [
+                "id": "wifi-on",
+                "title": locale.t("立即开启", "Turn On"),
+                "systemImage": "wifi",
+                "style": "secondary",
+            ]
+        } else {
+            symbol = "wifi"
+            if let ssid = hardware.currentSSID {
+                title = locale.t("Wi-Fi · \(truncateDisplayWidth(ssid, maxUnits: 16))", "Wi-Fi · \(truncateDisplayWidth(ssid, maxUnits: 16))")
+            } else {
+                title = locale.t("本机 Wi-Fi 已开启", "Local Wi-Fi On")
+            }
+
+            if wifiSchedule.globalPaused {
+                subtitle = locale.t("定时断网已暂停", "Wi-Fi schedules paused")
+                badge = locale.t("暂停", "Paused")
+                badgeTone = "warning"
+            } else if snapshot.isTodaySkipped {
+                subtitle = locale.t("今日跳过断网 · 明日恢复", "Skipped today · Resumes 00:00")
+            } else if snapshot.isManualOverride {
+                subtitle = locale.t("手动接管中 · 不重复断网", "Manual override active")
+            } else if let nextOff = snapshot.nextTurnOff, snapshot.wifiMatchStatus.isAllowedForScheduledOff {
+                let rel = ScheduleTime.relativeDayLabel(for: nextOff.scheduledAt, now: now, locale: locale, calendar: calendar)
+                let clock = AttendanceTime.formatClockDate(nextOff.scheduledAt, calendar: calendar)
+                subtitle = locale.t("\(rel) \(clock) 自动断网", "Auto-off \(rel) \(clock)")
+            } else {
+                subtitle = hardware.hasActiveEthernet
+                    ? locale.t("仅控制 Wi-Fi · 有线网不受影响", "Wi-Fi only · Ethernet untouched")
+                    : locale.t("不在公司名单 · 定时不触发", "Outside office · Inactive")
+            }
+
+            if isDisconnectSoon30m {
+                action = [
+                    "id": "snooze-30",
+                    "title": locale.t("延后 30 分", "+30m"),
+                    "systemImage": "clock.arrow.circlepath",
+                    "style": "secondary",
+                ]
+            } else {
+                action = [
+                    "id": "wifi-off",
+                    "title": locale.t("立即关闭", "Turn Off"),
+                    "systemImage": "wifi.slash",
+                    "style": "quiet",
+                ]
+            }
+        }
+
+        var row: [String: Any] = [
+            "id": "popover-wifi-quick-row",
+            "symbol": symbol,
+            "title": title,
+            "subtitle": subtitle,
+            "badgeTone": badgeTone,
+            "action": action,
+        ]
+        if let badge {
+            row["badge"] = badge
+        }
+
+        return [
+            "type": "list",
+            "id": "attendance-popover-wifi-strip",
+            "layout": "compact",
+            "rows": [row],
+        ]
+    }
+
+    private static func concisePageWifiSubtitleTag(
+        wifiSchedule: WifiScheduleState,
+        hardware: AttendanceWifiStatus,
+        snapshot: WifiScheduleSnapshot,
+        locale: AttendanceLocale,
+        calendar: Calendar
+    ) -> String? {
+        guard hardware.hasWifiInterface else { return nil }
+        if !hardware.isPowerOn {
+            if let nextOn = snapshot.nextTurnOn,
+               !wifiSchedule.globalPaused,
+               snapshot.wifiMatchStatus.isAllowedForScheduledOff || snapshot.isPendingWifiRecovery {
+                let clock = AttendanceTime.formatClockDate(nextOn.scheduledAt, calendar: calendar)
+                return locale.t("Wi-Fi 已关（\(clock) 开）", "Wi-Fi Off (\(clock) on)")
+            }
+            return locale.t("Wi-Fi 已关", "Wi-Fi Off")
+        }
+        guard !wifiSchedule.rules.isEmpty else { return nil }
+        if wifiSchedule.globalPaused {
+            return locale.t("断网已暂停", "Wi-Fi paused")
+        }
+        if snapshot.isTodaySkipped {
+            return locale.t("今日跳过断网", "Wi-Fi skipped")
+        }
+        if snapshot.isManualOverride {
+            return locale.t("Wi-Fi 手动接管", "Wi-Fi override")
+        }
+        if let nextOff = snapshot.nextTurnOff, snapshot.wifiMatchStatus.isAllowedForScheduledOff {
+            let clock = AttendanceTime.formatClockDate(nextOff.scheduledAt, calendar: calendar)
+            return locale.t("Wi-Fi \(clock) 断", "Wi-Fi off \(clock)")
+        }
+        return nil
+    }
+
+    private static func editWorkdaysAction(workdays: [Int], locale: AttendanceLocale) -> [String: Any] {
+        let daySet = Set(workdays)
+        let keys = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        let fields: [[String: Any]] = (1...7).map { iso in
+            [
+                "key": keys[iso - 1],
+                "label": ScheduleWeekdays.fullName(iso, locale: locale),
+                "kind": "toggle",
+                "defaultValue": daySet.contains(iso),
+            ]
+        }
+
+        return [
+            "id": "edit-workdays",
+            "title": locale.t("自定义工作日", "Workdays"),
+            "systemImage": "calendar",
+            "style": "secondary",
+            "form": [
+                "title": locale.t("自定义工作日", "Custom Workdays"),
+                "subtitle": locale.t(
+                    "勾选需要作为工作日的星期；修改后将同步应用于「一键补考勤、工作日构成」与「定时断网工作日规则」。",
+                    "Select which days count as workdays. Syncs automatically across attendance auto-fill, breakdown, and Wi-Fi schedule rules."
+                ),
+                "submitTitle": locale.t("保存工作日", "Save Workdays"),
+                "fields": fields,
+            ],
+        ]
+    }
+
+    private static func wifiStatusMetricCard(
+        wifiSchedule: WifiScheduleState,
+        hardware: AttendanceWifiStatus,
+        snapshot: WifiScheduleSnapshot,
+        locale: AttendanceLocale
+    ) -> [String: Any] {
+        var card: [String: Any] = [
+            "id": "kpi-wifi-status",
+            "label": locale.t("本机 Wi-Fi", "Local Wi-Fi"),
+            "tone": "neutral",
+        ]
+
+        if !hardware.hasWifiInterface {
+            card["value"] = "—"
+            card["badge"] = locale.t("无网卡", "Missing")
+            card["badgeTone"] = "warning"
+            card["detail"] = locale.t("未发现 Wi-Fi 接口", "No Wi-Fi hardware")
+            return card
+        }
+
+        card["value"] = hardware.isPowerOn ? locale.t("已开启", "On") : locale.t("已关闭", "Off")
+        if let err = hardware.lastError {
+            card["badge"] = err == .noInterface ? locale.t("无网卡", "Missing") : locale.t("受限", "Blocked")
+            card["badgeTone"] = "critical"
+        } else if let iface = hardware.interfaceName {
+            card["badge"] = iface
+            card["badgeTone"] = "neutral"
+        }
+
+        if snapshot.isManualOverride {
+            card["detail"] = locale.t("手动接管中 · 不重复强制断网", "Manual override · stays connected")
+        } else if !hardware.isPowerOn, let active = snapshot.activeOfflineInterval {
+            card["detail"] = locale.t("按计划断网中 · \(active.startRuleName)", "Scheduled offline · \(active.startRuleName)")
+        } else if let ssid = hardware.currentSSID, hardware.isPowerOn {
+            card["detail"] = locale.t("当前连接：\(ssid)", "Connected: \(ssid)")
+        } else if hardware.hasActiveEthernet {
+            card["detail"] = locale.t("仅控制 Wi-Fi（有线网保持连接）", "Wi-Fi only (Ethernet untouched)")
+        } else if wifiSchedule.globalPaused {
+            card["detail"] = locale.t("自动定时已暂停", "Auto-schedule paused")
+        } else {
+            card["detail"] = locale.t("实时监测中", "Live monitor")
+        }
+
+        return card
+    }
+
+    private static func wifiNextActionMetricCard(
+        wifiSchedule: WifiScheduleState,
+        hardware: AttendanceWifiStatus,
+        snapshot: WifiScheduleSnapshot,
+        locale: AttendanceLocale,
+        now: Date,
+        calendar: Calendar
+    ) -> [String: Any] {
+        var card: [String: Any] = [
+            "id": "kpi-next-action",
+            "label": locale.t("下次断网调度", "Next Wi-Fi Action"),
+            "tone": "neutral",
+        ]
+
+        if wifiSchedule.globalPaused {
+            card["value"] = "—"
+            card["badge"] = locale.t("已暂停", "Paused")
+            card["badgeTone"] = "warning"
+            card["detail"] = locale.t("手动恢复后重新计时", "Resume to re-arm schedule")
+            return card
+        }
+
+        guard let next = snapshot.nextEvent else {
+            card["value"] = "—"
+            card["detail"] = snapshot.isTodaySkipped
+                ? locale.t("今日已跳过，暂无后续计划", "Skipped today; none upcoming")
+                : locale.t("添加并启用规则后自动计时", "Enable a rule to schedule")
+            return card
+        }
+
+        let clock = AttendanceTime.formatClockDate(next.scheduledAt, calendar: calendar)
+        let rel = ScheduleTime.relativeDayLabel(for: next.scheduledAt, now: now, locale: locale, calendar: calendar)
+        let lead = next.scheduledAt.timeIntervalSince(now)
+        let countdown = ScheduleTime.formatCountdown(seconds: lead, locale: locale)
+
+        card["value"] = clock
+        if !snapshot.wifiMatchStatus.isAllowedForScheduledOff && !snapshot.isPendingWifiRecovery {
+            if case .unavailable = snapshot.wifiMatchStatus {
+                card["badge"] = locale.t("需授权", "Auth")
+                card["badgeTone"] = "warning"
+                card["detail"] = locale.t("授权读取 Wi-Fi 后按公司名单生效", "Authorize Wi-Fi read to activate")
+            } else {
+                card["badge"] = locale.t("非公司", "Other")
+                card["badgeTone"] = "neutral"
+                card["detail"] = locale.t("\(rel) · 非公司 Wi-Fi，不触发", "\(rel) · Outside office Wi-Fi, inactive")
+            }
+            return card
+        }
+
+        if next.action == .turnOff {
+            card["badge"] = locale.t("关闭", "Off")
+            card["badgeTone"] = (lead <= 900 && hardware.isPowerOn) ? "warning" : "neutral"
+        } else {
+            card["badge"] = locale.t("开启", "On")
+            card["badgeTone"] = !hardware.isPowerOn ? "accent" : "neutral"
+        }
+
+        let snoozeSuffix = next.isSnoozed ? locale.t(" · 已延后", " · snoozed") : ""
+        card["detail"] = locale.t(
+            "\(rel) · \(countdown)后 · \(next.ruleName)\(snoozeSuffix)",
+            "\(rel) · in \(countdown) · \(next.ruleName)\(snoozeSuffix)"
+        )
+        return card
+    }
+
+    private static func workdaysMetricCard(
+        workdays: [Int],
+        wifiSchedule: WifiScheduleState,
+        snapshot: WifiScheduleSnapshot,
+        locale: AttendanceLocale
+    ) -> [String: Any] {
+        var card: [String: Any] = [
+            "id": "kpi-workdays",
+            "label": locale.t("共享工作日", "Shared Workdays"),
+            "value": ScheduleWeekdays.summary(workdays, locale: locale),
+            "tone": "neutral",
+        ]
+
+        if wifiSchedule.globalPaused {
+            card["badge"] = locale.t("断网暂停", "Paused")
+            card["badgeTone"] = "warning"
+        } else if snapshot.isTodaySkipped {
+            card["badge"] = locale.t("今日跳过", "Skipped")
+            card["badgeTone"] = "warning"
+        }
+
+        let dayKind = snapshot.isTodayWorkday
+            ? locale.t("今日工作日", "Workday today")
+            : locale.t("今日非工作日", "Off-day today")
+        if snapshot.totalRuleCount == 0 {
+            card["detail"] = locale.t("考勤与断网同步 · \(dayKind)", "Synced · \(dayKind)")
+        } else {
+            card["detail"] = locale.t(
+                "\(snapshot.enabledRuleCount)/\(snapshot.totalRuleCount) 规则启用 · \(dayKind)",
+                "\(snapshot.enabledRuleCount)/\(snapshot.totalRuleCount) rules · \(dayKind)"
+            )
+        }
+        return card
+    }
+
+    private static func wifiScheduleToolbarActions(
+        workdays: [Int],
+        wifiSchedule: WifiScheduleState,
+        hardware: AttendanceWifiStatus,
+        snapshot: WifiScheduleSnapshot,
+        locale: AttendanceLocale
+    ) -> [[String: Any]] {
+        let hasRules = !wifiSchedule.rules.isEmpty
+        var items: [[String: Any]] = [
+            addWifiRuleAction(workdays: workdays, locale: locale),
+        ]
+        if hardware.hasWifiInterface {
+            items.append([
+                "id": hardware.isPowerOn ? "wifi-off" : "wifi-on",
+                "title": hardware.isPowerOn
+                    ? locale.t("立即关闭 Wi-Fi", "Turn Wi-Fi Off")
+                    : locale.t("立即开启 Wi-Fi", "Turn Wi-Fi On"),
+                "systemImage": hardware.isPowerOn ? "wifi.slash" : "wifi",
+                "style": "secondary",
+            ])
+        }
+        if hasRules && !wifiSchedule.globalPaused && snapshot.nextTurnOff != nil && snapshot.wifiMatchStatus.isAllowedForScheduledOff {
+            items.append([
+                "id": "snooze-30",
+                "title": locale.t("延后 30 分钟", "Snooze 30m"),
+                "systemImage": "clock.arrow.circlepath",
+                "style": "secondary",
+            ])
+        }
+        if wifiSchedule.snooze != nil {
+            items.append([
+                "id": "cancel-snooze",
+                "title": locale.t("取消延后", "Cancel Snooze"),
+                "systemImage": "arrow.uturn.backward",
+                "style": "quiet",
+            ])
+        }
+        if hasRules && !wifiSchedule.globalPaused {
+            items.append([
+                "id": "toggle-skip-today",
+                "title": snapshot.isTodaySkipped
+                    ? locale.t("恢复今日计划", "Resume Today")
+                    : locale.t("跳过今日", "Skip Today"),
+                "systemImage": "forward.end",
+                "style": "secondary",
+            ])
+        }
+        if hasRules {
+            items.append([
+                "id": "toggle-pause",
+                "title": wifiSchedule.globalPaused
+                    ? locale.t("恢复全部定时", "Resume All")
+                    : locale.t("暂停全部定时", "Pause All"),
+                "systemImage": wifiSchedule.globalPaused ? "play.circle" : "pause.circle",
+                "style": "quiet",
+            ])
+        }
+        return items
+    }
+
+    private static func addWifiRuleAction(workdays: [Int], locale: AttendanceLocale) -> [String: Any] {
+        [
+            "id": "add-rule",
+            "title": locale.t("新增断网规则", "Add Wi-Fi Rule"),
+            "systemImage": "plus",
+            "style": "secondary",
+            "form": wifiRuleFormSpec(existing: nil, workdays: workdays, locale: locale),
+        ]
+    }
+
+    private static func editWifiRuleAction(_ rule: WifiScheduleRule, workdays: [Int], locale: AttendanceLocale) -> [String: Any] {
+        [
+            "id": "edit-rule-\(rule.id)",
+            "title": locale.t("编辑", "Edit"),
+            "style": "quiet",
+            "payload": ["ruleId": rule.id],
+            "form": wifiRuleFormSpec(existing: rule, workdays: workdays, locale: locale),
+        ]
+    }
+
+    private static func wifiRuleFormSpec(
+        existing: WifiScheduleRule?,
+        workdays: [Int],
+        locale: AttendanceLocale
+    ) -> [String: Any] {
+        let offDefault = existing?.offTimeMinutes.map(ScheduleTime.formatClockMinutes) ?? (existing == nil ? "22:30" : "")
+        let onDefault = existing?.onTimeMinutes.map(ScheduleTime.formatClockMinutes) ?? (existing == nil ? "08:30" : "")
+        let scopeDefault = (existing?.dayScope ?? .workdays).rawValue
+        let customDaysDefault = existing.map { $0.customWeekdays.map(String.init).joined(separator: ",") } ?? ""
+
+        let scopeChoices: [[String: Any]] = RuleDayScope.allCases.map { scope in
+            [
+                "value": scope.rawValue,
+                "label": scope.title(workdays: workdays, locale: locale),
+            ]
+        }
+
+        var fields: [[String: Any]] = [
+            [
+                "key": "name",
+                "label": locale.t("规则名称（选填）", "Rule Name (Optional)"),
+                "kind": "text",
+                "placeholder": locale.t("例如：下班断网、午休专注", "e.g. After-Hours Offline"),
+                "defaultValue": existing?.name ?? "",
+                "required": false,
+            ],
+            [
+                "key": "offTime",
+                "label": locale.t("自动关闭 Wi-Fi（HH:mm）", "Auto-Off Time (HH:mm)"),
+                "kind": "text",
+                "placeholder": "22:30",
+                "defaultValue": offDefault,
+                "required": false,
+            ],
+            [
+                "key": "onTime",
+                "label": locale.t("自动开启 Wi-Fi（HH:mm，早于关闭则次日恢复）", "Auto-On Time (HH:mm; earlier = next day)"),
+                "kind": "text",
+                "placeholder": "08:30",
+                "defaultValue": onDefault,
+                "required": false,
+            ],
+            [
+                "key": "dayScope",
+                "label": locale.t("生效日期", "Active Days"),
+                "kind": "choice",
+                "defaultValue": scopeDefault,
+                "choices": scopeChoices,
+            ],
+            [
+                "key": "customWeekdays",
+                "label": locale.t("指定星期（仅选「指定星期」时生效）", "Custom Weekdays (for Custom days scope)"),
+                "kind": "text",
+                "placeholder": locale.t("例如：1,3,5 或 1-5 或 周一、三、五", "e.g. 1,3,5 or 1-5 or Mon,Wed,Fri"),
+                "defaultValue": customDaysDefault,
+                "required": false,
+            ],
+            [
+                "key": "enabled",
+                "label": locale.t("启用该规则", "Enable Rule"),
+                "kind": "toggle",
+                "defaultValue": existing?.enabled ?? true,
+            ],
+        ]
+
+        if existing != nil {
+            fields.append([
+                "key": "deleteRule",
+                "label": locale.t("删除该规则", "Delete Rule"),
+                "kind": "toggle",
+                "defaultValue": false,
+            ])
+        }
+
+        return [
+            "title": existing == nil
+                ? locale.t("新增定时断网规则", "New Wi-Fi Schedule")
+                : locale.t("编辑定时规则", "Edit Wi-Fi Schedule"),
+            "subtitle": locale.t(
+                "关闭与开启时间至少填一项；若开启时间早于关闭时间（如 22:30 → 08:30），将在次日自动恢复开启。",
+                "Enter at least one time. If Auto-On is earlier than Auto-Off (e.g. 22:30 → 08:30), Wi-Fi restores the next morning."
+            ),
+            "submitTitle": locale.t("保存", "Save"),
+            "fields": fields,
+        ]
+    }
+
+    private static func wifiWeeklyCoverageBarsBlock(
+        workdays: [Int],
+        snapshot: WifiScheduleSnapshot,
+        capabilities: AttendanceHostCapabilities,
+        locale: AttendanceLocale
+    ) -> [String: Any] {
+        let workSummary = ScheduleWeekdays.summary(workdays, locale: locale)
+        let barItems: [[String: Any]] = snapshot.weeklyCoverage.map { day in
+            let hours = (Double(day.offlineMinutes) / 60.0 * 100.0).rounded() / 100.0
+            var item: [String: Any] = [
+                "id": "weekday-\(day.isoWeekday)",
+                "label": ScheduleWeekdays.shortBarLabel(day.isoWeekday, locale: locale),
+                "fraction": day.fraction,
+                "valueText": ScheduleTime.formatDurationHours(minutes: day.offlineMinutes),
+                "tone": day.isToday ? "accent" : "neutral",
+            ]
+            if capabilities.chartRawScale {
+                item["value"] = hours
+                item["highlight"] = day.isToday
+                if !day.isToday && day.offlineMinutes > 0 {
+                    item["series"] = "series2"
+                }
+            }
+            return item
+        }
+        var block: [String: Any] = [
+            "type": "bars",
+            "id": "wifi-schedule-weekly-bars",
+            "title": locale.t("本周断网覆盖", "Weekly Offline Coverage"),
+            "subtitle": locale.t("共享工作日：\(workSummary)", "Shared workdays: \(workSummary)"),
+            "items": barItems,
+        ]
+        if capabilities.chartRawScale {
+            let scale: [String: Any] = [
+                "mode": "raw",
+                "unit": "h",
+                "min": 0.0,
+            ]
+            block["scale"] = scale
+            block["visual"] = [
+                "barStyle": "skyline",
+                "showGrid": true,
+                "interactiveProbe": true,
+                "scale": scale,
+            ] as [String: Any]
+        }
+        return block
+    }
+
+    private static func wifiPageRuleRow(
+        _ rule: WifiScheduleRule,
+        workdays: [Int],
+        locale: AttendanceLocale
+    ) -> [String: Any] {
+        let scopeText = rule.dayScope.shortLabel(
+            workdays: workdays,
+            customWeekdays: rule.customWeekdays,
+            locale: locale
+        )
+        let subtitle: String
+        if rule.isOvernight {
+            subtitle = locale.t("\(scopeText) · 次日恢复", "\(scopeText) · Next-day recovery")
+        } else if rule.isOffOnly {
+            subtitle = locale.t("\(scopeText) · 仅自动关闭", "\(scopeText) · Auto-off only")
+        } else if rule.isOnOnly {
+            subtitle = locale.t("\(scopeText) · 仅自动开启", "\(scopeText) · Auto-on only")
+        } else {
+            subtitle = scopeText
+        }
+
+        var row: [String: Any] = [
+            "id": "rule-\(rule.id)",
+            "symbol": rule.symbolName,
+            "title": rule.displayName(locale: locale),
+            "subtitle": subtitle,
+            "value": rule.timeRangeText(locale: locale),
+            "badgeTone": "neutral",
+            "action": editWifiRuleAction(rule, workdays: workdays, locale: locale),
+        ]
+        if !rule.enabled {
+            row["badge"] = locale.t("已停用", "Off")
+        }
+        return row
+    }
+
+    private static func wifiLogRow(
+        _ entry: WifiExecutionLogEntry,
+        locale: AttendanceLocale,
+        calendar: Calendar
+    ) -> [String: Any] {
+        let title: String
+        let symbol: String
+        var badge: String?
+        var badgeTone = "neutral"
+
+        switch entry.outcome {
+        case .succeeded:
+            switch (entry.source, entry.action) {
+            case (.scheduled, .turnOff):
+                title = locale.t("自动关闭 Wi-Fi", "Auto Turned Off Wi-Fi")
+                symbol = "wifi.slash"
+            case (.scheduled, .turnOn):
+                title = locale.t("自动开启 Wi-Fi", "Auto Turned On Wi-Fi")
+                symbol = "wifi"
+            case (.wakeRecovery, .turnOn):
+                title = locale.t("唤醒补开 Wi-Fi", "Wake Recovery: Wi-Fi On")
+                symbol = "wifi"
+            case (.wakeRecovery, .turnOff):
+                title = locale.t("补执行关闭 Wi-Fi", "Delayed Auto-Off")
+                symbol = "wifi.slash"
+            case (.manual, .turnOff):
+                title = locale.t("手动关闭 Wi-Fi", "Manually Turned Off")
+                symbol = "wifi.slash"
+            case (.manual, .turnOn):
+                title = locale.t("手动开启 Wi-Fi", "Manually Turned On")
+                symbol = "wifi"
+            }
+        case .alreadyInState:
+            title = entry.action == .turnOff
+                ? locale.t("计划关闭（已是关闭态）", "Scheduled Off (Already Off)")
+                : locale.t("计划开启（已是开启态）", "Scheduled On (Already On)")
+            symbol = entry.action == .turnOff ? "wifi.slash" : "wifi"
+        case .skippedSleep:
+            title = locale.t("休眠已跳过自动断网", "Skipped Disconnect During Sleep")
+            symbol = "forward.end"
+        case .skippedOutsideAllowedWifi:
+            title = entry.action == .turnOff
+                ? locale.t("非公司 Wi-Fi，已跳过断网", "Skipped Auto-Off (Outside Office)")
+                : locale.t("非公司 Wi-Fi，已跳过开启", "Skipped Auto-On (Outside Office)")
+            symbol = "wifi"
+        case .skippedWifiUnreadable:
+            title = locale.t("未授权读取 Wi-Fi 名称，已跳过", "Skipped (Wi-Fi SSID Unreadable)")
+            symbol = "location.slash"
+            badge = locale.t("需授权", "Auth")
+            badgeTone = "warning"
+        case .failedPermission:
+            title = entry.action == .turnOff
+                ? locale.t("关闭 Wi-Fi 权限受限", "Wi-Fi Off Blocked")
+                : locale.t("开启 Wi-Fi 权限受限", "Wi-Fi On Blocked")
+            symbol = "exclamationmark.triangle"
+            badge = locale.t("受限", "Blocked")
+            badgeTone = "warning"
+        case .failedError:
+            title = entry.action == .turnOff
+                ? locale.t("关闭 Wi-Fi 失败", "Wi-Fi Off Failed")
+                : locale.t("开启 Wi-Fi 失败", "Wi-Fi On Failed")
+            symbol = "exclamationmark.triangle"
+            badge = locale.t("失败", "Failed")
+            badgeTone = "critical"
+        }
+
+        let subtitle: String? = {
+            let parts = [entry.ruleName, entry.detail]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }()
+
+        var row: [String: Any] = [
+            "id": "log-\(entry.id)",
+            "symbol": symbol,
+            "title": title,
+            "value": ScheduleTime.formatMonthDayTime(entry.timestamp, calendar: calendar),
+            "badgeTone": badgeTone,
+        ]
+        if let subtitle {
+            row["subtitle"] = subtitle
+        }
+        if let badge {
+            row["badge"] = badge
+        }
+        return row
     }
 }

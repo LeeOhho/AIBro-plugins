@@ -1,13 +1,16 @@
 {
   "schemaVersion": 1,
   "id": "com.aibro.plugin.attendance",
-  "name": "考勤助手",
-  "nameEn": "Attendance",
-  "version": "1.4.0",
+  "name": "传音工作助手",
+  "nameEn": "Transsion Work",
+  "version": "2.0.0",
   "minHostVersion": "1.2.4",
-  "summary": "一键打卡（当日持续计时、多次点击不中断，次日自动按首末结算）与工作日一键补考勤，支持公司 Wi-Fi 锁定、16 周出勤节律热力图、90 天趋势、在司构成分析、月度 CSV 导出与匿名键盘敲击统计。",
-  "summaryEn": "One-click punch (live all day, settles next day), workday auto-fill with office Wi-Fi lock, 16-week rhythm heatmap, 90-day trends, office composition, CSV export, and zero-permission keystrokes.",
-  "icon": "clock.badge.checkmark",
+  "summary": "集一键打卡、工作日一键补考勤、16 周出勤节律热力图、90 天趋势、CSV 导出、匿名键盘敲击统计与公司 Wi-Fi 定时断网于一体的传音工作助手（统一共享公司 Wi-Fi 名单与自定义工作日）。",
+  "summaryEn": "All-in-one Transsion Work assistant combining live attendance punching, workday auto-fill, 16-week rhythm heatmap, 90-day trends, CSV export, anonymous keystrokes, and scheduled office Wi-Fi auto-off/on with shared workdays & office Wi-Fi list.",
+  "icon": "briefcase",
+  "replaces": [
+    "com.aibro.plugin.wifi-schedule"
+  ],
   "runtime": {
     "kind": "executable",
     "entry": "bin/aibro-plugin-attendance",
@@ -26,9 +29,9 @@
     "popoverCard": true,
     "sidebarPage": {
       "id": "attendance",
-      "title": "考勤助手",
-      "titleEn": "Attendance",
-      "systemImage": "clock.badge.checkmark",
+      "title": "传音工作助手",
+      "titleEn": "Transsion Work",
+      "systemImage": "briefcase",
       "order": 25
     }
   },
@@ -39,8 +42,37 @@
     },
     {
       "kind": "system.wifiSSID",
-      "reason": "可选通过基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表，以仅记录连接公司 Wi-Fi 期间的在司亮屏首末与一键补考勤（需用户主动授予定位服务，绝不记录或上传地理位置）。"
+      "reason": "通过基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表，统一用于在司亮屏/一键补考勤与定时断网范围匹配（需用户主动授予定位服务，绝不记录或上传地理位置）。"
+    },
+    {
+      "kind": "system.networkControl",
+      "reason": "读取本机 Wi-Fi 开关状态，并仅在命中的定时计划或用户手动操作时自动关闭/开启本机 Wi-Fi，不触碰有线网络、不修改代理或密码。"
+    },
+    {
+      "kind": "host.notifications",
+      "reason": "在即将自动断网前推送预警，并在自动开关 Wi-Fi 后发送低频桌面提醒。"
     }
   ],
-  "optionsSchema": []
+  "optionsSchema": [
+    {
+      "key": "disconnectAlert",
+      "title": "断网提醒",
+      "kind": "choice",
+      "defaultValue": "warnAndNotify",
+      "choices": [
+        {
+          "value": "warnAndNotify",
+          "label": "断网前 1 分钟预警并通知（推荐）"
+        },
+        {
+          "value": "notifyOnly",
+          "label": "仅切换后通知"
+        },
+        {
+          "value": "silent",
+          "label": "静音"
+        }
+      ]
+    }
+  ]
 }

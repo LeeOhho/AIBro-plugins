@@ -7,6 +7,11 @@ public final class AttendanceStore {
     public static let currentBackfillVersion = 2
     public static let currentWeekendCleanupVersion = 1
     public static let currentPreInstallCleanupVersion = 1
+    public static let currentWifiScheduleMigrationVersion = 1
+    public static let maxPersistedWifiLogs = 30
+    public static let wifiFiredRetentionSeconds: TimeInterval = 7 * 86_400
+    public static let wifiWarnedRetentionSeconds: TimeInterval = 3 * 86_400
+    public static let wifiRecoveryRetentionSeconds: TimeInterval = 48 * 3600
     public static let retentionDays = 400
     public static let inactiveRetentionDays = 40
     public static let historicalArchiveAgeDays = 45
@@ -47,12 +52,37 @@ public final class AttendanceStore {
     public var autoFillExcludedDates: Set<String> { ledger.autoFillExcludedDates }
     public var companySSIDs: [String] { ledger.companySSIDs }
     public var isOfficeWifiScoped: Bool { !ledger.companySSIDs.isEmpty }
+    public var workdays: [Int] { ledger.workdays }
+    public var wifiSchedule: WifiScheduleState { ledger.wifiSchedule }
+    public var effectiveScheduleAllowedSSIDs: [String] {
+        WifiScheduleEngine.effectiveAllowedSSIDs(state: ledger.wifiSchedule, companySSIDs: ledger.companySSIDs)
+    }
     public var lastBackfillTimestamp: TimeInterval? { ledger.lastBackfillTimestamp }
     public var needsBackfillUpgrade: Bool { ledger.backfillVersion < Self.currentBackfillVersion }
     public var chartMetric: AttendanceChartMetric { ledger.chartMetric ?? .workHours }
     public var chartRange: AttendanceChartRange { ledger.chartRange ?? .month }
     public var isDirty: Bool { screenDirty }
     public var archivedDailyScreenCount: Int { ledger.archivedDailyScreen.count }
+
+    public func isWorkday(_ date: Date) -> Bool {
+        ScheduleWeekdays.isWorkday(date, workdays: ledger.workdays, calendar: calendar)
+    }
+
+    public func scheduleSnapshot(
+        hardware: AttendanceWifiStatus,
+        now: Date = .now,
+        locale: AttendanceLocale = .zhHans
+    ) -> WifiScheduleSnapshot {
+        WifiScheduleEngine.buildSnapshot(
+            state: ledger.wifiSchedule,
+            workdays: ledger.workdays,
+            companySSIDs: ledger.companySSIDs,
+            hardware: hardware,
+            now: now,
+            locale: locale,
+            calendar: calendar
+        )
+    }
 
     private func invalidateIntervalCache() {
         intervalsRevision &+= 1
@@ -88,6 +118,9 @@ public final class AttendanceStore {
         ensureInstalledDateInitialized(now: now)
         if let preInstallNote = runPreInstallCleanupIfNeeded() {
             notes.append(preInstallNote)
+        }
+        if let migrationNote = migrateLegacyWifiScheduleIfNeeded(dirURL: dirURL, now: now) {
+            notes.append(migrationNote)
         }
         return notes.isEmpty ? nil : notes.joined(separator: "；")
     }
@@ -135,6 +168,115 @@ public final class AttendanceStore {
         return nil
     }
 
+    /// One-time lossless read-only migration from legacy `com.aibro.plugin.wifi-schedule/schedule.json`.
+    /// Never modifies or deletes the legacy file; safe to re-launch idempotently.
+    private func migrateLegacyWifiScheduleIfNeeded(dirURL: URL, now: Date) -> String? {
+        guard ledger.migratedWifiScheduleVersion < Self.currentWifiScheduleMigrationVersion else {
+            return nil
+        }
+
+        let parentDir = dirURL.deletingLastPathComponent()
+        let candidates = [
+            dirURL.appendingPathComponent("schedule.json", isDirectory: false),
+            parentDir.appendingPathComponent("com.aibro.plugin.wifi-schedule", isDirectory: true)
+                .appendingPathComponent("schedule.json", isDirectory: false),
+            parentDir.appendingPathComponent("wifi-schedule", isDirectory: true)
+                .appendingPathComponent("schedule.json", isDirectory: false),
+        ]
+
+        guard let sourceURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+            ledger.migratedWifiScheduleVersion = Self.currentWifiScheduleMigrationVersion
+            saveNow()
+            return nil
+        }
+
+        do {
+            let data = try Data(contentsOf: sourceURL)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let legacy = try decoder.decode(LegacyWifiScheduleFile.self, from: data)
+
+            let hadExistingCompanySSIDs = !ledger.companySSIDs.isEmpty
+            var importedRuleCount = 0
+            let existingRuleIDs = Set(ledger.wifiSchedule.rules.map(\.id))
+            for rule in legacy.rules where !existingRuleIDs.contains(rule.id) {
+                ledger.wifiSchedule.rules.append(rule)
+                importedRuleCount += 1
+            }
+
+            var adoptedCustomWorkdays = false
+            if ledger.workdays == ScheduleWeekdays.defaultWorkdays,
+               !legacy.workdays.isEmpty,
+               legacy.workdays != ScheduleWeekdays.defaultWorkdays {
+                ledger.workdays = legacy.workdays
+                adoptedCustomWorkdays = true
+            }
+
+            var importedSSIDCount = 0
+            for ssid in legacy.allowedSSIDs {
+                if !AttendanceWifiSSIDMatcher.contains(ssid: ssid, in: ledger.companySSIDs) {
+                    ledger.companySSIDs.append(ssid)
+                    importedSSIDCount += 1
+                }
+            }
+            if importedSSIDCount > 0 {
+                invalidateIntervalCache()
+            }
+
+            // Preserve prior behavior when user already had company Wi-Fi locked for attendance,
+            // while their legacy Wi-Fi schedule intentionally ran on all networks (empty allowedSSIDs).
+            if !legacy.rules.isEmpty && legacy.allowedSSIDs.isEmpty && hadExistingCompanySSIDs {
+                ledger.wifiSchedule.respectCompanySSIDs = false
+            }
+
+            ledger.wifiSchedule.globalPaused = legacy.globalPaused
+            if ledger.wifiSchedule.skippedDateKey == nil {
+                ledger.wifiSchedule.skippedDateKey = legacy.skippedDateKey
+            }
+            if ledger.wifiSchedule.snooze == nil {
+                ledger.wifiSchedule.snooze = legacy.snooze
+            }
+            for (k, v) in legacy.firedEventKeys where ledger.wifiSchedule.firedEventKeys[k] == nil {
+                ledger.wifiSchedule.firedEventKeys[k] = v
+            }
+            for (k, v) in legacy.warnedEventKeys where ledger.wifiSchedule.warnedEventKeys[k] == nil {
+                ledger.wifiSchedule.warnedEventKeys[k] = v
+            }
+            for (k, v) in legacy.pendingAllowedWifiRecoveryKeys where ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys[k] == nil {
+                ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys[k] = v
+            }
+            if ledger.wifiSchedule.pendingAllowedWifiDisconnectAt == nil {
+                ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = legacy.pendingAllowedWifiDisconnectAt
+            }
+            if !legacy.logs.isEmpty {
+                var seenLogIDs = Set(ledger.wifiSchedule.logs.map(\.id))
+                var mergedLogs = ledger.wifiSchedule.logs
+                for entry in legacy.logs where seenLogIDs.insert(entry.id).inserted {
+                    mergedLogs.append(entry)
+                }
+                mergedLogs.sort { $0.timestamp > $1.timestamp }
+                ledger.wifiSchedule.logs = Array(mergedLogs.prefix(Self.maxPersistedWifiLogs))
+            }
+
+            pruneExpiredWifiRuntimeState(now: now)
+            ledger.migratedWifiScheduleVersion = Self.currentWifiScheduleMigrationVersion
+            saveNow()
+
+            var parts: [String] = []
+            if importedRuleCount > 0 { parts.append("\(importedRuleCount) 条定时规则") }
+            if importedSSIDCount > 0 { parts.append("\(importedSSIDCount) 个公司 Wi-Fi") }
+            if adoptedCustomWorkdays { parts.append("自定义工作日") }
+            if !parts.isEmpty {
+                return "已自动从原「定时断网」插件迁移：" + parts.joined(separator: "、")
+            }
+            return nil
+        } catch {
+            ledger.migratedWifiScheduleVersion = Self.currentWifiScheduleMigrationVersion
+            saveNow()
+            return "读取旧版定时断网配置失败（已跳过迁移）：\(error.localizedDescription)"
+        }
+    }
+
     /// Explicit setter for deterministic unit tests.
     public func setInstalledDateKey(_ dateKey: String) {
         ledger.installedDateKey = AttendanceTime.canonicalDateKey(dateKey, calendar: calendar) ?? dateKey
@@ -150,6 +292,9 @@ public final class AttendanceStore {
             ledger = decoded
             let retentionCutoff = now.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
             ledger.companySSIDs = AttendanceWifiSSIDMatcher.parseList(decoded.companySSIDs.joined(separator: "\n"))
+            let sanitizedWorkdays = ScheduleWeekdays.sanitize(decoded.workdays)
+            ledger.workdays = sanitizedWorkdays.isEmpty ? ScheduleWeekdays.defaultWorkdays : sanitizedWorkdays
+            pruneExpiredWifiRuntimeState(now: now)
             ledger.screenIntervals = Self.normalizeIntervals(
                 decoded.screenIntervals,
                 mergeGap: Self.intervalMergeGapSeconds,
@@ -543,7 +688,7 @@ public final class AttendanceStore {
     ) -> (updated: DailyAttendanceRecord, addedClockIn: Bool, addedClockOut: Bool)? {
         guard dateKey >= minAllowedDateKey,
               !ledger.autoFillExcludedDates.contains(dateKey),
-              !calendar.isDateInWeekend(dayDate),
+              isWorkday(dayDate),
               let screen,
               screen.totalSeconds >= Self.minAutoFillScreenSeconds,
               screen.hasFreshStartOnDay else {
@@ -670,16 +815,17 @@ public final class AttendanceStore {
         saveNow()
     }
 
-    // MARK: - Company Wi-Fi Allowlist Management
+    // MARK: - Company Wi-Fi Allowlist & Shared Workdays Management
 
     /// Adds a single SSID to the locked company Wi-Fi allowlist (case-insensitive deduplication).
     @discardableResult
-    public func addCompanySSID(_ raw: String) -> (ssid: String, alreadyPresent: Bool)? {
+    public func addCompanySSID(_ raw: String, now: Date = .now) -> (ssid: String, alreadyPresent: Bool)? {
         guard let clean = AttendanceWifiSSIDMatcher.normalize(raw) else { return nil }
         if AttendanceWifiSSIDMatcher.contains(ssid: clean, in: ledger.companySSIDs) {
             return (clean, true)
         }
         ledger.companySSIDs.append(clean)
+        bumpAllWifiRuleTimestamps(now: now)
         invalidateIntervalCache()
         saveNow()
         return (clean, false)
@@ -687,12 +833,17 @@ public final class AttendanceStore {
 
     /// Removes a single SSID from the locked company Wi-Fi allowlist (case-insensitive).
     @discardableResult
-    public func removeCompanySSID(_ raw: String) -> Bool {
+    public func removeCompanySSID(_ raw: String, now: Date = .now) -> Bool {
         guard let clean = AttendanceWifiSSIDMatcher.normalize(raw) else { return false }
         let target = clean.lowercased()
         let before = ledger.companySSIDs.count
         ledger.companySSIDs.removeAll { AttendanceWifiSSIDMatcher.normalize($0)?.lowercased() == target }
         guard ledger.companySSIDs.count != before else { return false }
+        if effectiveScheduleAllowedSSIDs.isEmpty {
+            ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys = [:]
+            ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = nil
+        }
+        bumpAllWifiRuleTimestamps(now: now)
         invalidateIntervalCache()
         saveNow()
         return true
@@ -705,10 +856,18 @@ public final class AttendanceStore {
         addCurrentSSID: Bool,
         pickSavedSSID: String,
         clearAll: Bool,
-        currentSSID: String?
+        currentSSID: String?,
+        respectCompanySSIDsForSchedule: Bool? = nil,
+        now: Date = .now
     ) -> [String] {
+        if let respect = respectCompanySSIDsForSchedule {
+            ledger.wifiSchedule.respectCompanySSIDs = respect
+        }
         if clearAll {
             ledger.companySSIDs = []
+            ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys = [:]
+            ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = nil
+            bumpAllWifiRuleTimestamps(now: now)
             invalidateIntervalCache()
             saveNow()
             return []
@@ -728,9 +887,385 @@ public final class AttendanceStore {
             next.append(picked)
         }
         ledger.companySSIDs = next
+        if effectiveScheduleAllowedSSIDs.isEmpty {
+            ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys = [:]
+            ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = nil
+        }
+        bumpAllWifiRuleTimestamps(now: now)
         invalidateIntervalCache()
         saveNow()
         return next
+    }
+
+    public func setWifiScheduleRespectCompanySSIDs(_ enabled: Bool, now: Date = .now) {
+        guard ledger.wifiSchedule.respectCompanySSIDs != enabled else { return }
+        ledger.wifiSchedule.respectCompanySSIDs = enabled
+        if effectiveScheduleAllowedSSIDs.isEmpty {
+            ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys = [:]
+            ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = nil
+        }
+        bumpAllWifiRuleTimestamps(now: now)
+        saveNow()
+    }
+
+    public func updateWorkdays(_ days: [Int], now: Date = .now) -> Result<[Int], ScheduleValidationError> {
+        let sanitized = ScheduleWeekdays.sanitize(days)
+        guard !sanitized.isEmpty else {
+            return .failure(.emptyWorkdays)
+        }
+        ledger.workdays = sanitized
+        for idx in ledger.wifiSchedule.rules.indices
+            where ledger.wifiSchedule.rules[idx].dayScope == .workdays
+               || ledger.wifiSchedule.rules[idx].dayScope == .nonWorkdays {
+            ledger.wifiSchedule.rules[idx].updatedAt = now
+        }
+        saveNow()
+        return .success(sanitized)
+    }
+
+    // MARK: - Wi-Fi Schedule Rules & Runtime Overrides
+
+    private func bumpAllWifiRuleTimestamps(now: Date) {
+        for idx in ledger.wifiSchedule.rules.indices {
+            ledger.wifiSchedule.rules[idx].updatedAt = now
+        }
+    }
+
+    public func addWifiRule(
+        nameRaw: String,
+        offTimeRaw: String,
+        onTimeRaw: String,
+        dayScopeRaw: String,
+        customWeekdaysRaw: String,
+        enabled: Bool,
+        now: Date = .now
+    ) -> Result<WifiScheduleRule, ScheduleValidationError> {
+        switch Self.parseAndValidateWifiRuleFields(
+            nameRaw: nameRaw,
+            offTimeRaw: offTimeRaw,
+            onTimeRaw: onTimeRaw,
+            dayScopeRaw: dayScopeRaw,
+            customWeekdaysRaw: customWeekdaysRaw
+        ) {
+        case let .failure(err):
+            return .failure(err)
+        case let .success(parsed):
+            let rule = WifiScheduleRule(
+                name: parsed.name,
+                enabled: enabled,
+                offTimeMinutes: parsed.offMinutes,
+                onTimeMinutes: parsed.onMinutes,
+                dayScope: parsed.dayScope,
+                customWeekdays: parsed.customWeekdays,
+                createdAt: now,
+                updatedAt: now
+            )
+            ledger.wifiSchedule.rules.append(rule)
+            saveNow()
+            return .success(rule)
+        }
+    }
+
+    public func updateWifiRule(
+        id: String,
+        nameRaw: String,
+        offTimeRaw: String,
+        onTimeRaw: String,
+        dayScopeRaw: String,
+        customWeekdaysRaw: String,
+        enabled: Bool,
+        deleteRule: Bool,
+        now: Date = .now
+    ) -> Result<WifiScheduleRule?, ScheduleValidationError> {
+        guard let index = ledger.wifiSchedule.rules.firstIndex(where: { $0.id == id }) else {
+            return .failure(.ruleNotFound)
+        }
+
+        if deleteRule {
+            let removed = ledger.wifiSchedule.rules.remove(at: index)
+            if ledger.wifiSchedule.snooze?.eventKey.hasPrefix("\(removed.id)|") == true {
+                ledger.wifiSchedule.snooze = nil
+            }
+            saveNow()
+            return .success(nil)
+        }
+
+        switch Self.parseAndValidateWifiRuleFields(
+            nameRaw: nameRaw,
+            offTimeRaw: offTimeRaw,
+            onTimeRaw: onTimeRaw,
+            dayScopeRaw: dayScopeRaw,
+            customWeekdaysRaw: customWeekdaysRaw
+        ) {
+        case let .failure(err):
+            return .failure(err)
+        case let .success(parsed):
+            var updated = ledger.wifiSchedule.rules[index]
+            updated.name = parsed.name
+            updated.offTimeMinutes = parsed.offMinutes
+            updated.onTimeMinutes = parsed.onMinutes
+            updated.dayScope = parsed.dayScope
+            updated.customWeekdays = parsed.customWeekdays
+            updated.enabled = enabled
+            updated.updatedAt = now
+            ledger.wifiSchedule.rules[index] = updated
+            if ledger.wifiSchedule.snooze?.eventKey.hasPrefix("\(updated.id)|") == true {
+                ledger.wifiSchedule.snooze = nil
+            }
+            saveNow()
+            return .success(updated)
+        }
+    }
+
+    @discardableResult
+    public func toggleWifiRule(id: String, now: Date = .now) -> WifiScheduleRule? {
+        guard let index = ledger.wifiSchedule.rules.firstIndex(where: { $0.id == id }) else { return nil }
+        ledger.wifiSchedule.rules[index].enabled.toggle()
+        ledger.wifiSchedule.rules[index].updatedAt = now
+        if !ledger.wifiSchedule.rules[index].enabled,
+           ledger.wifiSchedule.snooze?.eventKey.hasPrefix("\(id)|") == true {
+            ledger.wifiSchedule.snooze = nil
+        }
+        saveNow()
+        return ledger.wifiSchedule.rules[index]
+    }
+
+    @discardableResult
+    public func applyRecommendedWifiPreset(locale: AttendanceLocale, now: Date = .now) -> WifiScheduleRule {
+        let rule = WifiScheduleRule(
+            name: locale.t("下班断网", "After-Hours Offline"),
+            enabled: true,
+            offTimeMinutes: 22 * 60 + 30,
+            onTimeMinutes: 8 * 60 + 30,
+            dayScope: .workdays,
+            customWeekdays: [],
+            createdAt: now,
+            updatedAt: now
+        )
+        ledger.wifiSchedule.rules.append(rule)
+        ledger.wifiSchedule.globalPaused = false
+        saveNow()
+        return rule
+    }
+
+    @discardableResult
+    public func toggleWifiGlobalPaused(now: Date = .now) -> Bool {
+        ledger.wifiSchedule.globalPaused.toggle()
+        if !ledger.wifiSchedule.globalPaused {
+            bumpAllWifiRuleTimestamps(now: now)
+        }
+        saveNow()
+        return ledger.wifiSchedule.globalPaused
+    }
+
+    @discardableResult
+    public func toggleWifiSkipToday(now: Date = .now) -> Bool {
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        if ledger.wifiSchedule.skippedDateKey == todayKey {
+            ledger.wifiSchedule.skippedDateKey = nil
+            bumpAllWifiRuleTimestamps(now: now)
+            saveNow()
+            return false
+        } else {
+            ledger.wifiSchedule.skippedDateKey = todayKey
+            ledger.wifiSchedule.snooze = nil
+            saveNow()
+            return true
+        }
+    }
+
+    public func snoozeNextWifiTurnOff(
+        event: ScheduledWifiEvent,
+        addMinutes: Int = 30,
+        now: Date = .now
+    ) -> WifiSnoozeState {
+        let baseTime: Date
+        let totalAdded: Int
+        if let existing = ledger.wifiSchedule.snooze, existing.eventKey == event.key {
+            baseTime = max(now, existing.delayedUntil)
+            totalAdded = existing.addedMinutes + addMinutes
+        } else {
+            baseTime = max(now, event.scheduledAt)
+            totalAdded = addMinutes
+        }
+
+        var delayedUntil = baseTime.addingTimeInterval(TimeInterval(addMinutes * 60))
+        if let windowEnd = event.windowEndAt, delayedUntil > windowEnd {
+            delayedUntil = windowEnd
+        }
+
+        let state = WifiSnoozeState(
+            eventKey: event.key,
+            delayedUntil: delayedUntil,
+            ruleName: event.ruleName,
+            addedMinutes: totalAdded
+        )
+        ledger.wifiSchedule.snooze = state
+        ledger.wifiSchedule.warnedEventKeys.removeValue(forKey: event.key)
+        saveNow()
+        return state
+    }
+
+    public func clearWifiSnooze() {
+        guard ledger.wifiSchedule.snooze != nil else { return }
+        ledger.wifiSchedule.snooze = nil
+        saveNow()
+    }
+
+    public func markWifiEventsFired(_ keys: [String], at now: Date) {
+        guard !keys.isEmpty else { return }
+        for key in keys {
+            ledger.wifiSchedule.firedEventKeys[key] = now
+        }
+        pruneExpiredWifiRuntimeState(now: now)
+        saveNow()
+    }
+
+    public func markWifiEventWarned(_ key: String, at now: Date) {
+        ledger.wifiSchedule.warnedEventKeys[key] = now
+        pruneExpiredWifiRuntimeState(now: now)
+        saveNow()
+    }
+
+    public func clearExpiredWifiOverrides(clearSnooze: Bool, clearSkipDate: Bool) {
+        var changed = false
+        if clearSnooze && ledger.wifiSchedule.snooze != nil {
+            ledger.wifiSchedule.snooze = nil
+            changed = true
+        }
+        if clearSkipDate && ledger.wifiSchedule.skippedDateKey != nil {
+            ledger.wifiSchedule.skippedDateKey = nil
+            changed = true
+        }
+        if changed {
+            saveNow()
+        }
+    }
+
+    public func recordAllowedWifiDisconnect(windowEndKey: String?, at now: Date) {
+        if let windowEndKey {
+            ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys[windowEndKey] = now
+        }
+        ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = now
+        pruneExpiredWifiRuntimeState(now: now)
+        saveNow()
+    }
+
+    public func clearPendingAllowedWifiDisconnect(matchingEventKey: String? = nil) {
+        var changed = false
+        if let matchingEventKey,
+           ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys.removeValue(forKey: matchingEventKey) != nil {
+            changed = true
+        }
+        if matchingEventKey == nil && !ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys.isEmpty {
+            ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys.removeAll()
+            changed = true
+        }
+        if ledger.wifiSchedule.pendingAllowedWifiDisconnectAt != nil {
+            ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = nil
+            changed = true
+        }
+        if changed {
+            saveNow()
+        }
+    }
+
+    public func appendWifiLog(_ entry: WifiExecutionLogEntry) {
+        ledger.wifiSchedule.logs.insert(entry, at: 0)
+        if ledger.wifiSchedule.logs.count > Self.maxPersistedWifiLogs {
+            ledger.wifiSchedule.logs = Array(ledger.wifiSchedule.logs.prefix(Self.maxPersistedWifiLogs))
+        }
+        saveNow()
+    }
+
+    public func pruneExpiredWifiRuntimeState(now: Date) {
+        let firedCutoff = now.addingTimeInterval(-Self.wifiFiredRetentionSeconds)
+        ledger.wifiSchedule.firedEventKeys = ledger.wifiSchedule.firedEventKeys.filter { $0.value >= firedCutoff }
+
+        let warnedCutoff = now.addingTimeInterval(-Self.wifiWarnedRetentionSeconds)
+        ledger.wifiSchedule.warnedEventKeys = ledger.wifiSchedule.warnedEventKeys.filter { $0.value >= warnedCutoff }
+
+        let recoveryCutoff = now.addingTimeInterval(-Self.wifiRecoveryRetentionSeconds)
+        ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys = ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys.filter {
+            $0.value >= recoveryCutoff
+        }
+        if let lastOff = ledger.wifiSchedule.pendingAllowedWifiDisconnectAt, lastOff < recoveryCutoff {
+            ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = nil
+        }
+
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        if let skipped = ledger.wifiSchedule.skippedDateKey, skipped < todayKey {
+            ledger.wifiSchedule.skippedDateKey = nil
+        }
+    }
+
+    private struct ParsedWifiRuleFields {
+        let name: String
+        let offMinutes: Int?
+        let onMinutes: Int?
+        let dayScope: RuleDayScope
+        let customWeekdays: [Int]
+    }
+
+    private static func parseAndValidateWifiRuleFields(
+        nameRaw: String,
+        offTimeRaw: String,
+        onTimeRaw: String,
+        dayScopeRaw: String,
+        customWeekdaysRaw: String
+    ) -> Result<ParsedWifiRuleFields, ScheduleValidationError> {
+        let trimmedOff = offTimeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOn = onTimeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmedOff.isEmpty && trimmedOn.isEmpty {
+            return .failure(.bothTimesEmpty)
+        }
+
+        let offMinutes: Int?
+        if trimmedOff.isEmpty {
+            offMinutes = nil
+        } else {
+            guard let parsed = ScheduleTime.parseClockMinutes(trimmedOff) else {
+                return .failure(.invalidOffTime)
+            }
+            offMinutes = parsed
+        }
+
+        let onMinutes: Int?
+        if trimmedOn.isEmpty {
+            onMinutes = nil
+        } else {
+            guard let parsed = ScheduleTime.parseClockMinutes(trimmedOn) else {
+                return .failure(.invalidOnTime)
+            }
+            onMinutes = parsed
+        }
+
+        if let off = offMinutes, let on = onMinutes, off == on {
+            return .failure(.identicalOffAndOnTime)
+        }
+
+        let scope = RuleDayScope(rawValue: dayScopeRaw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .workdays
+        let customWeekdays: [Int]
+        if scope == .custom {
+            guard let parsedDays = ScheduleWeekdays.parseCustomWeekdays(customWeekdaysRaw) else {
+                return .failure(.invalidCustomWeekdays)
+            }
+            customWeekdays = parsedDays
+        } else {
+            customWeekdays = []
+        }
+
+        let cleanName = String(nameRaw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        return .success(
+            ParsedWifiRuleFields(
+                name: cleanName,
+                offMinutes: offMinutes,
+                onMinutes: onMinutes,
+                dayScope: scope,
+                customWeekdays: customWeekdays
+            )
+        )
     }
 
     // MARK: - Screen-On Tracking & Backfill Merging
@@ -1850,8 +2385,8 @@ public final class AttendanceStore {
                 }
             }
 
-            // Workday composition counts (Mon-Fri up to lastChartDay)
-            if entry.day <= lastChartDay && !calendar.isDateInWeekend(entry.dayStart) {
+            // Workday composition counts (custom workdays up to lastChartDay)
+            if entry.day <= lastChartDay && isWorkday(entry.dayStart) {
                 if snap.completedWorkMinutes != nil {
                     completedWorkdays += 1
                 } else if snap.isWorking || (snap.record != nil && !(snap.record?.isEmpty ?? true)) {
