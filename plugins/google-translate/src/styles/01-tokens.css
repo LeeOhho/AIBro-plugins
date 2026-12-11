@@ -29,6 +29,9 @@
   --gm-blue-300-dm-compat: var(--aibro-accent) !important;
   --gt-ease-snap: cubic-bezier(0.23, 1, 0.32, 1);
   --gt-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --gt-dur-micro: 110ms;
+  --gt-dur-quick: 170ms;
+  --gt-dur-panel: 230ms;
 }
 
 /* Paint --aibro-canvas ONCE on html so translucent vibrancyGlass never stacks alpha */

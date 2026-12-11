@@ -1,13 +1,12 @@
 /* 04-components.css
- * Compact language rail, flex-anchored Source/Target cards, tight 30px icon controls,
- * smooth empty-state guide, and Direction A damped state-transition animations.
+ * Flush 36px language rail, unified 0-padding card shells (exact top/right icon alignment),
+ * pure-inline multi-sentence translation flow, disabled-state guardrails, and AIBroMotion timings.
  */
 
-/* Damped Direction A motion primitives (zero jelly bounce) */
 @keyframes aibro-reveal {
   from {
     opacity: 0;
-    transform: translateY(5px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -15,14 +14,12 @@
   }
 }
 
-@keyframes aibro-text-in {
+@keyframes aibro-fade-in {
   from {
-    opacity: 0.35;
-    transform: translateY(2px);
+    opacity: 0.45;
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 
@@ -74,12 +71,12 @@
   font-size: 12.5px !important;
   font-weight: 500 !important;
   font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
-  transition: color 180ms var(--gt-ease-out) !important;
+  transition: color var(--gt-dur-quick) var(--gt-ease-out) !important;
 }
 
 [role="tab"] .VfPpkd-jY41G-V67aGc {
   color: var(--aibro-secondary-text) !important;
-  transition: color 180ms var(--gt-ease-out) !important;
+  transition: color var(--gt-dur-quick) var(--gt-ease-out) !important;
 }
 
 [role="tab"][aria-selected="true"],
@@ -91,10 +88,9 @@
 .VfPpkd-AznF2e-wEcVzc-OWXEXe-NowJzb {
   border-color: var(--aibro-accent) !important;
   background: transparent !important;
-  transition: border-color 220ms var(--gt-ease-out), transform 220ms var(--gt-ease-out) !important;
+  transition: border-color var(--gt-dur-panel) var(--gt-ease-out), transform var(--gt-dur-panel) var(--gt-ease-out) !important;
 }
 
-/* Wide language-bar chevron & swap wrappers */
 .zXU7Rb .VfPpkd-Bz112c-LgbsSe {
   margin: 3px 4px 3px 2px !important;
 }
@@ -103,7 +99,7 @@
   margin: 3px 2px !important;
 }
 
-/* Narrow language keycaps (ellipsis-safe down to 360pt) */
+/* Narrow language keycaps (tighter horizontal padding gives English labels room) */
 .ooArgc {
   background: var(--aibro-surface) !important;
   color: var(--aibro-text) !important;
@@ -112,16 +108,16 @@
   height: 26px !important;
   min-height: 26px !important;
   line-height: 24px !important;
-  font-size: 12.5px !important;
+  font-size: 12px !important;
   font-weight: 500 !important;
   font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
   margin: 5px 0 !important;
-  padding: 0 8px !important;
+  padding: 0 6px !important;
   box-shadow: none !important;
   white-space: nowrap !important;
   overflow: hidden !important;
   text-overflow: ellipsis !important;
-  transition: border-color 120ms var(--gt-ease-snap), background-color 120ms var(--gt-ease-snap), color 120ms var(--gt-ease-snap), transform 120ms var(--gt-ease-snap) !important;
+  transition: border-color var(--gt-dur-micro) var(--gt-ease-snap), background-color var(--gt-dur-micro) var(--gt-ease-snap), color var(--gt-dur-micro) var(--gt-ease-snap), transform var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 .ooArgc:hover {
@@ -138,32 +134,47 @@
   color: var(--aibro-accent) !important;
 }
 
-/* Swap button with damped mechanical detent */
+/* Swap button: genuine disabled affordance + damped rotary detent only when enabled */
 button[jsname="dnDxad"] {
   border-radius: var(--aibro-control-radius, 4px) !important;
   color: var(--aibro-secondary-text) !important;
 }
 
-button[jsname="dnDxad"] svg,
-button[jsname="dnDxad"] .material-icons-extended {
-  transition: transform 200ms var(--gt-ease-out), color 120ms var(--gt-ease-snap) !important;
+@media (max-width: 724px) {
+  button[jsname="dnDxad"].VfPpkd-Bz112c-LgbsSe {
+    width: 28px !important;
+    min-width: 28px !important;
+    padding: 5px !important;
+  }
 }
 
-button[jsname="dnDxad"]:hover {
+button[jsname="dnDxad"] svg,
+button[jsname="dnDxad"] .material-icons-extended {
+  transition: transform var(--gt-dur-panel) var(--gt-ease-out), color var(--gt-dur-micro) var(--gt-ease-snap) !important;
+}
+
+button[jsname="dnDxad"]:disabled,
+button[jsname="dnDxad"][aria-disabled="true"] {
+  opacity: 0.34 !important;
+  cursor: default !important;
+  pointer-events: none !important;
+}
+
+button[jsname="dnDxad"]:not(:disabled):not([aria-disabled="true"]):hover {
   background: var(--aibro-control-hovered, var(--aibro-well)) !important;
   color: var(--aibro-accent) !important;
 }
 
-button[jsname="dnDxad"]:active {
+button[jsname="dnDxad"]:not(:disabled):not([aria-disabled="true"]):active {
   background: var(--aibro-control-pressed, var(--aibro-well)) !important;
 }
 
-button[jsname="dnDxad"]:active svg,
-button[jsname="dnDxad"]:active .material-icons-extended {
+button[jsname="dnDxad"]:not(:disabled):not([aria-disabled="true"]):active svg,
+button[jsname="dnDxad"]:not(:disabled):not([aria-disabled="true"]):active .material-icons-extended {
   transform: rotate(180deg) scale(0.92) !important;
 }
 
-/* Source input card (flex column anchors bottom toolbar flush to card edge) */
+/* Source input card (clear focus-within indicator for v2.8.1 non-focus-stealing WebView) */
 c-wiz.rm1UF {
   display: flex !important;
   flex-direction: column !important;
@@ -173,11 +184,11 @@ c-wiz.rm1UF {
   border-radius: var(--aibro-radius, 8px) !important;
   box-shadow: var(--aibro-shadow, none) !important;
   overflow: hidden !important;
-  transition: border-color 150ms var(--gt-ease-snap) !important;
+  transition: border-color var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 c-wiz.rm1UF:focus-within {
-  border-color: var(--aibro-border) !important;
+  border-color: var(--aibro-accent) !important;
 }
 
 .QFw9Te {
@@ -187,19 +198,22 @@ c-wiz.rm1UF:focus-within {
   border-radius: 0 !important;
   margin: 0 !important;
   padding: 8px 38px 0 12px !important;
+  box-sizing: border-box !important;
   box-shadow: none !important;
 }
 
-/* Keep auto-grow mirror strictly synced with .QFw9Te & textarea.er8xn */
+/* Keep auto-grow mirrors strictly synced in box model & metrics with textarea.er8xn */
 .D5aOJc {
   padding: 8px 38px 0 12px !important;
+  box-sizing: border-box !important;
   font-size: 15px !important;
   line-height: 1.5 !important;
   font-weight: 400 !important;
+  letter-spacing: normal !important;
   font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
 }
 
-/* Pure-CSS empty-state guide with smooth damped fade/slide */
+/* Pure-CSS empty-state guide with smooth 170ms fade/slide */
 c-wiz.rm1UF .QFw9Te::after {
   content: "输入文字，或按 ⌘⇧V 翻译剪贴板";
   position: absolute !important;
@@ -211,11 +225,11 @@ c-wiz.rm1UF .QFw9Te::after {
   line-height: 1.5 !important;
   color: var(--aibro-tertiary-text, var(--aibro-secondary-text)) !important;
   opacity: 0 !important;
-  transform: translateY(-3px) !important;
+  transform: translateY(-2px) !important;
   white-space: nowrap !important;
   overflow: hidden !important;
   text-overflow: ellipsis !important;
-  transition: opacity 160ms var(--gt-ease-snap), transform 160ms var(--gt-ease-snap) !important;
+  transition: opacity var(--gt-dur-quick) var(--gt-ease-snap), transform var(--gt-dur-quick) var(--gt-ease-snap) !important;
 }
 
 c-wiz.rm1UF:not(.dHeVVb) .QFw9Te::after {
@@ -232,9 +246,11 @@ textarea[role="combobox"] {
   background: transparent !important;
   color: var(--aibro-text) !important;
   caret-color: var(--aibro-accent) !important;
+  box-sizing: border-box !important;
   font-size: 15px !important;
   line-height: 1.5 !important;
   font-weight: 400 !important;
+  letter-spacing: normal !important;
   font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
 }
 
@@ -242,10 +258,9 @@ textarea.er8xn::placeholder {
   color: var(--aibro-tertiary-text, var(--aibro-secondary-text)) !important;
 }
 
-/* Target output card (flex column anchors bottom toolbar flush to card edge) */
+/* Target output card: 0-padding shell matches rm1UF so top text (8px) & star (4px) align 1:1 with clear (4px) */
 c-wiz.sciAJc > .QcsUad.sMVRZe {
-  padding: 7px 0 0 !important;
-  min-height: 80px !important;
+  padding: 0 !important;
   background: var(--aibro-surface) !important;
   color: var(--aibro-text) !important;
   border: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
@@ -255,17 +270,21 @@ c-wiz.sciAJc > .QcsUad.sMVRZe {
 }
 
 c-wiz.sciAJc > .QcsUad.sMVRZe.BDJ8fb {
-  animation: aibro-reveal 220ms var(--gt-ease-out) both;
+  animation: aibro-reveal var(--gt-dur-panel) var(--gt-ease-out) both;
 }
 
 c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
+  position: relative !important;
   display: flex !important;
   flex-direction: column !important;
   flex: 1 1 auto !important;
 }
 
+/* Eliminate Google's 24px/32px invisible CSS strut on .lRu31 */
 .lRu31 {
-  padding: 0 38px 0 12px !important;
+  padding: 8px 38px 0 12px !important;
+  font-size: 16.5px !important;
+  line-height: 1.48 !important;
 }
 
 .usGWQd,
@@ -282,7 +301,7 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
   box-shadow: none !important;
 }
 
-/* Editorial typography hierarchy + smooth fresh-translation reveal */
+/* Pure inline editorial typography (never inline-block on .ryNqvb so multi-sentence paragraphs flow naturally) */
 .HwtZe,
 .jCAhz,
 .ryNqvb,
@@ -291,14 +310,9 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
   line-height: 1.48 !important;
 }
 
-.QcsUad.sMVRZe .ryNqvb {
-  display: inline-block;
-  animation: aibro-text-in 180ms var(--gt-ease-snap) both;
-}
-
 /* Prevent pastel-blue #d3e3fd flash on hovered/clicked translated tokens */
 .jCAhz.ChMk0b {
-  transition: background-color 120ms var(--gt-ease-snap) !important;
+  transition: background-color var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 .jCAhz.C1N51c,
@@ -309,7 +323,13 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
   border-radius: var(--aibro-control-radius, 4px) !important;
 }
 
-/* Target empty & translating placeholder (calm damped pulse while translating) */
+/* Target empty & translating placeholder (exact 8px/12px baseline match with source hint) */
+c-wiz.sciAJc > .QcsUad.sMVRZe > .FqSPb,
+c-wiz.sciAJc > .QcsUad.sMVRZe > .xsPT1b {
+  padding: 8px 38px 0 12px !important;
+  box-sizing: border-box !important;
+}
+
 .FqSPb,
 .xsPT1b,
 .ZdXb4b {
@@ -335,7 +355,7 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
   color: var(--aibro-secondary-text) !important;
   font-size: 12px !important;
   line-height: 1.4 !important;
-  animation: aibro-text-in 200ms var(--gt-ease-out) both;
+  animation: aibro-fade-in var(--gt-dur-quick) var(--gt-ease-out) both;
 }
 
 .Mplckd {
@@ -354,11 +374,19 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
   display: none !important;
 }
 
-/* Tight bottom toolbars anchored cleanly to card bottom */
-.FFpbKc,
-.VO9ucd {
+/* Tight bottom toolbars anchored flush to card edges (copy right: 4px aligns 1:1 with star right: 4px) */
+.FFpbKc {
   margin-top: auto !important;
   padding: 2px 6px !important;
+  height: 32px !important;
+  min-height: 32px !important;
+  align-items: center !important;
+  box-sizing: border-box !important;
+}
+
+.VO9ucd {
+  margin-top: auto !important;
+  padding: 2px 4px 2px 6px !important;
   height: 32px !important;
   min-height: 32px !important;
   align-items: center !important;
@@ -382,7 +410,7 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
   height: 30px !important;
   min-height: 30px !important;
   align-items: center !important;
-  gap: 2px !important;
+  gap: 0 !important;
 }
 
 .XL3Kf {
@@ -397,7 +425,7 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
 }
 
 span.ZTPlmc {
-  margin: 0 6px 0 auto !important;
+  margin: 0 5px 0 auto !important;
   padding: 0 !important;
   height: 28px !important;
   line-height: 28px !important;
@@ -417,7 +445,7 @@ span.ZTPlmc {
   font-size: 11px !important;
 }
 
-/* Compact 30x30px icon buttons (preserves native display:none on hidden buttons) */
+/* Unified 30x30px icon buttons (preserves native display:none on hidden buttons) */
 .ToWKne .VfPpkd-Bz112c-LgbsSe {
   width: 30px !important;
   height: 30px !important;
@@ -428,7 +456,8 @@ span.ZTPlmc {
   border-radius: var(--aibro-control-radius, 4px) !important;
   overflow: hidden !important;
   box-sizing: border-box !important;
-  transition: background-color 120ms var(--gt-ease-snap), color 120ms var(--gt-ease-snap), transform 120ms var(--gt-ease-snap) !important;
+  color: var(--aibro-secondary-text);
+  transition: background-color var(--gt-dur-micro) var(--gt-ease-snap), color var(--gt-dur-micro) var(--gt-ease-snap), transform var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 .ToWKne .VfPpkd-Bz112c-LgbsSe svg,
@@ -437,6 +466,7 @@ span.ZTPlmc {
   height: 18px !important;
   font-size: 18px !important;
   line-height: 18px !important;
+  color: inherit;
 }
 
 .ToWKne .VfPpkd-Bz112c-LgbsSe .VfPpkd-Bz112c-Jh9lGc,
@@ -451,35 +481,22 @@ span.ZTPlmc {
   transform: none !important;
 }
 
-.ToWKne button,
-.ToWKne [role="button"],
-.ToWKne svg {
-  color: var(--aibro-secondary-text);
+.ToWKne .VfPpkd-Bz112c-LgbsSe:not(:disabled):not([aria-disabled="true"]):hover,
+.ToWKne .VfPpkd-Bz112c-LgbsSe:not(:disabled):not([aria-disabled="true"]):hover svg,
+.ToWKne .VfPpkd-Bz112c-LgbsSe:not(:disabled):not([aria-disabled="true"]):hover .material-icons-extended {
+  background: var(--aibro-control-hovered, var(--aibro-well)) !important;
+  color: var(--aibro-text) !important;
 }
 
-.ToWKne button:hover,
-.ToWKne button:hover svg,
-.ToWKne button:hover .material-icons-extended {
-  color: var(--aibro-text) !important;
+.ToWKne .VfPpkd-Bz112c-LgbsSe:not(:disabled):not([aria-disabled="true"]):active {
+  background: var(--aibro-control-pressed, var(--aibro-well)) !important;
+  transform: scale(0.94) !important;
 }
 
 button[aria-pressed="true"],
 button[aria-pressed="true"] svg,
 button[aria-pressed="true"] .material-icons-extended {
   color: var(--aibro-accent) !important;
-}
-
-.VfPpkd-Bz112c-LgbsSe {
-  border-radius: var(--aibro-control-radius, 4px) !important;
-}
-
-.VfPpkd-Bz112c-LgbsSe:hover {
-  background: var(--aibro-control-hovered, var(--aibro-well)) !important;
-}
-
-.VfPpkd-Bz112c-LgbsSe:active {
-  background: var(--aibro-control-pressed, var(--aibro-well)) !important;
-  transform: scale(0.94) !important;
 }
 
 .VfPpkd-Bz112c-Jh9lGc::before,
@@ -489,8 +506,7 @@ button[aria-pressed="true"] .material-icons-extended {
   background-color: var(--aibro-control-hovered, var(--aibro-well)) !important;
 }
 
-.ToWKne button:focus-visible,
-.ToWKne [role="button"]:focus-visible,
+.ToWKne .VfPpkd-Bz112c-LgbsSe:focus-visible,
 .ToWKne [role="tab"]:focus-visible,
 .ooArgc:focus-visible {
   outline: 1.5px solid var(--aibro-accent) !important;

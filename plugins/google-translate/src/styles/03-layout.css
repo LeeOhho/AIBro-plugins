@@ -1,6 +1,6 @@
 /* 03-layout.css
- * Tight responsive layout (<720px stacked vs >=720px two-column)
- * with zero stacked Google margins and surface-aware spacing (popover / sidebar / pinned).
+ * Responsive layout strictly aligned with Google Translate's 725px desktop threshold,
+ * single-source card min-heights (no 04-components cascade conflict), and v2.8.1 dual-canvas balance.
  */
 .MOkH4e,
 .ToWKne,
@@ -30,8 +30,8 @@ c-wiz.kHGNJd,
   box-sizing: border-box !important;
 }
 
-/* Narrow / compact single-column mode (360..719pt) */
-@media (max-width: 719px) {
+/* Narrow / compact single-column mode (360..724pt — matches Google keycap bar) */
+@media (max-width: 724px) {
   .zXU7Rb {
     border-bottom: none !important;
     padding: 0 !important;
@@ -39,8 +39,6 @@ c-wiz.kHGNJd,
 
   .EO28P {
     padding: 0 8px !important;
-    height: 36px !important;
-    min-height: 36px !important;
     align-items: center !important;
     box-sizing: border-box !important;
   }
@@ -59,8 +57,17 @@ c-wiz.kHGNJd,
     padding: 0 !important;
   }
 
-  c-wiz.rm1UF {
+  /* Empty source card breathes comfortably; contracts once typing starts to give space to result & dictionary */
+  c-wiz.rm1UF:not(.dHeVVb) {
+    min-height: 136px !important;
+  }
+
+  c-wiz.rm1UF.dHeVVb {
     min-height: 84px !important;
+  }
+
+  c-wiz.sciAJc > .QcsUad.sMVRZe {
+    min-height: 80px !important;
   }
 
   c-wiz.sciAJc > .QcsUad.sMVRZe:not(.BDJ8fb) {
@@ -78,14 +85,16 @@ c-wiz.kHGNJd,
   }
 }
 
-/* Wide two-column mode (720pt+, both sidebar and wide-dragged popovers) */
-@media (min-width: 720px) {
+/* Wide two-column mode (725pt+ — matches Google desktop tab bar to avoid 720-724pt tear) */
+@media (min-width: 725px) {
   .zXU7Rb {
     border-bottom: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
     padding: 0 10px !important;
-    height: 36px !important;
-    min-height: 36px !important;
     box-sizing: border-box !important;
+  }
+
+  .zXU7Rb .akczyd {
+    padding-left: 0 !important;
   }
 
   .OPPzxe {
@@ -104,14 +113,19 @@ c-wiz.kHGNJd,
     padding: 0 !important;
   }
 
+  /* Row Weight Parity: identical baseline height for Source & Target cards */
   c-wiz.rm1UF,
   c-wiz.sciAJc > .QcsUad.sMVRZe {
-    min-height: 128px !important;
+    min-height: 132px !important;
   }
 }
 
-/* v2.7.2 host surface context refinements */
-html[data-aibro-surface="popover"][data-aibro-pinned="true"] c-wiz.rm1UF {
+/* v2.7.2 / v2.8.1 host surface context refinements (Glance popover vs Inspect sidebar) */
+html[data-aibro-surface="popover"][data-aibro-pinned="true"] c-wiz.rm1UF:not(.dHeVVb) {
+  min-height: 96px !important;
+}
+
+html[data-aibro-surface="popover"][data-aibro-pinned="true"] c-wiz.rm1UF.dHeVVb {
   min-height: 74px !important;
 }
 
@@ -121,17 +135,17 @@ html[data-aibro-surface="sidebar"] .ccvoYb {
 }
 
 html[data-aibro-surface="sidebar"] .zXU7Rb {
-  padding: 0 14px !important;
+  padding: 0 !important;
 }
 
 html[data-aibro-surface="sidebar"] .OPPzxe {
-  padding: 10px 14px 14px !important;
+  padding: 10px 0 14px !important;
   gap: 10px !important;
 }
 
-@media (min-width: 720px) {
+@media (min-width: 725px) {
   html[data-aibro-surface="sidebar"] c-wiz.rm1UF,
   html[data-aibro-surface="sidebar"] c-wiz.sciAJc > .QcsUad.sMVRZe {
-    min-height: clamp(148px, 24vh, 224px) !important;
+    min-height: clamp(210px, 36vh, 340px) !important;
   }
 }

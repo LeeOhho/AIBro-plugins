@@ -1,12 +1,12 @@
 /* 05-dictionary.css
  * Tight alternative translations, mask-faded synonyms, dictionary sub-view,
- * word-alternatives popovers, and compact frosted Language Picker with damped motion.
+ * word-alternatives popovers, and compact frosted Language Picker with AIBroMotion timings.
  */
 
 @keyframes aibro-sheet-in {
   from {
     opacity: 0;
-    transform: translateY(-6px) scale(0.992);
+    transform: translateY(-5px) scale(0.992);
   }
   to {
     opacity: 1;
@@ -33,7 +33,7 @@
   border-radius: var(--aibro-radius, 8px) !important;
   overflow: hidden !important;
   box-shadow: var(--aibro-shadow, none) !important;
-  animation: aibro-reveal 240ms var(--gt-ease-out) both;
+  animation: aibro-reveal var(--gt-dur-panel) var(--gt-ease-out) both;
 }
 
 .hX7wnb .QcsUad,
@@ -46,13 +46,23 @@
 }
 
 .hX7wnb .QcsUad.BDJ8fb.sMVRZe {
-  padding: 8px 0 0 !important;
+  padding: 0 !important;
   min-height: 0 !important;
   align-items: stretch !important;
 }
 
+.hX7wnb .QcsUad.BDJ8fb.sMVRZe > .usGWQd {
+  position: relative !important;
+}
+
+.hX7wnb .QcsUad.BDJ8fb.sMVRZe .lRu31 {
+  padding: 8px 38px 0 12px !important;
+  font-size: 14.5px !important;
+  line-height: 1.45 !important;
+}
+
 .hX7wnb .QcsUad.BDJ8fb.sMVRZe .KkbLmb {
-  animation: aibro-text-in 200ms var(--gt-ease-out) both;
+  animation: aibro-fade-in var(--gt-dur-quick) var(--gt-ease-out) both;
 }
 
 .QcsUad.sMVRZe .ebT7ne,
@@ -66,7 +76,7 @@
   height: auto !important;
   padding: 3px 6px 3px 12px !important;
   align-items: center !important;
-  transition: background-color 120ms var(--gt-ease-snap) !important;
+  transition: background-color var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 .s0ijVb .QcsUad.Bljmlb:not(.sMVRZe):hover {
@@ -75,6 +85,8 @@
 
 .s0ijVb .QcsUad.Bljmlb:not(.sMVRZe) .lRu31 {
   padding: 0 !important;
+  font-size: 14.5px !important;
+  line-height: 1.45 !important;
 }
 
 .s0ijVb .QcsUad.Bljmlb:not(.sMVRZe) .ebT7ne {
@@ -109,7 +121,7 @@
   padding: 0 6px !important;
   font-size: 12px !important;
   border-radius: var(--aibro-control-radius, 4px) !important;
-  transition: background-color 120ms var(--gt-ease-snap), transform 120ms var(--gt-ease-snap) !important;
+  transition: background-color var(--gt-dur-micro) var(--gt-ease-snap), transform var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 .hX7wnb .ydsGXd button.VfPpkd-LgbsSe:active {
@@ -142,7 +154,7 @@
   border-radius: var(--aibro-control-radius, 4px) !important;
   margin-right: 5px !important;
   font-size: 12px !important;
-  transition: background-color 120ms var(--gt-ease-snap), transform 120ms var(--gt-ease-snap) !important;
+  transition: background-color var(--gt-dur-micro) var(--gt-ease-snap), transform var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 .U8K5nb:active {
@@ -161,7 +173,7 @@
 /* Dictionary detail blocks smooth reveal */
 .FpSDVb,
 .pRq29d {
-  animation: aibro-text-in 200ms var(--gt-ease-out) both;
+  animation: aibro-fade-in var(--gt-dur-quick) var(--gt-ease-out) both;
 }
 
 /* Secondary labels across dictionary, expanded examples & icons */
@@ -223,7 +235,7 @@ span.wQegqc {
   color: var(--aibro-text) !important;
   border: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
   border-radius: var(--aibro-control-radius, 4px) !important;
-  transition: border-color 120ms var(--gt-ease-snap), background-color 120ms var(--gt-ease-snap), color 120ms var(--gt-ease-snap), transform 120ms var(--gt-ease-snap) !important;
+  transition: border-color var(--gt-dur-micro) var(--gt-ease-snap), background-color var(--gt-dur-micro) var(--gt-ease-snap), color var(--gt-dur-micro) var(--gt-ease-snap), transform var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 span.wQegqc:hover {
@@ -244,12 +256,12 @@ span.wQegqc:active {
   border: var(--aibro-border-width, 0.75px) solid var(--aibro-border) !important;
   border-radius: var(--aibro-radius, 8px) !important;
   box-shadow: var(--aibro-shadow, none) !important;
-  animation: aibro-popover-in 160ms var(--gt-ease-snap) both;
+  animation: aibro-popover-in var(--gt-dur-quick) var(--gt-ease-snap) both;
 }
 
 [role="option"],
 [role="menuitem"] {
-  transition: background-color 100ms var(--gt-ease-snap) !important;
+  transition: background-color var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 [role="option"]:hover,
@@ -257,7 +269,7 @@ span.wQegqc:active {
   background: var(--aibro-control-hovered, var(--aibro-well)) !important;
 }
 
-/* Language Picker overlay (compact rows + single-layer frosted glass + damped entrance) */
+/* Language Picker overlay (compact rows + lighter frosted blur + 230ms AIBroMotion sheet reveal) */
 c-wiz.bvzp8c {
   border: none !important;
   box-shadow: none !important;
@@ -285,9 +297,9 @@ c-wiz.bvzp8c.DlHcnf {
   border-radius: var(--aibro-radius, 8px) !important;
   box-shadow: var(--aibro-shadow, none) !important;
   overflow: hidden !important;
-  -webkit-backdrop-filter: blur(18px) saturate(1.15) !important;
-  backdrop-filter: blur(18px) saturate(1.15) !important;
-  animation: aibro-sheet-in 200ms var(--gt-ease-out) both;
+  -webkit-backdrop-filter: blur(12px) saturate(1.12) !important;
+  backdrop-filter: blur(12px) saturate(1.12) !important;
+  animation: aibro-sheet-in var(--gt-dur-panel) var(--gt-ease-out) both;
 }
 
 .fMHXgc,
@@ -337,7 +349,7 @@ input.yFQBKb::placeholder {
 [data-language-code] {
   color: var(--aibro-text) !important;
   border-radius: var(--aibro-control-radius, 4px) !important;
-  transition: background-color 100ms var(--gt-ease-snap), color 100ms var(--gt-ease-snap) !important;
+  transition: background-color var(--gt-dur-micro) var(--gt-ease-snap), color var(--gt-dur-micro) var(--gt-ease-snap) !important;
 }
 
 .qSb8Pe {
