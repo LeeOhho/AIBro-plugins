@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T08:45:23Z",
+  "updatedAt": "2026-12-11T08:56:22Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -156,15 +156,15 @@
       "id": "com.aibro.plugin.ai-tasks",
       "name": "AI 任务",
       "nameEn": "AI Tasks",
-      "version": "1.1.2",
+      "version": "1.2.0",
       "minHostVersion": "1.3.1",
-      "summary": "只读列出正在进行的 AI 回合：短标题、时长、模型、分支、文件计数和当前工具。待决定和出错单独标出。不读正文，不审批。",
-      "summaryEn": "Read-only list of live AI turns: short title, elapsed time, model, branch, file counts, and the current tool. Decisions and failures are marked. No prompts, no approvals.",
+      "summary": "精准监测本机正在进行的 AI 回合：识别活跃进程树与状态索引，过滤空闲驻留窗口，实时展示短标题、耗时、当前工具、待决定与近期出错。不读正文，不审批。",
+      "summaryEn": "Accurately tracks live local AI turns across status indexes and active process trees while hiding idle REPLs: short title, elapsed time, current tool, decisions, and recent failures. No prompts, no approvals.",
       "icon": "timer",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.1.2/ai-tasks-1.1.2-darwin-arm64.tar.gz",
-      "sha256": "bcdf8754256fae53566145d7227a11b05593a3dc2eceeb10458dcb74dccb55c6",
-      "sizeBytes": 175527,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.2.0/ai-tasks-1.2.0-darwin-arm64.tar.gz",
+      "sha256": "98812bfd498699d2b22de52ffb4f1b930f6e71bc35c93218cd9ca279c4e91309",
+      "sizeBytes": 242773,
       "capabilities": [
         "companion",
         "ui.page",
@@ -186,7 +186,7 @@
       "permissions": [
         {
           "kind": "process.aiSessions",
-          "reason": "只读识别正在运行的 AI 代理进程、会话短标题、回合状态与工作目录名，不读取对话正文或项目文件。"
+          "reason": "只读识别正在运行的 AI 代理进程树、会话短标题、回合状态与工作目录名，不读取对话正文或项目文件。"
         }
       ]
     },
