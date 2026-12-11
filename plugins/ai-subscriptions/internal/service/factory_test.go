@@ -13,7 +13,11 @@ import (
 	"time"
 
 	"aibro.plugins/ai-subscriptions/internal/hostrpc"
+	"aibro.plugins/ai-subscriptions/internal/localsubs"
 	"aibro.plugins/ai-subscriptions/internal/store"
+	"encoding/base64"
+	"os"
+	"path/filepath"
 )
 
 type factoryTransportFunc func(*http.Request) (*http.Response, error)
@@ -158,7 +162,7 @@ func TestFactoryMultiAccountLifecycle(t *testing.T) {
 	jsonContainsAll(t, factoryBlock(t, page, "factory-pool-standard"), []string{"80%", "Unlimited"}, "13%", "30%")
 	jsonContainsAll(t, factoryBlock(t, page, "factory-pool-core"), []string{"Droid Core remaining"}, "$0.00", "13%", "30%")
 	jsonContainsAll(t, factoryBlock(t, page, "factory-extra"), []string{"$12.50"}, "$0.00")
-	jsonContainsAll(t, factoryBlock(t, page, "factory-accounts").Rows[0], []string{"Standard 30% · Core 13%"})
+	jsonContainsAll(t, factoryBlock(t, page, "factory-accounts").Rows[0], []string{"5H 30%", "7D 99%", "30D ∞", "Core 13%"})
 	if mb := e.RenderMenuBar(); mb.CompactText != "80%" || !strings.Contains(mb.Tooltip, "Work") {
 		t.Fatalf("pin did not switch: %+v", mb)
 	}
@@ -365,11 +369,11 @@ func TestFactoryModeAAutoFollowActiveAccountAndManualOverride(t *testing.T) {
 		t.Fatalf("expected Factory detail subtitle to show auto-follow + Team tier, got %q", page.Subtitle)
 	}
 	acctRows := factoryBlock(t, page, "factory-accounts").Rows
-	if acctRows[1].Badge != "使用中" || acctRows[1].Value != "当前展示" || acctRows[0].Badge != "" {
-		t.Fatalf("expected Work row badged '使用中' and showing, got %+v", acctRows)
+	if acctRows[1].Badge != "当前" || acctRows[1].Symbol != "person.crop.circle.fill" || acctRows[0].Badge != "" {
+		t.Fatalf("expected Work row badged '当前' with filled avatar, got %+v", acctRows)
 	}
-	if !strings.Contains(acctRows[0].Subtitle, "Standard 30%") || !strings.Contains(acctRows[1].Subtitle, "Standard 80%") {
-		t.Fatalf("expected Factory account rows to show readable quota summaries instead of raw IDs, got %+v", acctRows)
+	if !strings.Contains(acctRows[0].Subtitle, "5H 30%") || !strings.Contains(acctRows[1].Subtitle, "5H 80%") {
+		t.Fatalf("expected Factory account rows to show 5H/7D/30D quota summaries instead of raw IDs, got %+v", acctRows)
 	}
 
 	// Main page card & directory show Factory · Work with active indicator & total count.
@@ -551,23 +555,26 @@ func TestFactorySwitchPopoverRetentionFormDedupAndCrossSurfaceSync(t *testing.T)
 		}
 	}
 
-	// 2. Factory detail page shows each account's quota directly (no raw userId/orgId clutter)
-	//    and exposes clear secondary switch buttons.
+	// 2. Factory detail page shows each account's 5H/7D/30D quota directly (no raw userId/orgId clutter)
+	//    and exposes clear '当前' + '收录登录' / '绑定登录' actions before login snapshots are bound.
 	detail0 := factoryAction(t, e, "edit.open", map[string]any{"focusKind": "local", "localId": store.FactoryLocalID})
 	fRows := factoryBlock(t, detail0, "factory-accounts").Rows
-	if fRows[0].Subtitle != "Standard 52% · Core 11%" || fRows[1].Subtitle != "Standard 100% · Core 99%" {
-		t.Fatalf("expected quota summaries on Factory account rows, got %+v", fRows)
+	if fRows[0].Subtitle != "5H 100% · 7天 52% · 30天 86% · Core 11%" || fRows[1].Subtitle != "5H 100% · 7天 100% · 30天 100% · Core 99%" {
+		t.Fatalf("expected 5H/7D/30D quota summaries on Factory account rows, got %+v", fRows)
 	}
-	if fRows[0].Value != "当前展示" || fRows[1].Action == nil || fRows[1].Action.Title != "切换展示" || fRows[1].Action.Style != "secondary" {
-		t.Fatalf("expected clear '当前展示' and secondary '切换展示' action, got %+v", fRows)
+	if fRows[0].Badge != "当前" || fRows[0].Action == nil || fRows[0].Action.ID != "factory.captureCurrent" {
+		t.Fatalf("expected active unbound row to show '当前' + 'factory.captureCurrent', got %+v", fRows[0])
+	}
+	if fRows[1].Action == nil || fRows[1].Action.ID != "factory.bindLogin" || fRows[1].Action.Title != "绑定登录" || fRows[1].Action.Style != "secondary" {
+		t.Fatalf("expected inactive unbound row to show secondary '绑定登录' action, got %+v", fRows[1])
 	}
 
-	// 3. Switching to healthy fa1 from Factory detail page keeps Factory in pop-bento-cards
-	//    with distinguishable email handle and "手动" badge; active row offers "恢复跟随".
+	// 3. Legacy factory.select compatibility: switching view to healthy fa1 keeps Factory in pop-bento-cards
+	//    with distinguishable email handle and "手动" badge; active row keeps '当前' badge.
 	detailManual := factoryAction(t, e, "factory.select", map[string]any{"accountId": "fa1"})
 	fRowsManual := factoryBlock(t, detailManual, "factory-accounts").Rows
-	if fRowsManual[0].Action == nil || fRowsManual[0].Action.Title != "恢复跟随" || fRowsManual[1].Value != "当前展示" {
-		t.Fatalf("expected active row to offer '恢复跟随' during manual override, got %+v", fRowsManual)
+	if fRowsManual[0].Badge != "当前" {
+		t.Fatalf("expected active row to keep '当前' badge during manual override, got %+v", fRowsManual)
 	}
 	popManual := e.RenderPopover()
 	bento := popManual.Blocks[0].Items.([]UIMetricItem)
@@ -692,5 +699,295 @@ func TestFactorySwitchPopoverRetentionFormDedupAndCrossSurfaceSync(t *testing.T)
 	}
 	if got := factoryCardLabel("Factory · longaccountone@example.com", false); got != "Factory · long…one" {
 		t.Fatalf("expected main-page abbreviated email handle on Factory card, got %q", got)
+	}
+}
+
+func TestFactoryRealLocalAccountSwitchAndIsolatedBind(t *testing.T) {
+	host := newFakeHost()
+	api := newFactoryFixture(t)
+	e := api.engine(host)
+	defer e.Stop()
+
+	clock := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	e.now = func() time.Time { return clock }
+	e.factoryBindPollEvery = 15 * time.Millisecond
+	e.factoryBindTimeout = 3 * time.Second
+
+	// Isolated temporary FACTORY_HOME_OVERRIDE directory (NEVER touches real ~/.factory).
+	fakeHome := t.TempDir()
+	fdir := filepath.Join(fakeHome, ".factory")
+	cacheDir := filepath.Join(fdir, "cache")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blobAv1 := []byte("encrypted-droid-v2-blob-person-A-version-1-abcdef")
+	blobAv2 := []byte("encrypted-droid-v2-blob-person-A-refreshed-2-xyz9")
+	blobB := []byte("encrypted-droid-v2-blob-person-B-version-1-987654")
+	authPath := filepath.Join(fdir, "auth.v2.loginkeychain")
+	ffPath := filepath.Join(cacheDir, "feature-flags.json")
+	ffInitial := []byte(fmt.Sprintf(`{"userId":"person-A","orgId":"same-org","providedFlagsAt":%d}`, clock.UnixMilli()))
+	if err := os.WriteFile(authPath, blobAv1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ffPath, ffInitial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := localsubs.Env{
+		HomeDir: fakeHome,
+		Getenv: func(k string) string {
+			if k == "FACTORY_HOME_OVERRIDE" {
+				return fakeHome
+			}
+			return ""
+		},
+	}
+	e.SetFactoryEnv(env)
+	e.SetFactoryActiveReader(func() *store.FactoryActiveSession {
+		return localsubs.ReadFactoryActiveSession(env)
+	})
+	e.ApplyOptions(map[string]any{"enableLocalAutoDetect": true})
+	e.ApplyHostCapabilities([]string{"ui.rings", "ui.form", "ui.activityState", "host.secrets", "host.storage"})
+
+	// Add Account A (person-A, currently active locally) and Account B (person-B).
+	factoryAdd(t, e, keyA, "zen.alpha@example.com", "global")
+	page0 := factoryAdd(t, e, keyB, "ysq.beta@example.com", "eu")
+	accs := e.factoryCopy().Accounts
+	idA, idB := accs[0].ID, accs[1].ID
+
+	// Account A is detected as active ('当前') + offers '收录登录'; Account B offers '绑定登录'.
+	rows0 := factoryBlock(t, page0, "factory-accounts").Rows
+	if rows0[0].Badge != "当前" || rows0[0].Action == nil || rows0[0].Action.ID != "factory.captureCurrent" {
+		t.Fatalf("expected active Account A to offer captureCurrent, got %+v", rows0[0])
+	}
+	if rows0[1].Badge != "" || rows0[1].Action == nil || rows0[1].Action.ID != "factory.bindLogin" {
+		t.Fatalf("expected inactive Account B to offer bindLogin, got %+v", rows0[1])
+	}
+
+	// Simulate isolated Terminal login for Account B via injected launcher (no real Terminal opened!).
+	var stagedRoot string
+	e.factoryLoginLauncher = func(label string, en bool) (*localsubs.DroidLoginSession, error) {
+		root := t.TempDir()
+		stagedRoot = root
+		sdir := filepath.Join(root, ".factory")
+		scache := filepath.Join(sdir, "cache")
+		if err := os.MkdirAll(scache, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(sdir, "auth.v2.loginkeychain"), blobB, 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(scache, "feature-flags.json"),
+			[]byte(fmt.Sprintf(`{"userId":"person-B","orgId":"same-org","providedFlagsAt":%d}`, clock.UnixMilli())), 0o600); err != nil {
+			return nil, err
+		}
+		doneMarker := filepath.Join(root, ".login-done")
+		return &localsubs.DroidLoginSession{
+			RootDir:       root,
+			DoneMarker:    doneMarker,
+			MissingMarker: filepath.Join(root, ".droid-missing"),
+			StartedAt:     clock,
+		}, nil
+	}
+
+	// 1. Trigger bindLogin on Account B -> row immediately enters '等待登录' + ActivityRunning + '取消'.
+	bindingPage := factoryAction(t, e, "factory.bindLogin", map[string]any{"accountId": idB})
+	bRows := factoryBlock(t, bindingPage, "factory-accounts").Rows
+	if bRows[1].Badge != "等待登录" || bRows[1].State != ActivityRunning || bRows[1].Action == nil || bRows[1].Action.ID != "factory.cancelBind" {
+		t.Fatalf("expected binding row to show waiting + running + cancel, got %+v", bRows[1])
+	}
+
+	// Complete login by touching .login-done and wait for watcher to finish & clean up staging dir.
+	if err := os.WriteFile(filepath.Join(stagedRoot, ".login-done"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.wg.Wait()
+	if _, err := os.Stat(stagedRoot); !os.IsNotExist(err) {
+		t.Fatalf("expected temporary login staging dir to be deleted after capture, err=%v", err)
+	}
+
+	// Verify Account B's encrypted blob is stored in AES-GCM vault and row now offers '切换' (factory.switchLocal)!
+	if host.secrets[store.FactoryAuthSnapVaultKey(idB)] != base64.StdEncoding.EncodeToString(blobB) {
+		t.Fatalf("expected Account B encrypted blob stored in vault")
+	}
+	pageAfterBind := e.RenderPage()
+	rowsAfterBind := factoryBlock(t, pageAfterBind, "factory-accounts").Rows
+	if rowsAfterBind[1].Action == nil || rowsAfterBind[1].Action.ID != "factory.switchLocal" || rowsAfterBind[1].Action.Title != "切换" {
+		t.Fatalf("expected bound Account B row to offer '切换' (factory.switchLocal), got %+v", rowsAfterBind[1])
+	}
+
+	// Simulate Droid refreshing Account A's token on disk (blobAv1 -> blobAv2) BEFORE switching away!
+	if err := os.WriteFile(authPath, blobAv2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Click '切换' on Account B (WITHOUT having clicked '收录登录' on Account A first!):
+	//    Must auto-capture Account A's freshest blobAv2 into vault, atomically swap blobB onto disk,
+	//    leave cache/feature-flags.json untouched, and immediately show Account B as '当前'!
+	pageSwitchedB := factoryAction(t, e, "factory.switchLocal", map[string]any{"accountId": idB})
+	diskAfterB, err := os.ReadFile(authPath)
+	if err != nil || string(diskAfterB) != string(blobB) {
+		t.Fatalf("expected auth.v2.loginkeychain to contain blobB on disk, got %q err=%v", string(diskAfterB), err)
+	}
+	// cache/feature-flags.json must remain completely untouched (still person-A!).
+	ffAfterB, _ := os.ReadFile(ffPath)
+	if string(ffAfterB) != string(ffInitial) {
+		t.Fatalf("feature-flags.json must NOT be modified on switch")
+	}
+	// Outgoing Account A's refreshed blobAv2 was auto-saved to vault!
+	if host.secrets[store.FactoryAuthSnapVaultKey(idA)] != base64.StdEncoding.EncodeToString(blobAv2) {
+		t.Fatalf("expected outgoing Account A's freshest blobAv2 auto-saved to vault")
+	}
+	rowsSwitchedB := factoryBlock(t, pageSwitchedB, "factory-accounts").Rows
+	if rowsSwitchedB[1].Badge != "当前" || rowsSwitchedB[1].Symbol != "person.crop.circle.fill" {
+		t.Fatalf("expected Account B to immediately become '当前' via AuthBlobSHA256 even with stale feature-flags, got %+v", rowsSwitchedB[1])
+	}
+	if rowsSwitchedB[0].Action == nil || rowsSwitchedB[0].Action.ID != "factory.switchLocal" || rowsSwitchedB[0].Action.Title != "切换" {
+		t.Fatalf("expected auto-saved Account A to immediately offer 1-click '切换' back, got %+v", rowsSwitchedB[0])
+	}
+	if mb := e.RenderMenuBar(); mb.CompactText != "80%" {
+		t.Fatalf("expected menu bar to immediately reflect switched Account B (80%%), got %+v", mb)
+	}
+
+	// 3. Busy Droid lock guard: while auth.v2.refresh.lock exists, clicking '切换' back to A
+	//    must return busy warning without mutating auth.v2.loginkeychain!
+	refreshLockDir := filepath.Join(fdir, "auth.v2.refresh.lock")
+	if err := os.Mkdir(refreshLockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	busyPage := factoryAction(t, e, "factory.switchLocal", map[string]any{"accountId": idA})
+	jsonContainsAll(t, busyPage, []string{"Droid 正在更新凭证"})
+	diskDuringBusy, _ := os.ReadFile(authPath)
+	if string(diskDuringBusy) != string(blobB) {
+		t.Fatalf("auth file mutated despite busy Droid refresh lock")
+	}
+	_ = os.Remove(refreshLockDir)
+
+	// 4. Switch right back to Account A -> disk gets blobAv2, Account A becomes '当前' again!
+	pageBackA := factoryAction(t, e, "factory.switchLocal", map[string]any{"accountId": idA})
+	diskBackA, _ := os.ReadFile(authPath)
+	if string(diskBackA) != string(blobAv2) {
+		t.Fatalf("expected auth.v2.loginkeychain restored to blobAv2, got %q", string(diskBackA))
+	}
+	rowsBackA := factoryBlock(t, pageBackA, "factory-accounts").Rows
+	if rowsBackA[0].Badge != "当前" || rowsBackA[1].Action == nil || rowsBackA[1].Action.ID != "factory.switchLocal" {
+		t.Fatalf("expected Account A active again and Account B switchable, got %+v", rowsBackA)
+	}
+	if mb := e.RenderMenuBar(); mb.CompactText != "30%" {
+		t.Fatalf("expected menu bar back to Account A (30%%), got %+v", mb)
+	}
+
+	// 5. English locale renders cleanly and NEVER leaks raw base64 snapshots or API keys anywhere!
+	e.SetLocale("en")
+	enPage := e.RenderPage()
+	b64A := base64.StdEncoding.EncodeToString(blobAv2)
+	b64B := base64.StdEncoding.EncodeToString(blobB)
+	jsonContainsAll(t, enPage, []string{"Active", "Switch", "Click Switch to change the active account for new Droid CLI sessions"}, keyA, keyB, b64A, b64B)
+	host.mu.Lock()
+	for _, v := range []any{host.storage, host.logs, host.menuBarPushes, host.badges} {
+		jsonContainsAll(t, v, nil, keyA, keyB, b64A, b64B)
+	}
+	host.mu.Unlock()
+}
+
+func TestFactoryBindIdentityGuardCancelAndRemoveCleanup(t *testing.T) {
+	host := newFakeHost()
+	api := newFactoryFixture(t)
+	e := api.engine(host)
+	defer e.Stop()
+
+	clock := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
+	e.now = func() time.Time { return clock }
+	e.factoryBindPollEvery = 15 * time.Millisecond
+	e.factoryBindTimeout = 3 * time.Second
+
+	fakeHome := t.TempDir()
+	fdir := filepath.Join(fakeHome, ".factory")
+	if err := os.MkdirAll(fdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := localsubs.Env{HomeDir: fakeHome, Getenv: func(string) string { return "" }}
+	e.SetFactoryEnv(env)
+	e.SetFactoryActiveReader(func() *store.FactoryActiveSession { return localsubs.ReadFactoryActiveSession(env) })
+	e.ApplyOptions(map[string]any{"enableLocalAutoDetect": true})
+
+	factoryAdd(t, e, keyA, "Studio", "global")
+	factoryAdd(t, e, keyB, "Work", "eu")
+	accs := e.factoryCopy().Accounts
+	idA, idB := accs[0].ID, accs[1].ID
+
+	// Case 1: User clicked '绑定登录' on Work (person-B), but browser SSO signed into Studio (person-A).
+	// Must NOT overwrite Work with person-A's blob; instead safely updates Studio and warns user!
+	blobFromA := []byte("encrypted-blob-actually-signed-into-person-A-1234")
+	var staged1 string
+	e.factoryLoginLauncher = func(string, bool) (*localsubs.DroidLoginSession, error) {
+		root := t.TempDir()
+		staged1 = root
+		sdir := filepath.Join(root, ".factory")
+		scache := filepath.Join(sdir, "cache")
+		_ = os.MkdirAll(scache, 0o700)
+		_ = os.WriteFile(filepath.Join(sdir, "auth.v2.loginkeychain"), blobFromA, 0o600)
+		_ = os.WriteFile(filepath.Join(scache, "feature-flags.json"),
+			[]byte(fmt.Sprintf(`{"userId":"person-A","orgId":"same-org","providedFlagsAt":%d}`, clock.UnixMilli())), 0o600)
+		return &localsubs.DroidLoginSession{RootDir: root, DoneMarker: filepath.Join(root, ".login-done"), StartedAt: clock}, nil
+	}
+	factoryAction(t, e, "factory.bindLogin", map[string]any{"accountId": idB})
+	_ = os.WriteFile(filepath.Join(staged1, ".login-done"), nil, 0o600)
+	e.wg.Wait()
+
+	afterRedirect := e.factoryCopy()
+	if !afterRedirect.Accounts[0].HasLocalAuth || afterRedirect.Accounts[1].HasLocalAuth {
+		t.Fatalf("expected Studio updated and Work still unbound after browser SSO mismatch, got %+v", afterRedirect.Accounts)
+	}
+	if _, ok := host.secrets[store.FactoryAuthSnapVaultKey(idB)]; ok {
+		t.Fatalf("Work vault snapshot must NOT receive person-A's blob")
+	}
+	jsonContainsAll(t, e.RenderPage(), []string{"检测到浏览器登录的是「Studio」而非「Work」"})
+
+	// Case 2: Unmonitored 3rd Factory account must be rejected cleanly.
+	var staged2 string
+	e.factoryLoginLauncher = func(string, bool) (*localsubs.DroidLoginSession, error) {
+		root := t.TempDir()
+		staged2 = root
+		sdir := filepath.Join(root, ".factory")
+		scache := filepath.Join(sdir, "cache")
+		_ = os.MkdirAll(scache, 0o700)
+		_ = os.WriteFile(filepath.Join(sdir, "auth.v2.loginkeychain"), []byte("encrypted-blob-unknown-person-C-567890"), 0o600)
+		_ = os.WriteFile(filepath.Join(scache, "feature-flags.json"),
+			[]byte(fmt.Sprintf(`{"userId":"person-C","orgId":"other-org","providedFlagsAt":%d}`, clock.UnixMilli())), 0o600)
+		return &localsubs.DroidLoginSession{RootDir: root, DoneMarker: filepath.Join(root, ".login-done"), StartedAt: clock}, nil
+	}
+	factoryAction(t, e, "factory.bindLogin", map[string]any{"accountId": idB})
+	_ = os.WriteFile(filepath.Join(staged2, ".login-done"), nil, 0o600)
+	e.wg.Wait()
+	if e.factoryCopy().Accounts[1].HasLocalAuth {
+		t.Fatalf("unmonitored 3rd account must not bind to Work")
+	}
+	jsonContainsAll(t, e.RenderPage(), []string{"不匹配，未保存快照"})
+
+	// Case 3: Cancelling an active bind cleans up temp staging dir immediately.
+	var staged3 string
+	e.factoryLoginLauncher = func(string, bool) (*localsubs.DroidLoginSession, error) {
+		root := t.TempDir()
+		staged3 = root
+		return &localsubs.DroidLoginSession{RootDir: root, DoneMarker: filepath.Join(root, ".login-done"), StartedAt: clock}, nil
+	}
+	factoryAction(t, e, "factory.bindLogin", map[string]any{"accountId": idB})
+	factoryAction(t, e, "factory.cancelBind", map[string]any{"accountId": idB})
+	e.wg.Wait()
+	if _, err := os.Stat(staged3); !os.IsNotExist(err) {
+		t.Fatalf("expected cancelled bind staging dir cleaned up, err=%v", err)
+	}
+
+	// Case 4: Removing Studio must delete BOTH its API key AND its saved auth snapshot from vault!
+	factoryAction(t, e, "factory.remove", map[string]any{"values": map[string]any{"accountId": idA, "confirm": true}})
+	if _, ok := host.secrets[store.FactoryVaultKey(idA)]; ok {
+		t.Fatalf("expected Studio API key deleted from vault")
+	}
+	if _, ok := host.secrets[store.FactoryAuthSnapVaultKey(idA)]; ok {
+		t.Fatalf("expected Studio encrypted auth snapshot deleted from vault")
+	}
+	if len(e.factoryCopy().Accounts) != 1 || e.factoryCopy().Accounts[0].ID != idB {
+		t.Fatalf("expected only Work remaining after removing Studio via form accountId")
 	}
 }

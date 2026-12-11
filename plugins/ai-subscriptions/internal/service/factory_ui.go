@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
@@ -15,6 +16,23 @@ type factoryResolvedView struct {
 	FollowMode      string                      // persisted follow mode ("" auto | "manual")
 	FollowingActive bool                        // true when Selected matches ActiveAccountID
 	ManualOverride  bool                        // true when FollowMode == manual and ActiveAccountID != Selected.ID
+}
+
+// matchFactoryActiveSessionID resolves which monitored Factory account is currently active
+// on this Mac. Opaque SHA-256 of ~/.factory/auth.v2.loginkeychain takes priority so a fresh
+// switch is recognized immediately without touching Droid's cache/feature-flags.json.
+func matchFactoryActiveSessionID(accounts []store.FactoryAccount, localActive *store.FactoryActiveSession) string {
+	if localActive == nil {
+		return ""
+	}
+	if localActive.AuthBlobSHA256 != "" {
+		for _, a := range accounts {
+			if a.AuthBlobSHA256 != "" && a.AuthBlobSHA256 == localActive.AuthBlobSHA256 {
+				return a.ID
+			}
+		}
+	}
+	return matchFactoryAccountID(accounts, localActive.Identity)
 }
 
 // matchFactoryAccountID matches a local active identity against monitored Factory accounts.
@@ -130,9 +148,16 @@ func resolveFactoryView(st store.State, opts Options, en bool) factoryResolvedVi
 		}
 	}
 
-	activeID := ""
-	if localActive != nil {
-		activeID = matchFactoryAccountID(list, localActive.Identity)
+	activeID := matchFactoryActiveSessionID(list, localActive)
+	if activeID != "" && localActive != nil && localActive.AuthBlobSHA256 != "" && localActive.Identity.UserID != "" {
+		// If auth blob hash matched an account whose identity differs from stale cached metadata,
+		// avoid displaying the previous account's cached tier.
+		for _, a := range list {
+			if a.ID == activeID && a.AuthBlobSHA256 == localActive.AuthBlobSHA256 && a.Identity != localActive.Identity {
+				localActive.Tier = ""
+				break
+			}
+		}
 	}
 	if activeID == "" && localFallbackActiveID != "" {
 		activeID = localFallbackActiveID
@@ -567,7 +592,7 @@ func factoryMenuBar(s store.LocalSubSnapshot, isActive, en bool) MenuBarPayload 
 func factoryAddAction(en bool, style string) UIAction {
 	title := tr(en, "添加 Factory 账号", "Add Factory account")
 	return UIAction{ID: "factory.add", Title: title, SystemImage: "person.badge.plus", Style: style, Form: &UIFormSpec{Title: title,
-		Subtitle: tr(en, "只读查询额度，Key 存入 AI Bro 加密凭据仓。", "Read-only quota monitoring. The key is stored in the AI Bro vault."), SubmitTitle: tr(en, "添加", "Add"), Fields: []UIFormField{
+		Subtitle: tr(en, "用 API Key 监测额度（存入加密凭据仓）；添加后可绑定本机登录以一键切换 Factory 账号。", "Monitor quota with an API key (stored in vault); bind local login afterward for 1-click Factory switching."), SubmitTitle: tr(en, "添加", "Add"), Fields: []UIFormField{
 			{Key: "label", Label: tr(en, "账号名称", "Account name"), Kind: "text", Required: true},
 			{Key: "apiKey", Label: "Factory API Key", Kind: "secret", Required: true},
 			{Key: "region", Label: tr(en, "区域", "Region"), Kind: "choice", DefaultValue: "global", Choices: []OptionChoice{{Value: "global", Label: tr(en, "全球", "Global")}, {Value: "eu", Label: tr(en, "欧盟", "EU")}}},
@@ -581,21 +606,57 @@ func factoryIdentityLabel(id store.FactoryIdentity, en bool) string {
 	return tr(en, "用户 ", "User ") + id.UserID + " · " + tr(en, "组织 ", "Org ") + id.OrgID
 }
 
+func factoryRowWindowLabel(w string, en bool) string {
+	switch w {
+	case "fiveHour":
+		return "5H"
+	case "sevenDay":
+		return tr(en, "7天", "7D")
+	case "monthly":
+		return tr(en, "30天", "30D")
+	default:
+		return factoryWindow(w, en)
+	}
+}
+
+func formatCompactResetDateTime(iso string) string {
+	if iso == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, iso)
+	if err != nil {
+		return ""
+	}
+	return t.Local().Format("01-02 15:04")
+}
+
 func factoryAccountRowSubtitle(entry store.FactoryAccount, duplicateLabel bool, en bool) string {
 	var parts []string
 	if entry.Status != "available" {
 		parts = append(parts, factoryCardStatus(entry.Status, en))
 	} else {
 		pools := factoryPools(entry.Quotas, en)
-		for _, p := range pools {
-			if len(p.windows) == 0 {
-				continue
+		if len(pools) > 0 {
+			primary := pools[0]
+			for _, w := range primary.windows {
+				seg := factoryRowWindowLabel(w.Window, en) + " " + factoryLeft(w)
+				if !w.Unlimited && w.Amount < 99.5 {
+					if reset := formatCompactResetDateTime(w.ResetAt); reset != "" {
+						seg += " (" + reset + ")"
+					}
+				}
+				parts = append(parts, seg)
 			}
-			lbl := p.label
-			if lbl == "Droid Core" {
-				lbl = "Core"
+			for _, p := range pools[1:] {
+				if len(p.windows) == 0 {
+					continue
+				}
+				lbl := p.label
+				if lbl == "Droid Core" {
+					lbl = "Core"
+				}
+				parts = append(parts, lbl+" "+factoryLeft(factoryLowest(p.windows)))
 			}
-			parts = append(parts, lbl+" "+factoryLeft(factoryLowest(p.windows)))
 		}
 		if posMoney := positiveMoneyQuotas(entry.Quotas); len(posMoney) > 0 {
 			parts = append(parts, formatQuotaListLocalized(posMoney, en))
@@ -651,19 +712,40 @@ func factoryDirectoryRow(s store.LocalSubSnapshot, isFocused bool, view factoryR
 func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, activity renderActivity, en bool, back UIAction, blocks []UIBlock) PageDocument {
 	view := resolveFactoryView(st, opts, en)
 	accounts, a := view.Accounts, view.Selected
+
+	var savedAccounts []store.FactoryAccount
+	hasAnyLocalAuth := false
+	for _, entry := range accounts {
+		if entry.ID != store.FactoryLocalID {
+			savedAccounts = append(savedAccounts, entry)
+			if entry.HasLocalAuth {
+				hasAnyLocalAuth = true
+			}
+		}
+	}
+
 	subtitle := ""
-	if view.FollowingActive {
+	switch {
+	case len(savedAccounts) >= 2 && hasAnyLocalAuth:
+		subtitle = tr(en, "点「切换」直接切换本机新开 Droid CLI 账号", "Click Switch to change the active account for new Droid CLI sessions")
+		if view.LocalActive != nil {
+			if tier := formatFactoryTier(view.LocalActive.Tier); tier != "" {
+				subtitle += " · " + tier
+			}
+		}
+	case view.FollowingActive:
 		subtitle = tr(en, "自动跟随本机当前账号", "Following active local account")
 		if view.LocalActive != nil {
 			if tier := formatFactoryTier(view.LocalActive.Tier); tier != "" {
 				subtitle += " · " + tier
 			}
 		}
-	} else if view.ManualOverride {
-		subtitle = tr(en, "手动切换展示 · 不改动本机登录", "Manually viewing · local login unchanged")
+	case view.ManualOverride:
+		subtitle = tr(en, "手动查看中 · 点「切换」可切换本机登录", "Viewing manually · Click Switch to change local login")
 	}
+
 	doc := PageDocument{Title: "Factory", Subtitle: subtitle, HeaderActions: []UIAction{back, factoryAddAction(en, "primary")}, RefreshedAt: a.CheckedAt, Blocks: blocks}
-	if view.LocalActive != nil && view.ActiveAccountID == "" {
+	if view.LocalActive != nil && view.LocalActive.Identity.UserID != "" && view.ActiveAccountID == "" {
 		tierSuffix := ""
 		if tier := formatFactoryTier(view.LocalActive.Tier); tier != "" {
 			tierSuffix = "（" + tier + "）"
@@ -689,30 +771,79 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	}
 	var rows []UIRowItem
 	for _, entry := range accounts {
+		isActive := entry.ID == view.ActiveAccountID
+		isBinding := activity.bindingFactoryID == entry.ID
+		symbol := "person.crop.circle"
+		if isActive {
+			symbol = "person.crop.circle.fill"
+		}
 		r := UIRowItem{
 			BadgeTone: "neutral",
 			ID:        "factory-account-" + entry.ID,
 			Title:     entry.Label,
 			Subtitle:  factoryAccountRowSubtitle(entry, labelCounts[entry.Label] > 1, en),
-			Symbol:    "person.crop.circle",
+			Symbol:    symbol,
 			State:     activity.factoryAccountState(entry.ID),
 		}
-		if entry.ID == view.ActiveAccountID {
-			r.Badge = tr(en, "使用中", "Active")
-			r.BadgeTone = "success"
-		}
-		if entry.ID == a.ID {
-			r.Value = tr(en, "当前展示", "Showing")
-		} else {
-			actTitle := tr(en, "切换展示", "Switch")
-			if entry.ID == view.ActiveAccountID {
-				actTitle = tr(en, "恢复跟随", "Follow")
+		switch {
+		case isBinding:
+			r.Badge = tr(en, "等待登录", "Waiting")
+			r.BadgeTone = "accent"
+			r.Action = &UIAction{
+				ID:          "factory.cancelBind",
+				Title:       tr(en, "取消", "Cancel"),
+				Style:       "quiet",
+				SystemImage: "xmark",
+				Payload:     map[string]any{"accountId": entry.ID},
 			}
-			r.Action = &UIAction{ID: "factory.select", Title: actTitle, Style: "secondary", Payload: map[string]any{"accountId": entry.ID}}
+		case isActive:
+			r.Badge = tr(en, "当前", "Active")
+			r.BadgeTone = "success"
+			if !entry.HasLocalAuth && entry.ID != store.FactoryLocalID {
+				r.Action = &UIAction{
+					ID:          "factory.captureCurrent",
+					Title:       tr(en, "收录登录", "Save Login"),
+					Style:       "quiet",
+					SystemImage: "arrow.down.doc",
+					Payload:     map[string]any{"accountId": entry.ID},
+				}
+			} else if entry.ID != a.ID {
+				r.Action = &UIAction{
+					ID:      "factory.select",
+					Title:   tr(en, "恢复跟随", "Follow"),
+					Style:   "quiet",
+					Payload: map[string]any{"accountId": entry.ID},
+				}
+			}
+		case entry.ID != store.FactoryLocalID && entry.HasLocalAuth:
+			r.Action = &UIAction{
+				ID:          "factory.switchLocal",
+				Title:       tr(en, "切换", "Switch"),
+				Style:       "secondary",
+				SystemImage: "arrow.left.arrow.right",
+				Payload:     map[string]any{"accountId": entry.ID},
+			}
+		case entry.ID != store.FactoryLocalID:
+			r.Action = &UIAction{
+				ID:          "factory.bindLogin",
+				Title:       tr(en, "绑定登录", "Bind Login"),
+				Style:       "secondary",
+				SystemImage: "terminal",
+				Payload:     map[string]any{"accountId": entry.ID},
+			}
+		default:
+			if entry.ID != a.ID {
+				r.Action = &UIAction{
+					ID:      "factory.select",
+					Title:   tr(en, "查看", "View"),
+					Style:   "quiet",
+					Payload: map[string]any{"accountId": entry.ID},
+				}
+			}
 		}
 		rows = append(rows, r)
 	}
-	doc.Blocks = append(doc.Blocks, UIBlock{Type: "list", Layout: "compact", ID: "factory-accounts", Title: tr(en, "监控账号", "Monitored accounts"), Rows: rows})
+	doc.Blocks = append(doc.Blocks, UIBlock{Type: "list", Layout: "compact", ID: "factory-accounts", Title: tr(en, "Factory 账号", "Factory accounts"), Rows: rows})
 	if a.Status != "available" {
 		doc.Blocks = append(doc.Blocks, UIBlock{Type: "callout", ID: "factory-quota-status", Tone: factoryErrorTone(a.Status), Title: a.Label, Message: factoryStatus(a.Status, en)})
 	} else {
@@ -745,7 +876,11 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 			doc.Blocks = append(doc.Blocks, UIBlock{Type: "list", Layout: "compact", ID: "factory-extra", Rows: []UIRowItem{{BadgeTone: "neutral", ID: "extra", Title: tr(en, "组织额外余额", "Organization extra usage balance"), Value: formatQuotaListLocalized(qs, en)}}})
 		}
 	}
-	actions := []UIAction{{ID: "factory.refresh", Title: tr(en, "刷新额度", "Refresh quota"), Style: "secondary", SystemImage: "arrow.clockwise", Payload: map[string]any{"accountId": a.ID}}}
+	refreshTarget := a.ID
+	if len(savedAccounts) >= 2 {
+		refreshTarget = "all"
+	}
+	actions := []UIAction{{ID: "factory.refresh", Title: tr(en, "刷新额度", "Refresh quota"), Style: "secondary", SystemImage: "arrow.clockwise", Payload: map[string]any{"accountId": refreshTarget}}}
 	if view.ManualOverride {
 		actions = append(actions, UIAction{
 			ID:          "factory.select",
@@ -758,9 +893,77 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	if st.Focus.Kind != "local" || st.Focus.LocalID != store.FactoryLocalID {
 		actions = append(actions, UIAction{ID: "focus.set", Title: tr(en, "菜单栏盯盘", "Pin to menu bar"), Style: "quiet", SystemImage: "menubar.rectangle", Payload: map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}})
 	}
-	if a.ID != store.FactoryLocalID {
-		actions = append(actions, UIAction{ID: "factory.remove", Title: tr(en, "移除账号", "Remove account"), Style: "destructive", Payload: map[string]any{"accountId": a.ID},
-			Form: &UIFormSpec{Title: tr(en, fmt.Sprintf("移除「%s」", a.Label), "Remove "+a.Label), Subtitle: tr(en, "从 AI 订阅移除该账号及保存的 Key。", "Remove this account and its saved key from AI Subscriptions."), SubmitTitle: tr(en, "移除", "Remove"), Fields: []UIFormField{{Key: "confirm", Label: tr(en, "确认移除", "Confirm removal"), Kind: "toggle", DefaultValue: false}}}})
+	if hasAnyLocalAuth && activity.bindingFactoryID == "" && len(savedAccounts) > 0 {
+		if len(savedAccounts) == 1 {
+			actions = append(actions, UIAction{
+				ID:          "factory.bindLogin",
+				Title:       tr(en, "重新绑定登录", "Rebind Login"),
+				Style:       "quiet",
+				SystemImage: "terminal",
+				Payload:     map[string]any{"accountId": savedAccounts[0].ID},
+			})
+		} else {
+			choices := make([]OptionChoice, 0, len(savedAccounts))
+			for _, acc := range savedAccounts {
+				choices = append(choices, OptionChoice{Value: acc.ID, Label: acc.Label})
+			}
+			defaultID := a.ID
+			if defaultID == store.FactoryLocalID {
+				defaultID = savedAccounts[0].ID
+			}
+			actions = append(actions, UIAction{
+				ID:          "factory.bindLogin",
+				Title:       tr(en, "重新绑定登录", "Rebind Login"),
+				Style:       "quiet",
+				SystemImage: "terminal",
+				Form: &UIFormSpec{
+					Title:       tr(en, "重新绑定 Factory 登录", "Rebind Factory Login"),
+					Subtitle:    tr(en, "在独立终端完成 Droid 浏览器登录后输入 /quit，更新该账号的加密登录快照。", "Sign in with Droid in an isolated Terminal and type /quit to update this account's encrypted snapshot."),
+					SubmitTitle: tr(en, "打开终端绑定", "Open Terminal"),
+					Fields: []UIFormField{
+						{Key: "accountId", Label: tr(en, "目标账号", "Account"), Kind: "choice", DefaultValue: defaultID, Required: true, Choices: choices},
+					},
+				},
+			})
+		}
+	}
+	if len(savedAccounts) == 1 {
+		target := savedAccounts[0]
+		actions = append(actions, UIAction{
+			ID:      "factory.remove",
+			Title:   tr(en, "移除账号", "Remove account"),
+			Style:   "destructive",
+			Payload: map[string]any{"accountId": target.ID},
+			Form: &UIFormSpec{
+				Title:       tr(en, fmt.Sprintf("移除「%s」", target.Label), "Remove "+target.Label),
+				Subtitle:    tr(en, "从 AI 订阅移除该账号、保存的 Key 与加密登录快照。", "Remove this account, its saved key, and its encrypted login snapshot from AI Subscriptions."),
+				SubmitTitle: tr(en, "移除", "Remove"),
+				Fields:      []UIFormField{{Key: "confirm", Label: tr(en, "确认移除", "Confirm removal"), Kind: "toggle", DefaultValue: false}},
+			},
+		})
+	} else if len(savedAccounts) >= 2 {
+		choices := make([]OptionChoice, 0, len(savedAccounts))
+		for _, acc := range savedAccounts {
+			choices = append(choices, OptionChoice{Value: acc.ID, Label: acc.Label})
+		}
+		defaultID := a.ID
+		if defaultID == store.FactoryLocalID {
+			defaultID = savedAccounts[0].ID
+		}
+		actions = append(actions, UIAction{
+			ID:    "factory.remove",
+			Title: tr(en, "移除账号", "Remove account"),
+			Style: "destructive",
+			Form: &UIFormSpec{
+				Title:       tr(en, "移除 Factory 账号", "Remove Factory account"),
+				Subtitle:    tr(en, "从 AI 订阅移除所选账号、保存的 Key 与加密登录快照（不影响本机 Droid 登录）。", "Remove the selected account, its saved key, and encrypted login snapshot (does not affect local Droid login)."),
+				SubmitTitle: tr(en, "移除", "Remove"),
+				Fields: []UIFormField{
+					{Key: "accountId", Label: tr(en, "选择账号", "Account"), Kind: "choice", DefaultValue: defaultID, Required: true, Choices: choices},
+					{Key: "confirm", Label: tr(en, "确认移除", "Confirm removal"), Kind: "toggle", DefaultValue: false},
+				},
+			},
+		})
 	}
 	doc.Blocks = append(doc.Blocks, UIBlock{Type: "actions", ID: "factory-account-actions", Items: actions})
 	return doc

@@ -95,13 +95,20 @@ type Engine struct {
 	prober          APIProber
 	localScanner    LocalSubsScanner
 	localAPIScanner LocalAPIScanner
-	factoryClient       localsubs.FactoryClient
-	factoryActiveReader localsubs.FactoryActiveReader
-	factoryMu           sync.Mutex // serialize Factory vault and metadata commits, never network probes
-	busyFactory         map[string]bool
-	factoryActiveAt     time.Time
+	factoryClient          localsubs.FactoryClient
+	factoryActiveReader    localsubs.FactoryActiveReader
+	factoryEnv             localsubs.Env
+	factoryLoginLauncher   func(accountLabel string, en bool) (*localsubs.DroidLoginSession, error)
+	factoryBindPollEvery   time.Duration
+	factoryBindTimeout     time.Duration
+	factoryMu              sync.Mutex // serialize Factory vault and metadata commits, never network probes
+	busyFactory            map[string]bool
+	bindingFactoryID       string
+	bindCancel             context.CancelFunc
+	bindSession            *localsubs.DroidLoginSession
+	factoryActiveAt        time.Time
 	factoryPopoverPinUntil time.Time
-	now                 func() time.Time
+	now                    func() time.Time
 
 	mu                   sync.RWMutex
 	state                store.State
@@ -151,10 +158,13 @@ type Engine struct {
 // NewEngine creates a new AI Subscriptions plugin engine.
 func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProber) *Engine {
 	return &Engine{
-		host:             host,
-		codex:            codexReader,
-		prober:           prober,
-		now:              time.Now,
+		host:                 host,
+		codex:                codexReader,
+		prober:               prober,
+		factoryLoginLauncher: localsubs.LaunchIsolatedDroidLogin,
+		factoryBindPollEvery: 400 * time.Millisecond,
+		factoryBindTimeout:   5 * time.Minute,
+		now:                  time.Now,
 		state:            store.NewDefaultState(),
 		options:          DefaultOptions(),
 		locale:           "zh-Hans",
@@ -191,6 +201,13 @@ func (e *Engine) SetFactoryActiveReader(reader localsubs.FactoryActiveReader) {
 	e.mu.Unlock()
 }
 
+// SetFactoryEnv overrides the Factory home environment used for local snapshot capture & switching.
+func (e *Engine) SetFactoryEnv(env localsubs.Env) {
+	e.mu.Lock()
+	e.factoryEnv = env
+	e.mu.Unlock()
+}
+
 const factoryActiveRefreshTTL = 2 * time.Second
 
 // refreshFactoryLocalActive updates the ephemeral local active Factory identity from
@@ -223,8 +240,14 @@ func (e *Engine) refreshFactoryLocalActive(force bool) bool {
 	e.mu.Lock()
 	prevActive := e.state.Factory.LocalActive
 	changed := !sameFactoryActiveSession(prevActive, next)
-	if prevActive != nil && next != nil && prevActive.Identity != next.Identity {
-		e.factoryPopoverPinUntil = now.Add(factoryPopoverPinWindow)
+	if prevActive != nil && next != nil {
+		prevMatch := matchFactoryActiveSessionID(e.state.Factory.Accounts, prevActive)
+		nextMatch := matchFactoryActiveSessionID(e.state.Factory.Accounts, next)
+		if (prevMatch != "" || nextMatch != "") && prevMatch != nextMatch {
+			e.factoryPopoverPinUntil = now.Add(factoryPopoverPinWindow)
+		} else if prevMatch == "" && nextMatch == "" && prevActive.Identity != next.Identity {
+			e.factoryPopoverPinUntil = now.Add(factoryPopoverPinWindow)
+		}
 	}
 	e.state.Factory.LocalActive = next
 	e.factoryActiveAt = now
@@ -239,7 +262,7 @@ func sameFactoryActiveSession(a, b *store.FactoryActiveSession) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Identity == b.Identity && a.Tier == b.Tier && a.Source == b.Source
+	return a.Identity == b.Identity && a.Tier == b.Tier && a.Source == b.Source && a.AuthBlobSHA256 == b.AuthBlobSHA256
 }
 
 // SetLocale switches the active UI locale ("zh-Hans" or "en") and pushes live invalidation.
@@ -596,12 +619,23 @@ func (e *Engine) Stop() {
 
 	e.mu.Lock()
 	cancel := e.rootCancel
+	bindCancel := e.bindCancel
+	bindSess := e.bindSession
+	e.bindingFactoryID = ""
+	e.bindCancel = nil
+	e.bindSession = nil
 	e.clearScanSessionLocked()
 	e.mu.Unlock()
+	if bindCancel != nil {
+		bindCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
 	e.wg.Wait()
+	if bindSess != nil {
+		bindSess.Cleanup()
+	}
 }
 
 func (e *Engine) refreshInterval() time.Duration {
@@ -1859,7 +1893,8 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		e.banner = nil
 		e.mu.Unlock()
 
-	case "factory.add", "factory.select", "factory.remove", "factory.refresh":
+	case "factory.add", "factory.select", "factory.remove", "factory.refresh",
+		"factory.switchLocal", "factory.captureCurrent", "factory.bindLogin", "factory.cancelBind":
 		e.handleFactoryAction(ctx, actionID, p)
 
 	case "scan.localAPIs":

@@ -12,17 +12,18 @@ import (
 )
 
 type renderActivity struct {
-	enabled     bool
-	codexBusy   bool
-	localBusy   bool
-	busyCredIDs map[string]bool
-	busyFactory map[string]bool
+	enabled          bool
+	codexBusy        bool
+	localBusy        bool
+	busyCredIDs      map[string]bool
+	busyFactory      map[string]bool
+	bindingFactoryID string
 }
 
 func (e *Engine) snapshotActivityLocked() renderActivity {
 	enabled := e.hostCapabilities["ui.activityState"]
 	if !enabled {
-		return renderActivity{}
+		return renderActivity{bindingFactoryID: e.bindingFactoryID}
 	}
 	creds := make(map[string]bool, len(e.busyCredIDs))
 	for id, busy := range e.busyCredIDs {
@@ -37,11 +38,12 @@ func (e *Engine) snapshotActivityLocked() renderActivity {
 		}
 	}
 	return renderActivity{
-		enabled:     true,
-		codexBusy:   e.codexBusy,
-		localBusy:   e.localBusy,
-		busyCredIDs: creds,
-		busyFactory: factory,
+		enabled:          true,
+		codexBusy:        e.codexBusy,
+		localBusy:        e.localBusy,
+		busyCredIDs:      creds,
+		busyFactory:      factory,
+		bindingFactoryID: e.bindingFactoryID,
 	}
 }
 
@@ -69,7 +71,7 @@ func (a renderActivity) factoryAccountState(accountID string) string {
 		}
 		return ""
 	}
-	if a.busyFactory[accountID] {
+	if a.busyFactory[accountID] || a.bindingFactoryID == accountID {
 		return ActivityRunning
 	}
 	return ""

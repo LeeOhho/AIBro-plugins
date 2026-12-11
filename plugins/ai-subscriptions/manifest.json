@@ -3,10 +3,10 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.8.1",
+  "version": "1.9.0",
   "minHostVersion": "2.2.0",
-  "summary": "只读监测本机 AI 订阅、Factory 多账号与自定义 API 额度。",
-  "summaryEn": "Track local AI subscriptions, Factory accounts and custom API quotas.",
+  "summary": "监测本机 AI 订阅、Factory 多账号切换与自定义 API 额度。",
+  "summaryEn": "Track local AI subscriptions, switch Factory Droid accounts, and monitor custom API quotas.",
   "icon": "key.horizontal",
   "replaces": [
     "com.aibro.plugin.codex-quota",
@@ -44,7 +44,7 @@
   "permissions": [
     {
       "kind": "local.codexRuntime",
-      "reason": "严格只读监测本机已登录 AI 工具的非钥匙串本地额度，并在用户主动触发时只读扫描本机 AI 工具已配置的自定义 API 地址与 Key（不修改外部文件、不触碰系统钥匙串）"
+      "reason": "监测本机已登录 AI 工具的非钥匙串本地额度；在用户主动触发时只读扫描本机 AI 工具已配置的自定义 API，或经 Droid 凭证锁原子收录/切换 ~/.factory/auth.v2.loginkeychain 加密登录快照（不解密、不触碰系统钥匙串）"
     },
     {
       "kind": "network.userConfiguredOrigins",
@@ -52,7 +52,7 @@
     },
     {
       "kind": "secrets.pluginVault",
-      "reason": "通过基座 AES-GCM 加密凭据仓安全保管用户录入的 API Key，插件绝不落盘明文密钥"
+      "reason": "通过基座 AES-GCM 加密凭据仓安全保管用户录入的 API Key 与 Factory 加密登录快照，插件绝不落盘明文密钥"
     },
     {
       "kind": "storage.pluginKV",

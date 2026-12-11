@@ -39,6 +39,7 @@ func ReadFactoryActiveSession(env Env) *store.FactoryActiveSession {
 	if !hasAuth {
 		return nil
 	}
+	authHash := HashLocalDroidAuthFile(env)
 
 	type candidate struct {
 		identity   store.FactoryIdentity
@@ -88,13 +89,26 @@ func ReadFactoryActiveSession(env Env) *store.FactoryActiveSession {
 	}
 
 	if best == nil {
+		if authHash != "" {
+			return &store.FactoryActiveSession{
+				Source:         "auth_blob_hash",
+				AuthBlobSHA256: authHash,
+			}
+		}
 		return nil
 	}
 
 	// If the local auth file was replaced significantly after the freshest cache file
 	// was written, the user likely just switched accounts and the cache still reflects
-	// the previous session; wait for Factory to refresh its cache rather than misattributing.
+	// the previous session; fall back to matching the opaque auth blob SHA-256 rather than
+	// misattributing the stale cache identity.
 	if !authMtime.IsZero() && !best.observedAt.IsZero() && authMtime.After(best.observedAt.Add(factoryAuthSkew)) {
+		if authHash != "" {
+			return &store.FactoryActiveSession{
+				Source:         "auth_blob_hash",
+				AuthBlobSHA256: authHash,
+			}
+		}
 		return nil
 	}
 
@@ -108,10 +122,11 @@ func ReadFactoryActiveSession(env Env) *store.FactoryActiveSession {
 		obsISO = best.observedAt.UTC().Format(time.RFC3339)
 	}
 	return &store.FactoryActiveSession{
-		Identity:   best.identity,
-		Tier:       tier,
-		Source:     best.source,
-		ObservedAt: obsISO,
+		Identity:       best.identity,
+		Tier:           tier,
+		Source:         best.source,
+		ObservedAt:     obsISO,
+		AuthBlobSHA256: authHash,
 	}
 }
 

@@ -1,11 +1,12 @@
 package store
 
 const (
-	FactoryLocalID       = "droid" // Preserve old menu pins and cached local subscriptions.
-	FactoryStorageKey    = "factory.accounts.v1"
-	FactorySelectAuto    = "auto" // Explicit action value to re-enable auto-following the active local account.
-	FactoryFollowAuto    = ""
-	FactoryFollowManual  = "manual"
+	FactoryLocalID                 = "droid" // Preserve old menu pins and cached local subscriptions.
+	FactoryStorageKey              = "factory.accounts.v1"
+	FactorySelectAuto              = "auto" // Explicit action value to re-enable auto-following the active local account.
+	FactoryFollowAuto              = ""
+	FactoryFollowManual            = "manual"
+	FactoryUnmatchedBackupVaultKey = "factory_auth_snap:backup_last_unmatched"
 )
 
 type FactoryIdentity struct {
@@ -14,12 +15,13 @@ type FactoryIdentity struct {
 }
 
 // FactoryActiveSession holds non-secret metadata identifying the Factory account
-// currently active on this Mac (read strictly from non-Keychain local files or CLI whoami).
+// currently active on this Mac (read strictly from non-Keychain local files or opaque blob hash).
 type FactoryActiveSession struct {
-	Identity   FactoryIdentity `json:"identity"`
-	Tier       string          `json:"tier,omitempty"`
-	Source     string          `json:"source,omitempty"`
-	ObservedAt string          `json:"observedAt,omitempty"`
+	Identity       FactoryIdentity `json:"identity"`
+	Tier           string          `json:"tier,omitempty"`
+	Source         string          `json:"source,omitempty"`
+	ObservedAt     string          `json:"observedAt,omitempty"`
+	AuthBlobSHA256 string          `json:"authBlobSha256,omitempty"`
 }
 
 type FactoryAccount struct {
@@ -33,6 +35,8 @@ type FactoryAccount struct {
 	HistoryStandard []float64       `json:"historyStandard,omitempty"`
 	HistoryCore     []float64       `json:"historyCore,omitempty"`
 	HistoryAt       []string        `json:"historyAt,omitempty"`
+	HasLocalAuth    bool            `json:"hasLocalAuth,omitempty"`
+	AuthBlobSHA256  string          `json:"authBlobSha256,omitempty"`
 }
 
 type FactoryState struct {
@@ -69,4 +73,5 @@ func (s FactoryState) Clone() FactoryState {
 	return s
 }
 
-func FactoryVaultKey(accountID string) string { return "factory_key:" + accountID }
+func FactoryVaultKey(accountID string) string         { return "factory_key:" + accountID }
+func FactoryAuthSnapVaultKey(accountID string) string { return "factory_auth_snap:" + accountID }

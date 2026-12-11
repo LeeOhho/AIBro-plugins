@@ -50,11 +50,23 @@ func TestReadFactoryActiveSessionNonKeychainMetadata(t *testing.T) {
 	}
 
 	// 3. When auth.v2.loginkeychain is replaced >30s AFTER the caches were last written (just switched accounts):
-	//    must return nil instead of misattributing the stale previous session.
+	//    must NOT misattribute the stale previous session.
+	//    (a) Small dummy file (<16 bytes): returns nil.
 	freshLogin := now.Add(2 * time.Minute)
 	_ = os.Chtimes(kcPath, freshLogin, freshLogin)
 	if stale := ReadFactoryActiveSession(env); stale != nil {
-		t.Fatalf("expected nil when caches predate a newer re-login, got %+v", stale)
+		t.Fatalf("expected nil when caches predate a newer re-login with tiny auth file, got %+v", stale)
+	}
+	//    (b) Realistic encrypted blob (>=16 bytes): returns opaque AuthBlobSHA256 with empty Identity
+	//        so saved snapshots match immediately after a switch without touching feature-flags.json.
+	opaqueBlob := []byte("encrypted-droid-v2-blob-account-beta-0123456789")
+	if err := os.WriteFile(kcPath, opaqueBlob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(kcPath, freshLogin, freshLogin)
+	staleHash := ReadFactoryActiveSession(env)
+	if staleHash == nil || staleHash.Identity.UserID != "" || staleHash.Source != "auth_blob_hash" || staleHash.AuthBlobSHA256 != HashAuthBlob(opaqueBlob) {
+		t.Fatalf("expected opaque auth_blob_hash session with empty identity, got %+v", staleHash)
 	}
 
 	// 4. Once Factory refreshes org-managed-settings after the re-login, the new active account is detected.

@@ -2,12 +2,20 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
+	"aibro.plugins/ai-subscriptions/internal/localsubs"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
+
+var errFactoryBackupFailed = errors.New("factory outgoing snapshot backup failed")
 
 // Factory accounts and the last selected view share their own non-secret KV
 // document. Other subscriptions' background saves cannot overwrite it.
@@ -40,8 +48,16 @@ func (e *Engine) factoryCopy() store.FactoryState {
 	return e.state.Factory.Clone()
 }
 
+func (e *Engine) factoryNoticeWithTone(tone, zh, en string) {
+	e.setBanner(&statusBanner{Title: "Factory", Message: zh, MessageEn: en, Tone: tone})
+}
+
 func (e *Engine) factoryNotice(zh, en string) {
-	e.setBanner(&statusBanner{Title: "Factory", Message: zh, MessageEn: en, Tone: "warning"})
+	e.factoryNoticeWithTone("warning", zh, en)
+}
+
+func (e *Engine) factorySuccessNotice(zh, en string) {
+	e.factoryNoticeWithTone("success", zh, en)
 }
 
 func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actionPayload) {
@@ -50,12 +66,20 @@ func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actio
 		return
 	}
 	id := p.AccountID
-	if id == "" {
-		id = stringField(p.Values, "accountId")
+	if v := strings.TrimSpace(stringField(p.Values, "accountId")); v != "" {
+		id = v
 	}
 	switch action {
 	case "factory.add":
 		e.addFactory(ctx, p.Values)
+	case "factory.switchLocal":
+		e.switchFactoryLocal(ctx, id)
+	case "factory.captureCurrent":
+		e.captureCurrentFactoryLocal(ctx, id)
+	case "factory.bindLogin":
+		e.startBindFactoryLogin(ctx, id)
+	case "factory.cancelBind":
+		e.cancelBindFactoryLogin()
 	case "factory.select":
 		e.refreshFactoryLocalActive(true)
 		e.factoryMu.Lock()
@@ -105,11 +129,468 @@ func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actio
 		}
 	case "factory.refresh":
 		e.refreshFactoryLocalActive(true)
-		if id == store.FactoryLocalID {
+		if id == "all" {
+			accounts := e.factoryCopy().Accounts
+			e.launchBackground(func(bg context.Context) {
+				var wg sync.WaitGroup
+				for _, acc := range accounts {
+					accID := acc.ID
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						e.refreshFactoryAccount(bg, accID)
+					}()
+				}
+				wg.Wait()
+				e.refreshFactoryLocalActive(true)
+				e.pushLiveUpdates()
+			})
+		} else if id == store.FactoryLocalID {
 			e.launchBackground(func(bg context.Context) { e.RefreshSingleLocalSub(bg, store.FactoryLocalID) })
 		} else if id != "" {
 			e.launchBackground(func(bg context.Context) { e.refreshFactoryAccount(bg, id); e.pushLiveUpdates() })
 		}
+	}
+	e.pushLiveUpdates()
+}
+
+func (e *Engine) getFactoryEnv() localsubs.Env {
+	e.mu.RLock()
+	env := e.factoryEnv
+	e.mu.RUnlock()
+	return env
+}
+
+func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
+	if targetID == "" || targetID == store.FactoryLocalID {
+		return
+	}
+	e.refreshFactoryLocalActive(true)
+
+	e.factoryMu.Lock()
+	next := e.factoryCopy()
+	targetIdx := next.Index(targetID)
+	if targetIdx < 0 {
+		e.factoryMu.Unlock()
+		return
+	}
+	targetLabel := next.Accounts[targetIdx].Label
+	snapKey := store.FactoryAuthSnapVaultKey(targetID)
+	rawB64, exists, err := e.host.SecretGet(ctx, snapKey)
+	if err != nil {
+		e.factoryMu.Unlock()
+		e.factoryNotice("加密凭据仓暂不可用，未切换账号。", "Vault unavailable. Account was not switched.")
+		return
+	}
+	if !exists || strings.TrimSpace(rawB64) == "" {
+		if next.Accounts[targetIdx].HasLocalAuth || next.Accounts[targetIdx].AuthBlobSHA256 != "" {
+			next.Accounts[targetIdx].HasLocalAuth = false
+			next.Accounts[targetIdx].AuthBlobSHA256 = ""
+			_ = e.commitFactory(ctx, next)
+		}
+		e.factoryMu.Unlock()
+		e.factoryNotice(
+			fmt.Sprintf("「%s」尚未绑定登录快照，请先点击「绑定登录」。", targetLabel),
+			fmt.Sprintf("'%s' does not have a saved login snapshot yet. Click Bind Login first.", targetLabel),
+		)
+		return
+	}
+	targetBlob, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rawB64))
+	if err != nil || len(targetBlob) < 16 {
+		e.factoryMu.Unlock()
+		e.factoryNotice(
+			fmt.Sprintf("「%s」的登录快照无效，请重新绑定登录。", targetLabel),
+			fmt.Sprintf("Saved login snapshot for '%s' is invalid. Bind login again.", targetLabel),
+		)
+		return
+	}
+
+	env := e.getFactoryEnv()
+	diskActive := localsubs.ReadFactoryActiveSession(env)
+
+	outgoingIdx := -1
+	outgoingHash := ""
+	outgoingSaved := false
+
+	newHash, swapErr := localsubs.SwapDroidAuthSnapshot(env, targetBlob, func(prevBlob []byte) error {
+		if len(prevBlob) == 0 {
+			return nil
+		}
+		prevHash := localsubs.HashAuthBlob(prevBlob)
+		outIdx := -1
+		for i, acc := range next.Accounts {
+			if acc.AuthBlobSHA256 != "" && acc.AuthBlobSHA256 == prevHash {
+				outIdx = i
+				break
+			}
+		}
+		if outIdx < 0 && diskActive != nil && diskActive.Identity.UserID != "" {
+			if matched := matchFactoryAccountID(next.Accounts, diskActive.Identity); matched != "" {
+				outIdx = next.Index(matched)
+			}
+		}
+		if outIdx < 0 && next.LocalActive != nil && next.LocalActive.Identity.UserID != "" {
+			if matched := matchFactoryAccountID(next.Accounts, next.LocalActive.Identity); matched != "" {
+				outIdx = next.Index(matched)
+			}
+		}
+
+		prevB64 := base64.StdEncoding.EncodeToString(prevBlob)
+		saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		if outIdx >= 0 && next.Accounts[outIdx].ID != targetID {
+			if err := e.host.SecretSet(saveCtx, store.FactoryAuthSnapVaultKey(next.Accounts[outIdx].ID), prevB64); err != nil {
+				return fmt.Errorf("%w: %v", errFactoryBackupFailed, err)
+			}
+			outgoingIdx = outIdx
+			outgoingHash = prevHash
+			outgoingSaved = true
+		} else if outIdx < 0 {
+			// Live login belongs to an unmonitored/unidentified account: keep a safety backup before swapping.
+			if err := e.host.SecretSet(saveCtx, store.FactoryUnmatchedBackupVaultKey, prevB64); err != nil {
+				return fmt.Errorf("%w: %v", errFactoryBackupFailed, err)
+			}
+		}
+		return nil
+	})
+	if swapErr != nil {
+		e.factoryMu.Unlock()
+		switch {
+		case errors.Is(swapErr, localsubs.ErrFactoryAuthBusy):
+			e.factoryNotice("Droid 正在更新凭证，请稍后重试。", "Droid is currently updating credentials. Try again shortly.")
+		case errors.Is(swapErr, errFactoryBackupFailed):
+			e.factoryNotice("未能备份当前账号的加密登录，已取消切换以防登录丢失。", "Could not back up the current encrypted login. Switch was cancelled.")
+		case errors.Is(swapErr, localsubs.ErrFactoryAuthInvalid):
+			e.factoryNotice("目标登录快照无效，请重新绑定该账号登录。", "Target login snapshot is invalid. Bind the login again.")
+		default:
+			e.factoryNotice("切换本机 Droid 登录失败，当前账号未改动。", "Failed to switch local Droid login. Current account was kept.")
+		}
+		return
+	}
+
+	if outgoingSaved && outgoingIdx >= 0 && outgoingIdx < len(next.Accounts) {
+		next.Accounts[outgoingIdx].HasLocalAuth = true
+		next.Accounts[outgoingIdx].AuthBlobSHA256 = outgoingHash
+	}
+	next.Accounts[targetIdx].HasLocalAuth = true
+	next.Accounts[targetIdx].AuthBlobSHA256 = newHash
+	next.Selected = targetID
+	next.FollowMode = store.FactoryFollowAuto
+	committed := e.commitFactory(ctx, next)
+	e.factoryMu.Unlock()
+
+	e.refreshFactoryLocalActive(true)
+	e.mu.Lock()
+	e.factoryPopoverPinUntil = e.now().Add(factoryPopoverPinWindow)
+	e.mu.Unlock()
+
+	if !committed {
+		e.factoryNotice(
+			fmt.Sprintf("本机登录已切换为「%s」，但状态保存失败，请刷新重试。", targetLabel),
+			fmt.Sprintf("Switched local login to '%s', but saving plugin state failed.", targetLabel),
+		)
+		return
+	}
+	e.factorySuccessNotice(
+		fmt.Sprintf("已切换本机 Factory 账号为「%s」。新开 Droid CLI 即生效，已打开的会话退出重开即可。", targetLabel),
+		fmt.Sprintf("Switched local Factory account to '%s'. New Droid CLI sessions will use it (restart open sessions).", targetLabel),
+	)
+}
+
+func (e *Engine) captureCurrentFactoryLocal(ctx context.Context, accountID string) {
+	if accountID == "" || accountID == store.FactoryLocalID {
+		return
+	}
+	e.refreshFactoryLocalActive(true)
+
+	e.factoryMu.Lock()
+	e.mu.RLock()
+	view := resolveFactoryView(e.state, e.options, isEnglishLocale(e.locale))
+	e.mu.RUnlock()
+
+	next := e.factoryCopy()
+	idx := next.Index(accountID)
+	if idx < 0 {
+		e.factoryMu.Unlock()
+		return
+	}
+	if view.ActiveAccountID != accountID {
+		e.factoryMu.Unlock()
+		e.factoryNotice(
+			"仅可收录当前本机正在使用的 Factory 账号；其他账号请点击「绑定登录」。",
+			"Only the currently active local account can be captured directly. Use Bind Login for other accounts.",
+		)
+		return
+	}
+	label := next.Accounts[idx].Label
+	blob, hash, err := localsubs.CaptureDroidAuthSnapshot(e.getFactoryEnv())
+	if err != nil {
+		e.factoryMu.Unlock()
+		switch {
+		case errors.Is(err, localsubs.ErrFactoryAuthBusy):
+			e.factoryNotice("Droid 正在更新凭证，请稍后重试。", "Droid is currently updating credentials. Try again shortly.")
+		case errors.Is(err, localsubs.ErrFactoryAuthMissing):
+			e.factoryNotice("未找到本机 ~/.factory/auth.v2.loginkeychain，请先在 Droid CLI 登录。", "Local ~/.factory/auth.v2.loginkeychain was not found. Sign in with Droid CLI first.")
+		default:
+			e.factoryNotice("读取本机加密登录失败，请稍后重试。", "Failed to capture local encrypted login. Try again shortly.")
+		}
+		return
+	}
+	b64 := base64.StdEncoding.EncodeToString(blob)
+	if err := e.host.SecretSet(ctx, store.FactoryAuthSnapVaultKey(accountID), b64); err != nil {
+		e.factoryMu.Unlock()
+		e.factoryNotice("未能保存到加密凭据仓，请重试。", "Could not save snapshot to vault. Try again.")
+		return
+	}
+	next.Accounts[idx].HasLocalAuth = true
+	next.Accounts[idx].AuthBlobSHA256 = hash
+	committed := e.commitFactory(ctx, next)
+	e.factoryMu.Unlock()
+
+	e.refreshFactoryLocalActive(true)
+	if !committed {
+		e.factoryNotice("快照已写入凭据仓，但保存账号状态失败。", "Snapshot saved to vault, but saving account metadata failed.")
+		return
+	}
+	e.factorySuccessNotice(
+		fmt.Sprintf("已收录「%s」的加密登录快照，之后可一键切回该账号。", label),
+		fmt.Sprintf("Captured encrypted login snapshot for '%s'. You can switch back to it anytime.", label),
+	)
+}
+
+func (e *Engine) startBindFactoryLogin(ctx context.Context, accountID string) {
+	if accountID == "" || accountID == store.FactoryLocalID {
+		return
+	}
+	next := e.factoryCopy()
+	idx := next.Index(accountID)
+	if idx < 0 {
+		return
+	}
+	label := next.Accounts[idx].Label
+
+	e.mu.Lock()
+	if e.bindingFactoryID != "" {
+		e.mu.Unlock()
+		e.factoryNotice("已有账号正在等待终端登录，请先完成或取消当前绑定。", "Another account login binding is already in progress. Finish or cancel it first.")
+		return
+	}
+	launcher := e.factoryLoginLauncher
+	pollEvery := e.factoryBindPollEvery
+	timeout := e.factoryBindTimeout
+	runCtx := e.rootCtx
+	en := isEnglishLocale(e.locale)
+	e.mu.Unlock()
+
+	if launcher == nil {
+		e.factoryNotice("当前环境不支持启动终端登录。", "Terminal login launcher is unavailable.")
+		return
+	}
+	if pollEvery <= 0 {
+		pollEvery = 400 * time.Millisecond
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+
+	session, err := launcher(label, en)
+	if err != nil {
+		e.factoryNotice("无法打开终端启动 Droid 登录，请检查终端可用性后重试。", "Could not open Terminal for Droid login. Try again.")
+		return
+	}
+
+	bindCtx, bindCancel := context.WithTimeout(runCtx, timeout)
+	e.mu.Lock()
+	if e.bindingFactoryID != "" {
+		e.mu.Unlock()
+		bindCancel()
+		session.Cleanup()
+		e.factoryNotice("已有账号正在等待终端登录，请先完成或取消当前绑定。", "Another account login binding is already in progress.")
+		return
+	}
+	e.bindingFactoryID = accountID
+	e.bindCancel = bindCancel
+	e.bindSession = session
+	e.mu.Unlock()
+
+	e.factoryNoticeWithTone(
+		"accent",
+		fmt.Sprintf("已打开终端绑定「%s」：请按提示完成浏览器登录，然后在 Droid 内输入 /quit 自动收录加密快照。", label),
+		fmt.Sprintf("Opened Terminal for '%s': finish browser login, then type /quit in Droid to capture the encrypted snapshot.", label),
+	)
+
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		ticker := time.NewTicker(pollEvery)
+		defer ticker.Stop()
+		for {
+			if _, err := os.Stat(session.DoneMarker); err == nil {
+				e.finishBindFactoryLogin(runCtx, accountID, label, session)
+				return
+			}
+			select {
+			case <-bindCtx.Done():
+				e.clearBindSessionIfMatch(session)
+				session.Cleanup()
+				if errors.Is(bindCtx.Err(), context.DeadlineExceeded) {
+					e.factoryNotice(
+						fmt.Sprintf("绑定「%s」超时，已清理临时目录，可重新点击「绑定登录」。", label),
+						fmt.Sprintf("Binding '%s' timed out. Temporary directory cleaned up; click Bind Login to retry.", label),
+					)
+					e.pushLiveUpdates()
+				}
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+func (e *Engine) clearBindSessionIfMatch(session *localsubs.DroidLoginSession) {
+	var cancel context.CancelFunc
+	e.mu.Lock()
+	if e.bindSession == session {
+		cancel = e.bindCancel
+		e.bindingFactoryID = ""
+		e.bindCancel = nil
+		e.bindSession = nil
+	}
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (e *Engine) cancelBindFactoryLogin() {
+	e.mu.Lock()
+	cancel := e.bindCancel
+	sess := e.bindSession
+	hadBind := e.bindingFactoryID != ""
+	e.bindingFactoryID = ""
+	e.bindCancel = nil
+	e.bindSession = nil
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		sess.Cleanup()
+	}
+	if hadBind {
+		e.factoryNoticeWithTone("neutral", "已取消登录绑定。", "Login binding cancelled.")
+	}
+}
+
+func (e *Engine) finishBindFactoryLogin(runCtx context.Context, targetID, targetLabel string, session *localsubs.DroidLoginSession) {
+	defer session.Cleanup()
+	e.clearBindSessionIfMatch(session)
+
+	if session.MissingMarker != "" {
+		if _, err := os.Stat(session.MissingMarker); err == nil {
+			e.factoryNotice(
+				"未找到 droid CLI，请先安装 Factory Droid CLI 后再绑定登录。",
+				"droid CLI was not found. Install Factory Droid CLI and try again.",
+			)
+			e.pushLiveUpdates()
+			return
+		}
+	}
+
+	stagingEnv := localsubs.Env{
+		HomeDir: session.RootDir,
+		Getenv: func(k string) string {
+			if k == "FACTORY_HOME_OVERRIDE" {
+				return session.RootDir
+			}
+			return ""
+		},
+	}
+
+	blob, hash, err := localsubs.CaptureDroidAuthSnapshot(stagingEnv)
+	if err != nil {
+		if errors.Is(err, localsubs.ErrFactoryAuthMissing) {
+			e.factoryNoticeWithTone(
+				"neutral",
+				fmt.Sprintf("未检测到「%s」完成登录，已取消本次绑定。", targetLabel),
+				fmt.Sprintf("No completed login was detected for '%s'. Binding cancelled.", targetLabel),
+			)
+		} else {
+			e.factoryNotice(
+				fmt.Sprintf("读取「%s」的登录快照失败，请重试。", targetLabel),
+				fmt.Sprintf("Failed to read login snapshot for '%s'. Try again.", targetLabel),
+			)
+		}
+		e.pushLiveUpdates()
+		return
+	}
+
+	stagedSession := localsubs.ReadFactoryActiveSession(stagingEnv)
+
+	saveCtx, cancel := context.WithTimeout(runCtx, 8*time.Second)
+	defer cancel()
+
+	e.factoryMu.Lock()
+	next := e.factoryCopy()
+	targetIdx := next.Index(targetID)
+	if targetIdx < 0 {
+		e.factoryMu.Unlock()
+		e.pushLiveUpdates()
+		return
+	}
+
+	boundIdx := targetIdx
+	redirected := false
+	if stagedSession != nil && stagedSession.Identity.UserID != "" {
+		matchedID := matchFactoryAccountID(next.Accounts, stagedSession.Identity)
+		if matchedID == "" {
+			e.factoryMu.Unlock()
+			e.factoryNotice(
+				fmt.Sprintf("浏览器登录的 Factory 账号与「%s」不匹配，未保存快照。请确认浏览器登录对应账号后重试。", targetLabel),
+				fmt.Sprintf("Browser login belongs to an unmonitored Factory account instead of '%s'. Snapshot was not saved.", targetLabel),
+			)
+			e.pushLiveUpdates()
+			return
+		}
+		if matchedID != targetID {
+			if mIdx := next.Index(matchedID); mIdx >= 0 {
+				boundIdx = mIdx
+				redirected = true
+			}
+		}
+	}
+
+	boundID := next.Accounts[boundIdx].ID
+	boundLabel := next.Accounts[boundIdx].Label
+	b64 := base64.StdEncoding.EncodeToString(blob)
+	if err := e.host.SecretSet(saveCtx, store.FactoryAuthSnapVaultKey(boundID), b64); err != nil {
+		e.factoryMu.Unlock()
+		e.factoryNotice("未能保存加密登录快照到凭据仓，请重试。", "Could not save encrypted login snapshot to vault. Try again.")
+		e.pushLiveUpdates()
+		return
+	}
+	next.Accounts[boundIdx].HasLocalAuth = true
+	next.Accounts[boundIdx].AuthBlobSHA256 = hash
+	committed := e.commitFactory(saveCtx, next)
+	e.factoryMu.Unlock()
+
+	e.refreshFactoryLocalActive(true)
+	if !committed {
+		e.factoryNotice("登录快照已写入凭据仓，但账号状态保存失败。", "Login snapshot saved to vault, but saving account metadata failed.")
+	} else if redirected {
+		e.factoryNotice(
+			fmt.Sprintf("检测到浏览器登录的是「%s」而非「%s」，已更新「%s」的登录快照；绑定「%s」时请在浏览器切换账号或使用无痕窗口登录。", boundLabel, targetLabel, boundLabel, targetLabel),
+			fmt.Sprintf("Browser signed into '%s' instead of '%s'; updated '%s' snapshot. Switch accounts or use a private window to bind '%s'.", boundLabel, targetLabel, boundLabel, targetLabel),
+		)
+	} else {
+		e.factorySuccessNotice(
+			fmt.Sprintf("已绑定「%s」的加密登录快照，现在可一键点击「切换」。", boundLabel),
+			fmt.Sprintf("Bound encrypted login snapshot for '%s'. You can now click Switch.", boundLabel),
+		)
 	}
 	e.pushLiveUpdates()
 }
@@ -179,6 +660,13 @@ func (e *Engine) addFactory(ctx context.Context, values map[string]any) {
 }
 
 func (e *Engine) removeFactory(ctx context.Context, id string) {
+	e.mu.RLock()
+	isBinding := e.bindingFactoryID == id
+	e.mu.RUnlock()
+	if isBinding {
+		e.cancelBindFactoryLogin()
+	}
+
 	e.factoryMu.Lock()
 	defer e.factoryMu.Unlock()
 	next := e.factoryCopy()
@@ -192,6 +680,11 @@ func (e *Engine) removeFactory(ctx context.Context, id string) {
 		e.factoryNotice("无法更新加密凭据仓，账号已保留。", "Could not update the vault. The account was kept.")
 		return
 	}
+	snapKey := store.FactoryAuthSnapVaultKey(id)
+	snapVal, snapExists, snapErr := e.host.SecretGet(ctx, snapKey)
+	if snapErr == nil && snapExists {
+		_ = e.host.SecretDelete(ctx, snapKey)
+	}
 	next.Accounts = append(next.Accounts[:i], next.Accounts[i+1:]...)
 	if next.Selected == id {
 		next.Selected = ""
@@ -203,6 +696,9 @@ func (e *Engine) removeFactory(ctx context.Context, id string) {
 	if !e.commitFactory(ctx, next) {
 		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 		defer done()
+		if snapExists {
+			_ = e.host.SecretSet(cleanup, snapKey, snapVal)
+		}
 		if exists && e.host.SecretSet(cleanup, vaultKey, key) != nil {
 			e.factoryNotice("移除失败，原凭据未能恢复。", "Removal failed and the original key could not be restored.")
 		} else {
