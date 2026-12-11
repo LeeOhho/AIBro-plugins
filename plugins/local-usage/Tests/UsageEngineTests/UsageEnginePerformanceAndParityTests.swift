@@ -972,11 +972,18 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         for card in popKPIItems {
             XCTAssertNil(card["detail"], "Popover compact 3-row cards must omit detail to stay within one screen")
             XCTAssertNotNil(card["symbol"])
+            XCTAssertEqual((card["visual"] as? [String: Any])?["form"] as? String, "readout", "Both popover KPI cards must use symmetric readout form for v2.8.1 Row Weight Parity")
+            XCTAssertNil(card["progress"], "Symmetric readout popover KPI cards must omit progress tracks")
         }
         let popRows = try XCTUnwrap(popBlocks[3]["rows"] as? [[String: Any]])
-        XCTAssertLessThanOrEqual(popRows.count, 6, "Popover hierarchy must stay <= 6 rows for one-screen budget")
+        XCTAssertLessThanOrEqual(popRows.count, 5, "Popover hierarchy must stay <= 5 rows for constant one-screen height across periods")
         for row in popRows where (row["indentLevel"] as? Int) == 1 {
             XCTAssertNil(row["subtitle"], "Popover child rows must stay single-line (secondary metric in secondaryValue)")
+            XCTAssertNil(row["progress"], "Popover child rows must omit progress/wash bars to avoid narrow smudges")
+            XCTAssertEqual((row["visual"] as? [String: Any])?["form"] as? String, "readout")
+        }
+        if let overflowRow = popRows.first(where: { ($0["id"] as? String) == "tools-overflow" }) {
+            XCTAssertEqual(overflowRow["symbol"] as? String, "square.stack.3d.up", "tools-overflow must carry an SF Symbol so left text aligns with tool rows")
         }
 
         // 2. Three-state in-place morphing (same block ID `pop-hero` & `card-total`)
@@ -1005,7 +1012,8 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertEqual((kpis[1]["visual"] as? [String: Any])?["form"] as? String, "ring")
         XCTAssertEqual((kpis[1]["visual"] as? [String: Any])?["dialStyle"] as? String, "arc270")
         XCTAssertEqual((kpis[1]["visual"] as? [String: Any])?["cardLayout"] as? String, "split")
-        XCTAssertNotNil(kpis[2]["sparkline"], "Main page card-speed renders independent measured decode speed waveform")
+        XCTAssertNil(kpis[2]["sparkline"], "Main page card-speed must omit tall sparkline to maintain v2.8.1 KPI Row Weight Parity")
+        XCTAssertEqual((kpis[2]["visual"] as? [String: Any])?["form"] as? String, "readout")
 
         let modelRowsCollapsed = try XCTUnwrap(pageBlocks.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
         XCTAssertEqual(modelRowsCollapsed.count, 7, "8 models collapsed should show Top 6 + 1 expand toggle row")
@@ -1027,6 +1035,9 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let focusedBlocks = try XCTUnwrap(focusedPage["blocks"] as? [[String: Any]])
         let filterCallout = try XCTUnwrap(focusedBlocks.first { ($0["id"] as? String) == "page-tool-filter" })
         XCTAssertEqual((filterCallout["action"] as? [String: Any])?["id"] as? String, "filter.clear")
+        let focusedKPIs = try XCTUnwrap(focusedBlocks.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])
+        let focusedTotalDetail = try XCTUnwrap(focusedKPIs[0]["detail"] as? String)
+        XCTAssertFalse(focusedTotalDetail.contains("of total"), "Focused card-total detail must not repeat share already shown in badge")
 
         // 5. Menu bar smart model shortening & scanning pulse
         XCTAssertEqual(UsageDeclarativePresenter.shortModelName("claude-opus-4-5-20251101"), "opus-4-5")
@@ -1419,15 +1430,15 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertEqual(blocksV28.map { $0["id"] as? String }, [
             "usage-window-actions",
             "page-bento-kpis",
-            "page-trend-bars",
-            "page-token-composition",
+            "page-trend-bars-90d",
+            "page-token-composition-90d",
             "page-activity-heatmap",
             "page-magpie-models",
             "page-tools-hierarchy",
         ])
 
         // 3a. Verify 90d raw-scale skyline bars + short non-truncating valueText + benchmark
-        let barsBlock = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-trend-bars" })
+        let barsBlock = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-trend-bars-90d" })
         let barItems = try XCTUnwrap(barsBlock["items"] as? [[String: Any]])
         XCTAssertEqual(barItems.count, 90)
         for bar in barItems {
@@ -1445,32 +1456,148 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertNotNil(barScale["benchmark"] as? Double)
 
         // 3b. Verify Token Composition sums strictly to total tokens with series1...series5
-        let compBlock = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-token-composition" })
+        // On Host v2.8.1+ (`supportsFiveColumnComposition == true`), all 5 non-zero segments emit independently;
+        // on Host v2.8.0 (`supportsFiveColumnComposition == false`), output + reasoning merge to <= 4 segments.
+        let compBlock = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-token-composition-90d" })
         XCTAssertEqual(compBlock["type"] as? String, "composition")
         let segments = try XCTUnwrap(compBlock["segments"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(segments.count, 4)
+        XCTAssertEqual(segments.count, 5, "v2.8.1+ must emit all 5 non-zero token composition segments independently")
         let segmentSum = segments.reduce(0.0) { $0 + (($1["value"] as? Double) ?? 0) }
         XCTAssertEqual(segmentSum, Double(summary90Reader.totalTokens.total), accuracy: 1.0, "Composition segments must sum strictly to total tokens")
         XCTAssertTrue(segments.allSatisfy { ($0["series"] as? String)?.hasPrefix("series") == true })
 
-        // 3c. Verify 91-day Activity Heatmap block
+        let capsV280 = UsageHostCapabilities.resolve(
+            hostCapabilities: ["ui.bars", "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.heatmap"],
+            hostVersion: "2.8.0"
+        )
+        XCTAssertFalse(capsV280.supportsFiveColumnComposition)
+        let capsV281 = UsageHostCapabilities.resolve(
+            hostCapabilities: ["ui.bars", "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.heatmap"],
+            hostVersion: "2.8.1"
+        )
+        XCTAssertTrue(capsV281.supportsFiveColumnComposition)
+        let pageV280 = UsageDeclarativePresenter.pageDocument(
+            summary: summary90Reader,
+            locale: "zh-Hans",
+            heatmapDays: heatmapReader,
+            capabilities: capsV280
+        )
+        let compV280 = try XCTUnwrap((pageV280["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-token-composition-90d" })
+        XCTAssertEqual((compV280["segments"] as? [[String: Any]])?.count, 4, "v2.8.0 must merge output + reasoning into 4 columns")
+
+        // 3c. Verify 91-day Activity Heatmap block appears on 30d/90d and is omitted on 24h/7d
         let hmBlock = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-activity-heatmap" })
         XCTAssertEqual(hmBlock["type"] as? String, "heatmap")
         XCTAssertEqual(hmBlock["columns"] as? Int, 13)
         XCTAssertEqual(hmBlock["rows"] as? Int, 7)
         let hmCells = try XCTUnwrap(hmBlock["cells"] as? [[String: Any]])
         XCTAssertEqual(hmCells.count, 91)
+        let hmSubtitle = try XCTUnwrap(hmBlock["subtitle"] as? String)
+        let hmSummary = try XCTUnwrap(hmBlock["summary"] as? String)
+        XCTAssertFalse(hmSubtitle.contains(hmSummary), "Heatmap subtitle must not duplicate summary legend text")
+        XCTAssertTrue(hmSubtitle.contains("活跃日均"), "Heatmap subtitle should surface active-day average")
 
-        // 3d. Verify card-speed raw tok/s curve + wash list rows + semantic model IDs
+        let summary24ForHeatmap = try await reader.dashboardSummary(window: .hours24, now: now)
+        let page24V28 = UsageDeclarativePresenter.pageDocument(
+            summary: summary24ForHeatmap,
+            locale: "zh-Hans",
+            heatmapDays: heatmapReader,
+            capabilities: .v28Full
+        )
+        let blocks24V28 = try XCTUnwrap(page24V28["blocks"] as? [[String: Any]])
+        XCTAssertFalse(blocks24V28.contains { ($0["id"] as? String) == "page-activity-heatmap" }, "24h window must omit 13-week heatmap to keep payload compact and focused")
+
+        let summary30ForLabels = try await reader.dashboardSummary(window: .days30, now: now)
+        XCTAssertTrue(summary30ForLabels.trendBuckets.allSatisfy { $0.label.contains("/") }, "30d X-axis labels must use unified M/d format matching 7d & 90d")
+        let page30V28 = UsageDeclarativePresenter.pageDocument(
+            summary: summary30ForLabels,
+            locale: "zh-Hans",
+            heatmapDays: heatmapReader,
+            capabilities: .v28Full
+        )
+        XCTAssertTrue(((page30V28["blocks"] as? [[String: Any]]) ?? []).contains { ($0["id"] as? String) == "page-activity-heatmap" }, "30d window must include 13-week heatmap")
+
+        // 3d. Verify card-speed Row Weight Parity readout + peak detail + wash list rows + semantic model IDs
         let kpisV28 = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])
         let speedVisual = try XCTUnwrap(kpisV28[2]["visual"] as? [String: Any])
-        let speedScale = try XCTUnwrap(speedVisual["scale"] as? [String: Any])
-        XCTAssertEqual(speedScale["mode"] as? String, "raw")
-        XCTAssertEqual(speedScale["unit"] as? String, "tok/s")
-        XCTAssertEqual(speedVisual["curveStyle"] as? String, "smooth")
+        XCTAssertEqual(speedVisual["form"] as? String, "readout")
+        XCTAssertNil(kpisV28[2]["sparkline"], "card-speed must omit tall sparkline so all 3 KPI cards keep equal natural height")
+        let speedDetail = try XCTUnwrap(kpisV28[2]["detail"] as? String)
+        XCTAssertTrue(speedDetail.contains("次计时"), "card-speed detail should display timed sample count: '\(speedDetail)'")
         let modelRowsV28 = try XCTUnwrap(blocksV28.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
         XCTAssertTrue((modelRowsV28[0]["id"] as? String)?.hasPrefix("model::") == true)
         XCTAssertEqual((modelRowsV28[0]["visual"] as? [String: Any])?["form"] as? String, "wash")
+
+        // 3e. Verify v1.3.1 helpers: tabular 1-decimal Billion formatting, hostAutoRefreshesPopoverAfterAction,
+        // focused empty-state filter.clear recovery, and >5 collapsible tool list
+        XCTAssertEqual(UsageDeclarativePresenter.formatCompactTokens(3_000_000_000), "3.0B")
+        XCTAssertEqual(UsageDeclarativePresenter.formatCompactTokens(5_840_000_000), "5.8B")
+        XCTAssertTrue(UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: "2.8.1"))
+        XCTAssertTrue(UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: "2.7.3"))
+        XCTAssertFalse(UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: "2.7.2"))
+        XCTAssertFalse(UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: nil))
+
+        let focusedEmptySummary = UsageDashboardSummary(
+            window: .hours24,
+            sourceFilter: .claudeCode,
+            generatedAt: now,
+            dataRevision: 1,
+            totalTokens: UsageTokens(input: 0, output: 0, cacheRead: 0, cacheWrite: 0),
+            allToolsGrandTotal: summary24ForHeatmap.totalTokens.total,
+            totalRequests: 0,
+            overallSpeed: nil,
+            trendBuckets: summary24ForHeatmap.trendBuckets,
+            models: [],
+            tools: summary24ForHeatmap.tools,
+            sources: summary24ForHeatmap.sources,
+            roots: []
+        )
+        let focusedEmptyPage = UsageDeclarativePresenter.pageDocument(summary: focusedEmptySummary, locale: "zh-Hans")
+        let emptyBlock = try XCTUnwrap((focusedEmptyPage["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-empty" })
+        XCTAssertEqual((emptyBlock["action"] as? [String: Any])?["id"] as? String, "filter.clear", "Focused empty state must provide filter.clear recovery action")
+
+        let syntheticTools: [UsageToolGroupRow] = [
+            .codex, .claudeCode, .zcode, .gemini, .pi, .opencode, .kiro
+        ].enumerated().map { idx, src in
+            UsageToolGroupRow(
+                source: src,
+                tokens: UsageTokens(input: Int64(7 - idx) * 100_000, output: 10_000, cacheRead: 50_000, cacheWrite: 0),
+                requests: 10,
+                models: []
+            )
+        }
+        let manyToolsSummary = UsageDashboardSummary(
+            window: .days90,
+            sourceFilter: .kiro,
+            generatedAt: now,
+            dataRevision: 1,
+            totalTokens: UsageTokens(input: 2_800_000, output: 70_000, cacheRead: 350_000, cacheWrite: 0),
+            allToolsGrandTotal: 3_220_000,
+            totalRequests: 70,
+            overallSpeed: nil,
+            trendBuckets: summary90Reader.trendBuckets,
+            models: summary90Reader.models,
+            tools: syntheticTools,
+            hasProjects: true,
+            sources: summary90Reader.sources,
+            roots: []
+        )
+        let collapsedToolsPage = UsageDeclarativePresenter.pageDocument(
+            summary: manyToolsSummary,
+            locale: "zh-Hans",
+            toolsExpanded: false
+        )
+        let collapsedToolRows = try XCTUnwrap((collapsedToolsPage["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-tools-hierarchy" }?["rows"] as? [[String: Any]])
+        XCTAssertEqual(collapsedToolRows.count, 7, "7 tools collapsed = 5 tool rows (including focused #7) + 1 toggle + 1 projects switch")
+        XCTAssertTrue(collapsedToolRows.contains { ($0["id"] as? String) == "tool-summary-kiro" }, "Focused tool ranked >5 must remain visible when collapsed")
+        XCTAssertTrue(collapsedToolRows.contains { ($0["id"] as? String) == "tools-toggle-expand" })
+        let expandedToolsPage = UsageDeclarativePresenter.pageDocument(
+            summary: manyToolsSummary,
+            locale: "zh-Hans",
+            toolsExpanded: true
+        )
+        let expandedToolRows = try XCTUnwrap((expandedToolsPage["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-tools-hierarchy" }?["rows"] as? [[String: Any]])
+        XCTAssertEqual(expandedToolRows.count, 9, "7 tools expanded = 7 tool rows + 1 collapse toggle + 1 projects switch")
 
         // 4. Verify menu bar `decode_speed` mode & concentric dual-arc `secondaryGaugeFraction`
         let summary24 = try await reader.dashboardSummary(window: .hours24, now: now)
@@ -1495,8 +1622,8 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertFalse(blocksLegacy.contains { ($0["type"] as? String) == "heatmap" })
         let kpisLegacy = try XCTUnwrap(blocksLegacy.first { ($0["id"] as? String) == "page-bento-kpis" }?["items"] as? [[String: Any]])
         XCTAssertEqual((kpisLegacy[1]["visual"] as? [String: Any])?["form"] as? String, "track")
-        let speedSparkLegacy = try XCTUnwrap(kpisLegacy[2]["sparkline"] as? [Double])
-        XCTAssertTrue(speedSparkLegacy.allSatisfy { $0 >= 0 && $0 <= 1 })
+        XCTAssertNil(kpisLegacy[2]["sparkline"], "Legacy card-speed also stays readout for KPI row height parity")
+        XCTAssertEqual((kpisLegacy[2]["visual"] as? [String: Any])?["form"] as? String, "readout")
         let modelRowsLegacy = try XCTUnwrap(blocksLegacy.first { ($0["id"] as? String) == "page-magpie-models" }?["rows"] as? [[String: Any]])
         XCTAssertNil(modelRowsLegacy[0]["visual"], "Legacy host must not receive v2.8 wash visual override")
 

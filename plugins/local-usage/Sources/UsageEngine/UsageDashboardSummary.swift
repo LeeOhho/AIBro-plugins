@@ -394,8 +394,8 @@ extension UsageDatabase {
                 let y = comps.year ?? 1970
                 let m = comps.month ?? 1
                 let d = comps.day ?? 1
-                let label = (dayCount == 30) ? String(format: "%02d", d) : String(format: "%d/%d", m, d)
-                let tip = String(format: "%02d-%02d", m, d)
+                let label = String(format: "%d/%d", m, d)
+                let tip = label
                 buckets.append(UsageTrendBucket(start: day, label: label, tooltipPrefix: tip))
                 dayStarts.append(day.timeIntervalSince1970)
                 dayKeys.append(String(format: "%04d-%02d-%02d", y, m, d))
@@ -669,7 +669,9 @@ extension UsageDatabase {
         var result = DashboardSpeedTelemetry()
         var trendBuckets: [String: SpeedBucket] = [:]
         var samplePoints: [UsageSpeedTrendPoint] = []
+        samplePoints.reserveCapacity(64)
         var dayCursor = 0
+        let hourKeys = (0..<24).map { String(format: "%02d", $0) }
 
         func accumulateSummary(
             source: String,
@@ -750,7 +752,7 @@ extension UsageDatabase {
             let label: String
             if window == .hours24 {
                 let idx = min(23, max(0, Int(floor((ts - rolling24StartTs) / 3_600.0))))
-                key = String(format: "%02d", idx)
+                key = hourKeys[idx]
                 if idx < hourLabels.count {
                     let full = hourLabels[idx]
                     label = full.count >= 5 ? String(full.prefix(5)) : full

@@ -167,6 +167,7 @@ private actor LocalUsageCoordinator {
     private var activeWindow: UsageDashboardWindow = .hours24
     private var focusedTool: UsageSource?
     private var modelsExpanded = false
+    private var toolsExpanded = false
     private var distributionMode: UsageDistributionMode = .tools
     /// Remembered in the plugin's own data directory: plugin-visual-spec §4.1.3
     /// forbids exposing the period as an optionsSchema default, so the in-page
@@ -184,6 +185,7 @@ private actor LocalUsageCoordinator {
     private var lastInvalidateAt: Date = .distantPast
     private var hadPendingSources = false
     private var hasPushedInitial = false
+    private var initialMenuBarTask: Task<Void, Never>?
     private var backgroundLoop: Task<Void, Never>?
     private var isShuttingDown = false
     private var nextHostRequestSeq: Int64 = 0
@@ -757,6 +759,8 @@ private actor LocalUsageCoordinator {
         prewarmTask = nil
         completedLockTask?.cancel()
         completedLockTask = nil
+        initialMenuBarTask?.cancel()
+        initialMenuBarTask = nil
         backgroundLoop?.cancel()
         backgroundLoop = nil
         let pending = pendingHostResponses
@@ -852,9 +856,10 @@ private actor LocalUsageCoordinator {
                     "level": "info",
                     "message": "AI 用量 v\(kPluginVersion) 已就绪（默认窗口：\(activeWindow.rawValue)）",
                 ])
-                if let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil) {
-                    pushMenuBarAndInvalidate(target: "all", summary: summary, forceMenuBar: true)
-                }
+                // Do NOT synchronously query SQLite or emit `host.ui.invalidate("all")` during handshake:
+                // the host immediately issues `popover.render` / `page.render` / `menubar.render`, so staying
+                // non-blocking cuts cold-start first-paint latency and eliminates a redundant 180ms second fade-in.
+                scheduleInitialMenuBarPushIfNeeded(monitor: owner)
                 scheduleSiblingWindowPrewarm()
                 startSchedulerOrFallbackLoop()
 
@@ -871,6 +876,8 @@ private actor LocalUsageCoordinator {
                     scanState: scanState
                 )
                 lastMenuBarSignature = UsageDeclarativePresenter.menuBarSignature(for: payload)
+                lastPushedRevision = summary.dataRevision
+                hasPushedInitial = true
                 writer.writeResponse(id: id, result: payload)
 
             case "popover.render":
@@ -902,13 +909,15 @@ private actor LocalUsageCoordinator {
                     includeProjects: distributionMode == .projects
                 )
                 let caps = resolvedHostCapabilities()
-                let heatmapDays = await cachedHeatmap(monitor: owner, source: focusedTool)
+                let needsHeatmap = (activeWindow == .days30 || activeWindow == .days90)
+                let heatmapDays = needsHeatmap ? await cachedHeatmap(monitor: owner, source: focusedTool) : []
                 let doc = UsageDeclarativePresenter.pageDocument(
                     summary: summary,
                     locale: locale,
                     supportsBarsBlock: caps.supportsBarsBlock,
                     isRefreshing: isRefreshing,
                     modelsExpanded: modelsExpanded,
+                    toolsExpanded: toolsExpanded,
                     distributionMode: distributionMode,
                     scanState: scanState,
                     heatmapDays: heatmapDays,
@@ -998,34 +1007,56 @@ private actor LocalUsageCoordinator {
         }
     }
 
+    private func scheduleInitialMenuBarPushIfNeeded(monitor: UsageMonitor) {
+        initialMenuBarTask?.cancel()
+        initialMenuBarTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            await self.pushInitialMenuBarIfUnrendered(monitor: monitor)
+        }
+    }
+
+    private func pushInitialMenuBarIfUnrendered(monitor: UsageMonitor) async {
+        guard !isShuttingDown, !hasPushedInitial else { return }
+        if let summary = try? await cachedSummary(monitor: monitor, window: activeWindow, source: nil) {
+            pushMenuBarIfChanged(summary: summary, force: true)
+        }
+    }
+
     private func handlePageAction(
         actionID: String,
         monitor: UsageMonitor
     ) async throws -> [String: Any] {
-        var invalidatePopover = false
+        var windowChanged = false
         switch actionID {
         case "window.24h":
             activeWindow = .hours24
             modelsExpanded = false
+            toolsExpanded = false
             persistPreferences()
-            invalidatePopover = true
+            windowChanged = true
         case "window.7d":
             activeWindow = .days7
             modelsExpanded = false
+            toolsExpanded = false
             persistPreferences()
-            invalidatePopover = true
+            windowChanged = true
         case "window.30d":
             activeWindow = .days30
             modelsExpanded = false
+            toolsExpanded = false
             persistPreferences()
-            invalidatePopover = true
+            windowChanged = true
         case "window.90d":
             activeWindow = .days90
             modelsExpanded = false
+            toolsExpanded = false
             persistPreferences()
-            invalidatePopover = true
+            windowChanged = true
         case "models.toggleExpand":
             modelsExpanded.toggle()
+        case "tools.toggleExpand":
+            toolsExpanded.toggle()
         case "distribution.projects":
             distributionMode = .projects
             persistPreferences()
@@ -1047,9 +1078,15 @@ private actor LocalUsageCoordinator {
             break
         }
 
-        if invalidatePopover {
+        if windowChanged {
             let popSummary = try await cachedSummary(monitor: monitor, window: activeWindow, source: nil)
-            pushMenuBarAndInvalidate(target: "popover", summary: popSummary)
+            // Host v2.7.3+ automatically increments `popoverRevisions` on `page.action` return;
+            // skip emitting a redundant `host.ui.invalidate("popover")` that caused a second 180ms-delayed render.
+            if UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: hostVersion) {
+                pushMenuBarIfChanged(summary: popSummary)
+            } else {
+                pushMenuBarAndInvalidate(target: "popover", summary: popSummary)
+            }
         }
         let pageSummary = try await cachedSummary(
             monitor: monitor,
@@ -1058,13 +1095,15 @@ private actor LocalUsageCoordinator {
             includeProjects: distributionMode == .projects
         )
         let caps = resolvedHostCapabilities()
-        let heatmapDays = await cachedHeatmap(monitor: monitor, source: focusedTool)
+        let needsHeatmap = (activeWindow == .days30 || activeWindow == .days90)
+        let heatmapDays = needsHeatmap ? await cachedHeatmap(monitor: monitor, source: focusedTool) : []
         return UsageDeclarativePresenter.pageDocument(
             summary: pageSummary,
             locale: locale,
             supportsBarsBlock: caps.supportsBarsBlock,
             isRefreshing: isRefreshing,
             modelsExpanded: modelsExpanded,
+            toolsExpanded: toolsExpanded,
             distributionMode: distributionMode,
             scanState: scanState,
             heatmapDays: heatmapDays,

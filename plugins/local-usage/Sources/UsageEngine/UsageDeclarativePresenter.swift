@@ -31,6 +31,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
     public var supportsChartStyles: Bool
     public var supportsChartRawScale: Bool
     public var supportsComposition: Bool
+    public var supportsFiveColumnComposition: Bool
     public var supportsHeatmap: Bool
     public var supportsMirrorTrace: Bool
 
@@ -40,6 +41,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
         supportsChartStyles: Bool = true,
         supportsChartRawScale: Bool = true,
         supportsComposition: Bool = true,
+        supportsFiveColumnComposition: Bool = true,
         supportsHeatmap: Bool = true,
         supportsMirrorTrace: Bool = true
     ) {
@@ -48,6 +50,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
         self.supportsChartStyles = supportsChartStyles
         self.supportsChartRawScale = supportsChartRawScale
         self.supportsComposition = supportsComposition
+        self.supportsFiveColumnComposition = supportsFiveColumnComposition
         self.supportsHeatmap = supportsHeatmap
         self.supportsMirrorTrace = supportsMirrorTrace
     }
@@ -60,6 +63,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
         supportsChartStyles: false,
         supportsChartRawScale: false,
         supportsComposition: false,
+        supportsFiveColumnComposition: false,
         supportsHeatmap: false,
         supportsMirrorTrace: false
     )
@@ -71,6 +75,8 @@ public struct UsageHostCapabilities: Equatable, Sendable {
             supportsChartStyles: hostCapabilities.contains("ui.chartStyles"),
             supportsChartRawScale: hostCapabilities.contains("ui.chartRawScale"),
             supportsComposition: hostCapabilities.contains("ui.composition"),
+            supportsFiveColumnComposition: hostCapabilities.contains("ui.composition")
+                && UsageDeclarativePresenter.isHostVersionAtLeast(hostVersion, major: 2, minor: 8, patch: 1),
             supportsHeatmap: hostCapabilities.contains("ui.heatmap"),
             supportsMirrorTrace: hostCapabilities.contains("ui.mirrorTrace")
         )
@@ -97,29 +103,51 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 }
 
 /// Builds Host-First native declarative documents (`PluginPageDocument`, `PluginPopoverDocument`, `PluginMenuBarPayload`)
-/// for `com.aibro.plugin.local-usage` (AI 用量 v1.2.2):
-/// - Strict Direction A (Host v2.7.1 `ui.activityState` + v1.4.0 `ui.visual` + `unit` optical splitting).
-/// - 380pt Popover fits within v2.7.1 quantitative one-screen budget (~251pt core < 272pt preview, ~456pt total <= 460pt):
-///   pure 3-way window rail -> 3-state morphing `pop-hero` (`state: running/done`, `log1p` dual-track I/O sparkline)
-///   -> 2 compact 3-row Bento cards (zero `detail`, `readout` speed card so `pop-hero` stays the sole popover sparkline)
-///   -> single-line `indentLevel: 1` tool->model tree (<= 6 rows).
-/// - 758pt+ Main Page: zero `headerActions` -> 3-way window rail -> optional focused-tool banner ->
-///   3 distinct Bento KPI cards (`readout`/scan `segments:16` + `state`, `track`, independent speed `sparkline`) ->
-///   VU trend `bars` (equal 60m rolling 24h buckets, single Signal Orange peak + average anchor) ->
-///   collapsible Top-6 compact models (closed tail accounting >20) -> click-to-focus Tools / Projects switch.
+/// for `com.aibro.plugin.local-usage` (AI 用量 v1.3.1):
+/// - Strict Direction A & Host v2.8.1 Five Visual Mother Principles (Row Weight Parity, Zero Visual Smudges, 5-Column Composition).
+/// - 380pt Popover fits comfortably within one-screen budget (zero resize bounce across 24h/7d/30d/90d):
+///   4-way window rail -> 3-state morphing `pop-hero` (raw smooth curve + hover probe)
+///   -> 2 symmetric `readout` Bento KPI cards (cache hit + decode speed, zero detail)
+///   -> strictly <= 5 clean readout rows of tool->model tree with symbol-aligned overflow.
+/// - Main Page: zero `headerActions` -> 4-way window rail -> optional focused-tool banner ->
+///   3 equal-height Bento KPI cards (`readout`, `ring/arc270/split`, `readout` speed with peak/samples) ->
+///   raw-scale skyline trend `bars` (unified `M/d` dates) -> 5-column `composition` (v2.8.1+) ->
+///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.3.0"
+    public static let pluginVersion = "1.3.1"
 
-    /// Host v1.3.0+ renders native 24pt indented tree rows with a 6pt dot when `indentLevel >= 1`.
-    public static func supportsHierarchicalListRows(hostVersion: String?) -> Bool {
+    /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
+    public static func isHostVersionAtLeast(
+        _ hostVersion: String?,
+        major: Int,
+        minor: Int,
+        patch: Int = 0,
+        defaultIfUnknown: Bool = false
+    ) -> Bool {
         guard let raw = hostVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return true
+            return defaultIfUnknown
         }
         let core = raw.split(separator: "-", maxSplits: 1).first.map(String.init) ?? raw
         let parts = core.split(separator: ".").compactMap { Int($0) }
-        guard parts.count >= 2 else { return true }
-        return parts[0] > 1 || (parts[0] == 1 && parts[1] >= 3)
+        guard parts.count >= 2 else { return defaultIfUnknown }
+        let hMajor = parts[0]
+        let hMinor = parts[1]
+        let hPatch = parts.count >= 3 ? parts[2] : 0
+        if hMajor != major { return hMajor > major }
+        if hMinor != minor { return hMinor > minor }
+        return hPatch >= patch
+    }
+
+    /// Host v1.3.0+ renders native 24pt indented tree rows with a 6pt dot when `indentLevel >= 1`.
+    public static func supportsHierarchicalListRows(hostVersion: String?) -> Bool {
+        isHostVersionAtLeast(hostVersion, major: 1, minor: 3, patch: 0, defaultIfUnknown: true)
+    }
+
+    /// Host v2.7.3+ automatically increments `popoverRevisions` when `page.action` returns, so
+    /// plugins should skip emitting a redundant `host.ui.invalidate(target: "popover")`.
+    public static func hostAutoRefreshesPopoverAfterAction(hostVersion: String?) -> Bool {
+        isHostVersionAtLeast(hostVersion, major: 2, minor: 7, patch: 3, defaultIfUnknown: false)
     }
 
     // MARK: - Formatting & Normalization
@@ -131,7 +159,9 @@ public enum UsageDeclarativePresenter {
             let b = value / 1_000_000_000.0
             if b >= 100 { return String(format: "%.0fB", b) }
             if b >= 10 { return String(format: "%.1fB", b) }
-            return trimTrailingZero(String(format: hero ? "%.2f" : "%.1f", b)) + "B"
+            if hero { return trimTrailingZero(String(format: "%.2f", b)) + "B" }
+            // Keep 1 decimal place for 1.0B–9.9B in tabular columns so `5.8B`, `2.4B`, `3.0B` align cleanly.
+            return String(format: "%.1fB", b)
         }
         if value >= 1_000_000 {
             let m = value / 1_000_000.0
@@ -490,14 +520,13 @@ public enum UsageDeclarativePresenter {
         return parts.joined(separator: " · ")
     }
 
-    // MARK: - Compact One-Screen Tool -> Model Hierarchy (Popover, Strictly <= 6 Single-Line Rows)
+    // MARK: - Compact One-Screen Tool -> Model Hierarchy (Popover, Strictly <= 5 Clean Rows)
 
     private static func buildPopoverToolModelRows(
         tools: [UsageToolGroupRow],
         grandTotal: Int64,
         locale: String,
-        supportsRowIndent: Bool,
-        supportsWash: Bool
+        supportsRowIndent: Bool
     ) -> [[String: Any]] {
         guard !tools.isEmpty else { return [] }
 
@@ -506,21 +535,26 @@ public enum UsageDeclarativePresenter {
         let overflowTools: [UsageToolGroupRow]
 
         if tools.count == 1 {
+            // 1 tool + up to 3 models (+ optional 1 "more models" row) => strictly <= 5 rows.
             visibleTools = [tools[0]]
-            perToolModelCaps = [4]
+            perToolModelCaps = [3]
             overflowTools = []
         } else if tools.count == 2 {
+            // 2 tools + up to 3 models => strictly <= 5 rows (consistent height across all periods).
             visibleTools = Array(tools.prefix(2))
-            perToolModelCaps = [2, 2]
+            if tools[0].models.count <= 1 {
+                perToolModelCaps = [1, 2]
+            } else {
+                perToolModelCaps = [2, 1]
+            }
             overflowTools = []
         } else {
-            // Top 2 tools + 1 aggregated overflow row => strictly <= 6 rows total.
+            // Top 2 tools (1 top model each) + 1 aligned overflow row => constant 5 rows across 7d/30d/90d.
             visibleTools = Array(tools.prefix(2))
-            perToolModelCaps = [2, 1]
+            perToolModelCaps = [1, 1]
             overflowTools = Array(tools.dropFirst(2))
         }
 
-        let maxModelTotal = visibleTools.flatMap(\.models).map(\.tokens.total).max() ?? 1
         var rows: [[String: Any]] = []
 
         for (toolIndex, tool) in visibleTools.enumerated() {
@@ -547,20 +581,17 @@ public enum UsageDeclarativePresenter {
                 } else {
                     secondaryText = formatShare(modelRow.tokens.total, of: grandTotal)
                 }
-                // Single-line compact child row (NO subtitle) so popover stays within one screen.
-                var childRow: [String: Any] = [
+                // Pure single-line readout child row in 380pt popover: avoids narrow wash smudges behind
+                // the first letter of low-share models and keeps popover comfortably <= 460pt.
+                rows.append([
                     "id": "tool-\(tool.source.rawValue)-model::\(modelRow.model)",
                     "title": supportsRowIndent ? modelRow.model : "↳ \(modelRow.model)",
                     "secondaryValue": secondaryText,
                     "value": formatCompactTokens(modelRow.tokens.total),
                     "badgeTone": isLeaderModel ? "accent" : "neutral",
-                    "progress": relativeProgress(modelRow.tokens.total, maxTotal: maxModelTotal),
+                    "visual": ["form": "readout"],
                     "indentLevel": 1,
-                ]
-                if supportsWash {
-                    childRow["visual"] = ["form": "wash"]
-                }
-                rows.append(childRow)
+                ])
             }
 
             if tools.count == 1 {
@@ -585,8 +616,10 @@ public enum UsageDeclarativePresenter {
             let label = overflowTools.count == 1
                 ? t("其余 1 个工具（\(firstExtra)）", "1 more tool (\(firstExtra))", locale: locale)
                 : t("其余 \(overflowTools.count) 个工具（\(firstExtra) 等）", "\(overflowTools.count) more tools (\(firstExtra)…)", locale: locale)
+            // Explicit SF Symbol keeps left text column strictly aligned with parent tools above.
             rows.append([
                 "id": "tools-overflow",
+                "symbol": "square.stack.3d.up",
                 "title": label,
                 "secondaryValue": formatShare(overflowTokens, of: grandTotal),
                 "value": formatCompactTokens(overflowTokens),
@@ -594,7 +627,7 @@ public enum UsageDeclarativePresenter {
             ])
         }
 
-        return Array(rows.prefix(6))
+        return Array(rows.prefix(5))
     }
 
     // MARK: - Main Page Tool Distribution Rows (Click-to-Focus)
@@ -604,10 +637,25 @@ public enum UsageDeclarativePresenter {
         grandTotal: Int64,
         focusedSource: UsageSource?,
         locale: String,
-        supportsWash: Bool
+        supportsWash: Bool,
+        expanded: Bool
     ) -> [[String: Any]] {
         let maxToolTotal = tools.first?.tokens.total ?? 1
-        return tools.prefix(20).enumerated().map { idx, tool in
+        let defaultCap = 5
+        let capped: [UsageToolGroupRow]
+        if expanded || tools.count <= defaultCap {
+            capped = Array(tools.prefix(20))
+        } else {
+            var top = Array(tools.prefix(defaultCap))
+            if let focusedSource,
+               !top.contains(where: { $0.source == focusedSource }),
+               let focusedRow = tools.first(where: { $0.source == focusedSource }) {
+                top[defaultCap - 1] = focusedRow
+            }
+            capped = top
+        }
+
+        var rows: [[String: Any]] = capped.enumerated().map { idx, tool in
             let isFocused = focusedSource == tool.source
             let isHighlighted = isFocused || (focusedSource == nil && idx == 0)
             var subParts: [String] = []
@@ -648,6 +696,24 @@ public enum UsageDeclarativePresenter {
             }
             return row
         }
+
+        if tools.count > defaultCap {
+            let visibleLimit = min(20, tools.count)
+            rows.append([
+                "id": "tools-toggle-expand",
+                "symbol": expanded ? "chevron.up" : "chevron.down",
+                "title": expanded
+                    ? t("收起工具列表", "Collapse Tools", locale: locale)
+                    : t("展开全部 \(visibleLimit) 个工具", "Show All \(visibleLimit) Tools", locale: locale),
+                "badgeTone": "neutral",
+                "action": [
+                    "id": "tools.toggleExpand",
+                    "title": expanded ? t("收起", "Collapse", locale: locale) : t("展开", "Expand", locale: locale),
+                    "style": "quiet",
+                ],
+            ])
+        }
+        return rows
     }
 
     private static func buildProjectSummaryRows(
@@ -753,40 +819,19 @@ public enum UsageDeclarativePresenter {
                 "badgeTone": "neutral",
                 "tone": "neutral",
             ]
-            // In 380pt popovers, `pop-hero` is the sole sparkline so `pop-kpis` stays ~80pt
-            // (keeping core 3 blocks < 272pt preview and total content <= 460pt per §5.1).
+            // Host v2.8.1 Principle 2 (Row Weight Parity): keep all 3 main KPI cards within the same
+            // ~98–104pt visual height band (Readout | split 270° Arc | Readout) so `card-total` and
+            // `card-cache` never get stretched with a 55–65pt empty dead zone underneath.
+            card["visual"] = ["form": "readout"]
             if !compact {
-                let validPoints = summary.speedTrendPoints.filter { $0.tokensPerSecond.isFinite && $0.tokensPerSecond > 0 }
-                if capabilities.supportsChartRawScale, validPoints.count >= 2 {
-                    let rawSeries = validPoints.map { ($0.tokensPerSecond * 10.0).rounded() / 10.0 }
-                    let avgBench = (tps * 10.0).rounded() / 10.0
-                    let scale: [String: Any] = [
-                        "mode": "raw",
-                        "unit": "tok/s",
-                        "min": 0.0,
-                        "benchmark": avgBench,
-                        "benchmarkLabel": t("均值 \(rounded) tok/s", "Avg \(rounded) tok/s", locale: locale),
-                        "labels": validPoints.map(\.label),
-                    ]
-                    card["sparkline"] = rawSeries
-                    card["visual"] = [
-                        "curveStyle": "smooth",
-                        "showGrid": true,
-                        "showBenchmark": true,
-                        "interactiveProbe": true,
-                        "scale": scale,
-                    ]
-                } else if let spark = speedSparklineSeries(summary.speedTrend) {
-                    card["sparkline"] = spark
-                } else {
-                    card["visual"] = ["form": "readout"]
+                var dParts: [String] = []
+                if let peakTPS = summary.speedTrendPoints.map(\.tokensPerSecond).filter({ $0.isFinite && $0 > 0 }).max(),
+                   peakTPS > tps * 1.15 {
+                    let peakRounded = max(1, Int(peakTPS.rounded()))
+                    dParts.append(t("峰值 \(peakRounded)", "Peak \(peakRounded)", locale: locale))
                 }
-            } else {
-                card["visual"] = ["form": "readout"]
-            }
-            if !compact {
-                var dParts = [t("\(formatInteger(speed.samples)) 次计时", "\(formatInteger(speed.samples)) timed", locale: locale)]
-                if let reasoning = summary.totalTokens.reasoning, reasoning > 0 {
+                dParts.append(t("\(formatInteger(speed.samples)) 次计时", "\(formatInteger(speed.samples)) timed", locale: locale))
+                if dParts.count < 2, let reasoning = summary.totalTokens.reasoning, reasoning > 0 {
                     dParts.append(t("推理 \(formatCompactTokens(reasoning))", "Reasoning \(formatCompactTokens(reasoning))", locale: locale))
                 }
                 card["detail"] = dParts.joined(separator: " · ")
@@ -809,10 +854,23 @@ public enum UsageDeclarativePresenter {
                 "value": pair.value,
                 "badge": compact ? truncateDisplayWidth(rawBadge, maxUnits: 10) : rawBadge,
                 "badgeTone": "neutral",
-                "progress": ratio,
-                "visual": ["form": "track"],
                 "tone": "neutral",
             ]
+            if compact {
+                card["visual"] = ["form": "readout"]
+            } else {
+                card["progress"] = ratio
+                if capabilities.supportsChartStyles {
+                    card["visual"] = [
+                        "form": "ring",
+                        "dialStyle": "arc270",
+                        "cardLayout": "split",
+                        "showTicks": true,
+                    ]
+                } else {
+                    card["visual"] = ["form": "track"]
+                }
+            }
             if let unit = pair.unit {
                 card["unit"] = unit
             }
@@ -1059,21 +1117,18 @@ public enum UsageDeclarativePresenter {
         blocks.append(buildPopoverHero(summary: summary, scanState: resolvedScan, locale: locale, capabilities: capabilities))
 
         if total > 0 && !summary.tools.isEmpty {
-            // Block 3: 2-Column Compact 3-Row Bento Cards (ZERO `detail` lines for one-screen budget!)
+            // Block 3: Symmetric 2-Column Compact Readout KPI Cards (strict Row Weight Parity per v2.8.1 Principle 2)
             let cacheRate = summary.totalTokens.cacheHitRate
             var cacheCard: [String: Any] = [
                 "id": "pop-cache",
                 "symbol": "tray.2",
                 "label": t("缓存命中", "Cache Hit", locale: locale),
                 "value": formatPercent(cacheRate),
+                "visual": ["form": "readout"],
                 "tone": cacheRateTone(cacheRate),
             ]
-            if let rate = cacheRate {
+            if cacheRate != nil {
                 cacheCard["unit"] = "%"
-                cacheCard["progress"] = min(1, max(0, rate))
-                cacheCard["visual"] = ["form": "track"]
-            } else {
-                cacheCard["visual"] = ["form": "readout"]
             }
             if summary.totalTokens.cacheRead > 0 {
                 let rawRead = t("读 \(formatCompactTokens(summary.totalTokens.cacheRead))", "Read \(formatCompactTokens(summary.totalTokens.cacheRead))", locale: locale)
@@ -1096,13 +1151,12 @@ public enum UsageDeclarativePresenter {
                 "items": [cacheCard, speedCard],
             ])
 
-            // Block 4: Single-line Tool -> Model Hierarchy (strictly <= 6 rows, zero child subtitle, wash bar on v2.8)
+            // Block 4: Clean <= 5-row Tool -> Model Hierarchy (zero resize bounce across periods, <= 460pt comfort budget)
             let groupedRows = buildPopoverToolModelRows(
                 tools: summary.tools,
                 grandTotal: total,
                 locale: locale,
-                supportsRowIndent: effectiveIndent,
-                supportsWash: capabilities.supportsChartStyles
+                supportsRowIndent: effectiveIndent
             )
             blocks.append([
                 "type": "list",
@@ -1248,6 +1302,7 @@ public enum UsageDeclarativePresenter {
         supportsBarsBlock: Bool = true,
         isRefreshing: Bool = false,
         modelsExpanded: Bool = false,
+        toolsExpanded: Bool = false,
         distributionMode: UsageDistributionMode = .tools,
         scanState: UsageScanVisualState = .idle,
         heatmapDays: [UsageHeatmapDay] = [],
@@ -1279,6 +1334,7 @@ public enum UsageDeclarativePresenter {
             summary: summary,
             locale: locale,
             modelsExpanded: modelsExpanded,
+            toolsExpanded: toolsExpanded,
             distributionMode: distributionMode,
             scanState: resolvedScan,
             heatmapDays: heatmapDays,
@@ -1298,6 +1354,7 @@ public enum UsageDeclarativePresenter {
         summary: UsageDashboardSummary,
         locale: String,
         modelsExpanded: Bool,
+        toolsExpanded: Bool,
         distributionMode: UsageDistributionMode,
         scanState: UsageScanVisualState,
         heatmapDays: [UsageHeatmapDay],
@@ -1332,26 +1389,37 @@ public enum UsageDeclarativePresenter {
         }
 
         if total == 0 && !scanState.isScanning {
-            let scopeTitle: String
+            let winLong = windowLongLabel(summary.window, locale: locale)
             if let focused = summary.sourceFilter {
                 let toolTitle = localizedSourceTitle(focused, locale: locale)
-                scopeTitle = t("\(toolTitle) \(windowLongLabel(summary.window, locale: locale))无本地记录", "No \(toolTitle) Logs in \(windowLongLabel(summary.window, locale: locale))", locale: locale)
+                blocks.append([
+                    "type": "empty",
+                    "id": "page-empty",
+                    "systemImage": "chart.bar",
+                    "title": t("\(toolTitle) \(winLong)无本地记录", "No \(toolTitle) Logs in \(winLong)", locale: locale),
+                    "message": t("可切换更长周期查看该工具历史，或返回查看全部活跃工具。", "Switch to a longer period for this tool, or return to all active tools.", locale: locale),
+                    "action": [
+                        "id": "filter.clear",
+                        "title": t("查看全部工具", "Show All Tools", locale: locale),
+                        "systemImage": "arrow.uturn.backward",
+                        "style": "secondary",
+                    ],
+                ])
             } else {
-                scopeTitle = t("\(windowLongLabel(summary.window, locale: locale))无本地记录", "No Local Logs in \(windowLongLabel(summary.window, locale: locale))", locale: locale)
+                blocks.append([
+                    "type": "empty",
+                    "id": "page-empty",
+                    "systemImage": "chart.bar",
+                    "title": t("\(winLong)无本地记录", "No Local Logs in \(winLong)", locale: locale),
+                    "message": t("可切换 7 天 / 30 天 / 90 天查看历史，或手动重新扫描本机 AI 工具日志。", "Switch to 7d / 30d / 90d or scan local AI tool logs again.", locale: locale),
+                    "action": [
+                        "id": "refresh",
+                        "title": t("重新扫描", "Rescan", locale: locale),
+                        "systemImage": "arrow.clockwise",
+                        "style": "secondary",
+                    ],
+                ])
             }
-            blocks.append([
-                "type": "empty",
-                "id": "page-empty",
-                "systemImage": "chart.bar",
-                "title": scopeTitle,
-                "message": t("可切换 7 天 / 30 天 / 90 天查看历史，或手动重新扫描本机 AI 工具日志。", "Switch to 7d / 30d / 90d or scan local AI tool logs again.", locale: locale),
-                "action": [
-                    "id": "refresh",
-                    "title": t("重新扫描", "Rescan", locale: locale),
-                    "systemImage": "arrow.clockwise",
-                    "style": "secondary",
-                ],
-            ])
             return blocks
         }
 
@@ -1466,7 +1534,7 @@ public enum UsageDeclarativePresenter {
 
             var barsBlock: [String: Any] = [
                 "type": "bars",
-                "id": "page-trend-bars",
+                "id": "page-trend-bars-\(summary.window.rawValue)",
                 "title": trendTitle,
                 "subtitle": trendSubtitle,
                 "items": barItems,
@@ -1494,19 +1562,25 @@ public enum UsageDeclarativePresenter {
             blocks.append(barsBlock)
         }
 
-        // Block 4: Token Composition Breakdown (Host v2.8 `ui.composition`, <= 4 segments = 1 exact full legend row)
+        // Block 4: Token Composition Breakdown (Host v2.8.1 native 5-col wide layout; 4-col fallback on v2.8.0)
         if capabilities.supportsComposition,
-           let compositionBlock = buildTokenCompositionBlock(summary: summary, locale: locale) {
+           let compositionBlock = buildTokenCompositionBlock(
+               summary: summary,
+               locale: locale,
+               supportsFiveColumns: capabilities.supportsFiveColumnComposition
+           ) {
             blocks.append(compositionBlock)
         }
 
-        // In multi-week / multi-month views (30d / 90d), surface the 13-week Activity Heatmap right
-        // below Token Composition so all visual telemetry reads consecutively without scrolling past long lists.
-        let heatmapAboveLists = (summary.window == .days30 || summary.window == .days90)
-        let heatmapBlock: [String: Any]? = capabilities.supportsHeatmap
-            ? buildActivityHeatmapBlock(days: heatmapDays, focusedSource: summary.sourceFilter, locale: locale)
-            : nil
-        if heatmapAboveLists, let heatmapBlock {
+        // Block 4b: 13-Week Activity Heatmap shown exclusively in multi-week/month windows (`30d` / `90d`)
+        // right below Token Composition so `24h / 7d` stay focused on immediate telemetry and compact in payload size.
+        if capabilities.supportsHeatmap,
+           (summary.window == .days30 || summary.window == .days90),
+           let heatmapBlock = buildActivityHeatmapBlock(
+               days: heatmapDays,
+               focusedSource: summary.sourceFilter,
+               locale: locale
+           ) {
             blocks.append(heatmapBlock)
         }
 
@@ -1614,7 +1688,8 @@ public enum UsageDeclarativePresenter {
                 grandTotal: max(summary.allToolsGrandTotal, total),
                 focusedSource: summary.sourceFilter,
                 locale: locale,
-                supportsWash: capabilities.supportsChartStyles
+                supportsWash: capabilities.supportsChartStyles,
+                expanded: toolsExpanded
             )
             if summary.hasProjects {
                 toolRows.append([
@@ -1638,17 +1713,13 @@ public enum UsageDeclarativePresenter {
             ])
         }
 
-        // Block 7: 13-Week (91-Day) Activity Heatmap (placed at bottom in 24h / 7d so Models stay above the fold)
-        if !heatmapAboveLists, let heatmapBlock {
-            blocks.append(heatmapBlock)
-        }
-
         return blocks
     }
 
     private static func buildTokenCompositionBlock(
         summary: UsageDashboardSummary,
-        locale: String
+        locale: String,
+        supportsFiveColumns: Bool
     ) -> [String: Any]? {
         let tokens = summary.totalTokens
         let inputTotal = max(0, tokens.input)
@@ -1663,9 +1734,10 @@ public enum UsageDeclarativePresenter {
         let reasoning = max(0, min(tokens.reasoning ?? 0, outputTotal))
         let standardOutput = max(0, outputTotal - reasoning)
 
-        // Keep at most 4 legend tiles so Host v2.8's 4-column composition legend never leaves an orphan 5th tile.
-        // When all 5 sub-buckets are non-zero, combine output + reasoning into one "Output" segment and call out reasoning in subtitle/detail.
-        let combineOutputForRowBalance = (cacheRead > 0 && freshInput > 0 && cacheWrite > 0 && standardOutput > 0 && reasoning > 0)
+        // Host v2.8.1+ renders 5 columns cleanly in a single row on wide windows (>= 720pt).
+        // Only merge output + reasoning on v2.8.0 (4-column grid) to avoid a 4+1 orphan tile.
+        let combineOutputForRowBalance = !supportsFiveColumns
+            && (cacheRead > 0 && freshInput > 0 && cacheWrite > 0 && standardOutput > 0 && reasoning > 0)
 
         let rawSlices: [(id: String, label: String, count: Int64, series: String, extraDetail: String?)]
         if combineOutputForRowBalance {
@@ -1725,7 +1797,7 @@ public enum UsageDeclarativePresenter {
 
         var block: [String: Any] = [
             "type": "composition",
-            "id": "page-token-composition",
+            "id": "page-token-composition-\(summary.window.rawValue)",
             "title": title,
             "totalText": formatCompactTokens(grandTotal),
             "segments": segments,
@@ -1756,11 +1828,20 @@ public enum UsageDeclarativePresenter {
             locale: locale
         )
 
-        var subtitleParts = [summaryText]
+        // Avoid repeating `summaryText` (already rendered in bottom-left legend); surface peak & active-day average in subtitle.
+        var subtitleParts: [String] = []
         if let peakDay, peakDay.totalTokens > 0 {
             subtitleParts.append(t(
                 "单日峰值 \(peakDay.label) · \(formatCompactTokens(peakDay.totalTokens, hero: true))",
                 "Peak \(peakDay.label) · \(formatCompactTokens(peakDay.totalTokens, hero: true))",
+                locale: locale
+            ))
+        }
+        let avgActiveDay = total91d / Int64(max(1, activeDays))
+        if avgActiveDay > 0 {
+            subtitleParts.append(t(
+                "活跃日均 \(formatCompactTokens(avgActiveDay))",
+                "Active avg \(formatCompactTokens(avgActiveDay))/d",
                 locale: locale
             ))
         }
@@ -1870,10 +1951,10 @@ public enum UsageDeclarativePresenter {
             }
             let detail: String
             if summary.sourceFilter != nil, summary.allToolsGrandTotal > 0 {
-                let share = formatShare(summary.totalTokens.total, of: summary.allToolsGrandTotal)
+                // Share is already shown in `badge`; avoid repeating it in `detail` (v2.8.1 anti-duplication).
                 detail = t(
-                    "\(reqPart) · 占总用量 \(share) · 输出 \(formatCompactTokens(summary.totalTokens.output))",
-                    "\(reqPart) · \(share) of total · Out \(formatCompactTokens(summary.totalTokens.output))",
+                    "\(reqPart) · 输入 \(formatCompactTokens(summary.totalTokens.input)) · 输出 \(formatCompactTokens(summary.totalTokens.output))",
+                    "\(reqPart) · In \(formatCompactTokens(summary.totalTokens.input)) · Out \(formatCompactTokens(summary.totalTokens.output))",
                     locale: locale
                 )
             } else if badgeShowsRequests {
