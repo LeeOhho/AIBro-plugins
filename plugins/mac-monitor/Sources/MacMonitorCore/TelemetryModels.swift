@@ -565,6 +565,69 @@ public struct ZombieParentSnapshot: Sendable, Equatable {
     }
 }
 
+public struct HostUICapabilities: Sendable, Equatable {
+    public let supportsBarsBlock: Bool
+    public let supportsFormAction: Bool
+    public let supportsChartStyles: Bool
+    public let supportsChartRawScale: Bool
+    public let supportsComposition: Bool
+    public let supportsMirrorTrace: Bool
+    public let supportsActivityState: Bool
+
+    public static let legacy = HostUICapabilities(
+        supportsBarsBlock: false,
+        supportsFormAction: false,
+        supportsChartStyles: false,
+        supportsChartRawScale: false,
+        supportsComposition: false,
+        supportsMirrorTrace: false,
+        supportsActivityState: false
+    )
+
+    public static let v280 = HostUICapabilities(
+        supportsBarsBlock: true,
+        supportsFormAction: true,
+        supportsChartStyles: true,
+        supportsChartRawScale: true,
+        supportsComposition: true,
+        supportsMirrorTrace: true,
+        supportsActivityState: true
+    )
+
+    public init(
+        supportsBarsBlock: Bool = false,
+        supportsFormAction: Bool = true,
+        supportsChartStyles: Bool = false,
+        supportsChartRawScale: Bool = false,
+        supportsComposition: Bool = false,
+        supportsMirrorTrace: Bool = false,
+        supportsActivityState: Bool = false
+    ) {
+        self.supportsBarsBlock = supportsBarsBlock
+        self.supportsFormAction = supportsFormAction
+        self.supportsChartStyles = supportsChartStyles
+        self.supportsChartRawScale = supportsChartRawScale
+        self.supportsComposition = supportsComposition
+        self.supportsMirrorTrace = supportsMirrorTrace
+        self.supportsActivityState = supportsActivityState
+    }
+
+    public static func from(hostCapabilities caps: Set<String>, hostVersion: String?) -> HostUICapabilities {
+        let legacyBars = TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: hostVersion)
+        let bars = caps.isEmpty ? legacyBars : caps.contains("ui.bars")
+        let form = caps.isEmpty ? legacyBars : caps.contains("ui.form")
+        return HostUICapabilities(
+            supportsBarsBlock: bars,
+            supportsFormAction: form,
+            supportsChartStyles: caps.contains("ui.chartStyles"),
+            supportsChartRawScale: caps.contains("ui.chartRawScale"),
+            supportsComposition: caps.contains("ui.composition"),
+            supportsMirrorTrace: caps.contains("ui.mirrorTrace"),
+            supportsActivityState: caps.contains("ui.activityState")
+        )
+    }
+}
+
 public struct TelemetryHistorySnapshot: Sendable, Equatable {
     public let netRx: [Double]
     public let netTx: [Double]
@@ -573,6 +636,13 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
     public let diskRead: [Double]
     public let diskWrite: [Double]
     public let powerWatts: [Double]
+    // Raw physical-unit series (up to 180 samples) for Host v2.8.0 `ui.chartRawScale` & `ui.mirrorTrace`
+    public let rawNetRxBytesPerSec: [Double]
+    public let rawNetTxBytesPerSec: [Double]
+    public let rawCPUPercent: [Double]
+    public let rawGPUPercent: [Double]
+    public let rawPowerWatts: [Double]
+    public let sampleSpanSeconds: TimeInterval
 
     public static let empty = TelemetryHistorySnapshot(
         netRx: [],
@@ -591,7 +661,13 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
         gpu: [Double],
         diskRead: [Double] = [],
         diskWrite: [Double] = [],
-        powerWatts: [Double]
+        powerWatts: [Double],
+        rawNetRxBytesPerSec: [Double] = [],
+        rawNetTxBytesPerSec: [Double] = [],
+        rawCPUPercent: [Double] = [],
+        rawGPUPercent: [Double] = [],
+        rawPowerWatts: [Double] = [],
+        sampleSpanSeconds: TimeInterval = 0
     ) {
         self.netRx = netRx
         self.netTx = netTx
@@ -600,6 +676,12 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
         self.diskRead = diskRead
         self.diskWrite = diskWrite
         self.powerWatts = powerWatts
+        self.rawNetRxBytesPerSec = rawNetRxBytesPerSec
+        self.rawNetTxBytesPerSec = rawNetTxBytesPerSec
+        self.rawCPUPercent = rawCPUPercent
+        self.rawGPUPercent = rawGPUPercent
+        self.rawPowerWatts = rawPowerWatts
+        self.sampleSpanSeconds = max(0, sampleSpanSeconds)
     }
 }
 

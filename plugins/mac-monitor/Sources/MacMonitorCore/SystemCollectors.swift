@@ -15,6 +15,18 @@ public enum TelemetryCollectionMode: Sendable {
     case withProcesses
 }
 
+public struct TelemetryCollectionContext: Sendable, Equatable {
+    public let isUIActive: Bool
+    public let menuBarMetric: String
+
+    public static let activeDefault = TelemetryCollectionContext(isUIActive: true, menuBarMetric: "network")
+
+    public init(isUIActive: Bool = true, menuBarMetric: String = "network") {
+        self.isUIActive = isUIActive
+        self.menuBarMetric = menuBarMetric
+    }
+}
+
 public final class MacTelemetryCollector: @unchecked Sendable {
     private let lock = NSLock()
     private let scStore: SCDynamicStore?
@@ -49,27 +61,39 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private var prevDiskIOTimestamp: Date?
     private var cachedDiskIO: DiskIOSnapshot = .zero
 
-    // 60-sample chronological ring buffers for native sparklines
-    private var netRxHistory = TelemetryRingBuffer(capacity: 60)
-    private var netTxHistory = TelemetryRingBuffer(capacity: 60)
-    private var cpuHistory = TelemetryRingBuffer(capacity: 60)
-    private var gpuHistory = TelemetryRingBuffer(capacity: 60)
-    private var diskReadHistory = TelemetryRingBuffer(capacity: 60)
-    private var diskWriteHistory = TelemetryRingBuffer(capacity: 60)
-    private var powerWattsHistory = TelemetryRingBuffer(capacity: 60)
+    // 180-sample chronological ring buffers (~9 min at 3s active cadence) for legacy 60-pt + v2.8.0 raw-scale charts
+    private var netRxHistory = TelemetryRingBuffer(capacity: 180)
+    private var netTxHistory = TelemetryRingBuffer(capacity: 180)
+    private var cpuHistory = TelemetryRingBuffer(capacity: 180)
+    private var gpuHistory = TelemetryRingBuffer(capacity: 180)
+    private var diskReadHistory = TelemetryRingBuffer(capacity: 180)
+    private var diskWriteHistory = TelemetryRingBuffer(capacity: 180)
+    private var powerWattsHistory = TelemetryRingBuffer(capacity: 180)
+    private var historyTimestamps = TelemetryRingBuffer(capacity: 180)
     private var lastHistoryRecordedAt: Date = .distantPast
 
-    // Cached process enrichment & sustained runaway process watcher
+    // Cached process enrichment & sustained runaway process watcher (with async stale-while-revalidate guard)
     private let processWatcher = ProcessWatcher(cpuThreshold: 100.0, windowSeconds: 30.0)
     private var cachedAllProcesses: [ProcessSnapshot] = []
     private var cachedProcessCollectedAt: Date?
     private var cachedProcessAlerts: [ProcessAlertSnapshot] = []
     private var cachedZombieCount: Int = 0
     private var cachedZombieParents: [ZombieParentSnapshot] = []
+    private var isFetchingProcesses = false
 
-    // Slow async cache: Hardware model (10 min TTL)
+    // Idle tiered caches: avoid repeating volume enumeration, IOPS BT scans, and SMC traps while UI is closed
+    private var cachedDisks: [DiskSnapshot] = []
+    private var lastDisksCollectAt: Date = .distantPast
+    private var cachedBluetooth: [BluetoothDeviceSnapshot] = []
+    private var lastBluetoothCollectAt: Date = .distantPast
+    private var cachedSMCReading: (sensors: SensorThermalSnapshot, desktopWatts: Double?) = (.empty, nil)
+    private var lastSMCCollectAt: Date = .distantPast
+    private var hasKnownBattery: Bool = false
+
+    // Slow async cache: Hardware model & display refresh rate (10 min TTL)
     private var cachedModelName: String
     private var cachedChipName: String
+    private var cachedMaxRefreshRateHz: Int?
     private let osVersionString: String
     private var lastHardwareFetch: Date = .distantPast
     private var isFetchingHardware = false
@@ -156,13 +180,56 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     /// Forces background refresh of slow-tier metadata caches (Bluetooth, SMART, power health) on explicit `forceRefresh`.
     public func triggerSlowCacheRefresh() {
         let disks = collectDisksFast()
+        lock.withLock {
+            cachedDisks = disks
+            lastDisksCollectAt = .now
+            lastBluetoothCollectAt = .distantPast
+            lastSMCCollectAt = .distantPast
+        }
         triggerPmsetRefreshIfNeeded(force: true)
         triggerSPBluetoothRefreshIfNeeded(force: true)
         triggerDiskMetaRefreshIfNeeded(mounts: disks.map(\.mountPath), force: true)
         triggerPowerInfoRefreshIfNeeded(force: true)
     }
 
+    public func isDisplayAsleep() -> Bool {
+        CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    }
+
+    /// Runs `/bin/ps` off the JSON-RPC response thread (stale-while-revalidate) so `popover.render` and
+    /// `page.render` return in < 8ms without blocking on `fork/exec`.
+    public func triggerProcessRefreshAsync(
+        minAgeSeconds: TimeInterval = 5.0,
+        onCompleted: @escaping @Sendable () -> Void
+    ) {
+        let shouldStart: Bool = lock.withLock {
+            if isFetchingProcesses { return false }
+            if let collected = cachedProcessCollectedAt,
+               Date.now.timeIntervalSince(collected) < max(0, minAgeSeconds) {
+                return false
+            }
+            isFetchingProcesses = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            self.refreshProcessTable(now: .now)
+            self.lock.withLock { self.isFetchingProcesses = false }
+            onCompleted()
+        }
+    }
+
     public func collect(mode: TelemetryCollectionMode, processSort: String) -> MacSystemSnapshot {
+        collect(mode: mode, processSort: processSort, context: .activeDefault)
+    }
+
+    public func collect(
+        mode: TelemetryCollectionMode,
+        processSort: String,
+        context: TelemetryCollectionContext
+    ) -> MacSystemSnapshot {
         let now = Date.now
 
         // 1. Sample CPU FIRST before any subprocess work to avoid self-load inflation (Mole #1237).
@@ -170,22 +237,78 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         let memory = collectMemory()
         let gpu = collectGPU()
         let network = collectNetwork(now: now)
-        let diskIO = collectDiskIO(now: now)
-        let disks = collectDisksFast()
-        let smcReading = smcClient.readTelemetry()
+        let diskIO = context.isUIActive ? collectDiskIO(now: now) : lock.withLock { cachedDiskIO }
+
+        let (prevDisks, prevDiskAt, prevBT, prevBTAt, prevSMC, prevSMCAt, knownBattery) = lock.withLock {
+            (cachedDisks, lastDisksCollectAt, cachedBluetooth, lastBluetoothCollectAt, cachedSMCReading, lastSMCCollectAt, hasKnownBattery)
+        }
+
+        let needFreshDisks = context.isUIActive
+            || context.menuBarMetric == "disk"
+            || prevDisks.isEmpty
+            || now.timeIntervalSince(prevDiskAt) >= 60.0
+        let disks: [DiskSnapshot]
+        if needFreshDisks {
+            let fresh = collectDisksFast()
+            lock.withLock {
+                cachedDisks = fresh
+                lastDisksCollectAt = now
+            }
+            disks = fresh
+        } else {
+            disks = prevDisks
+        }
+
+        let needFreshSMC = context.isUIActive
+            || context.menuBarMetric == "power"
+            || knownBattery
+            || now.timeIntervalSince(prevSMCAt) >= 30.0
+        let smcReading: (sensors: SensorThermalSnapshot, desktopWatts: Double?)
+        if needFreshSMC {
+            let fresh = smcClient.readTelemetry()
+            lock.withLock {
+                cachedSMCReading = fresh
+                lastSMCCollectAt = now
+            }
+            smcReading = fresh
+        } else {
+            smcReading = prevSMC
+        }
+
         let power = collectPower(smcDesktopWatts: smcReading.desktopWatts)
+        if power.hasBattery != knownBattery {
+            lock.withLock { hasKnownBattery = power.hasBattery }
+        }
         let hardware = collectHardware(now: now)
 
         // 2. Schedule non-blocking background slow-tier refreshes as TTLs expire.
         triggerHardwareRefreshIfNeeded(force: false)
-        triggerPmsetRefreshIfNeeded(force: false)
-        triggerSPBluetoothRefreshIfNeeded(force: false)
-        triggerDiskMetaRefreshIfNeeded(mounts: disks.map(\.mountPath), force: false)
+        if context.isUIActive || context.menuBarMetric == "bluetooth" {
+            triggerPmsetRefreshIfNeeded(force: false)
+            triggerSPBluetoothRefreshIfNeeded(force: false)
+        }
+        if needFreshDisks {
+            triggerDiskMetaRefreshIfNeeded(mounts: disks.map(\.mountPath), force: false)
+        }
         if power.hasBattery {
             triggerPowerInfoRefreshIfNeeded(force: false)
         }
 
-        let bluetooth = collectBluetoothDevices()
+        let needFreshBT = context.isUIActive
+            || context.menuBarMetric == "bluetooth"
+            || prevBT.isEmpty
+            || now.timeIntervalSince(prevBTAt) >= 30.0
+        let bluetooth: [BluetoothDeviceSnapshot]
+        if needFreshBT {
+            let fresh = collectBluetoothDevices()
+            lock.withLock {
+                cachedBluetooth = fresh
+                lastBluetoothCollectAt = now
+            }
+            bluetooth = fresh
+        } else {
+            bluetooth = prevBT
+        }
 
         // 3. Process tier: refresh only when requested (`withProcesses`), else serve cached process enrichment.
         if mode == .withProcesses {
@@ -276,27 +399,47 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 if let watts = systemPowerWatts, watts.isFinite, watts >= 0 {
                     powerWattsHistory.append(watts)
                 }
+                historyTimestamps.append(now.timeIntervalSince1970)
                 lastHistoryRecordedAt = now
             }
 
+            let rawNetRx = netRxHistory.values()
+            let rawNetTx = netTxHistory.values()
+            let rawCPU = cpuHistory.values()
+            let rawGPU = gpuHistory.values()
+            let rawDiskR = diskReadHistory.values()
+            let rawDiskW = diskWriteHistory.values()
+            let rawWatts = powerWattsHistory.values()
+            let tsValues = historyTimestamps.values()
+            let spanSeconds: TimeInterval = (tsValues.count >= 2)
+                ? max(0, (tsValues.last ?? 0) - (tsValues.first ?? 0))
+                : 0
+
+            // Legacy 60-point normalized series (kept for Host < 2.8.0 compatibility)
             let netPair = TelemetryAlgorithms.normalizeLogRatePair(
-                primary: netRxHistory.values(),
-                secondary: netTxHistory.values(),
+                primary: Array(rawNetRx.suffix(60)),
+                secondary: Array(rawNetTx.suffix(60)),
                 floor: 65_536.0 // 64 KB/s log floor: calm idle baseline without stretching 3 KB/s noise to 1.0
             )
             let diskPair = TelemetryAlgorithms.normalizeRatePair(
-                primary: diskReadHistory.values(),
-                secondary: diskWriteHistory.values(),
+                primary: Array(rawDiskR.suffix(60)),
+                secondary: Array(rawDiskW.suffix(60)),
                 floor: 1_048_576.0 // 1 MB/s floor keeps idle metadata flushes calm near baseline
             )
             return TelemetryHistorySnapshot(
                 netRx: netPair.primary,
                 netTx: netPair.secondary,
-                cpu: TelemetryAlgorithms.normalizePercentSeries(cpuHistory.values()),
-                gpu: TelemetryAlgorithms.normalizePercentSeries(gpuHistory.values()),
+                cpu: TelemetryAlgorithms.normalizePercentSeries(Array(rawCPU.suffix(60))),
+                gpu: TelemetryAlgorithms.normalizePercentSeries(Array(rawGPU.suffix(60))),
                 diskRead: diskPair.primary,
                 diskWrite: diskPair.secondary,
-                powerWatts: TelemetryAlgorithms.normalizePeakSeries(powerWattsHistory.values(), floor: 25.0)
+                powerWatts: TelemetryAlgorithms.normalizePeakSeries(Array(rawWatts.suffix(60)), floor: 25.0),
+                rawNetRxBytesPerSec: rawNetRx,
+                rawNetTxBytesPerSec: rawNetTx,
+                rawCPUPercent: rawCPU,
+                rawGPUPercent: rawGPU,
+                rawPowerWatts: rawWatts,
+                sampleSpanSeconds: spanSeconds
             )
         }
     }
@@ -988,12 +1131,11 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         return dict
     }
 
-    // MARK: 8. Hardware Info, Max Refresh Rate & Uptime
+    // MARK: 8. Hardware Info, Cached Refresh Rate & Uptime
 
     private func collectHardware(now: Date) -> HardwareSnapshot {
-        let (model, chip) = lock.withLock { (cachedModelName, cachedChipName) }
+        let (model, chip, maxHz) = lock.withLock { (cachedModelName, cachedChipName, cachedMaxRefreshRateHz) }
         let uptime = Self.readUptimeSeconds(now: now)
-        let maxHz = Self.readMaxDisplayRefreshRateHz()
         return HardwareSnapshot(
             modelName: model,
             chipName: chip,
@@ -1057,9 +1199,11 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 machineName = first["machine_name"] as? String
                 chipType = (first["chip_type"] as? String) ?? (first["cpu_type"] as? String)
             }
+            let maxHz = Self.readMaxDisplayRefreshRateHz()
             self?.lock.withLock {
                 if let name = machineName, !name.isEmpty { self?.cachedModelName = name }
                 if let chip = chipType, !chip.isEmpty { self?.cachedChipName = chip }
+                self?.cachedMaxRefreshRateHz = maxHz
                 self?.lastHardwareFetch = Date.now
                 self?.isFetchingHardware = false
             }

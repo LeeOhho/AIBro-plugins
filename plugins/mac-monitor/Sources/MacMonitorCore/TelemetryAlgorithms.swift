@@ -986,6 +986,88 @@ public enum TelemetryAlgorithms {
             totalCPUPercent: totalCPU
         )
     }
+
+    // MARK: 10. Host v2.8.0 Raw-Scale Charts & Compact JSON Float Quantization
+
+    /// Quantizes finite doubles to fixed decimal places as `NSDecimalNumber` so `JSONSerialization`
+    /// emits compact exact decimals (`14.2` instead of `14.199999999999999`), slashing JSON-RPC frame sizes ~40–60%.
+    /// Bridges seamlessly back to `[Double]` via `NSNumber` in Swift.
+    public static func quantizeSeriesForJSON(
+        _ values: [Double],
+        decimals: Int = 2,
+        maxPoints: Int = 180
+    ) -> [NSDecimalNumber] {
+        guard !values.isEmpty else { return [] }
+        let slice = values.count > maxPoints ? Array(values.suffix(maxPoints)) : values
+        let clampedDecimals = min(4, max(0, decimals))
+        let factor = pow(10.0, Double(clampedDecimals))
+        return slice.map { quantizeNumberForJSON($0, decimals: clampedDecimals, factor: factor) }
+    }
+
+    public static func quantizeNumberForJSON(
+        _ value: Double,
+        decimals: Int = 2,
+        factor: Double? = nil
+    ) -> NSDecimalNumber {
+        guard value.isFinite else { return NSDecimalNumber.zero }
+        let clampedDecimals = min(4, max(0, decimals))
+        let mult = factor ?? pow(10.0, Double(clampedDecimals))
+        let scaled = (value * mult).rounded()
+        if abs(scaled) >= Double(UInt64.max / 2) {
+            return NSDecimalNumber(value: (scaled / mult))
+        }
+        let isNegative = scaled < 0
+        let mantissa = UInt64(abs(scaled))
+        if mantissa == 0 {
+            return NSDecimalNumber.zero
+        }
+        return NSDecimalNumber(mantissa: mantissa, exponent: Int16(-clampedDecimals), isNegative: isNegative)
+    }
+
+    /// Converts paired RX / TX raw byte-per-second series into a shared human-readable physical unit
+    /// (`KB/s` or `MB/s`) with a calm floor ceiling for Host v2.8.0 `ui.mirrorTrace` + `ui.chartRawScale`.
+    public static func scaleRawNetworkRatePair(
+        rxBytesPerSec: [Double],
+        txBytesPerSec: [Double],
+        maxPoints: Int = 120
+    ) -> (rx: [Double], tx: [Double], unit: String, ceiling: Double, decimals: Int) {
+        let rxSlice = rxBytesPerSec.count > maxPoints ? Array(rxBytesPerSec.suffix(maxPoints)) : rxBytesPerSec
+        let txSlice = txBytesPerSec.count > maxPoints ? Array(txBytesPerSec.suffix(maxPoints)) : txBytesPerSec
+        let peakRx = rxSlice.filter(\.isFinite).max() ?? 0
+        let peakTx = txSlice.filter(\.isFinite).max() ?? 0
+        let peakBytes = max(peakRx, peakTx)
+
+        if peakBytes >= 1_048_576.0 {
+            let divisor = 1_048_576.0
+            let rxScaled = rxSlice.map { $0.isFinite ? max(0, $0 / divisor) : 0 }
+            let txScaled = txSlice.map { $0.isFinite ? max(0, $0 / divisor) : 0 }
+            let peakMB = peakBytes / divisor
+            let ceiling = max(1.0, (peakMB * 1.15 * 10.0).rounded(.up) / 10.0)
+            return (rxScaled, txScaled, "MB/s", ceiling, 2)
+        } else {
+            let divisor = 1_024.0
+            let rxScaled = rxSlice.map { $0.isFinite ? max(0, $0 / divisor) : 0 }
+            let txScaled = txSlice.map { $0.isFinite ? max(0, $0 / divisor) : 0 }
+            let peakKB = peakBytes / divisor
+            // Calm 64 KB/s floor keeps idle 3 KB/s noise gentle while preserving real KB/s probe readings.
+            let ceiling = max(64.0, (peakKB * 1.15).rounded(.up))
+            return (rxScaled, txScaled, "KB/s", ceiling, 1)
+        }
+    }
+
+    /// Formats a compact 2-point X-axis time span anchor for Host v2.8.0 `scale.labels` (e.g. `["-3m", "现在"]`).
+    public static func historyTimeAnchorLabels(spanSeconds: TimeInterval, locale: MonitorLocale) -> [String]? {
+        guard spanSeconds >= 10 else { return nil }
+        let startLabel: String
+        if spanSeconds >= 120 {
+            let mins = Int((spanSeconds / 60.0).rounded())
+            startLabel = "-\(mins)m"
+        } else {
+            let secs = Int(spanSeconds.rounded())
+            startLabel = "-\(secs)s"
+        }
+        return [startLabel, locale.text("现在", "Now")]
+    }
 }
 
 // MARK: - Fixed-Capacity Chronological Ring Buffer

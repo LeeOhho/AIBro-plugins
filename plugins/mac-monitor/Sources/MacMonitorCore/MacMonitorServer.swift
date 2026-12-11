@@ -4,13 +4,21 @@ import Foundation
 public protocol TelemetryCollecting: AnyObject, Sendable {
     var hasLiveDeltaSample: Bool { get }
     func collect(mode: TelemetryCollectionMode, processSort: String) -> MacSystemSnapshot
+    func collect(mode: TelemetryCollectionMode, processSort: String, context: TelemetryCollectionContext) -> MacSystemSnapshot
     func processSnapshotAge(now: Date) -> TimeInterval
     func sortCachedProcesses(sortBy: String, limit: Int) -> [ProcessSnapshot]
     func triggerSlowCacheRefresh()
+    func triggerProcessRefreshAsync(minAgeSeconds: TimeInterval, onCompleted: @escaping @Sendable () -> Void)
+    func isDisplayAsleep() -> Bool
 }
 
 public extension TelemetryCollecting {
+    func collect(mode: TelemetryCollectionMode, processSort: String, context: TelemetryCollectionContext) -> MacSystemSnapshot {
+        collect(mode: mode, processSort: processSort)
+    }
     func triggerSlowCacheRefresh() {}
+    func triggerProcessRefreshAsync(minAgeSeconds: TimeInterval, onCompleted: @escaping @Sendable () -> Void) {}
+    func isDisplayAsleep() -> Bool { false }
 }
 
 extension MacTelemetryCollector: TelemetryCollecting {}
@@ -55,7 +63,8 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var aiStorageExpanded = false
     private var latestSnapshot: MacSystemSnapshot
     private var latestSnapshotAt: Date = .distantPast
-    private var lastUIRequestAt: Date = .distantPast
+    private var lastPageRenderAt: Date = .distantPast
+    private var lastPopoverRenderAt: Date = .distantPast
     private var currentTimerInterval: TimeInterval = 0
     private var lastBadgeSignature: String?
     private var lastDynamicStateSignature: String?
@@ -67,6 +76,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var pendingUIInvalidateWorkItem: DispatchWorkItem?
     private var requestSequence: Int = 0
     private var lastScheduledUpdateCheckSeconds: Int?
+    private var pendingScheduleListRequestID: String?
     private var timer: DispatchSourceTimer?
     private var optimizationUIWorkItems: [DispatchWorkItem] = []
     private var isShuttingDown = false
@@ -158,7 +168,12 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     private func handleMessage(_ msg: [String: Any], now: Date = .now) {
         guard !stateLock.withLock({ isShuttingDown }) else { return }
-        guard let method = msg["method"] as? String else { return }
+        guard let method = msg["method"] as? String else {
+            if let respID = msg["id"] as? String, let result = msg["result"] as? [String: Any] {
+                handleHostResponse(id: respID, result: result, now: now)
+            }
+            return
+        }
         let reqID = msg["id"]
         let params = msg["params"] as? [String: Any] ?? [:]
 
@@ -212,9 +227,22 @@ public final class MacMonitorServer: @unchecked Sendable {
             )
             refreshAndPush(now: now, forceProcesses: false, forceInvalidate: true)
             if currentSupportsHostSchedule() {
-                registerHostSchedules(options: opts)
+                if incomingCaps.contains("ui.activityState") {
+                    // Host v2.7.1+: inspect `host.schedule.list` first so we preserve existing `lastFiredAt`
+                    // and honor `missedSlots` after sleep/restart instead of blindly resetting schedules.
+                    queryHostSchedulesForMissedSlots(options: opts)
+                } else {
+                    registerHostSchedules(options: opts)
+                }
             }
             if enableTimer {
+                // Warm process table asynchronously right after handshake so first popover/page render is < 8ms
+                collector.triggerProcessRefreshAsync(minAgeSeconds: 0) { [weak self] in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.workQueue.async { [weak self] in
+                        self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: false)
+                    }
+                }
                 // Warm-up push ~0.85s after startup for live CPU/network/disk deltas
                 workQueue.asyncAfter(deadline: .now() + 0.85) { [weak self] in
                     self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
@@ -295,7 +323,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "popover.render":
             let opts = currentOptions()
             let loc = currentLocale()
-            let snap = snapshotForUIRequest(now: now, options: opts)
+            let snap = snapshotForUIRequest(target: "popover", now: now, options: opts)
             if enableTimer {
                 ensureTimerCadence(interval: opts.refreshSeconds)
             }
@@ -308,6 +336,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                     optimization: optimizer.currentState(now: now),
                     updates: updater.currentState(now: now),
                     displayPower: displayPower.currentState(now: now),
+                    hostCapabilities: currentHostUICapabilities(),
                     now: now
                 )
             )
@@ -325,7 +354,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                     self.requestUIInvalidate(target: "page")
                 }
             }
-            let snap = snapshotForUIRequest(now: now, options: opts, forceRefresh: forceRefresh)
+            let snap = snapshotForUIRequest(target: "page", now: now, options: opts, forceRefresh: forceRefresh)
             if enableTimer {
                 ensureTimerCadence(interval: opts.refreshSeconds)
             }
@@ -334,8 +363,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 result: MacMonitorPresenter.pageDocument(
                     snapshot: snap,
                     options: opts,
-                    supportsBarsBlock: currentSupportsBarsBlock(),
-                    supportsFormAction: currentSupportsFormAction(),
+                    hostCapabilities: currentHostUICapabilities(),
                     locale: loc,
                     optimization: optimizer.currentState(now: now),
                     updates: updater.currentState(now: now),
@@ -366,7 +394,10 @@ public final class MacMonitorServer: @unchecked Sendable {
     private func handlePageAction(reqID: Any?, params: [String: Any], now: Date) {
         let actionID = params["actionId"] as? String ?? ""
         let loc = currentLocale()
-        stateLock.withLock { lastUIRequestAt = now }
+        stateLock.withLock {
+            lastPageRenderAt = now
+            lastPopoverRenderAt = now
+        }
         if enableTimer {
             ensureTimerCadence(interval: currentOptions().refreshSeconds)
         }
@@ -656,7 +687,9 @@ public final class MacMonitorServer: @unchecked Sendable {
                     processAlerts: existing.processAlerts,
                     zombieCount: existing.zombieCount,
                     zombieParents: existing.zombieParents,
-                    history: existing.history
+                    history: existing.history,
+                    localAIRuntimes: existing.localAIRuntimes,
+                    aiProcessFootprint: existing.aiProcessFootprint
                 )
                 stateLock.withLock {
                     latestSnapshot = snap
@@ -685,8 +718,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             result: MacMonitorPresenter.pageDocument(
                 snapshot: snap,
                 options: opts,
-                supportsBarsBlock: currentSupportsBarsBlock(),
-                supportsFormAction: currentSupportsFormAction(),
+                hostCapabilities: currentHostUICapabilities(),
                 locale: loc,
                 optimization: optState,
                 updates: updState,
@@ -802,21 +834,27 @@ public final class MacMonitorServer: @unchecked Sendable {
     }
 
     /// Serves a fresh cached snapshot to `page.render` / `popover.render` without duplicating collection
-    /// immediately after a timer push (`host.ui.invalidate`), unless `forceRefresh` is requested explicitly.
+    /// immediately after a timer push (`host.ui.invalidate`), and uses stale-while-revalidate async `/bin/ps`
+    /// so UI renders stay < 8ms instead of blocking on `fork/exec`.
     private func snapshotForUIRequest(
+        target: String,
         now: Date,
         options: MonitorOptions,
         forceRefresh: Bool = false
     ) -> MacSystemSnapshot {
         let (cached, cachedAt) = stateLock.withLock { () -> (MacSystemSnapshot, Date) in
-            lastUIRequestAt = now
+            if target == "popover" {
+                lastPopoverRenderAt = now
+            } else {
+                lastPageRenderAt = now
+            }
             return (latestSnapshot, latestSnapshotAt)
         }
 
         let snapshotAge = now.timeIntervalSince(cachedAt)
         let processAge = collector.processSnapshotAge(now: now)
         let freshWindow = min(2.0, max(1.0, options.refreshSeconds * 0.7))
-        let processFreshWindow = max(6.0, options.refreshSeconds * 2.0)
+        let processFreshWindow = max(5.0, options.refreshSeconds * 1.7)
 
         let busyTask = optimizer.currentState(now: now).isRunning || updater.currentState(now: now).isBusy
         if !forceRefresh && busyTask && collector.hasLiveDeltaSample {
@@ -827,11 +865,35 @@ public final class MacMonitorServer: @unchecked Sendable {
             return cached
         }
 
-        let mode: TelemetryCollectionMode = (forceRefresh || processAge >= 3.0) ? .withProcesses : .fast
-        let fresh = collector.collect(mode: mode, processSort: options.processSort)
+        // Stale-while-revalidate: never synchronously block `popover.render`/`page.render` on `/bin/ps`
+        // once an initial process sample exists (unless explicit `forceRefresh` was requested).
+        let canServeAsyncProcesses = !forceRefresh && enableTimer && processAge < .infinity
+        let mode: TelemetryCollectionMode = (forceRefresh || (!canServeAsyncProcesses && processAge >= 5.0)) ? .withProcesses : .fast
+        let context = TelemetryCollectionContext(isUIActive: true, menuBarMetric: options.menuBarMetric)
+        let fresh = collector.collect(mode: mode, processSort: options.processSort, context: context)
         stateLock.withLock {
             latestSnapshot = fresh
             latestSnapshotAt = now
+        }
+
+        if canServeAsyncProcesses && processAge >= 5.0 && !busyTask {
+            collector.triggerProcessRefreshAsync(minAgeSeconds: 5.0) { [weak self] in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    let curOpts = self.currentOptions()
+                    let refreshed = self.collector.collect(
+                        mode: .fast,
+                        processSort: curOpts.processSort,
+                        context: TelemetryCollectionContext(isUIActive: true, menuBarMetric: curOpts.menuBarMetric)
+                    )
+                    self.stateLock.withLock {
+                        self.latestSnapshot = refreshed
+                        self.latestSnapshotAt = .now
+                    }
+                    self.requestUIInvalidate(target: target)
+                }
+            }
         }
         return fresh
     }
@@ -873,25 +935,42 @@ public final class MacMonitorServer: @unchecked Sendable {
 
     public func refreshAndPush(now: Date = .now, forceProcesses: Bool = false, forceInvalidate: Bool = false) {
         guard !stateLock.withLock({ isShuttingDown }) else { return }
-        let (opts, lastUI, loc) = stateLock.withLock { (options, lastUIRequestAt, locale) }
+        let (opts, lastPage, lastPopover, loc) = stateLock.withLock {
+            (options, lastPageRenderAt, lastPopoverRenderAt, locale)
+        }
 
-        let uiAge = now.timeIntervalSince(lastUI)
-        let uiActive = uiAge <= max(15.0, opts.refreshSeconds * 4.0)
-        let uiRecentlyViewed = uiAge <= 45.0
+        let optState = optimizer.currentState(now: now)
+        let updState = updater.currentState(now: now)
+        let busy = optState.isRunning || updState.isBusy
+        let displayAsleep = !forceInvalidate && !busy && collector.isDisplayAsleep()
+
+        let pageAge = now.timeIntervalSince(lastPage)
+        let popoverAge = now.timeIntervalSince(lastPopover)
+        let activeWindow = max(12.0, opts.refreshSeconds * 4.0)
+        let recentWindow = 20.0
+        let pageActive = !displayAsleep && pageAge <= activeWindow
+        let popoverActive = !displayAsleep && popoverAge <= activeWindow
+        let pageRecent = !displayAsleep && pageAge <= recentWindow
+        let popoverRecent = !displayAsleep && popoverAge <= recentWindow
+        let uiActive = pageActive || popoverActive
+        let uiRecentlyViewed = pageRecent || popoverRecent
         let procAge = collector.processSnapshotAge(now: now)
 
         let mode: TelemetryCollectionMode
         if forceProcesses {
             mode = .withProcesses
+        } else if displayAsleep {
+            mode = .fast
         } else if uiActive {
-            mode = procAge >= max(3.0, opts.refreshSeconds * 0.9) ? .withProcesses : .fast
+            mode = procAge >= max(5.0, opts.refreshSeconds * 1.5) ? .withProcesses : .fast
         } else if opts.runawayProcessAlert {
             mode = procAge >= 25.0 ? .withProcesses : .fast
         } else {
             mode = .fast
         }
 
-        let snap = collector.collect(mode: mode, processSort: opts.processSort)
+        let context = TelemetryCollectionContext(isUIActive: uiActive || forceInvalidate, menuBarMetric: opts.menuBarMetric)
+        let snap = collector.collect(mode: mode, processSort: opts.processSort, context: context)
         stateLock.withLock {
             latestSnapshot = snap
             latestSnapshotAt = now
@@ -899,17 +978,19 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         displayPower.evaluateSafetyGuards(power: snap.power, thermal: snap.cpu.thermalState, now: now)
 
-        let optState = optimizer.currentState(now: now)
-        let updState = updater.currentState(now: now)
         let dispState = displayPower.currentState(now: now)
         let primaryAlert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts, locale: loc)
 
-        // Adaptive background throttling: slow timer cadence when UI is idle and no task is running.
+        // Adaptive background throttling: display-asleep -> 45s low-power backoff; idle -> 9s; active -> refreshSeconds.
         if enableTimer {
-            let busy = optState.isRunning || updState.isBusy
-            let targetInterval = (!uiRecentlyViewed && !busy)
-                ? max(9.0, opts.refreshSeconds * 3.0)
-                : opts.refreshSeconds
+            let targetInterval: TimeInterval
+            if displayAsleep {
+                targetInterval = 45.0
+            } else if !uiRecentlyViewed && !busy {
+                targetInterval = max(9.0, opts.refreshSeconds * 3.0)
+            } else {
+                targetInterval = opts.refreshSeconds
+            }
             ensureTimerCadence(interval: targetInterval)
         }
 
@@ -930,8 +1011,14 @@ public final class MacMonitorServer: @unchecked Sendable {
             lastDynamicStateSignature = stateSig
             return changed
         }
-        if forceInvalidate || uiRecentlyViewed || optState.isRunning || updState.isBusy || stateChanged {
-            requestUIInvalidate(target: "all")
+        if !displayAsleep {
+            if forceInvalidate || busy || stateChanged || (pageRecent && popoverRecent) {
+                requestUIInvalidate(target: "all")
+            } else if pageRecent {
+                requestUIInvalidate(target: "page")
+            } else if popoverRecent {
+                requestUIInvalidate(target: "popover")
+            }
         }
 
         if let alert = primaryAlert {
@@ -1075,6 +1162,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             now: now
         )
         let quantizedGauge = (menuBarPayload["gaugeFraction"] as? Double).map { Int(($0 * 100.0).rounded()) } ?? -1
+        let quantizedSecondary = (menuBarPayload["secondaryGaugeFraction"] as? Double).map { Int(($0 * 100.0).rounded()) } ?? -1
         let menuBarSig = [
             menuBarPayload["symbol"] as? String ?? "",
             menuBarPayload["compactText"] as? String ?? "",
@@ -1082,6 +1170,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             menuBarPayload["detailedText"] as? String ?? "",
             menuBarPayload["tone"] as? String ?? "",
             String(quantizedGauge),
+            String(quantizedSecondary),
             String(menuBarPayload["needsAttention"] as? Bool ?? false),
         ].joined(separator: "|")
         let shouldPush: Bool = stateLock.withLock {
@@ -1167,20 +1256,9 @@ public final class MacMonitorServer: @unchecked Sendable {
         stateLock.withLock { aiStorageExpanded }
     }
 
-    private func currentSupportsBarsBlock() -> Bool {
+    private func currentHostUICapabilities() -> HostUICapabilities {
         let (caps, ver) = stateLock.withLock { (hostCapabilities, hostVersion) }
-        if !caps.isEmpty {
-            return caps.contains("ui.bars")
-        }
-        return TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: ver)
-    }
-
-    private func currentSupportsFormAction() -> Bool {
-        let (caps, ver) = stateLock.withLock { (hostCapabilities, hostVersion) }
-        if !caps.isEmpty {
-            return caps.contains("ui.form")
-        }
-        return TelemetryAlgorithms.hostSupportsBarsBlock(hostVersion: ver)
+        return HostUICapabilities.from(hostCapabilities: caps, hostVersion: ver)
     }
 
     private func currentSupportsHostSchedule() -> Bool {
@@ -1194,15 +1272,72 @@ public final class MacMonitorServer: @unchecked Sendable {
         min(604_800, max(3_600, Int((opts.updateCheckHours * 3_600).rounded())))
     }
 
+    private func queryHostSchedulesForMissedSlots(options opts: MonitorOptions) {
+        let updateSecs = updateCheckIntervalSeconds(for: opts)
+        let reqID = sendRequest(method: "host.schedule.list", params: [:])
+        stateLock.withLock {
+            lastScheduledUpdateCheckSeconds = updateSecs
+            pendingScheduleListRequestID = reqID
+        }
+    }
+
+    private func handleHostResponse(id: String, result: [String: Any], now: Date) {
+        let matchedScheduleList: Bool = stateLock.withLock {
+            guard pendingScheduleListRequestID == id else { return false }
+            pendingScheduleListRequestID = nil
+            return true
+        }
+        guard matchedScheduleList else { return }
+
+        let opts = currentOptions()
+        let items = result["items"] as? [[String: Any]] ?? []
+        var byID: [String: [String: Any]] = [:]
+        for item in items {
+            if let itemID = item["id"] as? String {
+                byID[itemID] = item
+            }
+        }
+
+        let updateSecs = updateCheckIntervalSeconds(for: opts)
+        if let existingUpdate = byID[Self.updateCheckScheduleID] {
+            let missed = (existingUpdate["missedSlots"] as? NSNumber)?.intValue ?? 0
+            if missed > 0 {
+                runScheduledUpdateCheckIfDue(now: now, forceInitialCheck: true)
+            }
+        } else {
+            _ = sendRequest(method: "host.schedule.set", params: [
+                "id": Self.updateCheckScheduleID,
+                "kind": "interval",
+                "everySeconds": updateSecs,
+            ])
+        }
+
+        if let existingStorage = byID[Self.aiStorageRescanScheduleID] {
+            let missed = (existingStorage["missedSlots"] as? NSNumber)?.intValue ?? 0
+            if missed > 0 {
+                aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
+                    guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.requestUIInvalidate(target: "page")
+                }
+            }
+        } else {
+            _ = sendRequest(method: "host.schedule.set", params: [
+                "id": Self.aiStorageRescanScheduleID,
+                "kind": "interval",
+                "everySeconds": 1_800,
+            ])
+        }
+    }
+
     private func registerHostSchedules(options opts: MonitorOptions) {
         let updateSecs = updateCheckIntervalSeconds(for: opts)
         stateLock.withLock { lastScheduledUpdateCheckSeconds = updateSecs }
-        sendRequest(method: "host.schedule.set", params: [
+        _ = sendRequest(method: "host.schedule.set", params: [
             "id": Self.updateCheckScheduleID,
             "kind": "interval",
             "everySeconds": updateSecs,
         ])
-        sendRequest(method: "host.schedule.set", params: [
+        _ = sendRequest(method: "host.schedule.set", params: [
             "id": Self.aiStorageRescanScheduleID,
             "kind": "interval",
             "everySeconds": 1_800,
@@ -1217,7 +1352,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             return true
         }
         guard changed else { return }
-        sendRequest(method: "host.schedule.set", params: [
+        _ = sendRequest(method: "host.schedule.set", params: [
             "id": Self.updateCheckScheduleID,
             "kind": "interval",
             "everySeconds": updateSecs,
@@ -1247,12 +1382,15 @@ public final class MacMonitorServer: @unchecked Sendable {
         sendNotification(method: "host.log", params: ["level": level, "message": message])
     }
 
-    private func sendRequest(method: String, params: [String: Any]) {
+    @discardableResult
+    private func sendRequest(method: String, params: [String: Any]) -> String {
         let seq = stateLock.withLock { () -> Int in
             requestSequence += 1
             return requestSequence
         }
-        writeLine(["jsonrpc": "2.0", "id": "req-\(seq)", "method": method, "params": params])
+        let reqID = "req-\(seq)"
+        writeLine(["jsonrpc": "2.0", "id": reqID, "method": method, "params": params])
+        return reqID
     }
 
     private func sendNotification(method: String, params: [String: Any]) {

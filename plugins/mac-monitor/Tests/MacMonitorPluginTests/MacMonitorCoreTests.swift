@@ -537,7 +537,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.2.8")
+    #expect(obj["version"] as? String == "2.2.9")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -4508,4 +4508,264 @@ func holisticLayoutLocalAIAndAdaptivePopoverInvariants() throws {
     // Immediate repeat within minAgeSeconds is rejected
     let skipped = coord.triggerSilentBackgroundCheck(now: Date.now, minAgeSeconds: 1800) { _ in }
     #expect(skipped == false)
+}
+
+@Test("Host v2.8.0 UI primitives: mirror raw network trace, unified memory composition, wash rows, stable app IDs, arc270 split dial, auto disk segments, skyline raw CPU bars, and compact JSON float quantization")
+func hostV280ChartsCompositionWashAndQuantization() throws {
+    let t0 = Date(timeIntervalSince1970: 9_700_000)
+    let base = makeFixtureSnapshot(now: t0)
+    let opts = MonitorOptions()
+
+    let richHistory = TelemetryHistorySnapshot(
+        netRx: [0.1, 0.4, 0.7],
+        netTx: [0.05, 0.15, 0.2],
+        cpu: [0.2, 0.35, 0.5],
+        gpu: [0.1, 0.25, 0.3],
+        powerWatts: [0.2, 0.4, 0.6],
+        rawNetRxBytesPerSec: [500_000, 2_200_000, 4_800_000],
+        rawNetTxBytesPerSec: [120_000, 480_000, 900_000],
+        rawCPUPercent: [20.123456, 35.6789, 50.1111],
+        rawGPUPercent: [10.0, 25.4, 30.8],
+        rawPowerWatts: [12.345, 24.678, 31.222],
+        sampleSpanSeconds: 185
+    )
+    let memWithBreakdown = MemorySnapshot(
+        usedBytes: 22_000_000_000, totalBytes: 36_000_000_000, usedFraction: 22.0 / 36.0,
+        appBytes: 12_000_000_000, wiredBytes: 6_000_000_000, compressedBytes: 4_000_000_000,
+        cachedBytes: 5_000_000_000, swapUsedBytes: 1_500_000_000, swapTotalBytes: 4_000_000_000,
+        pressureLabel: "正常", pressureLevel: 1
+    )
+    let cursorA = ProcessSnapshot(pid: 1001, ppid: 1, state: "S", name: "Cursor", command: "/Applications/Cursor.app/Contents/MacOS/Cursor", cpuPercent: 28.0, memoryPercent: 10.0, rssBytes: 3_000_000_000, processCount: 6)
+    let cursorB = ProcessSnapshot(pid: 9999, ppid: 1, state: "S", name: "Cursor", command: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper", cpuPercent: 32.0, memoryPercent: 10.0, rssBytes: 3_000_000_000, processCount: 6)
+    let snap = MacSystemSnapshot(
+        timestamp: t0,
+        hardware: base.hardware,
+        cpu: base.cpu,
+        memory: memWithBreakdown,
+        gpu: base.gpu,
+        network: base.network,
+        diskIO: base.diskIO,
+        disks: base.disks,
+        power: base.power,
+        sensors: base.sensors,
+        bluetoothDevices: base.bluetoothDevices,
+        topProcesses: [cursorA],
+        processCollectedAt: t0,
+        history: richHistory,
+        localAIRuntimes: [LocalAIRuntimeSnapshot(id: "ollama", name: "Ollama", symbol: "cpu", port: 11434, rssBytes: 4_000_000_000)],
+        aiProcessFootprint: AIProcessFootprint(appCount: 2, totalRSSBytes: 7_000_000_000, totalCPUPercent: 30.0)
+    )
+
+    // 1. Stable row ID survives helper PID changes for multi-process `.app` bundles
+    #expect(MacMonitorPresenter.stableProcessRowID(prefix: "proc", proc: cursorA) == "proc-app-cursor")
+    #expect(MacMonitorPresenter.stableProcessRowID(prefix: "proc", proc: cursorB) == "proc-app-cursor")
+
+    // 2. Host v2.8.0 pageDocument emits mirror raw net trace, raw CPU/GPU/power scales, auto disk segments, composition, wash rows, and skyline raw CPU bars
+    let page280 = MacMonitorPresenter.pageDocument(
+        snapshot: snap, options: opts, hostCapabilities: .v280, locale: .zhHans, now: t0
+    )
+    let blocks280 = try #require(page280["blocks"] as? [[String: Any]])
+    let ids280 = blocks280.compactMap { $0["id"] as? String }
+    let idxMetrics = try #require(ids280.firstIndex(of: "page-metrics"))
+    let idxComp = try #require(ids280.firstIndex(of: "page-memory-composition"))
+    let idxLocalAI = try #require(ids280.firstIndex(of: "page-local-ai"))
+    #expect(idxComp == idxMetrics + 1 && idxComp < idxLocalAI)
+
+    let compBlock = blocks280[idxComp]
+    #expect(compBlock["type"] as? String == "composition")
+    let compSegs = try #require(compBlock["segments"] as? [[String: Any]])
+    #expect(compSegs.count == 5)
+    #expect(compSegs.map { $0["series"] as? String } == ["series1", "series2", "series3", "series4", "series5"])
+
+    let metricItems = try #require(blocks280[idxMetrics]["items"] as? [[String: Any]])
+    let netCard = try #require(metricItems.first { ($0["id"] as? String) == "m-net" })
+    let netVisual = try #require(netCard["visual"] as? [String: Any])
+    #expect(netVisual["traceLayout"] as? String == "mirror")
+    #expect(netVisual["curveStyle"] as? String == "smooth")
+    #expect(netVisual["interactiveProbe"] as? Bool == true)
+    let netScale = try #require(netVisual["scale"] as? [String: Any])
+    #expect(netScale["mode"] as? String == "raw")
+    #expect(netScale["unit"] as? String == "MB/s")
+    #expect(netScale["labels"] as? [String] == ["-3m", "现在"])
+
+    let cpuCard = try #require(metricItems.first { ($0["id"] as? String) == "m-cpu" })
+    let cpuVisual = try #require(cpuCard["visual"] as? [String: Any])
+    #expect((cpuVisual["scale"] as? [String: Any])?["mode"] as? String == "raw")
+    #expect(cpuVisual["showBenchmark"] as? Bool == true)
+
+    let diskCard = try #require(metricItems.first { ($0["id"] as? String) == "m-disk" })
+    #expect((diskCard["visual"] as? [String: Any])?["segments"] as? String == "auto")
+    #expect((diskCard["visual"] as? [String: Any])?["thermalGradient"] as? Bool == true)
+
+    let procBlock = try #require(blocks280.first { ($0["id"] as? String) == "page-processes" })
+    let firstProcRow = try #require((procBlock["rows"] as? [[String: Any]])?.first)
+    #expect(firstProcRow["id"] as? String == "proc-app-cursor")
+    #expect((firstProcRow["visual"] as? [String: Any])?["form"] as? String == "wash")
+
+    let localAIRow = try #require((blocks280[idxLocalAI]["rows"] as? [[String: Any]])?.first)
+    #expect((localAIRow["visual"] as? [String: Any])?["form"] as? String == "wash")
+
+    let barsBlock = try #require(blocks280.first { ($0["id"] as? String) == "page-cpu-cores" })
+    #expect((barsBlock["visual"] as? [String: Any])?["barStyle"] as? String == "skyline")
+    #expect((barsBlock["visual"] as? [String: Any])?["thermalGradient"] as? Bool == true)
+    #expect((barsBlock["scale"] as? [String: Any])?["mode"] as? String == "raw")
+    let barItems = try #require(barsBlock["items"] as? [[String: Any]])
+    #expect(barItems.contains { ($0["highlight"] as? Bool) == true })
+
+    // 3. Compact JSON quantization: zero IEEE-754 floating-point trailing garbage in serialized payload
+    let jsonData = try JSONSerialization.data(withJSONObject: page280, options: [])
+    let jsonStr = String(decoding: jsonData, as: UTF8.self)
+    #expect(!jsonStr.contains("0000000000"))
+    #expect(!jsonStr.contains("9999999999"))
+
+    // 4. Laptop battery card on v2.8.0 adopts 270° arc + split layout
+    let laptopSnap = MacSystemSnapshot(
+        timestamp: t0, hardware: base.hardware, cpu: base.cpu, memory: memWithBreakdown, gpu: base.gpu,
+        network: base.network, diskIO: base.diskIO, disks: base.disks,
+        power: PowerSnapshot(hasBattery: true, batteryPercent: 80, isCharging: false, isPluggedIn: false, timeRemainingMinutes: 200, cycleCount: 50, healthPercent: 98, condition: "正常", batteryTempCelsius: 30, adapterWatts: nil, systemPowerWatts: 12, batteryPowerWatts: 12),
+        sensors: base.sensors, bluetoothDevices: [], topProcesses: [cursorA], history: richHistory
+    )
+    let laptopPage = MacMonitorPresenter.pageDocument(snapshot: laptopSnap, options: opts, hostCapabilities: .v280, locale: .zhHans, now: t0)
+    let laptopMetrics = try #require((laptopPage["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "page-metrics" }?["items"] as? [[String: Any]])
+    let laptopPower = try #require(laptopMetrics.first { ($0["id"] as? String) == "m-power" })
+    #expect((laptopPower["visual"] as? [String: Any])?["dialStyle"] as? String == "arc270")
+    #expect((laptopPower["visual"] as? [String: Any])?["cardLayout"] as? String == "split")
+
+    // 5. Popover on v2.8.0 uses mirror raw trace, auto disk segments, and wash rows; legacy host falls back cleanly
+    let pop280 = MacMonitorPresenter.popoverDocument(snapshot: snap, options: opts, hostCapabilities: .v280, now: t0)
+    let pop280Blocks = try #require(pop280["blocks"] as? [[String: Any]])
+    let popHero = try #require(pop280Blocks.first { ($0["id"] as? String) == "pop-hero" })
+    #expect((popHero["visual"] as? [String: Any])?["traceLayout"] as? String == "mirror")
+    let popProcs = try #require(pop280Blocks.first { ($0["id"] as? String) == "pop-procs" })
+    let popFirstProc = try #require((popProcs["rows"] as? [[String: Any]])?.first)
+    #expect((popFirstProc["visual"] as? [String: Any])?["form"] as? String == "wash")
+
+    let pageLegacy = MacMonitorPresenter.pageDocument(snapshot: snap, options: opts, hostCapabilities: .legacy, locale: .zhHans, now: t0)
+    let legacyIDs = try #require(pageLegacy["blocks"] as? [[String: Any]]).compactMap { $0["id"] as? String }
+    #expect(!legacyIDs.contains("page-memory-composition"))
+}
+
+@Test("Server fixes & performance: toggle-sort preserves localAIRuntimes/footprint, menu bar dedupes secondaryGaugeFraction, targeted invalidates, display-sleep backoff, and v2.7.1+ host.schedule.list missedSlots")
+func serverV280FixesTargetedInvalidatesAndScheduleMissedSlots() throws {
+    let t0 = Date(timeIntervalSince1970: 9_800_000)
+    let base = makeFixtureSnapshot(now: t0)
+
+    final class PerfMockCollector: TelemetryCollecting, @unchecked Sendable {
+        private let lock = NSLock()
+        var snapshot: MacSystemSnapshot
+        var asleep = false
+        var lastContext: TelemetryCollectionContext?
+
+        init(snapshot: MacSystemSnapshot) { self.snapshot = snapshot }
+        var hasLiveDeltaSample: Bool { true }
+        func collect(mode: TelemetryCollectionMode, processSort: String) -> MacSystemSnapshot {
+            lock.withLock { snapshot }
+        }
+        func collect(mode: TelemetryCollectionMode, processSort: String, context: TelemetryCollectionContext) -> MacSystemSnapshot {
+            lock.withLock {
+                lastContext = context
+                return snapshot
+            }
+        }
+        func processSnapshotAge(now: Date) -> TimeInterval { 1.0 }
+        func sortCachedProcesses(sortBy: String, limit: Int) -> [ProcessSnapshot] {
+            lock.withLock { snapshot.topProcesses }
+        }
+        func isDisplayAsleep() -> Bool { lock.withLock { asleep } }
+    }
+
+    let richSnap = MacSystemSnapshot(
+        timestamp: t0, hardware: base.hardware, cpu: base.cpu, memory: base.memory, gpu: base.gpu,
+        network: base.network, diskIO: base.diskIO, disks: base.disks, power: base.power,
+        sensors: base.sensors, bluetoothDevices: base.bluetoothDevices, topProcesses: base.topProcesses,
+        processCollectedAt: t0, history: base.history,
+        localAIRuntimes: [LocalAIRuntimeSnapshot(id: "ollama", name: "Ollama", symbol: "cpu", port: 11434, rssBytes: 4_000_000_000)],
+        aiProcessFootprint: AIProcessFootprint(appCount: 1, totalRSSBytes: 4_000_000_000, totalCPUPercent: 15.0)
+    )
+    let collector = PerfMockCollector(snapshot: richSnap)
+    let spyUpdater = SpyScheduleUpdater()
+    let spyStorage = SpyAIStorageGovernor()
+    let captured = CapturedMessages()
+
+    let server = MacMonitorServer(
+        collector: collector,
+        updater: spyUpdater,
+        displayPower: MockDisplayPowerController(state: .initial),
+        aiStorage: spyStorage,
+        writer: { captured.append($0) },
+        enableTimer: false
+    )
+
+    // 1. Handshake with v2.8.0 + `ui.activityState` + `host.schedule` queries `host.schedule.list` first (never wipes bookkeeping)
+    server.handleMessageSync([
+        "id": "hs1",
+        "method": "plugin.handshake",
+        "params": [
+            "hostVersion": "2.8.0",
+            "hostCapabilities": ["ui.bars", "ui.form", "ui.visual", "ui.activityState", "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.mirrorTrace", "host.schedule"],
+        ],
+    ], now: t0)
+    let listReq = try #require(captured.all().first { ($0["method"] as? String) == "host.schedule.list" })
+    #expect(captured.all().contains { ($0["method"] as? String) == "host.schedule.set" } == false)
+
+    // Reply with existing update-check (missedSlots: 2) and missing ai-storage-rescan
+    server.handleMessageSync([
+        "jsonrpc": "2.0",
+        "id": listReq["id"] as Any,
+        "result": [
+            "items": [
+                ["id": "ai-env-update-check", "kind": "interval", "nextFireAt": "2026-12-11T18:00:00Z", "lastFiredAt": "2026-12-11T06:00:00Z", "missedSlots": 2],
+            ],
+        ],
+    ], now: t0.addingTimeInterval(0.1))
+    #expect(spyUpdater.checkCount == 1, "missedSlots > 0 must trigger catch-up update check")
+    let postSets = captured.all().filter { ($0["method"] as? String) == "host.schedule.set" }
+    #expect(postSets.count == 1)
+    #expect((postSets[0]["params"] as? [String: Any])?["id"] as? String == "ai-storage-rescan")
+
+    // 2. `toggle-sort` preserves `page-local-ai` and AI footprint in immediate action reply (fixes blink bug)
+    server.handleMessageSync([
+        "id": "act-sort",
+        "method": "page.action",
+        "params": ["actionId": "toggle-sort"],
+    ], now: t0.addingTimeInterval(1.0))
+    let sortReply = try #require(captured.all().first { ($0["id"] as? String) == "act-sort" }?["result"] as? [String: Any])
+    let sortBlocks = try #require(sortReply["blocks"] as? [[String: Any]])
+    #expect(sortBlocks.contains { ($0["id"] as? String) == "page-local-ai" })
+    let sortProcs = try #require(sortBlocks.first { ($0["id"] as? String) == "page-processes" })
+    #expect((sortProcs["title"] as? String)?.contains("AI 工具") == true)
+
+    // 3. Menu bar dedupe tracks `secondaryGaugeFraction` (network dual-arc: CPU outer + Memory inner)
+    let pushesBefore = captured.all().filter { ($0["method"] as? String) == "host.menubar.push" }.count
+    let higherMem = MemorySnapshot(
+        usedBytes: 14_000_000_000, totalBytes: 16_000_000_000, usedFraction: 0.88,
+        pressureLabel: "正常", pressureLevel: 1
+    )
+    collector.snapshot = MacSystemSnapshot(
+        timestamp: t0.addingTimeInterval(3.0), hardware: base.hardware, cpu: base.cpu, memory: higherMem,
+        gpu: base.gpu, network: base.network, diskIO: base.diskIO, disks: base.disks, power: base.power,
+        sensors: base.sensors, bluetoothDevices: base.bluetoothDevices, topProcesses: base.topProcesses,
+        processCollectedAt: t0, history: base.history
+    )
+    server.refreshAndPush(now: t0.addingTimeInterval(3.0), forceProcesses: false, forceInvalidate: false)
+    let pushesAfter = captured.all().filter { ($0["method"] as? String) == "host.menubar.push" }
+    #expect(pushesAfter.count == pushesBefore + 1, "secondaryGaugeFraction change must trigger menu bar push")
+    let latestMB = try #require(pushesAfter.last?["params"] as? [String: Any])
+    #expect(abs((latestMB["secondaryGaugeFraction"] as? Double ?? 0) - 0.88) < 0.01)
+
+    // 4. Targeted invalidation: popover-only view emits `target: "popover"` (not `"all"`)
+    server.handleMessageSync(["id": "pop-only", "method": "popover.render", "params": [:]], now: t0.addingTimeInterval(30.0))
+    let invCountBefore = captured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }.count
+    server.refreshAndPush(now: t0.addingTimeInterval(35.0), forceProcesses: false, forceInvalidate: false)
+    let invAfterPop = captured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }
+    #expect(invAfterPop.count == invCountBefore + 1)
+    #expect((invAfterPop.last?["params"] as? [String: Any])?["target"] as? String == "popover")
+
+    // 5. Display-asleep suppresses UI invalidations & passes idle context
+    collector.asleep = true
+    let invBeforeSleep = captured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }.count
+    server.refreshAndPush(now: t0.addingTimeInterval(38.0), forceProcesses: false, forceInvalidate: false)
+    let invAfterSleep = captured.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }.count
+    #expect(invAfterSleep == invBeforeSleep, "display-asleep must skip host.ui.invalidate")
+    #expect(collector.lastContext?.isUIActive == false)
 }

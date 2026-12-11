@@ -39,7 +39,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.2.8"
+    public static let pluginVersion = "2.2.9"
 
     /// Conservative horizontal width estimate (pt) matching AI Bro Host's `AIBroButtonStyle` / `PluginDeclarativeActionBar`
     /// so layout tests deterministically guard against multi-line button wrapping in 380pt popovers (336pt safe)
@@ -636,6 +636,7 @@ public enum MacMonitorPresenter {
         state: AIStorageGovernanceUIState,
         expanded: Bool,
         supportsFormAction: Bool,
+        supportsWashRows: Bool = false,
         locale: MonitorLocale,
         now: Date
     ) -> [[String: Any]] {
@@ -690,8 +691,8 @@ public enum MacMonitorPresenter {
                 "title": item.localizedTitle(locale),
                 "subtitle": item.localizedDetail(locale),
                 "value": formatBytes(item.bytes),
-                "progress": share,
-                "visual": ["form": "track"],
+                "progress": TelemetryAlgorithms.quantizeNumberForJSON(share, decimals: 3),
+                "visual": ["form": supportsWashRows ? "wash" : "track"],
             ]
             if indentLevel > 0 {
                 row["indentLevel"] = indentLevel
@@ -1603,6 +1604,7 @@ public enum MacMonitorPresenter {
             standardText = "↓\(rxShort) ↑\(txShort)"
             detailedText = "↓\(rxShort) ↑\(txShort) · CPU \(cpuInt)%"
             gaugeFraction = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
+            secondaryFraction = snapshot.memory.usedFraction
             tone = cpuInt >= 85 ? "warning" : "neutral"
         }
 
@@ -1704,6 +1706,7 @@ public enum MacMonitorPresenter {
         optimization: OptimizationUIState = .idle,
         updates: EnvironmentUpdateUIState = .empty,
         displayPower: DisplayPowerState = .initial,
+        hostCapabilities: HostUICapabilities = .legacy,
         now: Date = .now
     ) -> [String: Any] {
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
@@ -1871,12 +1874,41 @@ public enum MacMonitorPresenter {
             case .idle:
                 break
             }
+        } else if hostCapabilities.supportsMirrorTrace && hostCapabilities.supportsChartRawScale && snapshot.history.rawNetRxBytesPerSec.count >= 2 {
+            let scaled = TelemetryAlgorithms.scaleRawNetworkRatePair(
+                rxBytesPerSec: snapshot.history.rawNetRxBytesPerSec,
+                txBytesPerSec: snapshot.history.rawNetTxBytesPerSec,
+                maxPoints: 60
+            )
+            popHero["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(scaled.rx, decimals: scaled.decimals, maxPoints: 60)
+            if scaled.tx.count >= 2 {
+                popHero["sparklineSecondary"] = TelemetryAlgorithms.quantizeSeriesForJSON(scaled.tx, decimals: scaled.decimals, maxPoints: 60)
+            }
+            var scaleObj: [String: Any] = [
+                "mode": "raw",
+                "unit": scaled.unit,
+                "min": 0,
+                "max": TelemetryAlgorithms.quantizeNumberForJSON(scaled.ceiling, decimals: scaled.decimals),
+            ]
+            if let labels = TelemetryAlgorithms.historyTimeAnchorLabels(spanSeconds: snapshot.history.sampleSpanSeconds, locale: locale) {
+                scaleObj["labels"] = labels
+            }
+            popHero["visual"] = [
+                "traceLayout": "mirror",
+                "curveStyle": "smooth",
+                "series": "series1",
+                "secondarySeries": "series2",
+                "interactiveProbe": true,
+                "scale": scaleObj,
+            ]
         } else {
             let rxTrace = networkSparklineTrace(snapshot.history.netRx)
             if rxTrace.count >= 2 {
-                popHero["sparkline"] = rxTrace
+                popHero["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(rxTrace, decimals: 3, maxPoints: 36)
                 let txTrace = networkSparklineTrace(snapshot.history.netTx)
-                if txTrace.count >= 2 { popHero["sparklineSecondary"] = txTrace }
+                if txTrace.count >= 2 {
+                    popHero["sparklineSecondary"] = TelemetryAlgorithms.quantizeSeriesForJSON(txTrace, decimals: 3, maxPoints: 36)
+                }
             }
         }
         blocks.append(popHero)
@@ -1916,13 +1948,16 @@ public enum MacMonitorPresenter {
             popMemCard["badgeTone"] = memBadgeTone
         }
 
-        // Disk capacity uses 16-segment LED bar with unified `usedFraction` direction (matching Memory).
+        // Disk capacity uses adaptive LED segments with thermal gradient on Host v2.8.0+ (16-segment fallback on <2.8.0).
+        let popDiskVisual: [String: Any] = hostCapabilities.supportsChartStyles
+            ? ["form": "segments", "segments": "auto", "thermalGradient": true]
+            : ["form": "segments", "segments": 16]
         var popDiskCard: [String: Any] = [
             "id": "pm-disk",
             "label": locale.text("可用空间", "Free space"),
             "symbol": "internaldrive",
             "progress": snapshot.disks.first?.usedFraction ?? 0,
-            "visual": ["form": "segments", "segments": 16],
+            "visual": popDiskVisual,
             "tone": snapshot.disks.first.map { diskTone($0) } ?? "neutral",
         ]
         if let rootDisk = snapshot.disks.first {
@@ -1964,13 +1999,13 @@ public enum MacMonitorPresenter {
                 ? min(1.0, max(0.03, Double(proc.rssBytes) / max(1.0, popPeakRSS)))
                 : min(1.0, max(0.03, proc.cpuPercent / popPeakCPU))
             var row: [String: Any] = [
-                "id": "pproc-\(proc.name)-\(proc.pid)",
+                "id": stableProcessRowID(prefix: "pproc", proc: proc),
                 "symbol": processSymbol(for: proc.name),
                 "title": proc.name,
                 "secondaryValue": secondaryValue,
                 "value": primaryValue,
-                "progress": fraction,
-                "visual": ["form": "track"],
+                "progress": TelemetryAlgorithms.quantizeNumberForJSON(fraction, decimals: 3),
+                "visual": ["form": hostCapabilities.supportsChartStyles ? "wash" : "track"],
             ]
             if isRunaway {
                 row["badge"] = locale.text("持续高载", "High CPU")
@@ -2069,6 +2104,7 @@ public enum MacMonitorPresenter {
         options: MonitorOptions,
         supportsBarsBlock: Bool = false,
         supportsFormAction: Bool = true,
+        hostCapabilities: HostUICapabilities? = nil,
         locale: MonitorLocale = .zhHans,
         optimization: OptimizationUIState = .idle,
         updates: EnvironmentUpdateUIState = .empty,
@@ -2078,6 +2114,12 @@ public enum MacMonitorPresenter {
         aiStorageExpanded: Bool = false,
         now: Date = .now
     ) -> [String: Any] {
+        let caps = hostCapabilities ?? HostUICapabilities(
+            supportsBarsBlock: supportsBarsBlock,
+            supportsFormAction: supportsFormAction
+        )
+        let effectiveBarsBlock = caps.supportsBarsBlock
+        let effectiveFormAction = caps.supportsFormAction
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
         let gpuInt = snapshot.gpu.deviceUtilization.map { Int($0.rounded()) }
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
@@ -2281,15 +2323,48 @@ public enum MacMonitorPresenter {
         if !pageRxFormatted.unit.isEmpty {
             netCard["unit"] = pageRxFormatted.unit
         }
-        let pageRxTrace = networkSparklineTrace(snapshot.history.netRx)
-        if pageRxTrace.count >= 2 {
-            netCard["sparkline"] = pageRxTrace
-            let pageTxTrace = networkSparklineTrace(snapshot.history.netTx)
-            if pageTxTrace.count >= 2 {
-                netCard["sparklineSecondary"] = pageTxTrace
+        let timeAnchors = TelemetryAlgorithms.historyTimeAnchorLabels(
+            spanSeconds: snapshot.history.sampleSpanSeconds,
+            locale: locale
+        )
+
+        if caps.supportsMirrorTrace && caps.supportsChartRawScale && snapshot.history.rawNetRxBytesPerSec.count >= 2 {
+            let scaled = TelemetryAlgorithms.scaleRawNetworkRatePair(
+                rxBytesPerSec: snapshot.history.rawNetRxBytesPerSec,
+                txBytesPerSec: snapshot.history.rawNetTxBytesPerSec,
+                maxPoints: 120
+            )
+            netCard["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(scaled.rx, decimals: scaled.decimals, maxPoints: 120)
+            if scaled.tx.count >= 2 {
+                netCard["sparklineSecondary"] = TelemetryAlgorithms.quantizeSeriesForJSON(scaled.tx, decimals: scaled.decimals, maxPoints: 120)
             }
+            var scaleObj: [String: Any] = [
+                "mode": "raw",
+                "unit": scaled.unit,
+                "min": 0,
+                "max": TelemetryAlgorithms.quantizeNumberForJSON(scaled.ceiling, decimals: scaled.decimals),
+            ]
+            if let timeAnchors { scaleObj["labels"] = timeAnchors }
+            netCard["visual"] = [
+                "traceLayout": "mirror",
+                "curveStyle": "smooth",
+                "series": "series1",
+                "secondarySeries": "series2",
+                "showGrid": true,
+                "interactiveProbe": true,
+                "scale": scaleObj,
+            ]
         } else {
-            netCard["visual"] = ["form": "readout"]
+            let pageRxTrace = networkSparklineTrace(snapshot.history.netRx)
+            if pageRxTrace.count >= 2 {
+                netCard["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(pageRxTrace, decimals: 3, maxPoints: 60)
+                let pageTxTrace = networkSparklineTrace(snapshot.history.netTx)
+                if pageTxTrace.count >= 2 {
+                    netCard["sparklineSecondary"] = TelemetryAlgorithms.quantizeSeriesForJSON(pageTxTrace, decimals: 3, maxPoints: 60)
+                }
+            } else {
+                netCard["visual"] = ["form": "readout"]
+            }
         }
 
         var cpuCard: [String: Any] = [
@@ -2307,10 +2382,35 @@ public enum MacMonitorPresenter {
         }
         // Emit strictly the single highest-priority visual channel (`miniBars > sparkline > progress`),
         // and omit inline miniBars when the dedicated full-width per-core `bars` block is shown.
-        if !supportsBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
-            cpuCard["miniBars"] = snapshot.cpu.perCoreUsage.prefix(24).map { min(1.0, max(0.0, $0 / 100.0)) }
+        if !effectiveBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
+            cpuCard["miniBars"] = TelemetryAlgorithms.quantizeSeriesForJSON(
+                snapshot.cpu.perCoreUsage.prefix(24).map { min(1.0, max(0.0, $0 / 100.0)) },
+                decimals: 3,
+                maxPoints: 24
+            )
+        } else if caps.supportsChartRawScale && caps.supportsChartStyles && snapshot.history.rawCPUPercent.count >= 2 {
+            let rawSlice = Array(snapshot.history.rawCPUPercent.suffix(120))
+            let avgCPU = rawSlice.reduce(0, +) / Double(max(1, rawSlice.count))
+            cpuCard["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(rawSlice, decimals: 1, maxPoints: 120)
+            var scaleObj: [String: Any] = [
+                "mode": "raw",
+                "unit": "%",
+                "min": 0,
+                "max": 100,
+                "benchmark": TelemetryAlgorithms.quantizeNumberForJSON(avgCPU, decimals: 1),
+                "benchmarkLabel": locale.text("均值", "Avg"),
+            ]
+            if let timeAnchors { scaleObj["labels"] = timeAnchors }
+            cpuCard["visual"] = [
+                "curveStyle": "smooth",
+                "series": "series1",
+                "showGrid": true,
+                "showBenchmark": true,
+                "interactiveProbe": true,
+                "scale": scaleObj,
+            ]
         } else if snapshot.history.cpu.count >= 2 {
-            cpuCard["sparkline"] = snapshot.history.cpu
+            cpuCard["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(snapshot.history.cpu, decimals: 3, maxPoints: 60)
         } else {
             cpuCard["progress"] = min(1, max(0, snapshot.cpu.usagePercent / 100.0))
             cpuCard["visual"] = ["form": "track"]
@@ -2331,8 +2431,24 @@ public enum MacMonitorPresenter {
             gpuCard["badge"] = formatTemp(gpuTemp)
             gpuCard["badgeTone"] = tempTone(gpuTemp)
         }
-        if snapshot.history.gpu.count >= 2 {
-            gpuCard["sparkline"] = snapshot.history.gpu
+        if caps.supportsChartRawScale && caps.supportsChartStyles && snapshot.history.rawGPUPercent.count >= 2 {
+            gpuCard["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(snapshot.history.rawGPUPercent, decimals: 1, maxPoints: 120)
+            var scaleObj: [String: Any] = [
+                "mode": "raw",
+                "unit": "%",
+                "min": 0,
+                "max": 100,
+            ]
+            if let timeAnchors { scaleObj["labels"] = timeAnchors }
+            gpuCard["visual"] = [
+                "curveStyle": "smooth",
+                "series": "series3",
+                "showGrid": true,
+                "interactiveProbe": true,
+                "scale": scaleObj,
+            ]
+        } else if snapshot.history.gpu.count >= 2 {
+            gpuCard["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(snapshot.history.gpu, decimals: 3, maxPoints: 60)
         } else if let gpuUtil = snapshot.gpu.deviceUtilization {
             gpuCard["progress"] = min(1, max(0, gpuUtil / 100.0))
             gpuCard["visual"] = ["form": "track"]
@@ -2364,7 +2480,7 @@ public enum MacMonitorPresenter {
             "value": "\(memInt)%",
             "unit": "%",
             "detail": memDetailParts.joined(separator: " · "),
-            "progress": snapshot.memory.usedFraction,
+            "progress": TelemetryAlgorithms.quantizeNumberForJSON(snapshot.memory.usedFraction, decimals: 3),
             "visual": ["form": "track"],
             "tone": snapshot.memory.pressureLevel >= 4 ? "critical" : "neutral",
         ]
@@ -2399,6 +2515,9 @@ public enum MacMonitorPresenter {
             if rootDisk.smartStatus == .verified, let smartLabel = localizedSmart(rootDisk.smartStatus, locale) {
                 diskDetailParts.append(smartLabel)
             }
+            let pageDiskVisual: [String: Any] = caps.supportsChartStyles
+                ? ["form": "segments", "segments": "auto", "thermalGradient": true]
+                : ["form": "segments", "segments": 16]
             var diskCard: [String: Any] = [
                 "id": "m-disk",
                 "label": locale.text("可用空间", "Free Space"),
@@ -2407,8 +2526,8 @@ public enum MacMonitorPresenter {
                 "badgeTone": rootDisk.smartStatus == .failing ? "critical" : "neutral",
                 "value": avail.value,
                 "detail": diskDetailParts.joined(separator: " · "),
-                "progress": rootDisk.usedFraction,
-                "visual": ["form": "segments", "segments": 16],
+                "progress": TelemetryAlgorithms.quantizeNumberForJSON(rootDisk.usedFraction, decimals: 3),
+                "visual": pageDiskVisual,
                 "tone": diskTone(rootDisk),
             ]
             if !avail.unit.isEmpty {
@@ -2417,7 +2536,7 @@ public enum MacMonitorPresenter {
             primaryCards.append(diskCard)
         }
 
-        primaryCards.append(primarySixthCard(snapshot: snapshot, locale: locale))
+        primaryCards.append(primarySixthCard(snapshot: snapshot, caps: caps, locale: locale))
 
         let updatesSection = environmentUpdatesBlocks(
             state: updates,
@@ -2433,12 +2552,17 @@ public enum MacMonitorPresenter {
             "items": primaryCards,
         ])
 
-        // 2b. Conditional Local AI Runtimes (Ollama loaded models / LM Studio / llama.cpp / MLX / Docker / OrbStack)
-        if let localAIBlock = localAIRuntimesBlock(snapshot: snapshot, locale: locale) {
+        // 2b. Host v2.8.0+ Unified Memory Composition Bar (`type: "composition"` with hover-linked legend)
+        if caps.supportsComposition, let memComposition = memoryCompositionBlock(snapshot: snapshot, locale: locale) {
+            blocks.append(memComposition)
+        }
+
+        // 2c. Conditional Local AI Runtimes (Ollama loaded models / LM Studio / llama.cpp / MLX / Docker / OrbStack)
+        if let localAIBlock = localAIRuntimesBlock(snapshot: snapshot, supportsWashRows: caps.supportsChartStyles, locale: locale) {
             blocks.append(localAIBlock)
         }
 
-        // 2c. Compact App-Grouped High-Usage Processes List immediately below telemetry cockpit for direct diagnosis
+        // 2d. Compact App-Grouped High-Usage Processes List immediately below telemetry cockpit for direct diagnosis
         let runawayByPID = Dictionary(uniqueKeysWithValues: snapshot.processAlerts.map { ($0.pid, $0) })
         let topPageProcs = Array(snapshot.topProcesses.prefix(6))
         let pagePeakCPU = max(100.0, topPageProcs.map(\.cpuPercent).max() ?? 100.0)
@@ -2456,14 +2580,14 @@ public enum MacMonitorPresenter {
                 ? min(1.0, max(0.03, Double(proc.rssBytes) / max(1.0, pagePeakRSS)))
                 : min(1.0, max(0.03, proc.cpuPercent / pagePeakCPU))
             var row: [String: Any] = [
-                "id": "proc-\(proc.name)-\(proc.pid)",
+                "id": stableProcessRowID(prefix: "proc", proc: proc),
                 "symbol": processSymbol(for: proc.name),
                 "title": proc.name,
                 "subtitle": subtitleText,
                 "secondaryValue": secondaryValue,
                 "value": primaryValue,
-                "progress": fraction,
-                "visual": ["form": "track"],
+                "progress": TelemetryAlgorithms.quantizeNumberForJSON(fraction, decimals: 3),
+                "visual": ["form": caps.supportsChartStyles ? "wash" : "track"],
             ]
             if let alert = runaway {
                 row["badge"] = locale.text("高载 \(alert.sustainedSeconds)s", "High \(alert.sustainedSeconds)s")
@@ -2542,7 +2666,8 @@ public enum MacMonitorPresenter {
         let aiStorageBlocks = aiStorageGovernanceBlocks(
             state: aiStorage,
             expanded: aiStorageExpanded,
-            supportsFormAction: supportsFormAction,
+            supportsFormAction: effectiveFormAction,
+            supportsWashRows: caps.supportsChartStyles,
             locale: locale,
             now: now
         )
@@ -2555,18 +2680,28 @@ public enum MacMonitorPresenter {
         }
 
         // ━━━ Layer 4: Deep Hardware Micro-View & Peripherals (Per-Core VU Matrix + Extra Volumes / BT) ━━━
-        if supportsBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
-            let coreItems: [[String: Any]] = snapshot.cpu.perCoreUsage.prefix(32).enumerated().map { idx, pct in
+        if effectiveBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
+            let coreSlice = Array(snapshot.cpu.perCoreUsage.prefix(32))
+            let peakCorePct = coreSlice.max() ?? 0
+            let hottestIndex = peakCorePct >= 25.0 ? coreSlice.firstIndex(of: peakCorePct) : nil
+            let coreItems: [[String: Any]] = coreSlice.enumerated().map { idx, pct in
                 let rounded = Int(pct.rounded())
-                return [
+                var item: [String: Any] = [
                     "id": "core-\(idx)",
                     "label": "C\(idx + 1)",
-                    "fraction": min(1.0, max(0.0, pct / 100.0)),
+                    "fraction": TelemetryAlgorithms.quantizeNumberForJSON(min(1.0, max(0.0, pct / 100.0)), decimals: 3),
                     "valueText": "\(rounded)%",
                     "tone": loadTone(percent: pct),
                 ]
+                if caps.supportsChartStyles && caps.supportsChartRawScale {
+                    item["value"] = TelemetryAlgorithms.quantizeNumberForJSON(min(100.0, max(0.0, pct)), decimals: 1)
+                    if idx == hottestIndex {
+                        item["highlight"] = true
+                    }
+                }
+                return item
             }
-            blocks.append([
+            var barsBlock: [String: Any] = [
                 "type": "bars",
                 "id": "page-cpu-cores",
                 "title": locale.text("CPU 各核心负载", "Per-Core CPU Load"),
@@ -2575,7 +2710,25 @@ public enum MacMonitorPresenter {
                     "\(localizedTopology(snapshot.cpu, locale)) · Avg \(cpuInt)%"
                 ),
                 "items": coreItems,
-            ])
+            ]
+            if caps.supportsChartStyles && caps.supportsChartRawScale {
+                barsBlock["visual"] = [
+                    "barStyle": "skyline",
+                    "thermalGradient": true,
+                    "showBenchmark": true,
+                    "interactiveProbe": true,
+                    "series": "series1",
+                ]
+                barsBlock["scale"] = [
+                    "mode": "raw",
+                    "unit": "%",
+                    "min": 0,
+                    "max": 100,
+                    "benchmark": TelemetryAlgorithms.quantizeNumberForJSON(snapshot.cpu.usagePercent, decimals: 1),
+                    "benchmarkLabel": locale.text("均值", "Avg"),
+                ]
+            }
+            blocks.append(barsBlock)
         }
 
         if let peripheralsBlock = peripheralsListBlock(snapshot: snapshot, locale: locale) {
@@ -2647,7 +2800,11 @@ public enum MacMonitorPresenter {
     /// - Desktop with live power: total system watts (`sparkline` + `unit: "W"`) + fan RPM badge & thermal state
     /// - Desktop with fan only: fan RPM (`segments: 12` + `unit: "RPM"`)
     /// - Fallback: thermal & load pure `readout`
-    private static func primarySixthCard(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any] {
+    private static func primarySixthCard(
+        snapshot: MacSystemSnapshot,
+        caps: HostUICapabilities,
+        locale: MonitorLocale
+    ) -> [String: Any] {
         let p = snapshot.power
         let thermalStr = localizedThermal(snapshot.cpu.thermalState, locale)
         let loadPrefix = locale.text("负载", "Load")
@@ -2678,6 +2835,9 @@ public enum MacMonitorPresenter {
             } else {
                 batteryTone(percent: pct)
             }
+            let ringVisual: [String: Any] = caps.supportsChartStyles
+                ? ["form": "ring", "dialStyle": "arc270", "cardLayout": "split", "showTicks": true, "showsValue": true]
+                : ["form": "ring", "showsValue": true]
             return [
                 "id": "m-power",
                 "label": locale.text("电池", "Battery"),
@@ -2687,7 +2847,7 @@ public enum MacMonitorPresenter {
                 "value": "\(pct)%",
                 "unit": "%",
                 "progress": Double(pct) / 100.0,
-                "visual": ["form": "ring", "showsValue": true],
+                "visual": ringVisual,
                 "detail": details.joined(separator: " · "),
                 "tone": (pct <= 15 && !p.isCharging) ? "critical" : "neutral",
             ]
@@ -2725,8 +2885,30 @@ public enum MacMonitorPresenter {
                     locale.text("温控\(thermalStr)", "Thermal \(thermalStr)")
                 )
             }
-            if snapshot.history.powerWatts.count >= 2 {
-                card["sparkline"] = snapshot.history.powerWatts
+            if caps.supportsChartRawScale && caps.supportsChartStyles && snapshot.history.rawPowerWatts.count >= 2 {
+                let rawW = Array(snapshot.history.rawPowerWatts.suffix(120))
+                let avgW = rawW.reduce(0, +) / Double(max(1, rawW.count))
+                card["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(rawW, decimals: 1, maxPoints: 120)
+                var scaleObj: [String: Any] = [
+                    "mode": "raw",
+                    "unit": "W",
+                    "min": 0,
+                    "benchmark": TelemetryAlgorithms.quantizeNumberForJSON(avgW, decimals: 1),
+                    "benchmarkLabel": locale.text("均值", "Avg"),
+                ]
+                if let anchors = TelemetryAlgorithms.historyTimeAnchorLabels(spanSeconds: snapshot.history.sampleSpanSeconds, locale: locale) {
+                    scaleObj["labels"] = anchors
+                }
+                card["visual"] = [
+                    "curveStyle": "smooth",
+                    "series": "series2",
+                    "showGrid": true,
+                    "showBenchmark": true,
+                    "interactiveProbe": true,
+                    "scale": scaleObj,
+                ]
+            } else if snapshot.history.powerWatts.count >= 2 {
+                card["sparkline"] = TelemetryAlgorithms.quantizeSeriesForJSON(snapshot.history.powerWatts, decimals: 3, maxPoints: 60)
             } else {
                 card["visual"] = ["form": "readout"]
             }
@@ -2886,10 +3068,96 @@ public enum MacMonitorPresenter {
         ]
     }
 
+    /// Produces a stable row ID for process lists so multi-process `.app` bundles (whose lead Renderer PID
+    /// swaps frequently) keep identical IDs across ticks, enabling Host v2.8.0's `230ms` in-place damped transitions.
+    public static func stableProcessRowID(prefix: String, proc: ProcessSnapshot) -> String {
+        if proc.processCount > 1 || TelemetryAlgorithms.extractAppBundleName(fromCommand: proc.command) != nil {
+            let slug = proc.name.lowercased().replacingOccurrences(of: " ", with: "-")
+            return "\(prefix)-app-\(slug)"
+        }
+        return "\(prefix)-\(proc.name)-\(proc.pid)"
+    }
+
+    /// Host v2.8.0 `type: "composition"` stacked bar for Apple Silicon Unified Memory breakdown
+    /// (App / Wired+VRAM / Compressed / Cached / Available) with bidirectional hover-linked legend.
+    private static func memoryCompositionBlock(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any]? {
+        let mem = snapshot.memory
+        guard mem.totalBytes > 0 else { return nil }
+        let accounted = mem.appBytes &+ mem.wiredBytes &+ mem.compressedBytes
+        guard accounted > 0 else { return nil }
+
+        let usedPlusCached = min(mem.totalBytes, accounted &+ mem.cachedBytes)
+        let freeBytes = mem.totalBytes >= usedPlusCached ? mem.totalBytes - usedPlusCached : 0
+        let gbDivisor = 1_073_741_824.0
+
+        var segments: [[String: Any]] = []
+        func appendSegment(id: String, labelZh: String, labelEn: String, detailZh: String, detailEn: String, bytes: UInt64, series: String) {
+            guard bytes >= 32 * 1_048_576 else { return } // Ignore tiny <32 MB noise slices
+            segments.append([
+                "id": id,
+                "label": locale.text(labelZh, labelEn),
+                "value": TelemetryAlgorithms.quantizeNumberForJSON(Double(bytes) / gbDivisor, decimals: 2),
+                "valueText": formatBytes(bytes),
+                "detail": locale.text(detailZh, detailEn),
+                "series": series,
+            ])
+        }
+
+        appendSegment(
+            id: "mem-app",
+            labelZh: "活跃应用", labelEn: "App",
+            detailZh: "应用进程常驻内存", detailEn: "Active application memory",
+            bytes: mem.appBytes, series: "series1"
+        )
+        appendSegment(
+            id: "mem-wired",
+            labelZh: "联动与显存", labelEn: "Wired",
+            detailZh: "内核与共享显存不可换出页", detailEn: "Kernel & shared GPU wired memory",
+            bytes: mem.wiredBytes, series: "series2"
+        )
+        appendSegment(
+            id: "mem-compressed",
+            labelZh: "压缩内存", labelEn: "Compressed",
+            detailZh: "已压缩驻留内存", detailEn: "Compressed resident pages",
+            bytes: mem.compressedBytes, series: "series3"
+        )
+        appendSegment(
+            id: "mem-cached",
+            labelZh: "文件缓存", labelEn: "Cached",
+            detailZh: "系统可即时回收的缓存", detailEn: "Reclaimable file cache",
+            bytes: mem.cachedBytes, series: "series4"
+        )
+        appendSegment(
+            id: "mem-free",
+            labelZh: "空闲", labelEn: "Free",
+            detailZh: "立即可用物理内存", detailEn: "Immediately free RAM",
+            bytes: freeBytes, series: "series5"
+        )
+        guard segments.count >= 2 else { return nil }
+
+        let pressureStr = localizedPressure(mem.pressureLevel, locale)
+        var subParts = [locale.text("内存压力\(pressureStr)", "Pressure \(pressureStr)")]
+        if mem.swapUsedBytes > 0 {
+            subParts.append("Swap \(formatBytes(mem.swapUsedBytes))")
+        }
+        return [
+            "type": "composition",
+            "id": "page-memory-composition",
+            "title": locale.text("统一内存构成", "Unified Memory Breakdown"),
+            "subtitle": subParts.joined(separator: " · "),
+            "totalText": "\(formatBytes(mem.usedBytes)) / \(formatBytes(mem.totalBytes))",
+            "segments": segments,
+        ]
+    }
+
     /// Conditional Layer 2 list showing running local AI inference runtimes & dev container engines
     /// (Ollama loaded models/VRAM, LM Studio, llama.cpp, MLX, vLLM, ComfyUI, OrbStack, Docker).
     /// Returns `nil` when none are running so idle pages stay completely noise-free.
-    private static func localAIRuntimesBlock(snapshot: MacSystemSnapshot, locale: MonitorLocale) -> [String: Any]? {
+    private static func localAIRuntimesBlock(
+        snapshot: MacSystemSnapshot,
+        supportsWashRows: Bool = false,
+        locale: MonitorLocale
+    ) -> [String: Any]? {
         guard !snapshot.localAIRuntimes.isEmpty else { return nil }
         let visible = Array(snapshot.localAIRuntimes.prefix(6))
         let totalMem = snapshot.localAIRuntimes.reduce(UInt64(0)) { $0 &+ $1.effectiveMemoryBytes }
@@ -2920,8 +3188,8 @@ public enum MacMonitorPresenter {
                 "title": rt.name,
                 "subtitle": subtitle,
                 "value": formatBytes(memBytes),
-                "progress": fraction,
-                "visual": ["form": "track"],
+                "progress": TelemetryAlgorithms.quantizeNumberForJSON(fraction, decimals: 3),
+                "visual": ["form": supportsWashRows ? "wash" : "track"],
             ]
             if rt.cpuPercent >= 1.0 {
                 row["secondaryValue"] = String(format: "%.1f%%", rt.cpuPercent)
@@ -3006,7 +3274,7 @@ public enum MacMonitorPresenter {
             if indentLevel > 0 { row["indentLevel"] = indentLevel }
             if let pct = dev.batteryPercent {
                 row["value"] = "\(pct)%"
-                row["progress"] = Double(pct) / 100.0
+                row["progress"] = TelemetryAlgorithms.quantizeNumberForJSON(Double(pct) / 100.0, decimals: 2)
                 row["visual"] = ["form": "track"]
                 if pct <= 30 {
                     row["badge"] = pct <= 15 ? locale.text("电量告急", "Critical") : locale.text("电量偏低", "Low")
