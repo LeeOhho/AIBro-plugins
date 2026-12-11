@@ -394,6 +394,9 @@ public struct WifiScheduleRule: Codable, Equatable, Hashable, Sendable, Identifi
 
     public func displayName(locale: AttendanceLocale) -> String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "下班断网" || trimmed == "After-Hours Offline" {
+            return locale.t("下班断网", "After-Hours Offline")
+        }
         if !trimmed.isEmpty { return trimmed }
         return timeRangeText(locale: locale)
     }

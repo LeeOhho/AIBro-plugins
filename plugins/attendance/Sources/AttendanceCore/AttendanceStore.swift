@@ -33,8 +33,37 @@ public final class AttendanceStore {
     private var hasInProcessKeyboardSample = false
     private var screenDirty = false
     private var lastScreenSaveAt: Date = .distantPast
+    private var batchSaveDepth = 0
+    private var pendingBatchSave = false
+    public private(set) var diskWriteCount = 0
     private var intervalsRevision: UInt64 = 0
+    private var viewDataRevision: UInt64 = 0
     private var cachedEffectiveIntervals: (revision: UInt64, intervals: [ScreenOnInterval])?
+    private struct MonthlyCacheKey: Equatable {
+        let month: YearMonth
+        let todayKey: String
+        let minuteBucket: Int64
+        let includeFallback: Bool
+        let intervalsRev: UInt64
+        let viewRev: UInt64
+    }
+    private var cachedMonthlySummary: (key: MonthlyCacheKey, value: MonthlyAttendanceSummary)?
+    private struct TrendCacheKey: Equatable {
+        let count: Int
+        let todayKey: String
+        let minuteBucket: Int64
+        let intervalsRev: UInt64
+        let viewRev: UInt64
+    }
+    private var cachedTrendDays: (key: TrendCacheKey, value: [TrendDayPoint])?
+    private struct HeatmapCacheKey: Equatable {
+        let weeks: Int
+        let todayKey: String
+        let minuteBucket: Int64
+        let intervalsRev: UInt64
+        let viewRev: UInt64
+    }
+    private var cachedHeatmap: (key: HeatmapCacheKey, value: [HeatmapDayCell])?
     /// In-memory spans continuously observed by this live process (adjacent ticks <= `maxBridgeGap`).
     /// Prevents 15s on->off state transitions from breaking `completeCoveredIncrement` and triggering needless archive scans.
     private var liveMonitoredSpans: [ScreenOnInterval] = []
@@ -87,6 +116,35 @@ public final class AttendanceStore {
     private func invalidateIntervalCache() {
         intervalsRevision &+= 1
         cachedEffectiveIntervals = nil
+        invalidateViewCaches()
+    }
+
+    private func invalidateViewCaches() {
+        viewDataRevision &+= 1
+        cachedMonthlySummary = nil
+        cachedTrendDays = nil
+        cachedHeatmap = nil
+    }
+
+    /// Coalesces multiple consecutive mutations (e.g. a Wi-Fi schedule execution tick)
+    /// into a single atomic `attendance.v1.json` disk write.
+    public func beginBatch() {
+        batchSaveDepth += 1
+    }
+
+    public func endBatch() {
+        guard batchSaveDepth > 0 else { return }
+        batchSaveDepth -= 1
+        if batchSaveDepth == 0 && pendingBatchSave {
+            pendingBatchSave = false
+            saveNow()
+        }
+    }
+
+    public func performBatch<T>(_ body: () -> T) -> T {
+        beginBatch()
+        defer { endBatch() }
+        return body()
     }
 
     public func setChartMetric(_ metric: AttendanceChartMetric) {
@@ -280,6 +338,7 @@ public final class AttendanceStore {
     /// Explicit setter for deterministic unit tests.
     public func setInstalledDateKey(_ dateKey: String) {
         ledger.installedDateKey = AttendanceTime.canonicalDateKey(dateKey, calendar: calendar) ?? dateKey
+        invalidateViewCaches()
     }
 
     private func loadIfPresent(now: Date) -> String? {
@@ -368,6 +427,11 @@ public final class AttendanceStore {
     }
 
     public func saveNow() {
+        invalidateViewCaches()
+        if batchSaveDepth > 0 {
+            pendingBatchSave = true
+            return
+        }
         guard let fileURL else { return }
         let dirURL = fileURL.deletingLastPathComponent()
         do {
@@ -389,6 +453,7 @@ public final class AttendanceStore {
             let data = try encoder.encode(ledger)
             try data.write(to: fileURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            diskWriteCount += 1
             screenDirty = false
             lastScreenSaveAt = .now
         } catch {
@@ -1475,9 +1540,11 @@ public final class AttendanceStore {
         if delta > 0 {
             ledger.dailyKeystrokes[todayKey, default: 0] += delta
             screenDirty = true
+            invalidateViewCaches()
         } else if !hadTodayEntry {
             ledger.dailyKeystrokes[todayKey] = 0
             screenDirty = true
+            invalidateViewCaches()
         }
 
         // Only update persisted checkpoint (and dirty flag) when counter, boot time, or calendar day actually changed.
@@ -2231,9 +2298,22 @@ public final class AttendanceStore {
         now: Date,
         includeFallbackScreens: Bool = true
     ) -> MonthlyAttendanceSummary {
+        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        let minuteBucket = Int64(now.timeIntervalSince1970 / 60.0)
+        let cacheKey = MonthlyCacheKey(
+            month: month,
+            todayKey: todayKey,
+            minuteBucket: minuteBucket,
+            includeFallback: includeFallbackScreens,
+            intervalsRev: intervalsRevision,
+            viewRev: viewDataRevision
+        )
+        if let cached = cachedMonthlySummary, cached.key == cacheKey {
+            return cached.value
+        }
+
         let currentMonth = YearMonth(date: now, calendar: calendar)
         let isCurrentMonth = (month == currentMonth)
-        let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
         let todayDayNumber = calendar.component(.day, from: now)
         let totalDaysInMonth = month.dayCount(calendar: calendar)
         let lastChartDay: Int
@@ -2439,7 +2519,7 @@ public final class AttendanceStore {
             otherWorkdays: otherWorkdays
         )
 
-        return MonthlyAttendanceSummary(
+        let built = MonthlyAttendanceSummary(
             month: month,
             isCurrentMonth: isCurrentMonth,
             today: todaySnapshot,
@@ -2464,6 +2544,8 @@ public final class AttendanceStore {
             keystrokesSparkline: keystrokesSparkline,
             keystrokesSparklineLabels: keystrokesSparklineLabels
         )
+        cachedMonthlySummary = (cacheKey, built)
+        return built
     }
 
     /// Single-pass `O(log N + D + K)` recent multi-month daily trend (up to 90 days for Host v2.8 `bars`).
@@ -2471,6 +2553,17 @@ public final class AttendanceStore {
         let count = min(120, max(7, lastDays))
         let todayStart = calendar.startOfDay(for: now)
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        let minuteBucket = Int64(now.timeIntervalSince1970 / 60.0)
+        let cacheKey = TrendCacheKey(
+            count: count,
+            todayKey: todayKey,
+            minuteBucket: minuteBucket,
+            intervalsRev: intervalsRevision,
+            viewRev: viewDataRevision
+        )
+        if let cached = cachedTrendDays, cached.key == cacheKey {
+            return cached.value
+        }
         guard let startDay = calendar.date(byAdding: .day, value: -(count - 1), to: todayStart) else {
             return []
         }
@@ -2494,7 +2587,7 @@ public final class AttendanceStore {
             now: now
         )
 
-        return ordered.map { item in
+        let built: [TrendDayPoint] = ordered.map { item in
             let isToday = (item.dateKey == todayKey)
             let rec = ledger.records[item.dateKey]
             let isWorking = isToday && rec?.clockInMinutes != nil
@@ -2515,6 +2608,8 @@ public final class AttendanceStore {
                 keystrokes: ledger.dailyKeystrokes[item.dateKey]
             )
         }
+        cachedTrendDays = (cacheKey, built)
+        return built
     }
 
     /// Single-pass `O(log N + W*7 + K)` 16-week attendance rhythm heatmap aligned to ISO Monday.
@@ -2522,6 +2617,17 @@ public final class AttendanceStore {
         let clampedWeeks = min(52, max(4, weeks))
         let todayStart = calendar.startOfDay(for: now)
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
+        let minuteBucket: Int64 = hasActiveLiveShift(at: now) ? Int64(now.timeIntervalSince1970 / 60.0) : 0
+        let cacheKey = HeatmapCacheKey(
+            weeks: clampedWeeks,
+            todayKey: todayKey,
+            minuteBucket: minuteBucket,
+            intervalsRev: intervalsRevision,
+            viewRev: viewDataRevision
+        )
+        if let cached = cachedHeatmap, cached.key == cacheKey {
+            return cached.value
+        }
         // ISO Monday offset: weekday 1 = Sun (offset 6), 2 = Mon (0), ..., 7 = Sat (5).
         let weekday = calendar.component(.weekday, from: todayStart)
         let daysSinceMonday = (weekday + 5) % 7
@@ -2547,7 +2653,7 @@ public final class AttendanceStore {
             now: now
         )
 
-        return ordered.map { item in
+        let built: [HeatmapDayCell] = ordered.map { item in
             let isToday = (item.dateKey == todayKey)
             let rec = ledger.records[item.dateKey]
             let workMinutes: Int?
@@ -2581,6 +2687,8 @@ public final class AttendanceStore {
                 hoursValue: hours
             )
         }
+        cachedHeatmap = (cacheKey, built)
+        return built
     }
 
     /// Generates an RFC 4180 UTF-8 BOM CSV ledger for `month` (Excel/Numbers-friendly, bilingual headers).

@@ -591,7 +591,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "2.0.0")
+        #expect(hs["pluginVersion"] as? String == "2.1.0")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -708,7 +708,7 @@ struct AttendanceCoreTests {
         #expect(enMenu["compactText"] as? String == "10h00m")
     }
 
-    @Test("Manifest satisfies Transsion Work v2.0.0 replacement, minimal-config, and bilingual contract")
+    @Test("Manifest satisfies Transsion Work v2.1.0 replacement, minimal-config, and bilingual contract")
     func manifestValidation() throws {
         let testFile = URL(fileURLWithPath: #filePath)
         let pluginRoot = testFile
@@ -722,7 +722,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "传音工作助手")
         #expect(manifest["nameEn"] as? String == "Transsion Work")
-        #expect(manifest["version"] as? String == "2.0.0")
+        #expect(manifest["version"] as? String == "2.1.0")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
         #expect(replaces == ["com.aibro.plugin.wifi-schedule"])
@@ -2139,22 +2139,28 @@ struct AttendanceCoreTests {
 
         let kpis = try #require(blocks.first { ($0["id"] as? String) == "attendance-kpis" })
         let kpiItems = try #require(kpis["items"] as? [[String: Any]])
-        #expect(kpiItems.count == 5)
+        #expect(kpiItems.count == 6) // Symmetric 3x2 Bento (Row 1 compact gauges, Row 2 pure optical readouts)
         let todayCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-today-work" })
         let todayVisual = try #require(todayCard["visual"] as? [String: Any])
         #expect(todayVisual["form"] as? String == "ring")
         #expect(todayVisual["dialStyle"] as? String == "arc270")
         #expect(todayVisual["cardLayout"] as? String == "split")
 
+        // Row 1 weight parity: kpi-monthly-avg uses compact 4pt track (no 118pt sparkline height mismatch)
         let avgCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-monthly-avg" })
-        #expect((avgCard["sparkline"] as? [Double])?.count == 6)
+        #expect(avgCard["sparkline"] == nil)
+        #expect((avgCard["progress"] as? Double ?? 0) > 0)
         let avgVisual = try #require(avgCard["visual"] as? [String: Any])
-        let avgScale = try #require(avgVisual["scale"] as? [String: Any])
-        #expect(avgScale["mode"] as? String == "raw")
-        #expect(avgScale["unit"] as? String == "h")
+        #expect(avgVisual["form"] as? String == "track")
 
+        // Row 2 weight parity: pure optical readout without `span: 2` single-value stretch
         let avgKeysCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-avg-keystrokes" })
-        #expect(avgKeysCard["span"] as? Int == 2)
+        #expect(avgKeysCard["span"] == nil)
+        #expect(avgKeysCard["sparkline"] == nil)
+        let workdaysCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-workdays" })
+        #expect(workdaysCard["value"] as? String == "5 天")
+        #expect(workdaysCard["unit"] as? String == "天")
+        #expect((workdaysCard["detail"] as? String)?.contains("周一至周五") == true)
 
         let bars = try #require(blocks.first { ($0["id"] as? String) == "attendance-daily-bars" })
         let barVisual = try #require(bars["visual"] as? [String: Any])
@@ -2171,11 +2177,13 @@ struct AttendanceCoreTests {
         #expect(heatCells.count >= 105 && heatCells.count <= 112)
         #expect(heatCells.contains { ($0["date"] as? String) == "2026-11-20" && ($0["level"] as? Int ?? 0) >= 3 })
 
-        // Steady-state matched Wi-Fi collapses into 1 compact row
+        // Steady-state matched Wi-Fi anchors office list + Wi-Fi off switch + custom rule form (when rules empty)
         let wifiBlock = try #require(blocks.first { ($0["id"] as? String) == "attendance-company-wifi" })
         let wifiRows = try #require(wifiBlock["rows"] as? [[String: Any]])
-        #expect(wifiRows.count == 1)
+        #expect(wifiRows.count == 3)
         #expect(wifiRows[0]["badge"] as? String == "在公司")
+        #expect((wifiRows[1]["action"] as? [String: Any])?["id"] as? String == "wifi-off")
+        #expect((wifiRows[2]["action"] as? [String: Any])?["id"] as? String == "add-rule")
 
         // Daily rows carry v2.8 `wash` visual
         let dailyList = try #require(blocks.first { ($0["id"] as? String) == "attendance-daily-list" })
@@ -2858,7 +2866,9 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.action", "params": ["actionId": "punch"]], now: makeDate(2026, 12, 11, 9, 0, cal: cal))
         server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "apply-preset"]], now: now)
 
-        // 1. Main page: single-page fusion <= 24 blocks, strictly 1 primary CTA (`punch`)
+        // 1. Main page: single-page fusion <= 24 blocks, strictly 1 primary CTA (`punch`),
+        //    unified 6-card Bento (NO duplicate `wifi-schedule-kpis`), and 3-stage rhythm placing
+        //    Office Wi-Fi & Schedule controls ABOVE the 31-row bottom Daily Log.
         server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.render", "params": [:]], now: now)
         let page = try #require(recorder.response(for: 4))
         let pageBlocks = try #require(page["blocks"] as? [[String: Any]])
@@ -2866,30 +2876,48 @@ struct AttendanceCoreTests {
         #expect(pageBlocks.count <= 24)
         #expect(countPrimaryActions(in: page) == 1)
         #expect(blockIDs.contains("attendance-kpis"))
+        #expect(!blockIDs.contains("wifi-schedule-kpis"))
         #expect(blockIDs.contains("attendance-company-wifi"))
-        #expect(blockIDs.contains("wifi-schedule-kpis"))
-        #expect(blockIDs.contains("wifi-schedule-toolbar"))
         #expect(blockIDs.contains("wifi-schedule-weekly-bars"))
         #expect(blockIDs.contains("wifi-schedule-rules-list"))
+        #expect(blockIDs.contains("wifi-schedule-toolbar"))
 
-        // Verify Attendance sits above Shared Wi-Fi Hub, which sits above Wi-Fi Schedule
-        let attIdx = try #require(blockIDs.firstIndex(of: "attendance-daily-list"))
+        let mainKpis = try #require(pageBlocks.first { ($0["id"] as? String) == "attendance-kpis" })
+        let mainKpiItems = try #require(mainKpis["items"] as? [[String: Any]])
+        #expect(mainKpiItems.count == 6)
+        #expect(mainKpiItems[5]["id"] as? String == "kpi-next-action")
+
+        // Verify Stage 1–3 sit above Stage 4 Daily Log, and wifi-schedule-toolbar anchors as rules footer
+        let barsIdx = try #require(blockIDs.firstIndex(of: "attendance-daily-bars"))
         let hubIdx = try #require(blockIDs.firstIndex(of: "attendance-company-wifi"))
-        let wifiIdx = try #require(blockIDs.firstIndex(of: "wifi-schedule-kpis"))
-        #expect(attIdx < hubIdx && hubIdx < wifiIdx)
+        let rulesIdx = try #require(blockIDs.firstIndex(of: "wifi-schedule-rules-list"))
+        let footerIdx = try #require(blockIDs.firstIndex(of: "wifi-schedule-toolbar"))
+        let attIdx = try #require(blockIDs.firstIndex(of: "attendance-daily-list"))
+        #expect(barsIdx < hubIdx && hubIdx < rulesIdx && footerIdx == rulesIdx + 1 && footerIdx < attIdx)
 
-        // 2. Popover (normal active Wi-Fi schedule): <= 460pt, zero action forms, 1 primary, slot 4 = kpi-wifi-next
+        // 2. Popover (normal active Wi-Fi schedule): <= 460pt, zero action forms, 1 primary,
+        //    slot 4 = kpi-wifi-next, equal-height 4-card Bento, and 28pt bottom Wi-Fi action bar.
         server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "popover.render", "params": [:]], now: now)
         let pop = try #require(recorder.response(for: 5))
         let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
         #expect(!containsActionForm(in: pop))
         #expect(countPrimaryActions(in: pop) <= 1)
         #expect(pop["title"] as? String == "传音工作助手")
-        #expect(popBlocks.contains { ($0["id"] as? String) == "attendance-popover-wifi-strip" })
+        #expect(!popBlocks.contains { ($0["id"] as? String) == "attendance-popover-wifi-strip" })
+        let popWifiBar = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-popover-wifi-actions" })
+        let popWifiItems = try #require(popWifiBar["items"] as? [[String: Any]])
+        #expect(popWifiItems.count == 3) // Close Wi-Fi | +30m | Skip Day
+        #expect(popWifiItems.map { $0["id"] as? String } == ["wifi-off", "snooze-30", "toggle-skip-today"])
         let popKpiBlock = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })
         let popKpis = try #require(popKpiBlock["items"] as? [[String: Any]])
         #expect(popKpis.count == 4)
         #expect(popKpis[3]["id"] as? String == "kpi-wifi-next")
+        // All 4 Popover Bento cards are equal-height pure centered optical readouts
+        for card in popKpis {
+            #expect(card["progress"] == nil)
+            #expect(card["sparkline"] == nil)
+            #expect(card["rings"] == nil)
+        }
         #expect(estimatePopoverHeightPt(popBlocks) <= 460)
 
         // 3. Popover worst-case (with Snooze undo callout + Wi-Fi strip): <= 516pt zero-scroll
@@ -2914,6 +2942,243 @@ struct AttendanceCoreTests {
         #expect(menuErr["symbol"] as? String == "wifi.exclamationmark")
         #expect(menuErr["tone"] as? String == "critical")
         #expect(menuErr["needsAttention"] as? Bool == true)
+    }
+
+    @Test("v2.1.0 performance & Host v2.8.1 North Star invariants: batch tick write, wifi-next-event schedule, K-scaled keystrokes, historical month bars, and zero dead/orphan actions")
+    func v210PerformanceAndNorthStarInvariants() throws {
+        let cal = makeShanghaiCalendar()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attendance-v210-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        final class ScheduleSpy: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [(method: String, params: [String: Any])] = []
+
+            func call(_ method: String, _ params: [String: Any]) -> [String: Any]? {
+                lock.withLock {
+                    calls.append((method, params))
+                    if method == "host.wifi.status" {
+                        return [
+                            "authorizationStatus": "authorized",
+                            "interfaceName": "en0",
+                            "powerOn": true,
+                            "ssid": "Corp-5G",
+                            "savedSSIDs": ["Corp-5G"],
+                        ]
+                    }
+                    if method == "host.schedule.set" {
+                        return ["id": params["id"] as? String ?? ""]
+                    }
+                    if method == "host.schedule.cancel" {
+                        return ["cancelled": true]
+                    }
+                    return nil
+                }
+            }
+
+            func snapshot() -> [(method: String, params: [String: Any])] {
+                lock.withLock { calls }
+            }
+        }
+
+        let startNow = makeDate(2026, 12, 11, 14, 0, cal: cal) // Friday
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(
+            interfaceName: "en0",
+            isPowerOn: true,
+            currentSSID: "Corp-5G",
+            savedSSIDs: ["Corp-5G"],
+            locationAuthStatus: .authorized
+        ))
+        let spy = ScheduleSpy()
+        let recorder = MessageRecorder()
+        let intervals = [
+            ScreenOnInterval(
+                start: makeDate(2026, 11, 20, 9, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 11, 20, 18, 30, cal: cal).timeIntervalSince1970
+            ),
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 10, 9, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 10, 18, 30, cal: cal).timeIntervalSince1970
+            ),
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 11, 9, 0, cal: cal).timeIntervalSince1970,
+                end: startNow.timeIntervalSince1970
+            ),
+        ]
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(KeyboardCounterReading(totalKeyUpCount: 18_520, bootTimeSeconds: 100)),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: intervals),
+            writer: { recorder.append($0) },
+            hostCaller: { spy.call($0, $1) },
+            enableTimers: false,
+            installedDateKey: "2026-10-01",
+            now: startNow
+        )
+
+        let caps = [
+            "host.wifi", "host.schedule", "ui.visual", "ui.activityState",
+            "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.heatmap", "ui.filePicker",
+        ]
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "dataDirectory": tmpDir.path, "hostCapabilities": caps],
+        ], now: startNow)
+        server.runBackfillSync(now: startNow, fullLookback: true)
+
+        // 1. Empty Wi-Fi rules state: zero orphan `wifi-schedule-toolbar`, zero dead `current-month` button,
+        //    resolvedMetric highlights `screenTime` button when user has no punches yet, and blank day edit omits redundant `useScreenTimes`
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: startNow)
+        let pageEmpty = try #require(recorder.response(for: 2))
+        let emptyBlocks = try #require(pageEmpty["blocks"] as? [[String: Any]])
+        let emptyIDs = emptyBlocks.compactMap { $0["id"] as? String }
+        #expect(!emptyIDs.contains("wifi-schedule-toolbar"))
+        #expect(emptyIDs.contains("wifi-schedule-rules-empty"))
+
+        let toolbar = try #require(emptyBlocks.first { ($0["id"] as? String) == "attendance-month-toolbar" })
+        let toolbarItems = try #require(toolbar["items"] as? [[String: Any]])
+        #expect(!toolbarItems.contains { ($0["id"] as? String) == "current-month" })
+
+        let chartControls = try #require(emptyBlocks.first { ($0["id"] as? String) == "attendance-chart-controls" })
+        let controlItems = try #require(chartControls["items"] as? [[String: Any]])
+        let screenBtn = try #require(controlItems.first { ($0["id"] as? String) == "chart-metric-screenTime" })
+        let workBtn = try #require(controlItems.first { ($0["id"] as? String) == "chart-metric-workHours" })
+        #expect(screenBtn["style"] as? String == "secondary") // Synced with fallback resolvedMetric!
+        #expect(workBtn["style"] as? String == "quiet")
+        #expect(controlItems.contains { ($0["id"] as? String) == "toggle-chart-range" })
+
+        let dailyList = try #require(emptyBlocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let dailyRows = try #require(dailyList["rows"] as? [[String: Any]])
+        let blankDec10 = try #require(dailyRows.first { ($0["id"] as? String) == "day-2026-12-10" })
+        let blankForm = try #require((blankDec10["action"] as? [String: Any])?["form"] as? [String: Any])
+        let blankFields = try #require(blankForm["fields"] as? [[String: Any]])
+        #expect(!blankFields.contains { ($0["key"] as? String) == "useScreenTimes" })
+
+        // 2. Keystroke raw bars K-scaling (`>= 1000` -> unit `"k次"` in zh, scaled value ~18.52)
+        // Record two readings to create 18,520 keystroke delta today
+        let serverKeys = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(KeyboardCounterReading(totalKeyUpCount: 1000, bootTimeSeconds: 100)),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: intervals),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-10-01",
+            now: startNow
+        )
+        _ = serverKeys // kept separate; exercise via chart-metric-keystrokes on main server after recording delta
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 3, "method": "page.action",
+            "params": ["actionId": "edit-day-2026-12-10", "payload": ["date": "2026-12-10", "values": ["clockIn": "09:00", "clockOut": "18:30"]]],
+        ], now: startNow)
+        // Existing record edit form MUST expose `useScreenTimes`
+        let pageAfterEdit = try #require(recorder.response(for: 3))
+        let editedBlocks = try #require(pageAfterEdit["blocks"] as? [[String: Any]])
+        let editedList = try #require(editedBlocks.first { ($0["id"] as? String) == "attendance-daily-list" })
+        let editedRows = try #require(editedList["rows"] as? [[String: Any]])
+        let filledDec10 = try #require(editedRows.first { ($0["id"] as? String) == "day-2026-12-10" })
+        let filledFields = try #require(((filledDec10["action"] as? [String: Any])?["form"] as? [String: Any])?["fields"] as? [[String: Any]])
+        #expect(filledFields.contains { ($0["key"] as? String) == "useScreenTimes" })
+
+        // 3. `toggle-chart-range` switches to 90 days on current month; navigating to prev month auto-switches chart to `.month` and hides range toggle!
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.action", "params": ["actionId": "toggle-chart-range"]], now: startNow)
+        let page90 = try #require(recorder.response(for: 4))
+        let bars90 = try #require((page90["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "attendance-daily-bars" })
+        #expect((bars90["items"] as? [[String: Any]])?.count == 90)
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "page.action", "params": ["actionId": "prev-month"]], now: startNow)
+        let pageNov = try #require(recorder.response(for: 5))
+        let novBlocks = try #require(pageNov["blocks"] as? [[String: Any]])
+        let novBars = try #require(novBlocks.first { ($0["id"] as? String) == "attendance-daily-bars" })
+        #expect((novBars["items"] as? [[String: Any]])?.count == 30) // November has 30 days (auto-switched from 90d!)
+        let novControls = try #require(novBlocks.first { ($0["id"] as? String) == "attendance-chart-controls" })
+        let novControlItems = try #require(novControls["items"] as? [[String: Any]])
+        #expect(!novControlItems.contains { ($0["id"] as? String) == "toggle-chart-range" })
+        let novToolbar = try #require(novBlocks.first { ($0["id"] as? String) == "attendance-month-toolbar" })
+        let novToolbarItems = try #require(novToolbar["items"] as? [[String: Any]])
+        #expect(novToolbarItems.contains { ($0["id"] as? String) == "current-month" })
+        #expect(novToolbarItems.contains { ($0["id"] as? String) == "next-month" })
+
+        // Switch back to current month
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "page.action", "params": ["actionId": "current-month"]], now: startNow)
+
+        // 4. `apply-preset` registers one-shot `host.schedule.set(id: "wifi-next-event", kind: "once")` AND emits single-target `"popover"` invalidation (no page double-flash!)
+        recorder.clear()
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.action", "params": ["actionId": "apply-preset"]], now: startNow)
+        let setEvents = spy.snapshot().filter { $0.method == "host.schedule.set" && ($0.params["id"] as? String) == "wifi-next-event" }
+        #expect(!setEvents.isEmpty)
+        #expect(setEvents.last?.params["kind"] as? String == "once")
+        let invalidations = recorder.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }
+        #expect(invalidations.count == 1)
+        #expect((invalidations.first?["params"] as? [String: Any])?["target"] as? String == "popover")
+
+        // 5. Batch persistence: firing the scheduled 22:30 disconnect tick mutates state + logs + pending recovery in ONE atomic disk write!
+        let writesBeforeTick = server.diskWriteCountForTesting
+        let fireTime = makeDate(2026, 12, 11, 22, 30, 5, cal: cal)
+        server.runScheduleTickSync(now: fireTime)
+        let writesDelta = server.diskWriteCountForTesting - writesBeforeTick
+        #expect(writesDelta == 1)
+        #expect(wifiProbe.recordedSetPowerCalls() == [false])
+
+        // 6. Pausing schedules cancels `wifi-next-event` and renders non-redundant `"—"` + `"已暂停"` badge in Popover
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "page.action", "params": ["actionId": "toggle-pause"]], now: fireTime)
+        let cancelEvents = spy.snapshot().filter { $0.method == "host.schedule.cancel" && ($0.params["id"] as? String) == "wifi-next-event" }
+        #expect(!cancelEvents.isEmpty)
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "popover.render", "params": [:]], now: fireTime)
+        let popPaused = try #require(recorder.response(for: 9))
+        let popPausedBlocks = try #require(popPaused["blocks"] as? [[String: Any]])
+        let popPausedKpis = try #require((popPausedBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })?["items"] as? [[String: Any]])
+        #expect(popPausedKpis[3]["value"] as? String == "—")
+        #expect(popPausedKpis[3]["badge"] as? String == "已暂停")
+
+        // Concise Popover recent row subtitle (zero 380pt truncation)
+        let popRecent = try #require(popPausedBlocks.first { ($0["id"] as? String) == "attendance-popover-recent" })
+        let popRecentRows = try #require(popRecent["rows"] as? [[String: Any]])
+        let dec10PopSub = try #require(popRecentRows.first { ($0["id"] as? String) == "day-2026-12-10" }?["subtitle"] as? String)
+        #expect(!dec10PopSub.contains("09:00–18:30")) // Redundant range omitted when punch range is in secondaryValue!
+
+        // 7. Keystroke K-scale verification directly via AttendancePresenter
+        let storeK = AttendanceStore(calendar: cal)
+        _ = storeK.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 1_000, bootTimeSeconds: 100), at: startNow.addingTimeInterval(-60))
+        _ = storeK.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 19_520, bootTimeSeconds: 100), at: startNow)
+        let summaryK = storeK.monthlySummary(for: YearMonth(year: 2026, month: 12), now: startNow)
+        let pageKZh = AttendancePresenter.pageDocument(
+            summary: summaryK,
+            currentMonth: YearMonth(year: 2026, month: 12),
+            banner: nil,
+            capabilities: .v28,
+            chartMetric: .keystrokes,
+            chartRange: .month,
+            locale: .zhHans,
+            now: startNow,
+            calendar: cal
+        )
+        let barsKZh = try #require((pageKZh["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "attendance-daily-bars" })
+        let scaleKZh = try #require(barsKZh["scale"] as? [String: Any])
+        #expect(scaleKZh["unit"] as? String == "k次")
+        let todayBarK = try #require((barsKZh["items"] as? [[String: Any]])?.first { ($0["id"] as? String) == "bar-2026-12-11" })
+        let scaledVal = try #require(todayBarK["value"] as? Double)
+        #expect(abs(scaledVal - 18.52) < 0.01)
+
+        let pageKEn = AttendancePresenter.pageDocument(
+            summary: summaryK,
+            currentMonth: YearMonth(year: 2026, month: 12),
+            banner: nil,
+            capabilities: .v28,
+            chartMetric: .keystrokes,
+            chartRange: .month,
+            locale: .en,
+            now: startNow,
+            calendar: cal
+        )
+        let barsKEn = try #require((pageKEn["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "attendance-daily-bars" })
+        let scaleKEn = try #require(barsKEn["scale"] as? [String: Any])
+        #expect(scaleKEn["unit"] as? String == "k")
     }
 }
 

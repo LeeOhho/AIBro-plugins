@@ -247,12 +247,17 @@ public extension WifiStateProbing {
 public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
     private static let eventDebounceSeconds: TimeInterval = 0.5
     private static let eventSettleFollowUpSeconds: TimeInterval = 2.5
+    private static let savedSSIDsCacheTTLSeconds: TimeInterval = 300.0
+    private static let ethernetCacheTTLSeconds: TimeInterval = 60.0
 
     private let lock = NSLock()
     private let callbackQueue = DispatchQueue(label: "com.aibro.plugin.attendance.wlan-events", qos: .utility)
     private var delegateProxy: AttendanceWifiEventProxy?
     private var cachedInterfaceName: String?
     private var cachedSavedSSIDs: [String] = []
+    private var lastSavedSSIDsFetchAt: Date = .distantPast
+    private var cachedActiveEthernet = false
+    private var lastEthernetCheckAt: Date = .distantPast
     private var lastError: WifiControlError?
     private var pendingDebounceWork: DispatchWorkItem?
     private var pendingSettleWork: DispatchWorkItem?
@@ -264,25 +269,41 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
     }
 
     public func currentStatus(includeSavedSSIDs: Bool) -> AttendanceWifiStatus {
-        let err = lock.withLock { lastError }
+        let now = Date()
+        let (err, shouldRefreshSaved, cachedSaved, shouldRefreshEth, cachedEth) = lock.withLock {
+            () -> (WifiControlError?, Bool, [String], Bool, Bool) in
+            let savedStale = includeSavedSSIDs && (cachedSavedSSIDs.isEmpty || now.timeIntervalSince(lastSavedSSIDsFetchAt) >= Self.savedSSIDsCacheTTLSeconds)
+            let ethStale = includeSavedSSIDs || now.timeIntervalSince(lastEthernetCheckAt) >= Self.ethernetCacheTTLSeconds
+            return (lastError, savedStale, cachedSavedSSIDs, ethStale, cachedActiveEthernet)
+        }
 
         if let iface = resolvePrimaryInterface() {
             let name = iface.interfaceName
             let isPowerOn = iface.powerOn()
             let directSSID = isPowerOn ? AttendanceWifiSSIDMatcher.normalize(iface.ssid()) : nil
             let saved: [String]
-            if includeSavedSSIDs {
+            if shouldRefreshSaved {
                 let fresh = extractSavedSSIDs(from: iface)
                 lock.withLock {
                     cachedInterfaceName = name
                     cachedSavedSSIDs = fresh
+                    lastSavedSSIDsFetchAt = now
                 }
                 saved = fresh
             } else {
-                saved = lock.withLock {
-                    cachedInterfaceName = name
-                    return cachedSavedSSIDs
+                lock.withLock { cachedInterfaceName = name }
+                saved = cachedSaved
+            }
+            let hasEth: Bool
+            if shouldRefreshEth {
+                let freshEth = detectActiveEthernet(excluding: name)
+                lock.withLock {
+                    cachedActiveEthernet = freshEth
+                    lastEthernetCheckAt = now
                 }
+                hasEth = freshEth
+            } else {
+                hasEth = cachedEth
             }
             return AttendanceWifiStatus(
                 interfaceName: name,
@@ -290,7 +311,7 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
                 currentSSID: directSSID,
                 savedSSIDs: saved,
                 locationAuthStatus: directSSID != nil ? .authorized : .notDetermined,
-                hasActiveEthernet: detectActiveEthernet(excluding: name),
+                hasActiveEthernet: hasEth,
                 lastError: err
             )
         }
@@ -298,18 +319,28 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
         if let fallbackName = discoverInterfaceNameViaNetworksetup() {
             let powerOn = readPowerViaNetworksetup(interfaceName: fallbackName) ?? false
             let saved: [String]
-            if includeSavedSSIDs {
+            if shouldRefreshSaved {
                 let fresh = listPreferredNetworksViaNetworksetup(interfaceName: fallbackName)
                 lock.withLock {
                     cachedInterfaceName = fallbackName
                     cachedSavedSSIDs = fresh
+                    lastSavedSSIDsFetchAt = now
                 }
                 saved = fresh
             } else {
-                saved = lock.withLock {
-                    cachedInterfaceName = fallbackName
-                    return cachedSavedSSIDs
+                lock.withLock { cachedInterfaceName = fallbackName }
+                saved = cachedSaved
+            }
+            let hasEth: Bool
+            if shouldRefreshEth {
+                let freshEth = detectActiveEthernet(excluding: fallbackName)
+                lock.withLock {
+                    cachedActiveEthernet = freshEth
+                    lastEthernetCheckAt = now
                 }
+                hasEth = freshEth
+            } else {
+                hasEth = cachedEth
             }
             return AttendanceWifiStatus(
                 interfaceName: fallbackName,
@@ -317,18 +348,25 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
                 currentSSID: nil,
                 savedSSIDs: saved,
                 locationAuthStatus: .notDetermined,
-                hasActiveEthernet: detectActiveEthernet(excluding: fallbackName),
+                hasActiveEthernet: hasEth,
                 lastError: err
             )
         }
 
+        let hasEth = shouldRefreshEth ? detectActiveEthernet(excluding: nil) : cachedEth
+        if shouldRefreshEth {
+            lock.withLock {
+                cachedActiveEthernet = hasEth
+                lastEthernetCheckAt = now
+            }
+        }
         return AttendanceWifiStatus(
             interfaceName: nil,
             isPowerOn: false,
             currentSSID: nil,
             savedSSIDs: [],
             locationAuthStatus: .notDetermined,
-            hasActiveEthernet: detectActiveEthernet(excluding: nil),
+            hasActiveEthernet: hasEth,
             lastError: err ?? .noInterface
         )
     }
