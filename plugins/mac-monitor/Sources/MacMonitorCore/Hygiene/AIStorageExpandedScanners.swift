@@ -13,29 +13,35 @@ extension AIStorageScanner {
     ) -> [AIStorageGovernanceItem] {
         var items: [AIStorageGovernanceItem] = []
 
-        // (a) Claude Code historical project transcripts (`~/.claude/projects`) — 1h active session guard enforced
+        // (a) Claude Code historical project transcripts (`~/.claude/projects`) — protects `memory/` & 1h active sessions
         if isCancelled?() == true { return items }
         let claudeProjects = homeDirectory.appendingPathComponent(".claude/projects", isDirectory: true)
         if let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(claudeProjects) {
-            let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-            if stats.totalBytes >= minItemBytes {
+            let plan = SessionActivityResolver.planUnits(
+                category: .claudeSessions,
+                canonicalRoot: canonical,
+                homeDirectory: homeDirectory,
+                now: now,
+                isCancelled: isCancelled
+            )
+            if plan.totalBytes >= minItemBytes {
                 items.append(AIStorageGovernanceItem(
                     id: "claude-code-sessions",
                     category: .claudeSessions,
                     titleZh: "Claude Code 会话日志",
                     titleEn: "Claude Code Transcripts",
-                    detailZh: "\(stats.fileCount) 个项目会话日志（自动保护近 1 小时活跃对话）",
-                    detailEn: "\(stats.fileCount) project transcripts (active <1h protected)",
+                    detailZh: "\(plan.totalUnitCount) 个会话 · 按最后活跃计算（保护 memory 与近期对话）",
+                    detailEn: "\(plan.totalUnitCount) sessions · by last activity (memory & <1h protected)",
                     symbol: "terminal",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
+                    bytes: plan.totalBytes,
+                    itemCount: plan.totalUnitCount,
                     rootPath: canonical.path,
                     actionMode: .cleanableWithAgeFilter,
                     owningAppName: "Claude Code",
-                    bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                    bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                    largestSingleFileBytes: stats.largestFileBytes,
-                    newestModifiedAt: stats.newestModifiedAt
+                    bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                    bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                    largestSingleFileBytes: plan.largestFileBytes,
+                    newestModifiedAt: plan.newestActivityAt
                 ))
             }
         }
@@ -44,25 +50,31 @@ extension AIStorageScanner {
         if isCancelled?() == true { return items }
         let opencodeStorage = homeDirectory.appendingPathComponent(".local/share/opencode/storage", isDirectory: true)
         if let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(opencodeStorage) {
-            let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-            if stats.totalBytes >= minItemBytes {
+            let plan = SessionActivityResolver.planUnits(
+                category: .opencodeSessions,
+                canonicalRoot: canonical,
+                homeDirectory: homeDirectory,
+                now: now,
+                isCancelled: isCancelled
+            )
+            if plan.totalBytes >= minItemBytes {
                 items.append(AIStorageGovernanceItem(
                     id: "opencode-sessions",
                     category: .opencodeSessions,
                     titleZh: "OpenCode 历史会话快照",
                     titleEn: "OpenCode Session Storage",
-                    detailZh: "\(stats.fileCount) 个历史会话与快照文件",
-                    detailEn: "\(stats.fileCount) session & snapshot files",
+                    detailZh: "\(plan.totalUnitCount) 个会话 · 按最后活跃时间计算",
+                    detailEn: "\(plan.totalUnitCount) sessions · by last activity",
                     symbol: "chevron.left.forwardslash.chevron.right",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
+                    bytes: plan.totalBytes,
+                    itemCount: plan.totalUnitCount,
                     rootPath: canonical.path,
                     actionMode: .cleanableWithAgeFilter,
                     owningAppName: "OpenCode",
-                    bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                    bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                    largestSingleFileBytes: stats.largestFileBytes,
-                    newestModifiedAt: stats.newestModifiedAt
+                    bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                    bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                    largestSingleFileBytes: plan.largestFileBytes,
+                    newestModifiedAt: plan.newestActivityAt
                 ))
             }
         }
@@ -80,26 +92,32 @@ extension AIStorageScanner {
                     isDirectory: true
                 )
                 guard let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(tasksDir) else { continue }
-                let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-                guard stats.totalBytes >= minItemBytes else { continue }
+                let plan = SessionActivityResolver.planUnits(
+                    category: .agentExtensionTasks,
+                    canonicalRoot: canonical,
+                    homeDirectory: homeDirectory,
+                    now: now,
+                    isCancelled: isCancelled
+                )
+                guard plan.totalBytes >= minItemBytes else { continue }
                 items.append(AIStorageGovernanceItem(
                     id: "agent-tasks-\(ide.id)-\(spec.id)",
                     category: .agentExtensionTasks,
                     titleZh: "\(ide.name) · \(spec.agent) 任务归档",
                     titleEn: "\(ide.name) · \(spec.agent) Task History",
-                    detailZh: "\(stats.fileCount) 个插件任务日志与截图",
-                    detailEn: "\(stats.fileCount) extension task logs & screenshots",
+                    detailZh: "\(plan.totalUnitCount) 个任务会话 · 按最后活跃时间计算",
+                    detailEn: "\(plan.totalUnitCount) task sessions · by last activity",
                     symbol: "list.bullet.rectangle",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
+                    bytes: plan.totalBytes,
+                    itemCount: plan.totalUnitCount,
                     rootPath: canonical.path,
                     actionMode: .cleanableWithAgeFilter,
                     owningAppName: ide.name,
                     blockingBundleIDs: ide.bundleIDs,
-                    bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                    bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                    largestSingleFileBytes: stats.largestFileBytes,
-                    newestModifiedAt: stats.newestModifiedAt
+                    bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                    bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                    largestSingleFileBytes: plan.largestFileBytes,
+                    newestModifiedAt: plan.newestActivityAt
                 ))
             }
         }
@@ -109,26 +127,32 @@ extension AIStorageScanner {
             if isCancelled?() == true { return items }
             let outDir = homeDirectory.appendingPathComponent(rel, isDirectory: true)
             guard let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(outDir) else { continue }
-            let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-            guard stats.totalBytes >= minItemBytes else { continue }
+            let plan = SessionActivityResolver.planUnits(
+                category: .comfyuiOutputs,
+                canonicalRoot: canonical,
+                homeDirectory: homeDirectory,
+                now: now,
+                isCancelled: isCancelled
+            )
+            guard plan.totalBytes >= minItemBytes else { continue }
             items.append(AIStorageGovernanceItem(
                 id: idx == 0 ? "comfyui-app-outputs" : "comfyui-outputs",
                 category: .comfyuiOutputs,
                 titleZh: "ComfyUI 生成媒体产物",
                 titleEn: "ComfyUI Generated Media",
-                detailZh: "\(stats.fileCount) 个图像与视频生成结果",
-                detailEn: "\(stats.fileCount) generated image & video files",
+                detailZh: "\(plan.totalUnitCount) 个图像与视频生成结果",
+                detailEn: "\(plan.totalUnitCount) generated image & video files",
                 symbol: "sparkles.rectangle.stack",
-                bytes: stats.totalBytes,
-                itemCount: stats.fileCount,
+                bytes: plan.totalBytes,
+                itemCount: plan.totalUnitCount,
                 rootPath: canonical.path,
                 actionMode: .cleanableWithAgeFilter,
                 owningAppName: "ComfyUI",
                 blockingBundleIDs: ["org.comfy.comfyui", "com.comfy.comfyui"],
-                bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                largestSingleFileBytes: stats.largestFileBytes,
-                newestModifiedAt: stats.newestModifiedAt
+                bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                largestSingleFileBytes: plan.largestFileBytes,
+                newestModifiedAt: plan.newestActivityAt
             ))
         }
 
@@ -807,6 +831,9 @@ extension AIStorageScanner {
                     return
                 }
             }
+            if hasRecentProjectSourceActivity(in: canonicalProject, since: coldCutoff, isCancelled: isCancelled) {
+                return
+            }
 
             for rule in artifactRules {
                 if isCancelled?() == true { return }
@@ -886,6 +913,53 @@ extension AIStorageScanner {
             }
         }
         return items
+    }
+
+    /// Bounded check across non-artifact source files so editing a nested file (e.g. `src/components/Button.tsx`,
+    /// which does not update `src/` or project root `mtime` on APFS) still marks the project as recently active.
+    private static func hasRecentProjectSourceActivity(
+        in projectRoot: URL,
+        since coldCutoff: Date,
+        isCancelled: (() -> Bool)?
+    ) -> Bool {
+        let excludedDirs: Set<String> = [
+            "node_modules", ".venv", "venv", "target", ".build", ".git", "Pods", "DerivedData", "dist", "build", ".next",
+        ]
+        guard let enumerator = FileManager.default.enumerator(
+            at: projectRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey],
+            options: []
+        ) else {
+            return false
+        }
+        var checkedFiles = 0
+        for case let entry as URL in enumerator {
+            if isCancelled?() == true { return true }
+            let name = entry.lastPathComponent
+            if name == ".DS_Store" { continue }
+            guard let vals = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]) else {
+                continue
+            }
+            if vals.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            if vals.isDirectory == true {
+                if excludedDirs.contains(name) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard vals.isRegularFile == true else { continue }
+            checkedFiles += 1
+            if let mod = vals.contentModificationDate, mod >= coldCutoff {
+                return true
+            }
+            if checkedFiles >= 2_500 {
+                break
+            }
+        }
+        return false
     }
 
     /// Deterministic 32-bit FNV-1a hex suffix so row IDs & `IgnoredItemsStore` whitelist keys stay 100% stable across restarts.

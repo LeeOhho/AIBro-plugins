@@ -16,6 +16,7 @@ let package = Package(
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("CoreGraphics"),
+                .linkedLibrary("sqlite3"),
             ]
         ),
         .executableTarget(

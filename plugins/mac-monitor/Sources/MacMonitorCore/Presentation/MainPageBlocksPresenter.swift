@@ -423,28 +423,31 @@ extension MacMonitorPresenter {
         if item.actionMode == .cleanableWithAgeFilter {
             let label7d = item.bytesOlderThan7Days >= 1_024
                 ? locale.text(
-                    "保留最近 7 天（约释放 \(formatBytes(item.bytesOlderThan7Days))）",
-                    "Keep last 7 days (~\(formatBytes(item.bytesOlderThan7Days)))"
+                    "保留近 7 天活跃（约释放 \(formatBytes(item.bytesOlderThan7Days))）",
+                    "Keep active in last 7d (~\(formatBytes(item.bytesOlderThan7Days)))"
                 )
-                : locale.text("保留最近 7 天（当前无可删旧项）", "Keep last 7 days (0 B stale)")
+                : locale.text("保留近 7 天活跃（当前无可删旧项）", "Keep active in last 7d (0 B stale)")
             let label30d = item.bytesOlderThan30Days >= 1_024
                 ? locale.text(
-                    "保留最近 30 天（约释放 \(formatBytes(item.bytesOlderThan30Days))）",
-                    "Keep last 30 days (~\(formatBytes(item.bytesOlderThan30Days)))"
+                    "保留近 30 天活跃（约释放 \(formatBytes(item.bytesOlderThan30Days))）",
+                    "Keep active in last 30d (~\(formatBytes(item.bytesOlderThan30Days)))"
                 )
-                : locale.text("保留最近 30 天（当前无可删旧项）", "Keep last 30 days (0 B stale)")
+                : locale.text("保留近 30 天活跃（当前无可删旧项）", "Keep active in last 30d (0 B stale)")
             let labelAll = locale.text(
-                "全部清理（约释放 \(formatBytes(item.bytes))）",
-                "Clean all (~\(formatBytes(item.bytes)))"
+                "全部历史（保护近 1 小时活跃及置顶）",
+                "All history (protects <1h active & pinned)"
             )
+            // Safety invariant: NEVER default to `"all"` when recent sessions have 0 stale bytes —
+            // prefer conservative `"30d"` when >30d history exists, otherwise `"7d"`.
+            let safeDefaultRetention = item.bytesOlderThan30Days >= 1_024 ? "30d" : "7d"
             fields.append([
                 "key": "retention",
-                "label": locale.text("清理范围", "Retention Scope"),
+                "label": locale.text("清理范围（按最后活跃时间）", "Retention (by Last Activity)"),
                 "kind": "choice",
-                "defaultValue": item.bytesOlderThan7Days >= 1_024 ? "7d" : "all",
+                "defaultValue": safeDefaultRetention,
                 "choices": [
-                    ["value": "7d", "label": label7d],
                     ["value": "30d", "label": label30d],
+                    ["value": "7d", "label": label7d],
                     ["value": "all", "label": labelAll],
                 ],
             ])

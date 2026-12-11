@@ -253,19 +253,27 @@ public enum AIStorageScanner {
     ) -> [AIStorageGovernanceItem] {
         var items: [AIStorageGovernanceItem] = []
 
-        // 1. Codex sessions (`~/.codex/sessions`)
+        // 1. Codex sessions (`~/.codex/sessions`) — strictly judged by LAST ACTIVITY (file mtime + SQLite + session_index + spawn tree)
         if isCancelled?() == true { return [] }
         let codexSessionsDir = homeDirectory.appendingPathComponent(".codex/sessions", isDirectory: true)
         if let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(codexSessionsDir) {
-            let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-            if stats.totalBytes >= minItemBytes {
-                let largestStr = MacMonitorPresenter.formatBytes(stats.largestFileBytes)
-                let detailZh = stats.giantFileCount > 0
-                    ? "\(stats.giantFileCount) 个超大文件 · 单文件最大 \(largestStr)"
-                    : "\(stats.fileCount) 个会话文件 · 可按天数清理"
-                let detailEn = stats.giantFileCount > 0
-                    ? "\(stats.giantFileCount) huge files · max \(largestStr)"
-                    : "\(stats.fileCount) session files · age-filtered cleanup"
+            let plan = SessionActivityResolver.planUnits(
+                category: .codexSessions,
+                canonicalRoot: canonical,
+                homeDirectory: homeDirectory,
+                now: now,
+                isCancelled: isCancelled
+            )
+            if plan.totalBytes >= minItemBytes {
+                let largestStr = MacMonitorPresenter.formatBytes(plan.largestFileBytes)
+                let pinTagZh = plan.pinnedOrGoalProtectedCount > 0 ? " · 已保护 \(plan.pinnedOrGoalProtectedCount) 个置顶/目标会话" : ""
+                let pinTagEn = plan.pinnedOrGoalProtectedCount > 0 ? " · \(plan.pinnedOrGoalProtectedCount) pinned protected" : ""
+                let detailZh = plan.giantUnitCount > 0
+                    ? "\(plan.giantUnitCount) 个超大会话 · 最大 \(largestStr) · 按最后活跃计算\(pinTagZh)"
+                    : "\(plan.totalUnitCount) 个会话 · 按最后活跃时间计算\(pinTagZh)"
+                let detailEn = plan.giantUnitCount > 0
+                    ? "\(plan.giantUnitCount) huge sessions · max \(largestStr) · by last activity\(pinTagEn)"
+                    : "\(plan.totalUnitCount) sessions · by last activity\(pinTagEn)"
                 items.append(AIStorageGovernanceItem(
                     id: "codex-sessions",
                     category: .codexSessions,
@@ -274,16 +282,16 @@ public enum AIStorageScanner {
                     detailZh: detailZh,
                     detailEn: detailEn,
                     symbol: "doc.text",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
+                    bytes: plan.totalBytes,
+                    itemCount: plan.totalUnitCount,
                     rootPath: canonical.path,
                     actionMode: .cleanableWithAgeFilter,
                     owningAppName: "Codex",
                     blockingBundleIDs: ["com.openai.codex", "com.openai.codex.desktop"],
-                    bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                    bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                    largestSingleFileBytes: stats.largestFileBytes,
-                    newestModifiedAt: stats.newestModifiedAt
+                    bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                    bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                    largestSingleFileBytes: plan.largestFileBytes,
+                    newestModifiedAt: plan.newestActivityAt
                 ))
             }
         }
@@ -292,26 +300,32 @@ public enum AIStorageScanner {
         if isCancelled?() == true { return [] }
         let codexArchivedDir = homeDirectory.appendingPathComponent(".codex/archived_sessions", isDirectory: true)
         if let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(codexArchivedDir) {
-            let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-            if stats.totalBytes >= minItemBytes {
+            let plan = SessionActivityResolver.planUnits(
+                category: .codexArchived,
+                canonicalRoot: canonical,
+                homeDirectory: homeDirectory,
+                now: now,
+                isCancelled: isCancelled
+            )
+            if plan.totalBytes >= minItemBytes {
                 items.append(AIStorageGovernanceItem(
                     id: "codex-archived",
                     category: .codexArchived,
                     titleZh: "Codex 已归档会话",
                     titleEn: "Codex Archived Sessions",
-                    detailZh: "\(stats.fileCount) 个归档记录 · 可移至废纸篓",
-                    detailEn: "\(stats.fileCount) archived files · trashable",
+                    detailZh: "\(plan.totalUnitCount) 个归档会话 · 按最后活跃时间计算",
+                    detailEn: "\(plan.totalUnitCount) archived sessions · by last activity",
                     symbol: "archivebox",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
+                    bytes: plan.totalBytes,
+                    itemCount: plan.totalUnitCount,
                     rootPath: canonical.path,
                     actionMode: .cleanableWithAgeFilter,
                     owningAppName: "Codex",
                     blockingBundleIDs: ["com.openai.codex", "com.openai.codex.desktop"],
-                    bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                    bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                    largestSingleFileBytes: stats.largestFileBytes,
-                    newestModifiedAt: stats.newestModifiedAt
+                    bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                    bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                    largestSingleFileBytes: plan.largestFileBytes,
+                    newestModifiedAt: plan.newestActivityAt
                 ))
             }
         }
@@ -320,26 +334,32 @@ public enum AIStorageScanner {
         if isCancelled?() == true { return [] }
         let codexImagesDir = homeDirectory.appendingPathComponent(".codex/generated_images", isDirectory: true)
         if let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(codexImagesDir) {
-            let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-            if stats.totalBytes >= minItemBytes {
+            let plan = SessionActivityResolver.planUnits(
+                category: .codexGeneratedImages,
+                canonicalRoot: canonical,
+                homeDirectory: homeDirectory,
+                now: now,
+                isCancelled: isCancelled
+            )
+            if plan.totalBytes >= minItemBytes {
                 items.append(AIStorageGovernanceItem(
                     id: "codex-generated-images",
                     category: .codexGeneratedImages,
                     titleZh: "Codex 生成图片缓存",
                     titleEn: "Codex Generated Images",
-                    detailZh: "\(stats.fileCount) 张历史生成图片",
-                    detailEn: "\(stats.fileCount) generated images",
+                    detailZh: "\(plan.totalUnitCount) 张历史生成图片",
+                    detailEn: "\(plan.totalUnitCount) generated images",
                     symbol: "photo.on.rectangle",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
+                    bytes: plan.totalBytes,
+                    itemCount: plan.totalUnitCount,
                     rootPath: canonical.path,
                     actionMode: .cleanableWithAgeFilter,
                     owningAppName: "Codex",
                     blockingBundleIDs: ["com.openai.codex", "com.openai.codex.desktop"],
-                    bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                    bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                    largestSingleFileBytes: stats.largestFileBytes,
-                    newestModifiedAt: stats.newestModifiedAt
+                    bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                    bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                    largestSingleFileBytes: plan.largestFileBytes,
+                    newestModifiedAt: plan.newestActivityAt
                 ))
             }
         }
@@ -348,26 +368,32 @@ public enum AIStorageScanner {
         if isCancelled?() == true { return [] }
         let codexArtifactsDir = homeDirectory.appendingPathComponent("Library/Application Support/Codex/artifact-sessions", isDirectory: true)
         if let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(codexArtifactsDir) {
-            let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-            if stats.totalBytes >= minItemBytes {
+            let plan = SessionActivityResolver.planUnits(
+                category: .codexArtifacts,
+                canonicalRoot: canonical,
+                homeDirectory: homeDirectory,
+                now: now,
+                isCancelled: isCancelled
+            )
+            if plan.totalBytes >= minItemBytes {
                 items.append(AIStorageGovernanceItem(
                     id: "codex-artifacts",
                     category: .codexArtifacts,
                     titleZh: "Codex 任务产物缓存",
                     titleEn: "Codex Artifact Sessions",
-                    detailZh: "\(stats.fileCount) 项历史产物",
-                    detailEn: "\(stats.fileCount) artifact files",
+                    detailZh: "\(plan.totalUnitCount) 组任务产物 · 按最后活跃时间计算",
+                    detailEn: "\(plan.totalUnitCount) artifact sessions · by last activity",
                     symbol: "shippingbox",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
+                    bytes: plan.totalBytes,
+                    itemCount: plan.totalUnitCount,
                     rootPath: canonical.path,
                     actionMode: .cleanableWithAgeFilter,
                     owningAppName: "Codex",
                     blockingBundleIDs: ["com.openai.codex", "com.openai.codex.desktop"],
-                    bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                    bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                    largestSingleFileBytes: stats.largestFileBytes,
-                    newestModifiedAt: stats.newestModifiedAt
+                    bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                    bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                    largestSingleFileBytes: plan.largestFileBytes,
+                    newestModifiedAt: plan.newestActivityAt
                 ))
             }
         }
@@ -383,8 +409,8 @@ public enum AIStorageScanner {
                     category: .antigravityGenerated,
                     titleZh: "Antigravity 过程截图与日志",
                     titleEn: "Antigravity Session Artifacts",
-                    detailZh: "\(agStats.conversationCount) 个历史会话的中间产物（自动跳过活跃会话）",
-                    detailEn: "\(agStats.conversationCount) sessions' logs & screenshots (active skipped)",
+                    detailZh: "\(agStats.conversationCount) 个历史会话的中间产物 · 按最后活跃计算",
+                    detailEn: "\(agStats.conversationCount) sessions' logs & screenshots · by last activity",
                     symbol: "photo.stack",
                     bytes: agStats.totalBytes,
                     itemCount: agStats.conversationCount,
@@ -404,26 +430,32 @@ public enum AIStorageScanner {
         if isCancelled?() == true { return [] }
         let minimaxSessionsDir = homeDirectory.appendingPathComponent(".minimax/v2/sessions", isDirectory: true)
         if let canonical = SafeDirectorySweeper.verifiedCanonicalDirectory(minimaxSessionsDir) {
-            let stats = collectRegularFileStats(in: canonical, now: now, isCancelled: isCancelled)
-            if stats.totalBytes >= minItemBytes {
+            let plan = SessionActivityResolver.planUnits(
+                category: .minimaxSessions,
+                canonicalRoot: canonical,
+                homeDirectory: homeDirectory,
+                now: now,
+                isCancelled: isCancelled
+            )
+            if plan.totalBytes >= minItemBytes {
                 items.append(AIStorageGovernanceItem(
                     id: "minimax-sessions",
                     category: .minimaxSessions,
                     titleZh: "MiniMax 历史会话",
                     titleEn: "MiniMax Sessions",
-                    detailZh: "\(stats.fileCount) 项会话记录",
-                    detailEn: "\(stats.fileCount) session items",
+                    detailZh: "\(plan.totalUnitCount) 个会话 · 按最后活跃时间计算",
+                    detailEn: "\(plan.totalUnitCount) sessions · by last activity",
                     symbol: "bubble.left.and.bubble.right",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
+                    bytes: plan.totalBytes,
+                    itemCount: plan.totalUnitCount,
                     rootPath: canonical.path,
                     actionMode: .cleanableWithAgeFilter,
                     owningAppName: "MiniMax",
                     blockingBundleIDs: ["com.minimax.agent.cn.inside", "com.minimax.agent"],
-                    bytesOlderThan7Days: stats.bytesOlderThan7Days,
-                    bytesOlderThan30Days: stats.bytesOlderThan30Days,
-                    largestSingleFileBytes: stats.largestFileBytes,
-                    newestModifiedAt: stats.newestModifiedAt
+                    bytesOlderThan7Days: plan.bytesOlderThan7Days,
+                    bytesOlderThan30Days: plan.bytesOlderThan30Days,
+                    largestSingleFileBytes: plan.largestFileBytes,
+                    newestModifiedAt: plan.newestActivityAt
                 ))
             }
         }
@@ -686,28 +718,32 @@ public enum AIStorageScanner {
                 dispose: dispose
             )
 
-        case .claudeSessions:
+        case .claudeSessions, .codexSessions, .codexArchived, .codexGeneratedImages, .minimaxSessions,
+             .codexArtifacts, .opencodeSessions, .agentExtensionTasks, .comfyuiOutputs:
             let cutoff: Date = switch retention {
             case .keep7Days: now.addingTimeInterval(-7.0 * 86_400.0)
             case .keep30Days: now.addingTimeInterval(-30.0 * 86_400.0)
             case .all: now.addingTimeInterval(-activeSessionGuardSeconds)
             }
-            return removeRegularFilesMatching(
-                in: canonicalRoot,
-                cutoff: cutoff,
-                dispose: dispose
-            )
-
-        case .codexSessions, .codexArchived, .codexGeneratedImages, .minimaxSessions, .codexArtifacts,
-             .opencodeSessions, .agentExtensionTasks, .comfyuiOutputs:
-            let cutoff: Date = switch retention {
-            case .keep7Days: now.addingTimeInterval(-7.0 * 86_400.0)
-            case .keep30Days: now.addingTimeInterval(-30.0 * 86_400.0)
-            case .all: now.addingTimeInterval(-60.0)
+            let preservedChildren: Set<String> = switch item.category {
+            case .codexArtifacts: ["exports"]
+            case .opencodeSessions: ["session", "session_diff", "message", "part", "project"]
+            default: []
             }
-            return removeRegularFilesMatching(
-                in: canonicalRoot,
+            let plan = SessionActivityResolver.planUnits(
+                category: item.category,
+                canonicalRoot: canonicalRoot,
+                homeDirectory: canonicalHome,
+                now: now
+            )
+            return SessionActivityResolver.disposeMatchingUnits(
+                plan: plan,
+                canonicalRoot: canonicalRoot,
                 cutoff: cutoff,
+                now: now,
+                deleteMode: deleteMode,
+                activeGuardSeconds: activeSessionGuardSeconds,
+                preserveRootChildNames: preservedChildren,
                 dispose: dispose
             )
         }
@@ -816,7 +852,11 @@ public enum AIStorageScanner {
             let stats = collectRegularFileStats(in: canonicalSysGen, now: now, isCancelled: isCancelled)
             guard stats.totalBytes > 0 else { continue }
 
-            let sessionActivity = max(vals.contentModificationDate ?? .distantPast, stats.newestModifiedAt ?? .distantPast)
+            let artifactActivity = newestNonSystemArtifactActivity(in: sessionDir)
+            let sessionActivity = max(
+                vals.contentModificationDate ?? .distantPast,
+                max(stats.newestModifiedAt ?? .distantPast, artifactActivity ?? .distantPast)
+            )
             // Always exclude actively running/recent (< 1h) conversation
             guard sessionActivity < activeGuardCutoff else { continue }
 
@@ -867,7 +907,11 @@ public enum AIStorageScanner {
                 continue
             }
             let stats = collectRegularFileStats(in: canonicalSysGen, now: now, isCancelled: nil)
-            let sessionActivity = max(vals.contentModificationDate ?? .distantPast, stats.newestModifiedAt ?? .distantPast)
+            let artifactActivity = newestNonSystemArtifactActivity(in: sessionDir)
+            let sessionActivity = max(
+                vals.contentModificationDate ?? .distantPast,
+                max(stats.newestModifiedAt ?? .distantPast, artifactActivity ?? .distantPast)
+            )
             guard sessionActivity < activeGuardCutoff else { continue }
 
             if dispose(canonicalSysGen) {
@@ -876,6 +920,38 @@ public enum AIStorageScanner {
             }
         }
         return AIStorageCleanOutcome(succeeded: true, removedItems: removed, reclaimedBytes: reclaimed)
+    }
+
+    /// Inspects user-facing artifacts (`*.md`, images, `scratch/`, etc.) outside `.system_generated` inside `brain/<conv-id>/`
+    /// so editing or updating an artifact counts toward the conversation's true last-activity timestamp.
+    private static func newestNonSystemArtifactActivity(in sessionDir: URL) -> Date? {
+        guard let enumerator = FileManager.default.enumerator(
+            at: sessionDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey],
+            options: []
+        ) else {
+            return nil
+        }
+        var newest: Date?
+        var scanned = 0
+        for case let entry as URL in enumerator {
+            scanned += 1
+            if scanned > 2_000 { break }
+            if entry.lastPathComponent == ".system_generated" {
+                enumerator.skipDescendants()
+                continue
+            }
+            guard let vals = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]),
+                  vals.isSymbolicLink != true,
+                  vals.isRegularFile == true,
+                  let mod = vals.contentModificationDate else {
+                continue
+            }
+            if newest == nil || mod > newest! {
+                newest = mod
+            }
+        }
+        return newest
     }
 
     internal static func removeRegularFilesMatching(
@@ -904,7 +980,8 @@ public enum AIStorageScanner {
                 continue
             }
             guard vals.isRegularFile == true else { continue }
-            if let modified = vals.contentModificationDate, modified >= cutoff {
+            // Fail-closed: never delete a file whose modification timestamp cannot be read
+            guard let modified = vals.contentModificationDate, modified < cutoff else {
                 continue
             }
             let canonicalFile = entry.resolvingSymlinksInPath().standardizedFileURL

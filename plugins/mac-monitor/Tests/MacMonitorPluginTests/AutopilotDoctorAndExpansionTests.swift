@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import MacMonitorCore
 
@@ -854,3 +855,205 @@ func localDoctorZeroFalsePositivesOnRealWorldConfigs() throws {
     #expect(docBroken.brokenMCPCommands.count == 1)
     #expect(docBroken.brokenMCPCommands.first?.serverName == "broken-explicit-cwd")
 }
+
+@Test("Session cleanup strictly honors last-activity across Codex SQLite/subagents/pinned, Claude memory & resumed companion dirs, MiniMax, OpenCode, and never defaults form to all")
+func sessionCleanupHonorsLastActivityAndProtectsMultiFileResumedSessions() throws {
+    let fakeHome = try makeAutopilotTempDir("session-last-activity")
+    defer { try? FileManager.default.removeItem(at: fakeHome) }
+    let fm = FileManager.default
+
+    let now = Date(timeIntervalSince1970: 1_766_000_000)
+    let twoDaysAgo = now.addingTimeInterval(-2.0 * 86_400.0)
+    let twentyDaysAgo = now.addingTimeInterval(-20.0 * 86_400.0)
+    let fortyFiveDaysAgo = now.addingTimeInterval(-45.0 * 86_400.0)
+
+    func execSQL(_ dbURL: URL, _ sql: String) throws {
+        var db: OpaquePointer?
+        try #require(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+    }
+
+    // 1. Codex `~/.codex/sessions/2026/10/25/...` (all sitting in a 45-day-old `YYYY/MM/DD` creation folder!):
+    //    - `parentUUID`: file mtime = 2d ago (resumed!), spawned `childUUID` whose file mtime is still 20d ago
+    //    - `dbTouchedUUID`: file mtime = 20d ago, BUT `state_5.sqlite` `updated_at` = 2d ago
+    //    - `pinnedUUID`: file mtime = 45d ago, BUT `is_pinned = 1` in `state_5.sqlite`
+    //    - `goalUUID`: file mtime = 45d ago, BUT `status = 'active'` in `goals_1.sqlite`
+    //    - `trulyStaleUUID`: file mtime = 20d ago, no recent DB activity, unpinned -> ONLY item eligible for 7d cleanup!
+    let parentUUID = "01a20000-0000-7000-8000-000000000001"
+    let childUUID = "01a20000-0000-7000-8000-000000000002"
+    let dbTouchedUUID = "01a20000-0000-7000-8000-000000000003"
+    let pinnedUUID = "01a20000-0000-7000-8000-000000000004"
+    let goalUUID = "01a20000-0000-7000-8000-000000000005"
+    let trulyStaleUUID = "01a20000-0000-7000-8000-000000000006"
+
+    let codexRoot = fakeHome.appendingPathComponent(".codex", isDirectory: true)
+    let oldDateBucket = codexRoot.appendingPathComponent("sessions/2026/10/25", isDirectory: true)
+    try fm.createDirectory(at: oldDateBucket, withIntermediateDirectories: true)
+
+    func makeRollout(_ uuid: String, modifiedAt: Date) throws -> URL {
+        let f = oldDateBucket.appendingPathComponent("rollout-2026-10-25T10-00-00-\(uuid).jsonl")
+        try writeSizedFile(f, sizeBytes: 16_384, modifiedAt: modifiedAt)
+        try fm.setAttributes([.creationDate: fortyFiveDaysAgo, .modificationDate: modifiedAt], ofItemAtPath: f.path)
+        return f
+    }
+
+    let parentFile = try makeRollout(parentUUID, modifiedAt: twoDaysAgo)
+    let childFile = try makeRollout(childUUID, modifiedAt: twentyDaysAgo)
+    let dbTouchedFile = try makeRollout(dbTouchedUUID, modifiedAt: twentyDaysAgo)
+    let pinnedFile = try makeRollout(pinnedUUID, modifiedAt: fortyFiveDaysAgo)
+    let goalFile = try makeRollout(goalUUID, modifiedAt: fortyFiveDaysAgo)
+    let staleFile = try makeRollout(trulyStaleUUID, modifiedAt: twentyDaysAgo)
+
+    try execSQL(codexRoot.appendingPathComponent("state_5.sqlite"), """
+        CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            rollout_path TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            recency_at INTEGER NOT NULL DEFAULT 0,
+            is_pinned INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE thread_spawn_edges (
+            parent_thread_id TEXT NOT NULL,
+            child_thread_id TEXT NOT NULL PRIMARY KEY,
+            status TEXT NOT NULL
+        );
+        INSERT INTO threads VALUES ('\(parentUUID)', '\(parentFile.path)', \(Int(fortyFiveDaysAgo.timeIntervalSince1970)), \(Int(twoDaysAgo.timeIntervalSince1970)), 0, 0);
+        INSERT INTO threads VALUES ('\(childUUID)', '\(childFile.path)', \(Int(fortyFiveDaysAgo.timeIntervalSince1970)), \(Int(twentyDaysAgo.timeIntervalSince1970)), 0, 0);
+        INSERT INTO threads VALUES ('\(dbTouchedUUID)', '\(dbTouchedFile.path)', \(Int(fortyFiveDaysAgo.timeIntervalSince1970)), \(Int(twoDaysAgo.timeIntervalSince1970)), 0, 0);
+        INSERT INTO threads VALUES ('\(pinnedUUID)', '\(pinnedFile.path)', \(Int(fortyFiveDaysAgo.timeIntervalSince1970)), \(Int(fortyFiveDaysAgo.timeIntervalSince1970)), 0, 1);
+        INSERT INTO threads VALUES ('\(staleUUIDUpper(trulyStaleUUID))', '\(staleFile.path)', \(Int(fortyFiveDaysAgo.timeIntervalSince1970)), \(Int(twentyDaysAgo.timeIntervalSince1970)), 0, 0);
+        INSERT INTO thread_spawn_edges VALUES ('\(parentUUID)', '\(childUUID)', 'complete');
+    """)
+
+    try execSQL(codexRoot.appendingPathComponent("goals_1.sqlite"), """
+        CREATE TABLE thread_goals (
+            thread_id TEXT PRIMARY KEY NOT NULL,
+            status TEXT NOT NULL
+        );
+        INSERT INTO thread_goals VALUES ('\(goalUUID)', 'active');
+    """)
+
+    // 2. Claude Code `~/.claude/projects/demo/`:
+    //    - `memory/MEMORY.md` (45d old) -> MUST NEVER BE COUNTED OR DELETED!
+    //    - Resumed session `resumed.jsonl` (2d ago) + companion `resumed/subagents/early.txt` (20d ago) -> companion dir MUST NOT BE TORN!
+    let claudeProj = fakeHome.appendingPathComponent(".claude/projects/-Users-demo", isDirectory: true)
+    let claudeMemory = claudeProj.appendingPathComponent("memory/MEMORY.md")
+    let claudeResumedJSONL = claudeProj.appendingPathComponent("1209c659-c89a-49ae-a3e8-040b0da92faa.jsonl")
+    let claudeResumedSub = claudeProj.appendingPathComponent("1209c659-c89a-49ae-a3e8-040b0da92faa/subagents/early.txt")
+    try writeSizedFile(claudeMemory, sizeBytes: 16_384, modifiedAt: fortyFiveDaysAgo)
+    try writeSizedFile(claudeResumedJSONL, sizeBytes: 16_384, modifiedAt: twoDaysAgo)
+    try writeSizedFile(claudeResumedSub, sizeBytes: 16_384, modifiedAt: twentyDaysAgo)
+
+    // 3. MiniMax `~/.minimax/v2/sessions/2026/11/20/08-34-29-session_abc/`:
+    //    `manifest.json` has creation mtime (20d ago), `messages.jsonl` has resumed mtime (2d ago) -> MUST KEEP BOTH!
+    let mmSessionDir = fakeHome.appendingPathComponent(".minimax/v2/sessions/2026/11/20/08-34-29-session_abc", isDirectory: true)
+    let mmManifest = mmSessionDir.appendingPathComponent("manifest.json")
+    let mmMessages = mmSessionDir.appendingPathComponent("messages.jsonl")
+    try writeSizedFile(mmManifest, sizeBytes: 16_384, modifiedAt: twentyDaysAgo)
+    try writeSizedFile(mmMessages, sizeBytes: 16_384, modifiedAt: twoDaysAgo)
+
+    // 4. OpenCode `~/.local/share/opencode/storage/`:
+    //    `ses_active` has `msg_1.json` + `part_1.json` (20d ago) and `msg_2.json` (2d ago) -> MUST KEEP ALL OF `ses_active`!
+    let ocRoot = fakeHome.appendingPathComponent(".local/share/opencode/storage", isDirectory: true)
+    let ocSes = ocRoot.appendingPathComponent("session/proj/ses_active.json")
+    let ocMsg1 = ocRoot.appendingPathComponent("message/ses_active/msg_1.json")
+    let ocMsg2 = ocRoot.appendingPathComponent("message/ses_active/msg_2.json")
+    let ocPart1 = ocRoot.appendingPathComponent("part/msg_1/part_1.json")
+    try writeSizedFile(ocSes, sizeBytes: 8_192, modifiedAt: twentyDaysAgo)
+    try writeSizedFile(ocMsg1, sizeBytes: 8_192, modifiedAt: twentyDaysAgo)
+    try writeSizedFile(ocPart1, sizeBytes: 8_192, modifiedAt: twentyDaysAgo)
+    try writeSizedFile(ocMsg2, sizeBytes: 8_192, modifiedAt: twoDaysAgo)
+
+    // 5. Cold project check: root + package.json + node_modules are 45d old, BUT nested `src/deep/agent.ts` edited 2d ago -> NOT cold!
+    let activeDeepProj = fakeHome.appendingPathComponent("Projects/deep-edited-agent", isDirectory: true)
+    try writeSizedFile(activeDeepProj.appendingPathComponent("package.json"), sizeBytes: 256, modifiedAt: fortyFiveDaysAgo)
+    try writeSizedFile(activeDeepProj.appendingPathComponent("node_modules/pkg/index.js"), sizeBytes: 90 * 1_048_576, modifiedAt: fortyFiveDaysAgo)
+    try writeSizedFile(activeDeepProj.appendingPathComponent("src/deep/agent.ts"), sizeBytes: 512, modifiedAt: twoDaysAgo)
+    try fm.setAttributes([.modificationDate: fortyFiveDaysAgo], ofItemAtPath: activeDeepProj.path)
+    try fm.setAttributes([.modificationDate: fortyFiveDaysAgo], ofItemAtPath: activeDeepProj.appendingPathComponent("src").path)
+
+    let scanned = AIStorageScanner.scan(homeDirectory: fakeHome, now: now, minItemBytes: 8_192, minModelBytes: 100_000)
+
+    // Deep-edited project must NOT appear as a cold project artifact
+    #expect(!scanned.contains { $0.category == .coldProjectArtifact })
+
+    // Verify Codex scan: ONLY `trulyStaleUUID` (16_384 bytes, 20d ago) counts in `bytesOlderThan7Days`; `bytesOlderThan30Days` == 0 because pinned & goal threads are protected!
+    let codexItem = try #require(scanned.first { $0.id == "codex-sessions" })
+    #expect(codexItem.bytesOlderThan7Days == 16_384)
+    #expect(codexItem.bytesOlderThan30Days == 0)
+
+    // Execute 7-day cleanup on Codex, Claude, MiniMax, and OpenCode
+    let trashDelete: @Sendable (URL) throws -> Void = { url in try FileManager.default.removeItem(at: url) }
+    for id in ["codex-sessions", "claude-code-sessions", "minimax-sessions", "opencode-sessions"] {
+        let item = try #require(scanned.first { $0.id == id })
+        _ = AIStorageScanner.executeClean(
+            item: item,
+            homeDirectory: fakeHome,
+            retention: .keep7Days,
+            deleteMode: .trash,
+            now: now,
+            runningBundleIDs: [],
+            trashHandler: trashDelete
+        )
+    }
+
+    // Only `staleFile` was deleted; resumed parent, spawned child, DB-updated thread, pinned thread, and goal thread ALL survive!
+    #expect(!fm.fileExists(atPath: staleFile.path))
+    #expect(fm.fileExists(atPath: parentFile.path))
+    #expect(fm.fileExists(atPath: childFile.path))
+    #expect(fm.fileExists(atPath: dbTouchedFile.path))
+    #expect(fm.fileExists(atPath: pinnedFile.path))
+    #expect(fm.fileExists(atPath: goalFile.path))
+
+    // Claude `memory/MEMORY.md` AND resumed session's 20-day-old companion `subagents/early.txt` BOTH survive!
+    #expect(fm.fileExists(atPath: claudeMemory.path))
+    #expect(fm.fileExists(atPath: claudeResumedJSONL.path))
+    #expect(fm.fileExists(atPath: claudeResumedSub.path))
+
+    // MiniMax resumed session's 20-day-old `manifest.json` survives intact alongside `messages.jsonl`!
+    #expect(fm.fileExists(atPath: mmManifest.path))
+    #expect(fm.fileExists(atPath: mmMessages.path))
+
+    // OpenCode resumed session's 20-day-old `msg_1.json` and `part_1.json` survive intact!
+    #expect(fm.fileExists(atPath: ocSes.path))
+    #expect(fm.fileExists(atPath: ocMsg1.path))
+    #expect(fm.fileExists(atPath: ocPart1.path))
+    #expect(fm.fileExists(atPath: ocMsg2.path))
+
+    // Even under explicit `retention: .all`, pinned Codex thread, active-goal Codex thread, and Claude `memory/MEMORY.md` NEVER get deleted!
+    _ = AIStorageScanner.executeClean(
+        item: codexItem,
+        homeDirectory: fakeHome,
+        retention: .all,
+        deleteMode: .trash,
+        now: now,
+        runningBundleIDs: [],
+        trashHandler: trashDelete
+    )
+    #expect(fm.fileExists(atPath: pinnedFile.path))
+    #expect(fm.fileExists(atPath: goalFile.path))
+
+    let claudeItem = try #require(scanned.first { $0.id == "claude-code-sessions" })
+    _ = AIStorageScanner.executeClean(
+        item: claudeItem,
+        homeDirectory: fakeHome,
+        retention: .all,
+        deleteMode: .trash,
+        now: now,
+        runningBundleIDs: [],
+        trashHandler: trashDelete
+    )
+    #expect(fm.fileExists(atPath: claudeMemory.path))
+
+    // Verify form default retention NEVER auto-selects `"all"` even when `bytesOlderThan7Days == 0` and `bytesOlderThan30Days == 0`!
+    let recentOnlyItem = try #require(scanned.first { $0.id == "minimax-sessions" })
+    #expect(recentOnlyItem.bytesOlderThan7Days == 0)
+    let formSpec = MacMonitorPresenter.aiStorageCleanupFormSpec(for: recentOnlyItem, locale: .zhHans)
+    let fields = try #require(formSpec["fields"] as? [[String: Any]])
+    let retentionField = try #require(fields.first { ($0["key"] as? String) == "retention" })
+    #expect(retentionField["defaultValue"] as? String == "7d")
+}
+
+private func staleUUIDUpper(_ s: String) -> String { s.uppercased() }
