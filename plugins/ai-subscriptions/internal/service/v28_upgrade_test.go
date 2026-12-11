@@ -358,9 +358,13 @@ func TestV28ChartStylesSplitDialSpansDualArcAndDetailAnalytics(t *testing.T) {
 		"ui.chartStyles", "ui.chartRawScale", "ui.composition",
 	})
 
-	// 2a. Main Page: single-ring Codex gets split + arc270; 2-card balance block gets span=2 on first card (2+1=3).
+	// 2a. Main Page (v2.8.1 North Star):
+	//   - Single-ring Codex sharing a row with multi-ring Factory aligns to stacked arc270 (no ShowsValue override);
+	//   - Factory card with green Standard (52%/86%/100%) + critical Core (11%) includes 4th red Core ring (Principle 3);
+	//   - 2-card pure balance block stays symmetric (NO span=2 on single-value cards, Principle 2).
 	page := eng.RenderPage()
 	var codexCard *UIMetricItem
+	var factoryCard *UIMetricItem
 	var balanceSpanSum int
 	for _, b := range page.Blocks {
 		if b.ID == "sub-cards-rings" {
@@ -368,6 +372,9 @@ func TestV28ChartStylesSplitDialSpansDualArcAndDetailAnalytics(t *testing.T) {
 				it := b.Items.([]UIMetricItem)[i]
 				if it.ID == "card-codex-rings" {
 					codexCard = &it
+				}
+				if it.ID == "card-local-droid" {
+					factoryCard = &it
 				}
 			}
 		}
@@ -381,11 +388,14 @@ func TestV28ChartStylesSplitDialSpansDualArcAndDetailAnalytics(t *testing.T) {
 			}
 		}
 	}
-	if codexCard == nil || codexCard.Visual == nil || codexCard.Visual.CardLayout != "split" || codexCard.Visual.DialStyle != "arc270" {
-		t.Fatalf("expected single-ring Codex card to use v2.8 split+arc270, got %+v", codexCard)
+	if codexCard == nil || codexCard.Visual == nil || codexCard.Visual.CardLayout != "" || codexCard.Visual.DialStyle != "arc270" || codexCard.Visual.ShowsValue != nil {
+		t.Fatalf("expected single-ring Codex alongside multi-ring Factory to align stacked+arc270 without ShowsValue override, got %+v", codexCard)
 	}
-	if balanceSpanSum != 3 {
-		t.Fatalf("expected 2-card balance grid on 3-col page to sum to span 3, got %d", balanceSpanSum)
+	if factoryCard == nil || len(factoryCard.Rings) < 3 || factoryCard.Rings[len(factoryCard.Rings)-1].Label != "Core" || factoryCard.Rings[len(factoryCard.Rings)-1].Tone != "critical" {
+		t.Fatalf("expected Factory card with critical Core 11%% to append red Core ring for coherent polarity, got %+v", factoryCard)
+	}
+	if balanceSpanSum != 2 {
+		t.Fatalf("expected 2-card pure balance grid to stay symmetric (no span=2 on single-value cards), got span sum %d", balanceSpanSum)
 	}
 
 	// 2b. MenuBar Factory concentric dual arc: outer = Standard (52%), inner = Droid Core (11%).
@@ -397,10 +407,10 @@ func TestV28ChartStylesSplitDialSpansDualArcAndDetailAnalytics(t *testing.T) {
 		t.Fatalf("expected Factory menu bar dual arc (0.52, 0.11), got primary=%v secondary=%v", mb.GaugeFraction, mb.SecondaryGaugeFraction)
 	}
 
-	// 2c. Codex detail page: raw-scale 0..100% trend block with 15% benchmark.
+	// 2c. Codex detail page: raw-scale 0..100% trend block + wash window list, NO stretched lone Bento card and NO duplicate header refresh.
 	openCodex, _ := json.Marshal(map[string]any{"focusKind": "codex"})
 	codexDoc := eng.HandleAction(ctx, "edit.open", openCodex)
-	jsonContainsAll(t, codexDoc, []string{"detail-trend-codex", `"mode":"raw"`, `"benchmark":15`, `"curveStyle":"smooth"`})
+	jsonContainsAll(t, codexDoc, []string{"detail-trend-codex", "edit-codex-windows", `"mode":"raw"`, `"benchmark":15`, `"curveStyle":"smooth"`, `"form":"wash"`}, "edit-codex-card", "codex.refresh")
 
 	// 2d. Factory detail page: dual-pool raw trend + wash rows on pool windows.
 	openFactory, _ := json.Marshal(map[string]any{"focusKind": "local", "localId": store.FactoryLocalID})
@@ -505,4 +515,258 @@ func TestMainPageFilterRailThresholdAndPopoverOverflowPin(t *testing.T) {
 	if len(shownIDs) != 1 || shownIDs[0] != "card-provider-p6" {
 		t.Fatalf("expected attention filter to show only card-provider-p6, got %v", shownIDs)
 	}
+}
+
+func TestV281VisualAuditAndPerformanceGuards(t *testing.T) {
+	ctx := context.Background()
+	host := newFakeHost()
+	slowRelease := make(chan struct{})
+	slowProber := &countingHintProber{
+		respFn: func(src config.Source, _ bool, _ *gatewayv1.QuotaProbeHint) *gatewayv1.ProbeSourceResponse {
+			<-slowRelease
+			return &gatewayv1.ProbeSourceResponse{
+				Reachable: true,
+				Quota: []*gatewayv1.QuotaMetric{{
+					Kind:          gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_MONEY,
+					Currency:      "USD",
+					AmountDecimal: "42",
+				}},
+			}
+		},
+	}
+	eng := NewEngine(host, nil, slowProber)
+	defer func() {
+		select {
+		case <-slowRelease:
+		default:
+			close(slowRelease)
+		}
+		eng.Stop()
+	}()
+	eng.EnsureLoaded(ctx)
+	eng.ApplyHostCapabilities([]string{"ui.rings", "ui.visual", "ui.activityState", "ui.chartStyles", "ui.chartRawScale"})
+
+	sevenD := 33.0
+	eng.mu.Lock()
+	eng.state.Codex = store.CodexSnapshot{Status: "available", PlanType: "pro", SevenDayPercent: &sevenD}
+	eng.state.Providers = []store.ProviderRecord{
+		{
+			ID: "p-ok", Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{{
+				ID: "c-ok", Label: "Key 1", Enabled: true, ConnectionState: "connected",
+				Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "CNY", Amount: 15.69}},
+			}},
+		},
+		{
+			ID: "p-unsup", Name: "NoQuotaAPI", BaseURL: "https://noquota.example/v1", Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{{
+				ID: "c-unsup", Label: "Key 1", Enabled: true, ConnectionState: "connected",
+				QuotaUnsupported: true,
+			}},
+		},
+	}
+	eng.mu.Unlock()
+	_ = store.SaveProviderSecrets(ctx, host, "p-ok", map[string]string{"c-ok": "sk-ok-key"})
+	_ = store.SaveProviderSecrets(ctx, host, "p-unsup", map[string]string{"c-unsup": "sk-unsup-key"})
+
+	// 1. Settled "不支持查额" provider must NOT occupy a prime Bento slot, while remaining in directory!
+	page := eng.RenderPage()
+	for _, b := range page.Blocks {
+		if b.Type == "metrics" {
+			for _, it := range b.Items.([]UIMetricItem) {
+				if it.ID == "card-provider-p-unsup" {
+					t.Fatalf("unsupported quota provider must stay in directory, not Bento: %+v", it)
+				}
+			}
+		}
+	}
+	jsonContainsAll(t, page, []string{"dir-provider-p-unsup", "NoQuotaAPI", `"title":"详情"`})
+
+	// 2. Standalone single-ring Codex card (no multi-ring sibling) uses split+arc270 WITHOUT ShowsValue override.
+	var standaloneCodex *UIMetricItem
+	for _, b := range page.Blocks {
+		if b.Type == "metrics" {
+			for i := range b.Items.([]UIMetricItem) {
+				if b.Items.([]UIMetricItem)[i].ID == "card-codex-rings" {
+					cp := b.Items.([]UIMetricItem)[i]
+					standaloneCodex = &cp
+				}
+			}
+		}
+	}
+	if standaloneCodex == nil || standaloneCodex.Visual == nil || standaloneCodex.Visual.CardLayout != "split" || standaloneCodex.Visual.ShowsValue != nil {
+		t.Fatalf("expected standalone single-ring Codex to use split without ShowsValue override, got %+v", standaloneCodex)
+	}
+
+	// 3. Popover overflow uses display-width truncation (no double-ellipsis on "Factory · lo…ne").
+	ov := buildPopoverOverflowList([]UIMetricItem{{
+		ID:     "card-local-droid",
+		Label:  "Factory · lo…ne",
+		Value:  "100%",
+		Symbol: "cpu",
+	}}, false)
+	if len(ov.Rows) != 1 || ov.Rows[0].Title != "Factory · lo…ne" || strings.Count(ov.Rows[0].Title, "…") != 1 {
+		t.Fatalf("expected no double-ellipsis on popover overflow row, got %+v", ov.Rows)
+	}
+
+	// 4. Synchronous view.setFilter / focus.set must NOT emit redundant "page" invalidation!
+	host.mu.Lock()
+	host.invalidateTargets = nil
+	host.mu.Unlock()
+	_ = eng.HandleAction(ctx, "view.setFilter", mustJSON(t, map[string]any{"filter": "balance"}))
+	_ = eng.HandleAction(ctx, "focus.set", mustJSON(t, map[string]any{"focusKind": "provider", "providerId": "p-ok"}))
+	host.mu.Lock()
+	invs := append([]string(nil), host.invalidateTargets...)
+	host.mu.Unlock()
+	for _, tgt := range invs {
+		if tgt == "page" || tgt == "all" {
+			t.Fatalf("synchronous page action must not emit redundant page/all invalidation: %v", invs)
+		}
+	}
+
+	// 5. RefreshAllQuickWait returns promptly when upstream is slow instead of blocking UI for 16s!
+	start := time.Now()
+	eng.RefreshAllQuickWait(ctx, 40*time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("RefreshAllQuickWait blocked too long on slow upstream: %v", elapsed)
+	}
+	close(slowRelease)
+	eng.wg.Wait()
+}
+
+func TestV191SecondAuditRegressions(t *testing.T) {
+	ctx := context.Background()
+	host := newFakeHost()
+	eng := NewEngine(host, nil, nil)
+	defer eng.Stop()
+	eng.EnsureLoaded(ctx)
+	eng.ApplyHostCapabilities([]string{"ui.rings", "ui.visual", "ui.activityState", "ui.chartStyles", "ui.chartRawScale", "ui.composition"})
+
+	sevenD := 84.0
+	eng.mu.Lock()
+	eng.state.Codex = store.CodexSnapshot{
+		Status: "available", PlanType: "pro", SevenDayPercent: &sevenD,
+		HistorySevenDay: []float64{0.90, 0.84},
+	}
+	eng.state.Providers = []store.ProviderRecord{
+		{
+			// Failed connection with stale QuotaUnsupported=true must display "—", never "不支持查额".
+			ID: "p-fail", Name: "FlakyAPI", BaseURL: "https://flaky.example/v1", Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{{
+				ID: "c-fail", Label: "Key 1", Enabled: true, ConnectionState: "failed",
+				ConnectionError: "无法连接到服务地址", QuotaUnsupported: true,
+			}},
+		},
+		{
+			// Partial-read multi-key provider (1/3 readable) must stay visible in Bento!
+			ID: "p-partial", Name: "PartialAPI", BaseURL: "https://partial.example/v1", Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{
+				{ID: "c-p1", Label: "Key 1", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 31.97}}},
+				{ID: "c-p2", Label: "Key 2", Enabled: true, ConnectionState: "connected", QuotaUnsupported: true},
+				{ID: "c-p3", Label: "Key 3", Enabled: true, ConnectionState: "connected", QuotaUnsupported: true},
+			},
+		},
+		{
+			ID: "p-rings", Name: "MultiRing", BaseURL: "https://ring.example/v1", Protocol: store.ProtocolOpenAI,
+			Credentials: []store.CredentialRecord{{
+				ID: "c-r1", Label: "Key 1", Enabled: true, ConnectionState: "connected",
+				Quotas: []store.QuotaItem{
+					{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: 100},
+					{Kind: store.QuotaKindPercent, Window: "sevenDay", Amount: 0},
+					{Kind: store.QuotaKindPercent, Window: "monthly", Amount: 60},
+				},
+				History: []float64{0.10, 0.0},
+			}},
+		},
+	}
+	eng.mu.Unlock()
+
+	// 1. Main page: FlakyAPI shows "—" (not "不支持查额"), PartialAPI stays visible, Row 2 heading is "余额与状态".
+	page := eng.RenderPage()
+	var flakyCard, partialCard *UIMetricItem
+	var balTitle string
+	for _, b := range page.Blocks {
+		if b.ID == "sub-cards-balance" {
+			balTitle = b.Title
+		}
+		if b.Type == "metrics" {
+			for _, it := range b.Items.([]UIMetricItem) {
+				cp := it
+				switch it.ID {
+				case "card-provider-p-fail":
+					flakyCard = &cp
+				case "card-provider-p-partial":
+					partialCard = &cp
+				}
+			}
+		}
+	}
+	if flakyCard == nil || flakyCard.Value != "—" {
+		t.Fatalf("failed provider with stale unsupported flag must show '—', got %+v", flakyCard)
+	}
+	if partialCard == nil || partialCard.Value != "1/3 已读" {
+		t.Fatalf("partial-read multi-key provider must remain visible in Bento, got %+v", partialCard)
+	}
+	if balTitle != "余额与状态" {
+		t.Fatalf("expected mixed balance+status section heading '余额与状态', got %q", balTitle)
+	}
+
+	// 2. Hero percent trend blocks MUST include '%' inside Value alongside Unit:'%' so host suffix split renders '%'.
+	codexDoc := eng.HandleAction(ctx, "edit.open", mustJSON(t, map[string]any{"focusKind": "codex"}))
+	var codexHero *UIBlock
+	for i := range codexDoc.Blocks {
+		if codexDoc.Blocks[i].Type == "hero" {
+			codexHero = &codexDoc.Blocks[i]
+		}
+	}
+	if codexHero == nil || codexHero.Value != "84%" || codexHero.Unit != "%" {
+		t.Fatalf("expected Codex hero Value='84%%' Unit='%%', got %+v", codexHero)
+	}
+	_ = eng.HandleAction(ctx, "edit.close", nil)
+
+	ringDoc := eng.HandleAction(ctx, "edit.open", mustJSON(t, map[string]any{"focusKind": "provider", "providerId": "p-rings"}))
+	var ringHero *UIBlock
+	for i := range ringDoc.Blocks {
+		if ringDoc.Blocks[i].Type == "hero" {
+			ringHero = &ringDoc.Blocks[i]
+		}
+	}
+	if ringHero == nil || ringHero.Value != "0%" || ringHero.Unit != "%" {
+		t.Fatalf("expected provider percent hero Value='0%%' Unit='%%', got %+v", ringHero)
+	}
+	_ = eng.HandleAction(ctx, "edit.close", nil)
+
+	// 3. Popover row-weight parity when 3 ring cards + 1 text card: promote 3 rings (with span=2) and overflow the lone text card.
+	caps := renderCapabilities{rings: true, visual: true, chartStyles: true}
+	r3b1 := []UIMetricItem{
+		{ID: "card-codex-rings", Label: "Codex", Rings: []UIRingItem{{ID: "r1", Label: "周", Fraction: 0.8}}},
+		{ID: "card-local-droid", Label: "Factory", Rings: []UIRingItem{{ID: "r2", Label: "5H", Fraction: 0.9}, {ID: "r3", Label: "7天", Fraction: 0.5}}},
+		{ID: "card-provider-a", Label: "OpenKodo", Rings: []UIRingItem{{ID: "r4", Label: "5H", Fraction: 1.0}, {ID: "r5", Label: "周", Fraction: 0.0}}},
+		{ID: "card-provider-b", Label: "HiModels", Value: "1.65M 积分"},
+	}
+	sel, ov := balancePopoverRows(r3b1, nil, caps)
+	if len(sel) != 3 || len(ov) != 1 || ov[0].ID != "card-provider-b" {
+		t.Fatalf("expected 3 rings + 1 text card to overflow text card, got sel=%d ov=%+v", len(sel), ov)
+	}
+	applyBentoSpans(sel, 2, store.FocusTarget{}, caps)
+	if sel[0].Span == nil || *sel[0].Span != 2 {
+		t.Fatalf("expected top multi-ring card in 3-ring popover to expand span=2, got %+v", sel[0])
+	}
+
+	// 4. Active + expired Factory account must use critical "当前 · 过期" badge (not green "当前") and secondary focus button.
+	eng.SetFactoryActiveReader(func() *store.FactoryActiveSession {
+		return &store.FactoryActiveSession{Identity: store.FactoryIdentity{UserID: "u1", OrgID: "o1"}}
+	})
+	eng.mu.Lock()
+	eng.state.Factory = store.FactoryState{
+		SchemaVersion: 2,
+		Accounts: []store.FactoryAccount{{
+			ID: "fa-1", Label: "user@example.com", Status: "session_expired",
+			Identity: store.FactoryIdentity{UserID: "u1", OrgID: "o1"},
+		}},
+	}
+	eng.mu.Unlock()
+	eng.refreshFactoryLocalActive(true)
+	fDoc := eng.HandleAction(ctx, "edit.open", mustJSON(t, map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}))
+	jsonContainsAll(t, fDoc, []string{"当前 · 过期", `"badgeTone":"critical"`, `"title":"菜单栏盯盘","systemImage":"menubar.rectangle","style":"secondary"`})
 }

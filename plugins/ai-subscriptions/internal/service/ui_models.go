@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.9.0"
+	PluginVersion = "1.9.1"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -613,6 +613,8 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 	agg.ReadableCount = len(withQuota)
 	if len(withQuota) == 0 {
 		switch {
+		case agg.HasAttention:
+			agg.Summary = "—"
 		case allNotEntitled:
 			agg.Summary = tr(en, "未开通", "Not entitled")
 		case allUnsupported:

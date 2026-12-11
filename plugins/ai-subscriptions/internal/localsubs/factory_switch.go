@@ -247,6 +247,21 @@ func HashLocalDroidAuthFile(env Env) string {
 	return HashAuthBlob(data)
 }
 
+// ReadDroidAuthSnapshotNoLock performs a strictly read-only atomic read of
+// ~/.factory/auth.v2.loginkeychain without acquiring Droid's write/refresh locks.
+// Safe for routine quota polling on APFS/POSIX because Droid replaces the file via atomic rename.
+func ReadDroidAuthSnapshotNoLock(env Env) ([]byte, string, error) {
+	factoryRoot := resolveFactoryRoot(env)
+	if factoryRoot == "" {
+		return nil, "", ErrFactoryAuthMissing
+	}
+	blob, err := readAuthFileBytes(filepath.Join(factoryRoot, droidAuthFileName))
+	if err != nil {
+		return nil, "", err
+	}
+	return blob, HashAuthBlob(blob), nil
+}
+
 // CaptureDroidAuthSnapshot reads the opaque encrypted ~/.factory/auth.v2.loginkeychain file
 // under Droid's refresh -> write locks without decrypting or touching Keychain.
 func CaptureDroidAuthSnapshot(env Env) ([]byte, string, error) {

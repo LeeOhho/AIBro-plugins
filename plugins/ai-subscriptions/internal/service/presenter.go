@@ -188,6 +188,10 @@ func (e *Engine) RenderPage() PageDocument {
 		et := *e.editingTarget
 		editCopy = &et
 	}
+	switchNote := e.factorySwitchNote
+	if en && e.factorySwitchNoteEn != "" {
+		switchNote = e.factorySwitchNoteEn
+	}
 	scanCopy := cloneScanSessionForRender(e.scanSession)
 	e.mu.RUnlock()
 
@@ -195,7 +199,7 @@ func (e *Engine) RenderPage() PageDocument {
 		return renderScanResultsPage(scanCopy, bannerCopy, activity.enabled, en)
 	}
 	if editCopy != nil {
-		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, caps, activity, bannerCopy, lastUpdated, en); ok {
+		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, caps, activity, bannerCopy, switchNote, lastUpdated, en); ok {
 			return editDoc
 		}
 	}
@@ -947,20 +951,40 @@ func buildProviderCardRepresentation(
 		return []UIMetricItem{item}, nil
 	}
 
-	// Case 3: Monetary / points / quantity / status -> clean neutral numeric Bento card
+	// Case 3: Monetary / points / quantity / status -> clean neutral numeric Bento card.
+	// Enforce host v2.8.1 Principle 1: providers with no readable quota and no active failure/probe
+	// (e.g., "不支持查额", "未开通", "已停用", "未添加 Key") stay in the bottom directory list rather
+	// than occupying a prime Bento KPI slot with long descriptive text.
+	// Note: keep partial-read / mixed-unit providers (agg.ReadableCount > 0) visible in Bento!
+	if len(numeric) == 0 && agg.ReadableCount == 0 && !agg.HasAttention {
+		hasPendingProbe := false
+		for _, c := range p.Credentials {
+			if c.Enabled && c.ConnectionState == "untested" {
+				hasPendingProbe = true
+				break
+			}
+		}
+		if !hasPendingProbe {
+			return nil, nil
+		}
+	}
 	tone := "neutral"
+	val := emptyFallback(agg.Summary, "—")
+	if len(numeric) == 0 && agg.ReadableCount == 0 && agg.HasAttention {
+		val = "—"
+	}
 	if agg.HasAttention {
 		tone = "warning"
 	}
 	// Avoid duplicating "已停用" / "Disabled" in both Value and Badge
-	if badge == agg.Summary {
+	if badge == val {
 		badge = ""
 		badgeTone = ""
 	}
 	return []UIMetricItem{{
 		ID:        "card-provider-" + p.ID,
 		Label:     p.Name,
-		Value:     agg.Summary,
+		Value:     val,
 		Unit:      explicitQuotaUnit(numeric, caps.visual, en),
 		Detail:    detail,
 		Tone:      tone,
@@ -1139,9 +1163,9 @@ func latestCheckedClock(creds []store.CredentialRecord) string {
 }
 
 // buildPageSubscriptionBlocks groups Bento cards by visual morphology when host supports ui.rings:
-//   - When both ring cards and numeric/balance cards have >= 2 items, split into two balanced grids
-//     ("周期额度" and "余额与积分") so ring gauges get generous room and no orphan card dangles alone.
-//   - Otherwise keep a single unified Bento grid ordered ring-cards-first to avoid lone full-width stretches.
+//   - Keeps stable block IDs ("sub-cards-rings" / "sub-cards-balance") across filter rail switches
+//     so host v2.8.1 reuses Bento views in-place with smooth damping transitions.
+//   - When both ring cards and balance cards are present (>=2 each), separates them into balanced sections.
 func buildPageSubscriptionBlocks(cards []UIMetricItem, focus store.FocusTarget, caps renderCapabilities, en bool) []UIBlock {
 	if !caps.rings {
 		return chunkMetricsBlocks("sub-cards", "", cards, 6, focus, caps)
@@ -1149,8 +1173,14 @@ func buildPageSubscriptionBlocks(cards []UIMetricItem, focus store.FocusTarget, 
 	ringCards, otherCards := partitionRingCards(cards)
 	if len(ringCards) >= 2 && len(otherCards) >= 2 {
 		blocks := chunkMetricsBlocks("sub-cards-rings", tr(en, "周期额度", "Periodic Quotas"), ringCards, 6, focus, caps)
-		blocks = append(blocks, chunkMetricsBlocks("sub-cards-balance", tr(en, "余额与积分", "Balances"), otherCards, 6, focus, caps)...)
+		blocks = append(blocks, chunkMetricsBlocks("sub-cards-balance", balanceSectionTitle(otherCards, en), otherCards, 6, focus, caps)...)
 		return blocks
+	}
+	if len(ringCards) > 0 && len(otherCards) == 0 {
+		return chunkMetricsBlocks("sub-cards-rings", "", ringCards, 6, focus, caps)
+	}
+	if len(otherCards) > 0 && len(ringCards) == 0 {
+		return chunkMetricsBlocks("sub-cards-balance", "", otherCards, 6, focus, caps)
 	}
 	ordered := make([]UIMetricItem, 0, len(cards))
 	ordered = append(ordered, ringCards...)
@@ -1171,12 +1201,74 @@ func partitionRingCards(cards []UIMetricItem) (ringCards []UIMetricItem, otherCa
 	return ringCards, otherCards
 }
 
+func isStatusOnlyCard(item UIMetricItem) bool {
+	v := strings.TrimSpace(item.Value)
+	return v == "" || v == "—"
+}
+
+func balanceSectionTitle(otherCards []UIMetricItem, en bool) string {
+	hasNumeric := false
+	hasStatus := false
+	for _, c := range otherCards {
+		if isStatusOnlyCard(c) {
+			hasStatus = true
+		} else {
+			hasNumeric = true
+		}
+	}
+	switch {
+	case hasNumeric && hasStatus:
+		return tr(en, "余额与状态", "Balances & Status")
+	case hasStatus && !hasNumeric:
+		return tr(en, "待处理", "Needs Attention")
+	default:
+		return tr(en, "余额与积分", "Balances")
+	}
+}
+
 func orderRingCardsFirst(cards []UIMetricItem) []UIMetricItem {
 	ringCards, otherCards := partitionRingCards(cards)
 	ordered := make([]UIMetricItem, 0, len(cards))
 	ordered = append(ordered, ringCards...)
 	ordered = append(ordered, otherCards...)
 	return ordered
+}
+
+// balancePopoverRows prevents 2-column Popover Bento rows from pairing a tall multi-ring card
+// beside a short text-only balance card (host v2.8.1 Principle 2: Row Weight Parity).
+//   - 3 ring cards + 1 text card -> move the lone text card to the top of overflow so the
+//     3 ring cards form a clean [span=2] + [1 | 1] grid with zero vertical dead space.
+//   - 1 multi-ring card + 3 text cards -> move the 3rd text card to the top of overflow so
+//     Row 1 is the full-width multi-ring card [span=2] and Row 2 is 2 equal balance cards.
+func balancePopoverRows(selected []UIMetricItem, overflow []UIMetricItem, caps renderCapabilities) ([]UIMetricItem, []UIMetricItem) {
+	if !caps.chartStyles || len(selected) != 4 {
+		return selected, overflow
+	}
+	ringCards, otherCards := partitionRingCards(selected)
+	if len(ringCards) == 3 && len(otherCards) == 1 {
+		hasMulti := false
+		for _, r := range ringCards {
+			if len(r.Rings) >= 2 {
+				hasMulti = true
+				break
+			}
+		}
+		if hasMulti {
+			nextOverflow := make([]UIMetricItem, 0, len(overflow)+1)
+			nextOverflow = append(nextOverflow, otherCards[0])
+			nextOverflow = append(nextOverflow, overflow...)
+			return ringCards, nextOverflow
+		}
+	}
+	if len(ringCards) == 1 && len(otherCards) == 3 && len(ringCards[0].Rings) >= 2 {
+		nextSelected := make([]UIMetricItem, 0, 3)
+		nextSelected = append(nextSelected, ringCards[0], otherCards[0], otherCards[1])
+		nextOverflow := make([]UIMetricItem, 0, len(overflow)+1)
+		nextOverflow = append(nextOverflow, otherCards[2])
+		nextOverflow = append(nextOverflow, overflow...)
+		return nextSelected, nextOverflow
+	}
+	return selected, overflow
 }
 
 func mostConstrainedPercent(periodic []store.QuotaItem) float64 {
@@ -1464,7 +1556,7 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, activity rende
 			State:     activity.codexState(),
 			Action: &UIAction{
 				ID:          "edit.open",
-				Title:       tr(en, "编辑", "Edit"),
+				Title:       tr(en, "详情", "Details"),
 				SystemImage: "chevron.right",
 				Style:       "quiet",
 				Payload:     map[string]any{"focusKind": "codex"},
@@ -1501,7 +1593,7 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, activity rende
 			State:     activity.localState(),
 			Action: &UIAction{
 				ID:          "edit.open",
-				Title:       tr(en, "编辑", "Edit"),
+				Title:       tr(en, "详情", "Details"),
 				SystemImage: "chevron.right",
 				Style:       "quiet",
 				Payload:     map[string]any{"focusKind": "local", "localId": ls.ID},
@@ -1561,6 +1653,7 @@ func renderSubscriptionEditPage(
 	caps renderCapabilities,
 	activity renderActivity,
 	bannerCopy *statusBanner,
+	switchNote string,
 	lastUpdated time.Time,
 	en bool,
 ) (PageDocument, bool) {
@@ -1611,12 +1704,11 @@ func renderSubscriptionEditPage(
 		}
 
 		editInfoAction := &UIAction{
-			ID:          "provider.edit",
-			Title:       tr(en, "修改", "Edit"),
-			SystemImage: "pencil",
-			Style:       "quiet",
-			Payload:     map[string]any{"providerId": p.ID},
-			Form:        editProviderFormSpec(p, en),
+			ID:      "provider.edit",
+			Title:   tr(en, "修改", "Edit"),
+			Style:   "quiet",
+			Payload: map[string]any{"providerId": p.ID},
+			Form:    editProviderFormSpec(p, en),
 		}
 
 		focusRow := UIRowItem{
@@ -1676,12 +1768,11 @@ func renderSubscriptionEditPage(
 				Value:     modeLabel,
 				BadgeTone: "neutral",
 				Action: &UIAction{
-					ID:          "provider.setAggregation",
-					Title:       tr(en, "切换", "Change"),
-					SystemImage: "slider.horizontal.3",
-					Style:       "quiet",
-					Payload:     map[string]any{"providerId": p.ID},
-					Form:        providerAggregationFormSpec(p, en),
+					ID:      "provider.setAggregation",
+					Title:   tr(en, "切换", "Change"),
+					Style:   "quiet",
+					Payload: map[string]any{"providerId": p.ID},
+					Form:    providerAggregationFormSpec(p, en),
 				},
 			})
 		}
@@ -1795,21 +1886,53 @@ func renderSubscriptionEditPage(
 			return PageDocument{}, false
 		}
 		isFocused := st.Focus.Kind == "codex"
-		if cards := buildCodexSmallCards(st, caps, false, en); len(cards) > 0 {
-			if state := activity.codexState(); state != "" {
-				for i := range cards {
-					cards[i].State = state
-				}
+		if trend := buildCodexTrendBlock(st.Codex, caps, en); trend != nil {
+			trend.State = activity.codexState()
+			blocks = append(blocks, *trend)
+		} else if primaryFrac := codexPrimaryFraction(st.Codex); primaryFrac != nil {
+			// Clean full-width hero summary avoids stretching a lone small Bento card across 980pt.
+			heroVal := formatPercent(*primaryFrac * 100)
+			heroSub := tr(en, "7 天剩余额度", "7-day remaining quota")
+			if st.Codex.SevenDayPercent == nil && st.Codex.FiveHourPercent != nil {
+				heroSub = tr(en, "5 小时剩余额度", "5-hour remaining quota")
 			}
 			blocks = append(blocks, UIBlock{
-				Type:  "metrics",
-				ID:    "edit-codex-card",
-				Style: "bento",
-				Items: cards,
+				Type:     "hero",
+				ID:       "detail-summary-codex",
+				Title:    codexDisplayName(st.Codex.PlanType),
+				Value:    heroVal,
+				Unit:     "%",
+				Subtitle: heroSub,
+				Tone:     uiToneForFraction(primaryFrac),
+				Progress: primaryFrac,
+				Visual:   quotaSegmentsVisual(caps),
+				State:    activity.codexState(),
 			})
 		}
-		if trend := buildCodexTrendBlock(st.Codex, caps, en); trend != nil {
-			blocks = append(blocks, *trend)
+		if qItems := codexQuotaItems(st.Codex); len(qItems) > 0 {
+			winRows := make([]UIRowItem, 0, len(qItems))
+			for _, q := range qItems {
+				frac := floatPtr(q.Amount / 100.0)
+				r := UIRowItem{
+					ID:             "codex-win-" + q.Window,
+					Title:          factoryWindow(q.Window, en),
+					Value:          formatPercent(q.Amount),
+					SecondaryValue: formatResetClockLocalized(q.ResetAt, en),
+					BadgeTone:      uiToneForFraction(frac),
+					Progress:       frac,
+				}
+				if caps.chartStyles {
+					r.Visual = &UIVisual{Form: "wash"}
+				}
+				winRows = append(winRows, r)
+			}
+			blocks = append(blocks, UIBlock{
+				Type:   "list",
+				ID:     "edit-codex-windows",
+				Title:  tr(en, "周期剩余", "Rolling Quotas"),
+				Layout: "compact",
+				Rows:   winRows,
+			})
 		}
 		infoRows := []UIRowItem{
 			{
@@ -1864,25 +1987,28 @@ func renderSubscriptionEditPage(
 			Layout: "compact",
 			Rows:   infoRows,
 		})
+		// Host v2.8.1 Principle 4: never duplicate the host's built-in top-right refresh button in headerActions.
+		codexHeader := []UIAction{backAction}
+		if !isFocused {
+			codexHeader = append(codexHeader, UIAction{
+				ID:          "focus.set",
+				Title:       tr(en, "菜单栏盯盘", "Pin to Menu Bar"),
+				SystemImage: "menubar.rectangle",
+				Style:       "secondary",
+				Payload:     map[string]any{"focusKind": "codex"},
+			})
+		}
 		return PageDocument{
-			Title:    codexDisplayName(st.Codex.PlanType),
-			Subtitle: tr(en, "本机只读订阅 · 无需手动录入 Key", "Read-only local subscription"),
-			HeaderActions: []UIAction{
-				backAction,
-				{
-					ID:          "codex.refresh",
-					Title:       tr(en, "刷新额度", "Refresh"),
-					SystemImage: "arrow.clockwise",
-					Style:       "primary",
-				},
-			},
-			Blocks:      blocks,
-			RefreshedAt: refreshedISO,
+			Title:         codexDisplayName(st.Codex.PlanType),
+			Subtitle:      tr(en, "本机只读订阅 · 无需手动录入 Key", "Read-only local subscription"),
+			HeaderActions: codexHeader,
+			Blocks:        blocks,
+			RefreshedAt:   refreshedISO,
 		}, true
 
 	case "local":
 		if target.LocalID == store.FactoryLocalID {
-			return renderFactoryPage(st, opts, caps, activity, en, backAction, blocks), true
+			return renderFactoryPage(st, opts, caps, activity, switchNote, en, backAction, blocks), true
 		}
 		if !opts.EnableLocalAutoDetect {
 			return PageDocument{}, false
@@ -1899,22 +2025,43 @@ func renderSubscriptionEditPage(
 			return PageDocument{}, false
 		}
 		isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == matched.ID
-		cards, barBlock := buildLocalSubCardRepresentation(*matched, st.Focus, caps, false, en)
-		if len(cards) > 0 {
-			if state := activity.localState(); state != "" {
-				for i := range cards {
-					cards[i].State = state
+		periodic := extractPeriodicQuotas(matched.Quotas)
+		numeric := extractNumericQuotas(matched.Quotas)
+		if len(periodic) > 0 {
+			winRows := make([]UIRowItem, 0, len(periodic))
+			for _, q := range periodic {
+				frac := floatPtr(q.Amount / 100.0)
+				r := UIRowItem{
+					ID:             "local-win-" + emptyWindowID(q.Window),
+					Title:          factoryWindow(q.Window, en),
+					Value:          formatPercent(q.Amount),
+					SecondaryValue: formatResetClockLocalized(q.ResetAt, en),
+					BadgeTone:      uiToneForFraction(frac),
+					Progress:       frac,
 				}
+				if caps.chartStyles {
+					r.Visual = &UIVisual{Form: "wash"}
+				}
+				winRows = append(winRows, r)
 			}
 			blocks = append(blocks, UIBlock{
-				Type:  "metrics",
-				ID:    "edit-local-card",
-				Style: "bento",
-				Items: cards,
+				Type:   "list",
+				ID:     "edit-local-windows",
+				Title:  tr(en, "周期剩余", "Rolling Quotas"),
+				Layout: "compact",
+				Rows:   winRows,
 			})
-		}
-		if barBlock != nil {
-			blocks = append(blocks, *barBlock)
+		} else if len(numeric) > 0 {
+			blocks = append(blocks, UIBlock{
+				Type:     "hero",
+				ID:       "detail-summary-local-" + matched.ID,
+				Title:    matched.Name,
+				Value:    formatQuotaListLocalized(numeric, en),
+				Unit:     explicitQuotaUnit(numeric, caps.visual, en),
+				Subtitle: emptyFallback(matched.Plan, tr(en, "当前可用余额", "Available balance")),
+				Tone:     "neutral",
+				State:    activity.localState(),
+			})
 		}
 		infoRows := []UIRowItem{
 			{
@@ -1960,21 +2107,22 @@ func renderSubscriptionEditPage(
 			Layout: "compact",
 			Rows:   infoRows,
 		})
+		localHeader := []UIAction{backAction}
+		if !isFocused {
+			localHeader = append(localHeader, UIAction{
+				ID:          "focus.set",
+				Title:       tr(en, "菜单栏盯盘", "Pin to Menu Bar"),
+				SystemImage: "menubar.rectangle",
+				Style:       "secondary",
+				Payload:     map[string]any{"focusKind": "local", "localId": matched.ID},
+			})
+		}
 		return PageDocument{
-			Title:    matched.Name,
-			Subtitle: tr(en, "本机只读订阅 · 无需手动录入 Key", "Read-only local subscription"),
-			HeaderActions: []UIAction{
-				backAction,
-				{
-					ID:          "local.refresh",
-					Title:       tr(en, "刷新额度", "Refresh"),
-					SystemImage: "arrow.clockwise",
-					Style:       "primary",
-					Payload:     map[string]any{"localId": matched.ID},
-				},
-			},
-			Blocks:      blocks,
-			RefreshedAt: refreshedISO,
+			Title:         matched.Name,
+			Subtitle:      tr(en, "本机只读订阅 · 无需手动录入 Key", "Read-only local subscription"),
+			HeaderActions: localHeader,
+			Blocks:        blocks,
+			RefreshedAt:   refreshedISO,
 		}, true
 	}
 
@@ -2106,7 +2254,7 @@ func deleteProviderFormSpec(p store.ProviderRecord, en bool) *UIFormSpec {
 				Key:          "confirm",
 				Label:        tr(en, "确认删除此订阅", "Confirm deletion"),
 				Kind:         "toggle",
-				DefaultValue: true,
+				DefaultValue: false,
 			},
 		},
 	}
@@ -2137,13 +2285,37 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	metricCards, barCards := buildSubscriptionCards(st, opts, caps, activity, true, en)
 
 	if len(metricCards) == 0 && len(barCards) == 0 {
-		blocks = append(blocks, UIBlock{
-			Type:        "empty",
-			ID:          "pop-empty",
-			SystemImage: "key.horizontal",
-			Title:       tr(en, "尚未接入额度", "No Quotas Yet"),
-			Message:     tr(en, "本机已登录的 AI 工具将自动识别，或在主窗口一键扫描本机 API。", "Signed-in local AI tools appear automatically, or scan local APIs in the main window."),
-		})
+		if len(st.Providers) > 0 {
+			rows := make([]UIRowItem, 0, len(st.Providers))
+			for i, p := range st.Providers {
+				if i >= 4 {
+					break
+				}
+				agg := AggregateProviderLocalized(p, en)
+				rows = append(rows, UIRowItem{
+					ID:        "pop-prov-" + p.ID,
+					Symbol:    "key.horizontal",
+					Title:     truncateDisplayWidth(p.Name, 16),
+					Value:     emptyFallback(agg.Summary, "—"),
+					BadgeTone: "neutral",
+				})
+			}
+			blocks = append(blocks, UIBlock{
+				Type:   "list",
+				ID:     "pop-configured-list",
+				Title:  tr(en, "已配置服务", "Configured APIs"),
+				Layout: "compact",
+				Rows:   rows,
+			})
+		} else {
+			blocks = append(blocks, UIBlock{
+				Type:        "empty",
+				ID:          "pop-empty",
+				SystemImage: "key.horizontal",
+				Title:       tr(en, "尚未接入额度", "No Quotas Yet"),
+				Message:     tr(en, "本机已登录的 AI 工具将自动识别，或在主窗口一键扫描本机 API。", "Signed-in local AI tools appear automatically, or scan local APIs in the main window."),
+			})
+		}
 	} else {
 		// Fit cleanly into host v2.7.x 380pt one-screen budget (<= 460pt recommended, <= 516pt zero-scroll):
 		// top 4 prioritized Bento cards (~198pt) + optional compact overflow list (<= 4 single-line rows, ~150pt)
@@ -2151,6 +2323,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 		selectedCards, overflowCards := partitionPopoverMetricCardsWithPromote(metricCards, st, 4, promoteFactory)
 		if caps.rings && len(selectedCards) > 1 {
 			selectedCards = orderRingCardsFirst(selectedCards)
+			selectedCards, overflowCards = balancePopoverRows(selectedCards, overflowCards, caps)
 		}
 		applyBentoSpans(selectedCards, 2, st.Focus, caps)
 		if len(selectedCards) > 0 {
@@ -2229,7 +2402,7 @@ func buildPopoverOverflowList(overflow []UIMetricItem, en bool) UIBlock {
 		row := UIRowItem{
 			ID:        "pop-more-" + item.ID,
 			Symbol:    sym,
-			Title:     truncateRunes(item.Label, 14),
+			Title:     truncateDisplayWidth(item.Label, 16),
 			Value:     emptyFallback(item.Value, "—"),
 			BadgeTone: tone,
 			State:     item.State,

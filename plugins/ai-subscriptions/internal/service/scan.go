@@ -1181,6 +1181,14 @@ func buildScanCandidateTreeRows(c scanURLCandidate, allowImport bool, supportsAc
 			kSub = append(kSub, tr(en, "与上方 Key 共享同一账号余额", "Shares balance with key above"))
 		} else if k.DifferentAccountBalance {
 			kSub = append(kSub, tr(en, "余额与已接入 Key 不同，疑似另一账号", "Different balance from existing key"))
+		} else if k.QuotaUnsupported && len(k.Quotas) == 0 {
+			if k.Reachable {
+				kSub = append(kSub, tr(en, "可用 · 不支持查额", "Reachable · Quota unsupported"))
+			} else {
+				kSub = append(kSub, tr(en, "不支持查额", "Quota unsupported"))
+			}
+		} else if k.QuotaNotEntitled && len(k.Quotas) == 0 {
+			kSub = append(kSub, tr(en, "未开通查额", "Not entitled"))
 		} else if k.ConnectionError != "" && len(k.Quotas) == 0 {
 			kSub = append(kSub, k.ConnectionError)
 		} else if k.QuotaError != "" && len(k.Quotas) == 0 {
@@ -1301,12 +1309,9 @@ func formatScanKeyQuota(k scanKeyCandidate, en bool) (string, string) {
 	}
 	switch {
 	case k.QuotaNotEntitled:
-		return tr(en, "未开通", "Not entitled"), "neutral"
+		return "—", "neutral"
 	case k.QuotaUnsupported:
-		if k.Reachable {
-			return tr(en, "可用 · 不支持查额", "OK · No quota"), "neutral"
-		}
-		return tr(en, "不支持查额", "Unsupported"), "neutral"
+		return "—", "neutral"
 	case k.ConnectionError != "":
 		return tr(en, "连接异常", "Error"), "warning"
 	case k.QuotaError != "":

@@ -244,7 +244,7 @@ func main() {
 				engine.EnsureLoaded(ctx)
 				var rp pageRenderParams
 				if len(rawParams) > 0 && json.Unmarshal(rawParams, &rp) == nil && rp.ForceRefresh {
-					engine.RefreshAll(ctx)
+					engine.RefreshAllQuickWait(ctx, 1000*time.Millisecond)
 				}
 				rpcClient.SendResponse(reqID, engine.RenderPage(), nil)
 			})
@@ -258,7 +258,7 @@ func main() {
 				engine.EnsureLoaded(ctx)
 				var rp pageRenderParams
 				if len(rawParams) > 0 && json.Unmarshal(rawParams, &rp) == nil && rp.ForceRefresh {
-					engine.RefreshAll(ctx)
+					engine.RefreshAllQuickWait(ctx, 1000*time.Millisecond)
 				}
 				rpcClient.SendResponse(reqID, engine.RenderPopover(), nil)
 			})

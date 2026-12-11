@@ -109,6 +109,8 @@ type Engine struct {
 	bindSession            *localsubs.DroidLoginSession
 	factoryActiveAt        time.Time
 	factoryPopoverPinUntil time.Time
+	factorySwitchNote      string
+	factorySwitchNoteEn    string
 	now                    func() time.Time
 
 	mu                   sync.RWMutex
@@ -984,6 +986,18 @@ func (e *Engine) pushLiveUpdates() {
 	e.invalidateUI("all", false)
 }
 
+// pushAfterSyncPageAction syncs MenuBar, Badge, and Popover after a synchronous HandleAction
+// without emitting a redundant immediate "page" invalidation (since HandleAction already
+// returns the refreshed PageDocument to the host).
+func (e *Engine) pushAfterSyncPageAction() {
+	if e.host == nil {
+		return
+	}
+	e.pushMenuBarIfChanged()
+	e.pushBadgeIfChanged()
+	e.invalidateUI("popover", false)
+}
+
 func (e *Engine) pushProgressUpdate(target string) {
 	if e.host == nil {
 		return
@@ -1123,6 +1137,27 @@ func (e *Engine) RefreshAll(ctx context.Context) {
 	e.refreshAll(ctx, false)
 }
 
+// RefreshAllQuickWait launches a full refresh in the background and waits up to maxWait
+// for fast endpoints to settle before returning so slow third-party APIs never block
+// page.render / popover.render UI responsiveness.
+func (e *Engine) RefreshAllQuickWait(ctx context.Context, maxWait time.Duration) {
+	done := make(chan struct{})
+	e.launchBackground(func(bgCtx context.Context) {
+		defer close(done)
+		e.RefreshAll(bgCtx)
+	})
+	if maxWait <= 0 {
+		return
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
 // RefreshAllRoutine performs a scheduled background refresh with quota-only polling,
 // shared-account key deduplication, failure backoff, and single-write batched persistence.
 func (e *Engine) RefreshAllRoutine(ctx context.Context) {
@@ -1234,7 +1269,12 @@ func (e *Engine) RefreshLocalSubs(ctx context.Context) {
 	defer cancel()
 
 	found := scanner.ScanAll(qCtx)
-	e.refreshFactoryLocalActive(true)
+	e.mu.RLock()
+	alreadyBatch := e.refreshing
+	e.mu.RUnlock()
+	if !alreadyBatch {
+		e.refreshFactoryLocalActive(true)
+	}
 	e.mu.Lock()
 	e.state.LocalSubs = found
 	e.localBusy = false
@@ -1301,12 +1341,15 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		return
 	}
 	e.codexBusy = true
-	notifyRunning := e.hostCapabilities["ui.activityState"] && !e.refreshing
+	inBatchRefresh := e.refreshing
+	notifyRunning := e.hostCapabilities["ui.activityState"] && !inBatchRefresh
 	e.mu.Unlock()
 	if notifyRunning {
 		e.invalidateUI("all", true)
 	}
-	e.refreshFactoryLocalActive(true)
+	if !inBatchRefresh {
+		e.refreshFactoryLocalActive(true)
+	}
 
 	defer func() {
 		e.mu.Lock()
@@ -1900,6 +1943,8 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		e.mu.Lock()
 		e.editingTarget = nil
 		e.banner = nil
+		e.factorySwitchNote = ""
+		e.factorySwitchNoteEn = ""
 		e.mu.Unlock()
 
 	case "factory.add", "factory.addLogin", "factory.importCurrent", "factory.select",
@@ -2013,7 +2058,7 @@ func (e *Engine) handleFocusSet(ctx context.Context, p actionPayload) {
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 	_ = e.saveState(ctx, snapshot)
-	e.pushLiveUpdates()
+	e.pushAfterSyncPageAction()
 }
 
 func (e *Engine) handleFocusNext(ctx context.Context) {
@@ -2050,7 +2095,7 @@ func (e *Engine) handleFocusNext(ctx context.Context) {
 	e.mu.Unlock()
 
 	_ = e.saveState(ctx, snapshot)
-	e.pushLiveUpdates()
+	e.pushAfterSyncPageAction()
 }
 
 func (e *Engine) handleSetPageFilter(ctx context.Context, raw string) {
@@ -2067,7 +2112,6 @@ func (e *Engine) handleSetPageFilter(ctx context.Context, raw string) {
 	e.mu.Unlock()
 	if changed {
 		_ = e.saveState(ctx, snapshot)
-		e.pushPageOnly()
 	}
 }
 
@@ -2884,6 +2928,8 @@ func (e *Engine) handleOpenEdit(p actionPayload) {
 	e.mu.Lock()
 	e.editingTarget = next
 	e.banner = nil
+	e.factorySwitchNote = ""
+	e.factorySwitchNoteEn = ""
 	e.mu.Unlock()
 }
 

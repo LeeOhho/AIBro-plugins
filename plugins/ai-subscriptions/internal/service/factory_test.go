@@ -620,7 +620,7 @@ func TestFactoryModeAAutoFollowAndPopoverRetention(t *testing.T) {
 
 	// 1. Global popover quick actions must NOT contain Factory-specific switch buttons.
 	pop0 := e.RenderPopover()
-	jsonContainsAll(t, pop0, []string{"Factory · lo…ne"}, "factory.switchLocal", "factory.select")
+	jsonContainsAll(t, pop0, []string{"long…one"}, "factory.switchLocal", "factory.select")
 
 	// 2. Switching locally to u1 auto-follows fa1, promotes Factory into Bento, and invalidates "page" once.
 	host.mu.Lock()
@@ -654,7 +654,7 @@ func TestFactoryModeAAutoFollowAndPopoverRetention(t *testing.T) {
 	}
 	found := false
 	for _, it := range popAuto.Blocks[0].Items.([]UIMetricItem) {
-		if it.ID == "card-local-droid" && it.Label == "Factory · lo…wo" && it.Value == "100%" && it.Badge == "使用中" {
+		if it.ID == "card-local-droid" && it.Label == "Factory" && strings.Contains(it.Detail, "long…two") && it.Value == "100%" && it.Badge == "使用中" {
 			found = true
 		}
 	}
@@ -677,12 +677,16 @@ func TestFactoryModeAAutoFollowAndPopoverRetention(t *testing.T) {
 	unmatchedPage := e.RenderPage()
 	jsonContainsAll(t, unmatchedPage, []string{"factory-local-unmatched", "factory.importCurrent", "收录当前账号"})
 
-	// 4. Short & long email handles remain cleanly distinguishable on compact and full cards.
-	if got := factoryCardLabel("Factory · alice@example.com", true); got != "Factory · alice" {
-		t.Fatalf("expected short email prefix, got %q", got)
+	// 4. Compact popover keeps crisp "Factory" header (account handle shown in full-width Detail);
+	// main-page cards show abbreviated handle in header.
+	if got := factoryCardLabel("Factory · alice@example.com", true); got != "Factory" {
+		t.Fatalf("expected compact Factory header without truncation risk, got %q", got)
 	}
-	if got := factoryCardLabel("Factory · longaccountone@example.com", true); got != "Factory · lo…ne" {
-		t.Fatalf("expected compact abbreviated email handle, got %q", got)
+	if got := factoryAccountShortHandle("Factory · alice@example.com"); got != "alice" {
+		t.Fatalf("expected short email handle, got %q", got)
+	}
+	if got := factoryAccountShortHandle("Factory · longaccountone@example.com"); got != "long…one" {
+		t.Fatalf("expected abbreviated email handle, got %q", got)
 	}
 	if got := factoryCardLabel("Factory · longaccountone@example.com", false); got != "Factory · long…one" {
 		t.Fatalf("expected main-page abbreviated email handle, got %q", got)

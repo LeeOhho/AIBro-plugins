@@ -39,10 +39,10 @@ func decorateRingCardVisual(item *UIMetricItem, caps renderCapabilities) {
 	}
 	if len(item.Rings) == 1 {
 		// Single-ring card: left numeric readout + right 270° mechanical dial eliminates horizontal dead space.
+		// Leave ShowsValue nil so host v2.8.1+ deduplicates redundant percentage readouts cleanly.
 		item.Visual = &UIVisual{
 			DialStyle:        "arc270",
 			CardLayout:       "split",
-			ShowsValue:       boolPtr(true),
 			InteractiveProbe: boolPtr(true),
 		}
 		return
@@ -51,6 +51,57 @@ func decorateRingCardVisual(item *UIMetricItem, caps renderCapabilities) {
 		DialStyle:        "arc270",
 		InteractiveProbe: boolPtr(true),
 	}
+}
+
+// normalizeBentoRowVisuals enforces Row Weight Parity (host v2.8.1 Principle 2):
+// when a Bento block mixes single-ring cards with multi-ring cards, align all ring cards
+// to the same stacked vertical rhythm so single-ring split cards do not leave bottom dead space.
+func normalizeBentoRowVisuals(items []UIMetricItem, caps renderCapabilities) {
+	if !caps.chartStyles || len(items) < 2 {
+		return
+	}
+	hasMultiRing := false
+	for _, it := range items {
+		if len(it.Rings) >= 2 {
+			hasMultiRing = true
+			break
+		}
+	}
+	if !hasMultiRing {
+		return
+	}
+	for i := range items {
+		if len(items[i].Rings) == 1 && items[i].Visual != nil && items[i].Visual.CardLayout == "split" {
+			cp := *items[i].Visual
+			cp.CardLayout = ""
+			items[i].Visual = &cp
+		}
+	}
+}
+
+// canExpandBentoSpan implements host v2.8.1 Principle 2: only information-dense multi-ring
+// or chart cards may expand to span=2; single-value and single-ring cards never stretch wide.
+func canExpandBentoSpan(item UIMetricItem) bool {
+	return len(item.Rings) >= 2 || len(item.Sparkline) >= 2 || len(item.MiniBars) >= 2
+}
+
+func pickBentoWideIndex(items []UIMetricItem, candidates []int, focus store.FocusTarget) int {
+	best := -1
+	bestScore := -1
+	for _, idx := range candidates {
+		if idx < 0 || idx >= len(items) || !canExpandBentoSpan(items[idx]) {
+			continue
+		}
+		score := len(items[idx].Rings)*10 + len(items[idx].Sparkline)
+		if isFocusedMetricCard(items[idx], focus) {
+			score += 5
+		}
+		if score > bestScore {
+			bestScore = score
+			best = idx
+		}
+	}
+	return best
 }
 
 func isFocusedMetricCard(item UIMetricItem, focus store.FocusTarget) bool {
@@ -65,30 +116,46 @@ func isFocusedMetricCard(item UIMetricItem, focus store.FocusTarget) bool {
 	return false
 }
 
-// applyBentoSpans eliminates awkward half-empty orphan rows on v2.8.0 hosts by assigning
-// asymmetric span=2 wide cards when item counts don't divide evenly into the grid columns.
+// applyBentoSpans eliminates awkward half-empty orphan rows on v2.8.0+ hosts while strictly
+// obeying host v2.8.1 Principle 2 (never stretching single-value or single-ring cards to span=2).
 func applyBentoSpans(items []UIMetricItem, columns int, focus store.FocusTarget, caps renderCapabilities) {
 	if !caps.chartStyles || len(items) < 2 {
 		return
 	}
+	normalizeBentoRowVisuals(items, caps)
 	switch columns {
 	case 2:
 		if len(items) == 3 {
-			items[0].Span = intPtr(2)
+			if idx := pickBentoWideIndex(items, []int{0, 1, 2}, focus); idx >= 0 {
+				if idx != 0 {
+					// Move the multi-ring card into the full-width top row so the remaining two
+					// compact cards form a symmetric 2-column row below it.
+					wide := items[idx]
+					copy(items[1:idx+1], items[0:idx])
+					items[0] = wide
+				}
+				items[0].Span = intPtr(2)
+			}
 		}
 	case 3:
 		switch len(items) {
 		case 2:
-			wideIdx := 0
-			if isFocusedMetricCard(items[1], focus) && !isFocusedMetricCard(items[0], focus) {
-				wideIdx = 1
+			// Only expand when a genuinely multi-ring/chart card sits beside a companion card;
+			// two pure balance cards stay symmetric at natural equal weight.
+			if idx := pickBentoWideIndex(items, []int{0, 1}, focus); idx >= 0 {
+				items[idx].Span = intPtr(2)
 			}
-			items[wideIdx].Span = intPtr(2)
 		case 4:
-			items[0].Span = intPtr(2)
-			items[2].Span = intPtr(2)
+			if canExpandBentoSpan(items[0]) {
+				items[0].Span = intPtr(2)
+			}
+			if canExpandBentoSpan(items[2]) {
+				items[2].Span = intPtr(2)
+			}
 		case 5:
-			items[0].Span = intPtr(2)
+			if idx := pickBentoWideIndex(items, []int{0, 1}, focus); idx >= 0 {
+				items[idx].Span = intPtr(2)
+			}
 		}
 	}
 }

@@ -232,10 +232,15 @@ func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actio
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						e.refreshFactoryAccount(bg, accID)
+						e.refreshFactoryAccountInternal(bg, accID, true)
 					}()
 				}
 				wg.Wait()
+				if len(accounts) > 0 && bg.Err() == nil {
+					e.factoryMu.Lock()
+					_ = e.commitFactory(bg, e.factoryCopy())
+					e.factoryMu.Unlock()
+				}
 				e.refreshFactoryLocalActive(true)
 				e.pushLiveUpdates()
 			})
@@ -245,7 +250,7 @@ func (e *Engine) handleFactoryAction(ctx context.Context, action string, p actio
 			e.launchBackground(func(bg context.Context) { e.refreshFactoryAccount(bg, id); e.pushLiveUpdates() })
 		}
 	}
-	e.pushLiveUpdates()
+	e.pushAfterSyncPageAction()
 }
 
 func (e *Engine) upsertFactoryLoginSnapshot(
@@ -592,7 +597,6 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 	if targetID == "" || targetID == store.FactoryLocalID {
 		return
 	}
-	e.refreshFactoryLocalActive(true)
 
 	e.factoryMu.Lock()
 	next := e.factoryCopy()
@@ -602,6 +606,7 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 		return
 	}
 	targetLabel := next.Accounts[targetIdx].Label
+	targetIdentity := next.Accounts[targetIdx].Identity
 	snapKey := store.FactoryAuthSnapVaultKey(targetID)
 	rawB64, exists, err := e.host.SecretGet(ctx, snapKey)
 	if err != nil {
@@ -642,8 +647,6 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 	}
 
 	env := e.getFactoryEnv()
-	diskActive := localsubs.ReadFactoryActiveSession(env)
-
 	outgoingIdx := -1
 	outgoingHash := ""
 	outgoingSaved := false
@@ -667,8 +670,8 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 				}
 			}
 		}
-		if outIdx < 0 && diskActive != nil && diskActive.Identity.UserID != "" {
-			if matched := matchFactoryAccountID(next.Accounts, diskActive.Identity); matched != "" {
+		if outIdx < 0 && next.LocalActive != nil && next.LocalActive.Identity.UserID != "" {
+			if matched := matchFactoryAccountID(next.Accounts, next.LocalActive.Identity); matched != "" {
 				outIdx = next.Index(matched)
 			}
 		}
@@ -717,9 +720,21 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 	committed := e.commitFactory(ctx, next)
 	e.factoryMu.Unlock()
 
-	e.refreshFactoryLocalActive(true)
+	now := e.now()
 	e.mu.Lock()
-	e.factoryPopoverPinUntil = e.now().Add(factoryPopoverPinWindow)
+	e.state.Factory.LocalActive = &store.FactoryActiveSession{
+		Identity:       targetIdentity,
+		Source:         "auth_blob_hash",
+		ObservedAt:     now.UTC().Format(time.RFC3339),
+		AuthBlobSHA256: newHash,
+	}
+	e.factoryActiveAt = now
+	e.factoryPopoverPinUntil = now.Add(factoryPopoverPinWindow)
+	if committed {
+		e.banner = nil
+		e.factorySwitchNote = fmt.Sprintf("已切换至 %s · 新开 Droid CLI 生效", targetLabel)
+		e.factorySwitchNoteEn = fmt.Sprintf("Switched to %s · Active for new Droid CLI sessions", targetLabel)
+	}
 	e.mu.Unlock()
 
 	if !committed {
@@ -727,12 +742,7 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 			fmt.Sprintf("本机登录已切换为「%s」，但状态保存失败，请刷新重试。", targetLabel),
 			fmt.Sprintf("Switched local login to '%s', but saving plugin state failed.", targetLabel),
 		)
-		return
 	}
-	e.factorySuccessNotice(
-		fmt.Sprintf("已切换本机 Factory 账号为「%s」。新开 Droid CLI 即生效（已打开的会话退出重开即可）。", targetLabel),
-		fmt.Sprintf("Switched local Factory account to '%s'. New Droid CLI sessions will use it (restart open sessions).", targetLabel),
-	)
 }
 
 func (e *Engine) removeFactory(ctx context.Context, id string) {
@@ -833,10 +843,11 @@ func (e *Engine) refreshFactoryAccountInternal(ctx context.Context, id string, d
 	var key []byte
 	usedLiveFile := false
 
-	// Step 1: Load encrypted snapshot (live ~/.factory/auth.v2.loginkeychain for active account,
-	// or AI Bro vault snapshot for inactive accounts).
+	// Step 1: Load encrypted snapshot (lockless atomic read of ~/.factory/auth.v2.loginkeychain
+	// for the active account, or AI Bro vault snapshot for inactive accounts). Droid locks are
+	// only acquired if an expired token actually requires writing back to disk.
 	if isLocalActive {
-		if liveBlob, liveHash, err := localsubs.CaptureDroidAuthSnapshot(env); err == nil {
+		if liveBlob, liveHash, err := localsubs.ReadDroidAuthSnapshotNoLock(env); err == nil {
 			if p, k, derr := e.decryptDroidBlobWithRetry(liveBlob); derr == nil && (a.Identity.UserID == "" || p.UserID == a.Identity.UserID) {
 				blob = liveBlob
 				blobHash = liveHash
@@ -849,9 +860,6 @@ func (e *Engine) refreshFactoryAccountInternal(ctx context.Context, id string, d
 					updatedHash = liveHash
 				}
 			}
-		} else if errors.Is(err, localsubs.ErrFactoryAuthBusy) {
-			// Droid is currently refreshing its live token; preserve existing reading until next cycle.
-			return
 		}
 	}
 

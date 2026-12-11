@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"aibro.plugins/ai-subscriptions/internal/store"
@@ -15,6 +16,52 @@ const (
 	maxFactoryMetaBytes = 512 << 10 // 512 KiB bound for local cache metadata
 	factoryAuthSkew     = 30 * time.Second
 )
+
+type factoryFileStatSig struct {
+	exists  bool
+	size    int64
+	modNano int64
+}
+
+type factoryActiveStatSig struct {
+	hasEnvKey bool
+	authKC    factoryFileStatSig
+	authFile  factoryFileStatSig
+	authJSON  factoryFileStatSig
+	ffCache   factoryFileStatSig
+	orgCache  factoryFileStatSig
+	hostMeta  factoryFileStatSig
+}
+
+type cachedFactoryActiveEntry struct {
+	sig     factoryActiveStatSig
+	session *store.FactoryActiveSession
+}
+
+var (
+	factoryActiveCacheMu sync.RWMutex
+	factoryActiveCache   = map[string]cachedFactoryActiveEntry{}
+)
+
+func statFileSig(path string) factoryFileStatSig {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return factoryFileStatSig{}
+	}
+	return factoryFileStatSig{
+		exists:  true,
+		size:    info.Size(),
+		modNano: info.ModTime().UnixNano(),
+	}
+}
+
+func cloneFactoryActiveSession(s *store.FactoryActiveSession) *store.FactoryActiveSession {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
 
 // FactoryActiveReader reads non-secret local metadata to identify which Factory
 // account is currently active on this Mac without ever touching macOS Keychain.
@@ -26,20 +73,72 @@ func DefaultFactoryActiveReader() *store.FactoryActiveSession {
 }
 
 // ReadFactoryActiveSession identifies the currently active local Factory account from
-// non-secret metadata files under ~/.factory/ (never reads auth.v2.loginkeychain contents
-// or calls macOS Keychain). Returns nil when no local login credential exists or when
-// local caches predate a newer re-login.
+// non-secret metadata files and the opaque SHA-256 of auth.v2.loginkeychain. Uses an
+// mtime+size stat cache so steady-state renders do zero file reads or JSON parsing.
 func ReadFactoryActiveSession(env Env) *store.FactoryActiveSession {
 	factoryRoot := resolveFactoryRoot(env)
 	if factoryRoot == "" {
 		return nil
 	}
 
-	hasAuth, authMtime := detectFactoryLocalAuthPresence(env, factoryRoot)
+	ffPath := filepath.Join(factoryRoot, "cache", "feature-flags.json")
+	orgPath := filepath.Join(factoryRoot, "org-managed-settings.cache.json")
+	hostPath := filepath.Join(factoryRoot, "host.json")
+	sig := factoryActiveStatSig{
+		hasEnvKey: strings.HasPrefix(strings.TrimSpace(env.getenv("FACTORY_API_KEY")), "fk-"),
+		authKC:    statFileSig(filepath.Join(factoryRoot, droidAuthFileName)),
+		authFile:  statFileSig(filepath.Join(factoryRoot, "auth.v2.file")),
+		authJSON:  statFileSig(filepath.Join(factoryRoot, "auth.json")),
+		ffCache:   statFileSig(ffPath),
+		orgCache:  statFileSig(orgPath),
+		hostMeta:  statFileSig(hostPath),
+	}
+
+	factoryActiveCacheMu.RLock()
+	if cached, ok := factoryActiveCache[factoryRoot]; ok && cached.sig == sig {
+		factoryActiveCacheMu.RUnlock()
+		return cloneFactoryActiveSession(cached.session)
+	}
+	factoryActiveCacheMu.RUnlock()
+
+	result := computeFactoryActiveSession(env, factoryRoot, ffPath, orgPath, hostPath, sig)
+
+	factoryActiveCacheMu.Lock()
+	if len(factoryActiveCache) > 16 {
+		clear(factoryActiveCache)
+	}
+	factoryActiveCache[factoryRoot] = cachedFactoryActiveEntry{
+		sig:     sig,
+		session: cloneFactoryActiveSession(result),
+	}
+	factoryActiveCacheMu.Unlock()
+	return result
+}
+
+func computeFactoryActiveSession(
+	env Env,
+	factoryRoot, ffPath, orgPath, hostPath string,
+	sig factoryActiveStatSig,
+) *store.FactoryActiveSession {
+	hasAuth := sig.hasEnvKey
+	var authMtime time.Time
+	for _, fs := range []factoryFileStatSig{sig.authKC, sig.authFile, sig.authJSON} {
+		if !fs.exists || fs.size == 0 {
+			continue
+		}
+		hasAuth = true
+		mt := time.Unix(0, fs.modNano)
+		if mt.After(authMtime) {
+			authMtime = mt
+		}
+	}
 	if !hasAuth {
 		return nil
 	}
-	authHash := HashLocalDroidAuthFile(env)
+	authHash := ""
+	if sig.authKC.exists && sig.authKC.size >= minAuthBlobBytes {
+		authHash = HashLocalDroidAuthFile(env)
+	}
 
 	type candidate struct {
 		identity   store.FactoryIdentity
@@ -59,7 +158,10 @@ func ReadFactoryActiveSession(env Env) *store.FactoryActiveSession {
 		}
 	}
 
-	ff := readFactoryFeatureFlagsMeta(filepath.Join(factoryRoot, "cache", "feature-flags.json"))
+	var ff *factoryMetaReading
+	if sig.ffCache.exists && sig.ffCache.size > 0 {
+		ff = readFactoryFeatureFlagsMeta(ffPath)
+	}
 	if ff != nil {
 		consider(candidate{
 			identity:   ff.identity,
@@ -68,7 +170,10 @@ func ReadFactoryActiveSession(env Env) *store.FactoryActiveSession {
 		})
 	}
 
-	orgMeta := readFactoryOrgSettingsMeta(filepath.Join(factoryRoot, "org-managed-settings.cache.json"))
+	var orgMeta *factoryMetaReading
+	if sig.orgCache.exists && sig.orgCache.size > 0 {
+		orgMeta = readFactoryOrgSettingsMeta(orgPath)
+	}
 	if orgMeta != nil {
 		consider(candidate{
 			identity:   orgMeta.identity,
@@ -78,8 +183,8 @@ func ReadFactoryActiveSession(env Env) *store.FactoryActiveSession {
 		})
 	}
 
-	if best == nil {
-		if hostMeta := readFactoryHostMeta(filepath.Join(factoryRoot, "host.json")); hostMeta != nil {
+	if best == nil && sig.hostMeta.exists && sig.hostMeta.size > 0 {
+		if hostMeta := readFactoryHostMeta(hostPath); hostMeta != nil {
 			consider(candidate{
 				identity:   hostMeta.identity,
 				source:     "host_registration",

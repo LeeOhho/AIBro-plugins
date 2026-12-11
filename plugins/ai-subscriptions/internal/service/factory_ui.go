@@ -325,7 +325,31 @@ func abbreviateEmailLocal(local string, maxWidth, headRunes, tailRunes int) stri
 	return string(r[:headRunes]) + "…" + string(r[len(r)-tailRunes:])
 }
 
+func factoryAccountShortHandle(fullName string) string {
+	acct := strings.TrimSpace(strings.TrimPrefix(fullName, "Factory · "))
+	if acct == "" {
+		return ""
+	}
+	if at := strings.IndexByte(acct, '@'); at >= 0 {
+		local := strings.TrimSpace(acct[:at])
+		if local == "" {
+			return ""
+		}
+		return abbreviateEmailLocal(local, 10, 4, 3)
+	}
+	if displayWidth(acct) > 10 {
+		return truncateDisplayWidth(acct, 10)
+	}
+	return acct
+}
+
 func factoryCardLabel(fullName string, compact bool) string {
+	if compact {
+		// In the 380pt popover (176pt per column), a header badge leaves ~86pt for the title;
+		// keep the title cleanly "Factory" and display the full abbreviated account handle in
+		// the full-width footer Detail so it never truncates into double-ellipsis ("ze……").
+		return "Factory"
+	}
 	acct := strings.TrimSpace(strings.TrimPrefix(fullName, "Factory · "))
 	if acct == "" {
 		return "Factory"
@@ -335,19 +359,12 @@ func factoryCardLabel(fullName string, compact bool) string {
 		if local == "" {
 			return "Factory"
 		}
-		if compact {
-			return "Factory · " + abbreviateEmailLocal(local, 6, 2, 2)
-		}
 		return "Factory · " + abbreviateEmailLocal(local, 10, 4, 3)
 	}
 	if displayWidth(acct) > 8 {
 		return "Factory"
 	}
-	label := "Factory · " + acct
-	if compact {
-		return truncateDisplayWidth(label, 16)
-	}
-	return label
+	return "Factory · " + acct
 }
 
 func displayWidth(s string) int {
@@ -405,16 +422,25 @@ func factorySummary(s store.LocalSubSnapshot, rings, compact, isActive, en bool)
 
 func factorySummaryWithMode(s store.LocalSubSnapshot, rings, compact, isActive, manualOverride, en bool) UIMetricItem {
 	label := factoryCardLabel(s.Name, compact)
+	compactHandle := ""
+	if compact {
+		compactHandle = factoryAccountShortHandle(s.Name)
+	}
 	item := UIMetricItem{ID: "card-local-" + store.FactoryLocalID, Label: label, Symbol: s.Symbol, Tone: "neutral", Value: "—"}
 	if s.Status != "available" {
 		tone := factoryErrorTone(s.Status)
 		item.Tone = tone
-		item.Detail = factoryCardStatus(s.Status, en)
-		if isActive {
-			item.Detail = tr(en, "使用中 · ", "Active · ") + item.Detail
-		} else if manualOverride {
-			item.Detail = tr(en, "手动 · ", "Manual · ") + item.Detail
+		var errDetails []string
+		if compactHandle != "" {
+			errDetails = append(errDetails, compactHandle)
 		}
+		if isActive && !compact {
+			errDetails = append(errDetails, tr(en, "使用中", "Active"))
+		} else if manualOverride && !compact {
+			errDetails = append(errDetails, tr(en, "手动", "Manual"))
+		}
+		errDetails = append(errDetails, factoryCardStatus(s.Status, en))
+		item.Detail = strings.Join(errDetails, " · ")
 		if tone == "critical" {
 			item.Badge = tr(en, "失效", "Invalid")
 		} else {
@@ -444,7 +470,10 @@ func factorySummaryWithMode(s store.LocalSubSnapshot, rings, compact, isActive, 
 				item.Badge, item.BadgeTone = tr(en, "偏低", "Low"), "warning"
 			}
 		}
-		// Only one pool per instrument. Use compact unified ring labels (5H / 周 / 月) matching Codex & OpenKodo.
+		// Enforce host v2.8.1 Principle 3 (Coherent Polarity): if a secondary pool (Droid Core)
+		// triggers a warning/critical card badge while the primary pool's rings are all green,
+		// include Core as a 4th ring so the red/amber ring matches the badge color directly.
+		coreShownAsRing := false
 		if rings {
 			for _, w := range first.windows {
 				item.Rings = append(item.Rings, UIRingItem{
@@ -456,11 +485,28 @@ func factorySummaryWithMode(s store.LocalSubSnapshot, rings, compact, isActive, 
 					Detail:   formatResetClockLocalized(w.ResetAt, en),
 				})
 			}
+			if len(pools) > 1 && len(item.Rings) < 4 {
+				secLow := factoryLowest(pools[1].windows)
+				if !secLow.Unlimited && secLow.Amount < 40 && (q.Unlimited || q.Amount >= 40) {
+					item.Rings = append(item.Rings, UIRingItem{
+						ID:       "factory-" + pools[1].id + "-" + secLow.Window,
+						Label:    "Core",
+						Value:    factoryLeft(secLow),
+						Fraction: secLow.Amount / 100,
+						Tone:     factoryRingTone(secLow),
+						Detail:   formatResetClockLocalized(secLow.ResetAt, en),
+					})
+					coreShownAsRing = true
+				}
+			}
 		}
 		if !rings {
 			details = append(details, first.label+" "+item.Value)
 		}
-		for _, p := range pools[1:] {
+		for idx, p := range pools[1:] {
+			if idx == 0 && coreShownAsRing {
+				continue
+			}
 			secLabel := p.label
 			if (isActive || manualOverride) && item.Badge != "" && secLabel == "Droid Core" {
 				secLabel = "Core"
@@ -489,18 +535,21 @@ func factorySummaryWithMode(s store.LocalSubSnapshot, rings, compact, isActive, 
 			details = append(details, tr(en, "额外余额", "Extra usage balance"))
 		}
 	}
+	if compactHandle != "" {
+		details = append([]string{compactHandle}, details...)
+	}
 	if isActive {
 		if item.Badge == "" {
 			item.Badge = tr(en, "使用中", "Active")
 			item.BadgeTone = "neutral"
-		} else {
+		} else if !compact {
 			details = append([]string{tr(en, "使用中", "Active")}, details...)
 		}
 	} else if manualOverride {
 		if item.Badge == "" {
 			item.Badge = tr(en, "手动", "Manual")
 			item.BadgeTone = "neutral"
-		} else {
+		} else if !compact {
 			details = append([]string{tr(en, "手动", "Manual")}, details...)
 		}
 	}
@@ -645,7 +694,7 @@ func formatCompactResetDateTime(iso string) string {
 	if err != nil {
 		return ""
 	}
-	return t.Local().Format("01-02 15:04")
+	return t.Local().Format("1/2 15:04")
 }
 
 func factoryAccountRowSubtitle(entry store.FactoryAccount, duplicateLabel bool, en bool) string {
@@ -656,11 +705,15 @@ func factoryAccountRowSubtitle(entry store.FactoryAccount, duplicateLabel bool, 
 		pools := factoryPools(entry.Quotas, en)
 		if len(pools) > 0 {
 			primary := pools[0]
+			// Attach compact reset timestamps to at most 2 consumed windows so the full row
+			// (5H / 7D / 30D + Core) stays crisp on one line even at 980pt minimum window width.
+			resetBudget := 2
 			for _, w := range primary.windows {
 				seg := factoryRowWindowLabel(w.Window, en) + " " + factoryLeft(w)
-				if !w.Unlimited && w.Amount < 99.5 {
+				if resetBudget > 0 && !w.Unlimited && w.Amount < 99.5 {
 					if reset := formatCompactResetDateTime(w.ResetAt); reset != "" {
-						seg += " (" + reset + ")"
+						seg += " " + reset
+						resetBudget--
 					}
 				}
 				parts = append(parts, seg)
@@ -727,7 +780,7 @@ func factoryDirectoryRow(s store.LocalSubSnapshot, isFocused bool, view factoryR
 	}
 }
 
-func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, activity renderActivity, en bool, back UIAction, blocks []UIBlock) PageDocument {
+func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, activity renderActivity, switchNote string, en bool, back UIAction, blocks []UIBlock) PageDocument {
 	view := resolveFactoryView(st, opts, en)
 	accounts, a := view.Accounts, view.Selected
 
@@ -740,6 +793,8 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 
 	subtitle := ""
 	switch {
+	case strings.TrimSpace(switchNote) != "":
+		subtitle = strings.TrimSpace(switchNote)
 	case len(savedAccounts) >= 2:
 		subtitle = tr(en, "点「切换」直接切换本机新开 Droid CLI 账号", "Click Switch to change the active account for new Droid CLI sessions")
 		if view.LocalActive != nil {
@@ -841,8 +896,8 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 			}
 		case needsRelogin && entry.ID != store.FactoryLocalID:
 			if isActive {
-				r.Badge = tr(en, "当前", "Active")
-				r.BadgeTone = "success"
+				r.Badge = tr(en, "当前 · 过期", "Active · Expired")
+				r.BadgeTone = "critical"
 			} else {
 				r.Badge = tr(en, "已过期", "Expired")
 				r.BadgeTone = "critical"
@@ -887,7 +942,11 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	}
 	doc.Blocks = append(doc.Blocks, UIBlock{Type: "list", Layout: "compact", ID: "factory-accounts", Title: tr(en, "Factory 账号", "Factory accounts"), Rows: rows})
 	if a.Status != "available" {
-		doc.Blocks = append(doc.Blocks, UIBlock{Type: "callout", ID: "factory-quota-status", Tone: factoryErrorTone(a.Status), Title: a.Label, Message: factoryStatus(a.Status, en)})
+		calloutTitle := a.Label
+		if len(accounts) == 1 {
+			calloutTitle = factoryCardStatus(a.Status, en)
+		}
+		doc.Blocks = append(doc.Blocks, UIBlock{Type: "callout", ID: "factory-quota-status", Tone: factoryErrorTone(a.Status), Title: calloutTitle, Message: factoryStatus(a.Status, en)})
 	} else {
 		if trend := buildFactoryTrendBlock(a, caps, en); trend != nil {
 			doc.Blocks = append(doc.Blocks, *trend)
@@ -933,7 +992,7 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 		})
 	}
 	if st.Focus.Kind != "local" || st.Focus.LocalID != store.FactoryLocalID {
-		actions = append(actions, UIAction{ID: "focus.set", Title: tr(en, "菜单栏盯盘", "Pin to menu bar"), Style: "quiet", SystemImage: "menubar.rectangle", Payload: map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}})
+		actions = append(actions, UIAction{ID: "focus.set", Title: tr(en, "菜单栏盯盘", "Pin to menu bar"), Style: "secondary", SystemImage: "menubar.rectangle", Payload: map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}})
 	}
 	if len(savedAccounts) == 1 {
 		target := savedAccounts[0]
