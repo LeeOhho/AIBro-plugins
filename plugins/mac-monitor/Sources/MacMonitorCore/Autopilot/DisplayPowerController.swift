@@ -24,6 +24,7 @@ public enum KeepAwakePauseReason: String, Sendable, Equatable {
 public struct DisplayPowerState: Sendable, Equatable {
     public var keepAwakeEnabled: Bool
     public var keepAwakeAssertionActive: Bool
+    public var autoKeepAwakeActive: Bool
     public var keepAwakeStartedAt: Date?
     public var keepAwakePauseReason: KeepAwakePauseReason?
     public var hasBuiltinDisplay: Bool
@@ -34,6 +35,7 @@ public struct DisplayPowerState: Sendable, Equatable {
     public static let initial = DisplayPowerState(
         keepAwakeEnabled: false,
         keepAwakeAssertionActive: false,
+        autoKeepAwakeActive: false,
         keepAwakeStartedAt: nil,
         keepAwakePauseReason: nil,
         hasBuiltinDisplay: false,
@@ -45,6 +47,7 @@ public struct DisplayPowerState: Sendable, Equatable {
     public init(
         keepAwakeEnabled: Bool = false,
         keepAwakeAssertionActive: Bool = false,
+        autoKeepAwakeActive: Bool = false,
         keepAwakeStartedAt: Date? = nil,
         keepAwakePauseReason: KeepAwakePauseReason? = nil,
         hasBuiltinDisplay: Bool = false,
@@ -54,6 +57,7 @@ public struct DisplayPowerState: Sendable, Equatable {
     ) {
         self.keepAwakeEnabled = keepAwakeEnabled
         self.keepAwakeAssertionActive = keepAwakeAssertionActive
+        self.autoKeepAwakeActive = autoKeepAwakeActive
         self.keepAwakeStartedAt = keepAwakeStartedAt
         self.keepAwakePauseReason = keepAwakePauseReason
         self.hasBuiltinDisplay = hasBuiltinDisplay
@@ -779,6 +783,7 @@ public protocol DisplayPowerControlling: AnyObject, Sendable {
     func configureDataDirectory(_ path: String?)
     func currentState(now: Date) -> DisplayPowerState
     func toggleKeepAwake(now: Date) -> DisplayPowerActionResult
+    func setAutoWorkloadKeepAwake(_ active: Bool, power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date)
     func evaluateSafetyGuards(power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date)
     func toggleOrSleepExternalDisplay(now: Date) -> DisplayPowerActionResult
     func invalidateTopologyCache()
@@ -787,6 +792,7 @@ public protocol DisplayPowerControlling: AnyObject, Sendable {
 
 public extension DisplayPowerControlling {
     func configureDataDirectory(_ path: String?) {}
+    func setAutoWorkloadKeepAwake(_ active: Bool, power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date) {}
     func invalidateTopologyCache() {}
 }
 
@@ -834,6 +840,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     private let topologyCacheTTL: TimeInterval
 
     private var keepAwakeEnabled = false
+    private var autoWorkloadKeepAwake = false
     private var assertionID: IOPMAssertionID = 0
     private var hasAssertion = false
     private var startedAt: Date?
@@ -1041,6 +1048,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             return DisplayPowerState(
                 keepAwakeEnabled: keepAwakeEnabled,
                 keepAwakeAssertionActive: hasAssertion,
+                autoKeepAwakeActive: !keepAwakeEnabled && autoWorkloadKeepAwake && hasAssertion,
                 keepAwakeStartedAt: startedAt,
                 keepAwakePauseReason: pauseReason,
                 hasBuiltinDisplay: topology.hasBuiltinActive,
@@ -1060,6 +1068,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
 
     public func toggleKeepAwake(now: Date = .now) -> DisplayPowerActionResult {
         lock.withLock {
+            autoWorkloadKeepAwake = false
             if keepAwakeEnabled {
                 keepAwakeEnabled = false
                 pauseReason = nil
@@ -1094,15 +1103,44 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         }
     }
 
+    public func setAutoWorkloadKeepAwake(
+        _ active: Bool,
+        power: PowerSnapshot,
+        thermal: ThermalPressureLevel,
+        now: Date = .now
+    ) {
+        _ = now
+        lock.withLock {
+            // Never override manual user Keep Awake
+            guard !keepAwakeEnabled else { return }
+            let safePower = !power.hasBattery || power.isPluggedIn || (power.batteryPercent ?? 100) > 35
+            let safeThermal = thermal != .critical
+            if active && safePower && safeThermal {
+                if acquireAssertionLocked() {
+                    autoWorkloadKeepAwake = true
+                }
+            } else if autoWorkloadKeepAwake {
+                autoWorkloadKeepAwake = false
+                releaseAssertionLocked()
+            }
+        }
+    }
+
     /// Implements Mole's battery & thermal protection guards:
     /// - Pauses keep-awake when on battery at ≤ 20%, resumes when plugged in or > 25%.
     /// - Pauses keep-awake under `.critical` thermal pressure, resumes once `.nominal` or `.fair`.
     public func evaluateSafetyGuards(power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date = .now) {
         lock.withLock {
-            guard keepAwakeEnabled else { return }
-
             let lowBattery = power.hasBattery && !power.isPluggedIn && (power.batteryPercent ?? 100) <= 20
             let criticalThermal = thermal == .critical
+
+            if !keepAwakeEnabled {
+                if autoWorkloadKeepAwake && (lowBattery || criticalThermal) {
+                    autoWorkloadKeepAwake = false
+                    releaseAssertionLocked()
+                }
+                return
+            }
 
             if lowBattery {
                 if hasAssertion { releaseAssertionLocked() }
@@ -1277,6 +1315,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         }
         lock.withLock {
             keepAwakeEnabled = false
+            autoWorkloadKeepAwake = false
             pauseReason = nil
             startedAt = nil
             releaseAssertionLocked()

@@ -706,6 +706,8 @@ public struct LocalAIRuntimeSnapshot: Sendable, Equatable {
     public let cpuPercent: Double
     public let processCount: Int
     public let loadedModels: [LocalAIModelSnapshot]
+    public let idleSeconds: TimeInterval
+    public let supportsModelUnload: Bool
 
     public init(
         id: String,
@@ -715,7 +717,9 @@ public struct LocalAIRuntimeSnapshot: Sendable, Equatable {
         rssBytes: UInt64,
         cpuPercent: Double = 0,
         processCount: Int = 1,
-        loadedModels: [LocalAIModelSnapshot] = []
+        loadedModels: [LocalAIModelSnapshot] = [],
+        idleSeconds: TimeInterval = 0,
+        supportsModelUnload: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -725,12 +729,166 @@ public struct LocalAIRuntimeSnapshot: Sendable, Equatable {
         self.cpuPercent = cpuPercent
         self.processCount = max(1, processCount)
         self.loadedModels = loadedModels
+        self.idleSeconds = max(0, idleSeconds)
+        self.supportsModelUnload = supportsModelUnload
     }
 
     /// Total resident footprint accounting for VRAM reported by Ollama `/api/ps` when higher than host daemon RSS.
     public var effectiveMemoryBytes: UInt64 {
         let modelVRAM = loadedModels.reduce(UInt64(0)) { $0 &+ ($1.vramBytes > 0 ? $1.vramBytes : $1.sizeBytes) }
         return max(rssBytes, modelVRAM)
+    }
+}
+
+public struct MCPServerInstanceSnapshot: Sendable, Equatable {
+    public let pid: Int32
+    public let serverName: String
+    public let hostAppName: String?
+    public let rssBytes: UInt64
+    public let cpuPercent: Double
+    public let processCount: Int
+    public let isOrphan: Bool
+    public let orphanDurationSeconds: TimeInterval
+
+    public init(
+        pid: Int32,
+        serverName: String,
+        hostAppName: String?,
+        rssBytes: UInt64,
+        cpuPercent: Double = 0,
+        processCount: Int = 1,
+        isOrphan: Bool,
+        orphanDurationSeconds: TimeInterval = 0
+    ) {
+        self.pid = pid
+        self.serverName = serverName
+        self.hostAppName = hostAppName
+        self.rssBytes = rssBytes
+        self.cpuPercent = cpuPercent
+        self.processCount = max(1, processCount)
+        self.isOrphan = isOrphan
+        self.orphanDurationSeconds = max(0, orphanDurationSeconds)
+    }
+}
+
+public struct MCPTopologySnapshot: Sendable, Equatable {
+    public let servers: [MCPServerInstanceSnapshot]
+
+    public static let empty = MCPTopologySnapshot(servers: [])
+
+    public init(servers: [MCPServerInstanceSnapshot]) {
+        self.servers = servers
+    }
+
+    public var activeCount: Int {
+        servers.filter { !$0.isOrphan }.count
+    }
+
+    public var orphanCount: Int {
+        servers.filter(\.isOrphan).count
+    }
+
+    public var totalRSSBytes: UInt64 {
+        servers.reduce(0) { $0 &+ $1.rssBytes }
+    }
+
+    public var orphanRSSBytes: UInt64 {
+        servers.filter(\.isOrphan).reduce(0) { $0 &+ $1.rssBytes }
+    }
+
+    public var orphanPIDs: [Int32] {
+        servers.filter(\.isOrphan).map(\.pid)
+    }
+}
+
+public struct DeadLocalGatewayFinding: Sendable, Equatable {
+    public let agentName: String
+    public let gatewayName: String
+    public let port: Int
+
+    public init(agentName: String, gatewayName: String, port: Int) {
+        self.agentName = agentName
+        self.gatewayName = gatewayName
+        self.port = port
+    }
+}
+
+public struct CorruptedConfigFinding: Sendable, Equatable {
+    public let agentName: String
+    public let relativePath: String
+
+    public init(agentName: String, relativePath: String) {
+        self.agentName = agentName
+        self.relativePath = relativePath
+    }
+}
+
+public struct BrokenMCPCommandFinding: Sendable, Equatable {
+    public let agentName: String
+    public let serverName: String
+    public let missingCommand: String
+
+    public init(agentName: String, serverName: String, missingCommand: String) {
+        self.agentName = agentName
+        self.serverName = serverName
+        self.missingCommand = missingCommand
+    }
+}
+
+public struct ShadowedCLIFinding: Sendable, Equatable {
+    public let binary: String
+    public let primaryPath: String
+    public let shadowedPath: String
+
+    public init(binary: String, primaryPath: String, shadowedPath: String) {
+        self.binary = binary
+        self.primaryPath = primaryPath
+        self.shadowedPath = shadowedPath
+    }
+}
+
+public struct LocalDoctorSnapshot: Sendable, Equatable {
+    public let systemProxyPortDead: Bool
+    public let systemProxyPort: Int?
+    public let deadLocalGateways: [DeadLocalGatewayFinding]
+    public let corruptedConfigFiles: [CorruptedConfigFinding]
+    public let brokenMCPCommands: [BrokenMCPCommandFinding]
+    public let noProxyLoopbackHijack: Bool
+    public let shadowedCLIs: [ShadowedCLIFinding]
+    public let configuredAgentCount: Int
+    public let configuredMCPCount: Int
+
+    public static let healthy = LocalDoctorSnapshot()
+
+    public init(
+        systemProxyPortDead: Bool = false,
+        systemProxyPort: Int? = nil,
+        deadLocalGateways: [DeadLocalGatewayFinding] = [],
+        corruptedConfigFiles: [CorruptedConfigFinding] = [],
+        brokenMCPCommands: [BrokenMCPCommandFinding] = [],
+        noProxyLoopbackHijack: Bool = false,
+        shadowedCLIs: [ShadowedCLIFinding] = [],
+        configuredAgentCount: Int = 0,
+        configuredMCPCount: Int = 0
+    ) {
+        self.systemProxyPortDead = systemProxyPortDead
+        self.systemProxyPort = systemProxyPort
+        self.deadLocalGateways = deadLocalGateways
+        self.corruptedConfigFiles = corruptedConfigFiles
+        self.brokenMCPCommands = brokenMCPCommands
+        self.noProxyLoopbackHijack = noProxyLoopbackHijack
+        self.shadowedCLIs = shadowedCLIs
+        self.configuredAgentCount = configuredAgentCount
+        self.configuredMCPCount = configuredMCPCount
+    }
+
+    public var hasAnomalies: Bool {
+        systemProxyPortDead
+            || !deadLocalGateways.isEmpty
+            || !corruptedConfigFiles.isEmpty
+            || !brokenMCPCommands.isEmpty
+            || noProxyLoopbackHijack
+            || !shadowedCLIs.isEmpty
     }
 }
 
@@ -769,6 +927,8 @@ public struct MacSystemSnapshot: Sendable, Equatable {
     public let history: TelemetryHistorySnapshot
     public let localAIRuntimes: [LocalAIRuntimeSnapshot]
     public let aiProcessFootprint: AIProcessFootprint
+    public let mcpTopology: MCPTopologySnapshot
+    public let doctor: LocalDoctorSnapshot
 
     public init(
         timestamp: Date,
@@ -790,7 +950,9 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         zombieParents: [ZombieParentSnapshot] = [],
         history: TelemetryHistorySnapshot = .empty,
         localAIRuntimes: [LocalAIRuntimeSnapshot] = [],
-        aiProcessFootprint: AIProcessFootprint = .empty
+        aiProcessFootprint: AIProcessFootprint = .empty,
+        mcpTopology: MCPTopologySnapshot = .empty,
+        doctor: LocalDoctorSnapshot = .healthy
     ) {
         self.timestamp = timestamp
         self.hasLiveDelta = hasLiveDelta
@@ -812,5 +974,7 @@ public struct MacSystemSnapshot: Sendable, Equatable {
         self.history = history
         self.localAIRuntimes = localAIRuntimes
         self.aiProcessFootprint = aiProcessFootprint
+        self.mcpTopology = mcpTopology
+        self.doctor = doctor
     }
 }

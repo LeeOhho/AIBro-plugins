@@ -136,6 +136,21 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     private var cachedOllamaModels: [LocalAIModelSnapshot] = []
     private var lastOllamaFetch: Date = .distantPast
     private var isFetchingOllama = false
+    private var lastOllamaActiveAt: Date = .now
+
+    // Slow async cache: OpenAI-compatible local inference endpoints (`:1234` LM Studio, `:8080` llama.cpp/MLX, `:1337` Jan)
+    private var cachedExtraRuntimeModels: [String: [LocalAIModelSnapshot]] = [:]
+    private var lastExtraModelsFetch: Date = .distantPast
+    private var isFetchingExtraModels = false
+
+    // MCP process topology & orphan age tracker
+    private var cachedMCPTopology: MCPTopologySnapshot = .empty
+    private var orphanMCPFirstSeenByPID: [Int32: Date] = [:]
+
+    // Slow async cache: Local AI Environment Doctor (20s TTL, zero external network, zero API key reads)
+    private var cachedDoctor: LocalDoctorSnapshot = .healthy
+    private var lastDoctorFetch: Date = .distantPast
+    private var isFetchingDoctor = false
 
     public init() {
         scStore = SCDynamicStoreCreate(nil, "com.aibro.plugin.mac-monitor" as CFString, nil, nil)
@@ -185,11 +200,18 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             lastDisksCollectAt = .now
             lastBluetoothCollectAt = .distantPast
             lastSMCCollectAt = .distantPast
+            lastDoctorFetch = .distantPast
+            lastOllamaFetch = .distantPast
+            lastExtraModelsFetch = .distantPast
         }
         triggerPmsetRefreshIfNeeded(force: true)
         triggerSPBluetoothRefreshIfNeeded(force: true)
         triggerDiskMetaRefreshIfNeeded(mounts: disks.map(\.mountPath), force: true)
         triggerPowerInfoRefreshIfNeeded(force: true)
+    }
+
+    public func currentOrphanMCPFirstSeenSnapshot() -> [Int32: Date] {
+        lock.withLock { orphanMCPFirstSeenByPID }
     }
 
     public func isDisplayAsleep() -> Bool {
@@ -320,7 +342,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             systemPowerWatts: power.systemPowerWatts
         )
 
-        let (allProcs, topProcs, procTime, alerts, zombieCount, zombieParents, ollamaModels) = lock.withLock {
+        let (allProcs, topProcs, procTime, alerts, zombieCount, zombieParents, ollamaModels, extraModels, mcpTopology, cachedDoc, ollamaLastActive) = lock.withLock {
             (
                 cachedAllProcesses,
                 Self.sortTopProcesses(cachedAllProcesses, sortBy: processSort, limit: 8),
@@ -328,26 +350,98 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 cachedProcessAlerts,
                 cachedZombieCount,
                 cachedZombieParents,
-                cachedOllamaModels
+                cachedOllamaModels,
+                cachedExtraRuntimeModels,
+                cachedMCPTopology,
+                cachedDoctor,
+                lastOllamaActiveAt
             )
         }
 
-        let hasOllamaRunning = allProcs.contains { proc in
+        let ollamaProcs = allProcs.filter { proc in
             let lowerName = proc.name.lowercased()
             let lowerCmd = proc.command.lowercased()
             return lowerName == "ollama" || lowerCmd.contains("/ollama.app/") || lowerCmd.hasSuffix("/ollama")
         }
+        let hasOllamaRunning = !ollamaProcs.isEmpty
+        let ollamaCPU = ollamaProcs.reduce(0.0) { $0 + $1.cpuPercent }
+        var effectiveOllamaIdleSeconds: TimeInterval = 0
         if hasOllamaRunning {
+            if ollamaCPU >= 3.0 || ollamaModels.isEmpty {
+                lock.withLock { lastOllamaActiveAt = now }
+                effectiveOllamaIdleSeconds = 0
+            } else {
+                effectiveOllamaIdleSeconds = max(0, now.timeIntervalSince(ollamaLastActive))
+            }
             triggerOllamaPSRefreshIfNeeded(force: false)
         } else if !ollamaModels.isEmpty {
             lock.withLock { cachedOllamaModels = [] }
         }
         let effectiveOllamaModels = hasOllamaRunning ? ollamaModels : []
+
+        // Probe OpenAI-compatible loaded models when LM Studio / llama.cpp / MLX / Jan are running
+        var activeOpenAIEndpoints: [(id: String, port: Int)] = []
+        for proc in allProcs {
+            let ln = proc.name.lowercased()
+            let lc = proc.command.lowercased()
+            if (ln == "lm studio" || ln == "lms" || lc.contains("lm studio.app")), !activeOpenAIEndpoints.contains(where: { $0.id == "lm-studio" }) {
+                activeOpenAIEndpoints.append(("lm-studio", 1234))
+            } else if (ln == "llama-server" || ln == "llama-cli"), !activeOpenAIEndpoints.contains(where: { $0.id == "llama-cpp" }) {
+                activeOpenAIEndpoints.append(("llama-cpp", 8080))
+            } else if (ln.contains("mlx_lm") || ln.contains("mlx-lm") || lc.contains("mlx_lm")), !activeOpenAIEndpoints.contains(where: { $0.id == "mlx-server" }) {
+                activeOpenAIEndpoints.append(("mlx-server", 8080))
+            } else if (ln == "jan" || lc.contains("/jan.app/")), !activeOpenAIEndpoints.contains(where: { $0.id == "jan" }) {
+                activeOpenAIEndpoints.append(("jan", 1337))
+            }
+        }
+        if !activeOpenAIEndpoints.isEmpty {
+            triggerExtraRuntimeModelsRefreshIfNeeded(endpoints: activeOpenAIEndpoints, force: false)
+        } else if !extraModels.isEmpty {
+            lock.withLock { cachedExtraRuntimeModels = [:] }
+        }
+
         let localAIRuntimes = TelemetryAlgorithms.detectLocalAIRuntimes(
             from: allProcs,
-            ollamaModels: effectiveOllamaModels
+            ollamaModels: effectiveOllamaModels,
+            extraModelsByRuntimeID: extraModels,
+            ollamaIdleSeconds: effectiveOllamaIdleSeconds
         )
         let aiProcessFootprint = TelemetryAlgorithms.computeAIProcessFootprint(from: allProcs)
+
+        // Instant (<0.2ms) live loopback check for active system proxy port + background 20s config/MCP Doctor refresh
+        var effectiveDoctor = cachedDoc
+        if context.isUIActive {
+            if network.proxy.enabled && !network.proxy.isTunnel,
+               let proxyPort = LocalDoctorProbe.extractLoopbackPort(fromHostPort: network.proxy.host) {
+                let proxyDead = !LocalDoctorProbe.isLoopbackPortListening(proxyPort, timeoutMs: 25)
+                if proxyDead != effectiveDoctor.systemProxyPortDead || effectiveDoctor.systemProxyPort != proxyPort {
+                    effectiveDoctor = LocalDoctorSnapshot(
+                        systemProxyPortDead: proxyDead,
+                        systemProxyPort: proxyPort,
+                        deadLocalGateways: effectiveDoctor.deadLocalGateways,
+                        corruptedConfigFiles: effectiveDoctor.corruptedConfigFiles,
+                        brokenMCPCommands: effectiveDoctor.brokenMCPCommands,
+                        noProxyLoopbackHijack: effectiveDoctor.noProxyLoopbackHijack,
+                        shadowedCLIs: effectiveDoctor.shadowedCLIs,
+                        configuredAgentCount: effectiveDoctor.configuredAgentCount,
+                        configuredMCPCount: effectiveDoctor.configuredMCPCount
+                    )
+                }
+            } else if effectiveDoctor.systemProxyPortDead {
+                effectiveDoctor = LocalDoctorSnapshot(
+                    systemProxyPortDead: false,
+                    systemProxyPort: nil,
+                    deadLocalGateways: effectiveDoctor.deadLocalGateways,
+                    corruptedConfigFiles: effectiveDoctor.corruptedConfigFiles,
+                    brokenMCPCommands: effectiveDoctor.brokenMCPCommands,
+                    noProxyLoopbackHijack: effectiveDoctor.noProxyLoopbackHijack,
+                    shadowedCLIs: effectiveDoctor.shadowedCLIs,
+                    configuredAgentCount: effectiveDoctor.configuredAgentCount,
+                    configuredMCPCount: effectiveDoctor.configuredMCPCount
+                )
+            }
+            triggerDoctorRefreshIfNeeded(proxy: network.proxy, hasActiveLocalAI: !localAIRuntimes.isEmpty, force: false)
+        }
 
         let measuredLiveDelta = lock.withLock { hasMeasuredLiveDelta }
         return MacSystemSnapshot(
@@ -370,7 +464,9 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             zombieParents: zombieParents,
             history: history,
             localAIRuntimes: localAIRuntimes,
-            aiProcessFootprint: aiProcessFootprint
+            aiProcessFootprint: aiProcessFootprint,
+            mcpTopology: mcpTopology,
+            doctor: effectiveDoctor
         )
     }
 
@@ -1443,13 +1539,62 @@ public final class MacTelemetryCollector: @unchecked Sendable {
 
         let (zombieCount, zombieParents) = TelemetryAlgorithms.summarizeZombies(processes: parsed, limit: 3)
 
+        // Enrich script/MCP runtime PIDs (`node`, `python*`, `uv*`, `npx`, `bun`, `deno`, `*mcp*`) with full `args=`
+        // so `ProcessAndMCPAnalyzer` sees MCP package arguments without disturbing `.app` path parsing above.
+        let candidatePIDs = parsed.compactMap { proc -> Int32? in
+            let ln = proc.name.lowercased()
+            if ln == "node" || ln.hasPrefix("python") || ln == "uv" || ln == "uvx"
+                || ln == "npx" || ln == "npm" || ln == "bun" || ln == "deno"
+                || ln.contains("mcp") {
+                return proc.pid
+            }
+            return nil
+        }
+        var argsByPID: [Int32: String] = [:]
+        if !candidatePIDs.isEmpty {
+            let pidCSV = candidatePIDs.prefix(160).map(String.init).joined(separator: ",")
+            if let argsText = BoundedCommandRunner.runText(
+                executable: "/bin/ps",
+                arguments: ["-p", pidCSV, "-o", "pid=,args="],
+                timeoutSeconds: 1.5
+            ) {
+                for rawLine in argsText.split(whereSeparator: \.isNewline) {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                    let cols = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                    if cols.count == 2, let pid = Int32(cols[0]) {
+                        argsByPID[pid] = String(cols[1])
+                    }
+                }
+            }
+        }
+        let enrichedForMCP: [ProcessSnapshot] = argsByPID.isEmpty ? parsed : parsed.map { p in
+            guard let fullArgs = argsByPID[p.pid] else { return p }
+            return ProcessSnapshot(
+                pid: p.pid,
+                ppid: p.ppid,
+                state: p.state,
+                name: p.name,
+                command: fullArgs,
+                cpuPercent: p.cpuPercent,
+                memoryPercent: p.memoryPercent,
+                rssBytes: p.rssBytes,
+                processCount: p.processCount
+            )
+        }
+
         lock.withLock {
             let alerts = processWatcher.update(now: now, processes: parsed)
+            let mcp = ProcessAndMCPAnalyzer.analyzeMCPTopology(
+                processes: enrichedForMCP,
+                orphanFirstSeenByPID: &orphanMCPFirstSeenByPID,
+                now: now
+            )
             cachedAllProcesses = parsed
             cachedProcessCollectedAt = now
             cachedProcessAlerts = alerts
             cachedZombieCount = zombieCount
             cachedZombieParents = zombieParents
+            cachedMCPTopology = mcp
         }
     }
 
@@ -1496,6 +1641,77 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 self?.cachedOllamaModels = parsed
                 self?.lastOllamaFetch = Date.now
                 self?.isFetchingOllama = false
+            }
+        }
+    }
+
+    private func triggerExtraRuntimeModelsRefreshIfNeeded(endpoints: [(id: String, port: Int)], force: Bool) {
+        let shouldStart = lock.withLock { () -> Bool in
+            if isFetchingExtraModels { return false }
+            if !force && Date.now.timeIntervalSince(lastExtraModelsFetch) < 15.0 { return false }
+            isFetchingExtraModels = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var map: [String: [LocalAIModelSnapshot]] = [:]
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 0.5
+            cfg.timeoutIntervalForResource = 0.8
+            cfg.connectionProxyDictionary = [:]
+            let session = URLSession(configuration: cfg)
+            defer { session.invalidateAndCancel() }
+
+            for ep in endpoints {
+                guard LocalDoctorProbe.isLoopbackPortListening(ep.port, timeoutMs: 20),
+                      let url = URL(string: "http://127.0.0.1:\(ep.port)/v1/models") else {
+                    continue
+                }
+                let sem = DispatchSemaphore(value: 0)
+                final class Box: @unchecked Sendable { var data: Data? }
+                let box = Box()
+                session.dataTask(with: url) { data, resp, _ in
+                    if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                        box.data = data
+                    }
+                    sem.signal()
+                }.resume()
+                _ = sem.wait(timeout: .now() + 0.6)
+                if let data = box.data {
+                    let models = ProcessAndMCPAnalyzer.parseOpenAIModelsResponse(data)
+                    if !models.isEmpty {
+                        map[ep.id] = models
+                    }
+                }
+            }
+
+            self?.lock.withLock {
+                self?.cachedExtraRuntimeModels = map
+                self?.lastExtraModelsFetch = Date.now
+                self?.isFetchingExtraModels = false
+            }
+        }
+    }
+
+    private func triggerDoctorRefreshIfNeeded(proxy: ProxySnapshot, hasActiveLocalAI: Bool, force: Bool) {
+        let shouldStart = lock.withLock { () -> Bool in
+            if isFetchingDoctor { return false }
+            if !force && Date.now.timeIntervalSince(lastDoctorFetch) < 20.0 { return false }
+            isFetchingDoctor = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let doc = LocalDoctorProbe.inspect(
+                proxy: proxy,
+                hasActiveLocalAIRuntime: hasActiveLocalAI
+            )
+            self?.lock.withLock {
+                self?.cachedDoctor = doc
+                self?.lastDoctorFetch = Date.now
+                self?.isFetchingDoctor = false
             }
         }
     }

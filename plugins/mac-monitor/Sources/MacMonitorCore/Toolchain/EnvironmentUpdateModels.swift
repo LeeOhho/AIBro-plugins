@@ -23,6 +23,7 @@ public enum EnvironmentUpdateSource: Codable, Sendable, Equatable {
     case bunGlobal(package: String, bunExecutable: String, binDir: String)
     case uvTool(package: String, uvExecutable: String)
     case pipxTool(package: String, pipxExecutable: String)
+    case cargoCrate(crate: String, cargoExecutable: String)
     case standaloneCLI(executablePath: String, upgradeArgs: [String], extraPathDir: String?)
     case checkOnly
 }
@@ -273,22 +274,11 @@ public struct EnvironmentUpdateUIState: Sendable, Equatable {
 public enum EnvironmentUpdateAlgorithms {
     private static let prereleaseMarkers = ["alpha", "beta", "rc", "canary", "nightly", "dev", "preview", "pre", "next"]
 
-    /// Curated AI & agent CLI tools eligible for optional unattended silent background updates.
-    /// General system infrastructure formulae (`node`, `python`, `postgresql`, `go`, `ffmpeg`, etc.)
-    /// are intentionally excluded so background auto-updates never break a local dev runtime.
-    public static let curatedAICLIPackageNames: Set<String> = [
-        "claude", "claude-code", "@anthropic-ai/claude-code",
-        "codex", "@openai/codex",
-        "opencode", "opencode-ai",
-        "gemini", "gemini-cli", "@google/gemini-cli",
-        "aider", "aider-chat",
-        "ollama", "llm", "goose", "cline",
-        "qwen-code", "@qwen-code/qwen-code",
-        "amp", "@sourcegraph/amp",
-        "kiro", "cursor-agent",
-        "openclaw", "claw",
-        "mole", "mo", "uv",
-    ]
+    /// Curated AI & agent CLI tools eligible for optional unattended silent background updates
+    /// (backed by unified `AIEcosystemCatalog.curatedAICLIPackageNames`).
+    public static var curatedAICLIPackageNames: Set<String> {
+        AIEcosystemCatalog.curatedAICLIPackageNames
+    }
 
     public static func isCuratedAICLI(_ name: String) -> Bool {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -308,6 +298,14 @@ public enum EnvironmentUpdateAlgorithms {
         case "opencode-ai": return "opencode"
         case "@google/gemini-cli", "gemini-cli": return "gemini"
         case "aider-chat": return "aider"
+        case "goose-ai", "block-goose": return "goose"
+        case "@qwen-code/qwen-code": return "qwen-code"
+        case "@sourcegraph/amp": return "amp"
+        case "@charmland/crush": return "crush"
+        case "@musistudio/claude-code-router", "claude-code-router": return "ccr"
+        case "huggingface-hub", "huggingface-cli": return "hf"
+        case "fabric-ai": return "fabric"
+        case "yetone/magpie": return "magpie"
         case "mo": return "mole"
         default:
             if let slash = lower.lastIndex(of: "/") {
@@ -816,6 +814,42 @@ public enum EnvironmentUpdateAlgorithms {
             out.append((pkg, normalizeVersion(ver)))
         }
         return out.sorted { $0.0 < $1.0 }
+    }
+
+    /// Parses `cargo install --list` header lines (`crate_name v1.2.3:`), skipping local path/git editable installs.
+    public static func parseCargoInstallList(_ text: String) -> [(crate: String, version: String)] {
+        var out: [(String, String)] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            // Indented lines are binary names under a crate header; skip them.
+            if rawLine.first?.isWhitespace == true { continue }
+            var line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            guard line.hasSuffix(":") else { continue }
+            line.removeLast()
+            // Skip local path or git installs like `my-tool v0.1.0 (/Users/me/proj)`
+            if line.contains("(") { continue }
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            guard parts.count == 2 else { continue }
+            let crate = String(parts[0])
+            let ver = normalizeVersion(String(parts[1]))
+            guard !crate.isEmpty, ver.first?.isNumber == true else { continue }
+            out.append((crate, ver))
+        }
+        return out.sorted { $0.0 < $1.0 }
+    }
+
+    /// Parses crates.io `/api/v1/crates/<crate>` JSON response, preferring `max_stable_version`.
+    public static func parseCratesIOLatestVersion(_ data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let crateObj = root["crate"] as? [String: Any] else {
+            return nil
+        }
+        if let stable = crateObj["max_stable_version"] as? String, !stable.isEmpty {
+            return normalizeVersion(stable)
+        }
+        if let maxVer = crateObj["max_version"] as? String, !maxVer.isEmpty, !isPrerelease(maxVer) {
+            return normalizeVersion(maxVer)
+        }
+        return nil
     }
 
     public static func parsePyPILatestVersion(_ data: Data) -> String? {

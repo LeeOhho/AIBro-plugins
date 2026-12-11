@@ -49,18 +49,23 @@ public final class MacMonitorServer: @unchecked Sendable {
     private let updater: any EnvironmentUpdating
     private let displayPower: any DisplayPowerControlling
     private let aiStorage: any AIStorageGoverning
+    private let autopilot: any AutopilotCoordinating
     private let customWriter: LineWriter?
     private let enableTimer: Bool
     private let coalesceInvalidates: Bool
     private let minUIInvalidateSpacing: TimeInterval
 
     private var options = MonitorOptions()
+    private var userPinnedProcessSort = false
+    private var consecutiveHighMemoryTicks = 0
     private var locale: MonitorLocale = .zhHans
     private var hostVersion: String?
     private var hostCapabilities: Set<String> = []
     private var uiPrefsFileURL: URL?
     private var updatesExpanded = false
     private var aiStorageExpanded = false
+    private var isUnloadingOllamaModels = false
+    private var isReclaimingOrphanMCPs = false
     private var latestSnapshot: MacSystemSnapshot
     private var latestSnapshotAt: Date = .distantPast
     private var lastPageRenderAt: Date = .distantPast
@@ -87,6 +92,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         updater: (any EnvironmentUpdating)? = nil,
         displayPower: (any DisplayPowerControlling)? = nil,
         aiStorage: (any AIStorageGoverning)? = nil,
+        autopilot: (any AutopilotCoordinating)? = nil,
         writer: LineWriter? = nil,
         enableTimer: Bool = true,
         coalesceInvalidates: Bool? = nil,
@@ -98,6 +104,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         self.updater = updater ?? EnvironmentUpdateCoordinator()
         self.displayPower = displayPower ?? LiveDisplayPowerController()
         self.aiStorage = aiStorage ?? AIStorageGovernanceCoordinator()
+        self.autopilot = autopilot ?? AutopilotCoordinator()
         self.customWriter = writer
         self.enableTimer = enableTimer
         self.coalesceInvalidates = coalesceInvalidates ?? enableTimer
@@ -150,6 +157,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         optimizer.cancel()
         updater.cancel()
         aiStorage.cancel()
+        autopilot.cancel()
         displayPower.shutdown()
         stopTimer()
     }
@@ -186,6 +194,8 @@ public final class MacMonitorServer: @unchecked Sendable {
             optimizer.configureDataDirectory(incomingDataDir)
             updater.configureDataDirectory(incomingDataDir)
             displayPower.configureDataDirectory(incomingDataDir)
+            aiStorage.configureDataDirectory(incomingDataDir)
+            autopilot.configureDataDirectory(incomingDataDir)
 
             let persistedPrefs = loadUIPrefs(dataDirectory: incomingDataDir)
             let rawOpts = params["options"] as? [String: Any]
@@ -202,8 +212,11 @@ public final class MacMonitorServer: @unchecked Sendable {
                 if let rawOpts {
                     options.apply(raw: rawOpts)
                 }
-                if explicitSort == nil, let saved = persistedPrefs?.processSort, saved == "cpu" || saved == "memory" {
+                if explicitSort != nil {
+                    userPinnedProcessSort = true
+                } else if let saved = persistedPrefs?.processSort, saved == "cpu" || saved == "memory" {
                     options.processSort = saved
+                    userPinnedProcessSort = true
                 }
             }
             let result: [String: Any] = [
@@ -374,6 +387,10 @@ public final class MacMonitorServer: @unchecked Sendable {
             if enableTimer {
                 ensureTimerCadence(interval: opts.refreshSeconds)
             }
+            let dispStateForPage = displayPower.currentState(now: now)
+            let (unloadingOllama, reclaimingMCP) = stateLock.withLock {
+                (isUnloadingOllamaModels, isReclaimingOrphanMCPs)
+            }
             sendResponse(
                 id: reqID,
                 result: MacMonitorPresenter.pageDocument(
@@ -383,10 +400,13 @@ public final class MacMonitorServer: @unchecked Sendable {
                     locale: loc,
                     optimization: optimizer.currentState(now: now),
                     updates: updater.currentState(now: now),
-                    displayPower: displayPower.currentState(now: now),
+                    displayPower: dispStateForPage,
                     aiStorage: aiStorage.currentState(now: now),
+                    autopilot: autopilot.currentState(smartKeepAwakeActive: dispStateForPage.autoKeepAwakeActive),
                     updatesExpanded: currentUpdatesExpanded(),
                     aiStorageExpanded: currentAIStorageExpanded(),
+                    isUnloadingOllamaModels: unloadingOllama,
+                    isReclaimingOrphanMCPs: reclaimingMCP,
                     now: now
                 )
             )
@@ -460,6 +480,77 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "ai-storage-dismiss":
             aiStorage.dismissNotice()
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "ai-storage-reset-ignored":
+            aiStorage.resetIgnoredItems(now: now) { [weak self] _ in
+                self?.requestUIInvalidate(target: "page")
+            }
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+
+        case "unload-ollama-models":
+            let alreadyUnloading: Bool = stateLock.withLock {
+                if isUnloadingOllamaModels { return true }
+                isUnloadingOllamaModels = true
+                return false
+            }
+            let loadedModelNames = (currentSnapshot().localAIRuntimes
+                .first(where: { $0.id == "ollama" })?
+                .loadedModels ?? [])
+                .map(\.name)
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+            guard !alreadyUnloading else { return }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                let outcome = ProcessAndMCPAnalyzer.unloadOllamaModels(modelNames: loadedModelNames)
+                self.collector.triggerSlowCacheRefresh()
+                self.collector.triggerProcessRefreshAsync(minAgeSeconds: 0) { [weak self] in
+                    guard let self else { return }
+                    self.workQueue.async { [weak self] in
+                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        self.stateLock.withLock { self.isUnloadingOllamaModels = false }
+                        let curLoc = self.currentLocale()
+                        self.sendLog(
+                            level: "info",
+                            message: curLoc.text(
+                                "已卸载 \(outcome.unloadedCount) 个 Ollama 常驻模型，释放统一内存/显存",
+                                "Unloaded \(outcome.unloadedCount) Ollama resident model(s) from Unified Memory"
+                            )
+                        )
+                        self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
+                    }
+                }
+            }
+
+        case "reclaim-orphan-mcp":
+            let alreadyReclaiming: Bool = stateLock.withLock {
+                if isReclaimingOrphanMCPs { return true }
+                isReclaimingOrphanMCPs = true
+                return false
+            }
+            let orphanPIDs = Set(currentSnapshot().mcpTopology.orphanPIDs)
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+            guard !alreadyReclaiming else { return }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                let outcome = ProcessAndMCPAnalyzer.reclaimOrphanMCPProcesses(candidatePIDs: orphanPIDs)
+                self.autopilot.recordManualOrphanReclaim(count: outcome.reclaimedCount)
+                self.collector.triggerProcessRefreshAsync(minAgeSeconds: 0) { [weak self] in
+                    guard let self else { return }
+                    self.workQueue.async { [weak self] in
+                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        self.stateLock.withLock { self.isReclaimingOrphanMCPs = false }
+                        let curLoc = self.currentLocale()
+                        self.sendLog(
+                            level: "info",
+                            message: curLoc.text(
+                                "已温和回收 \(outcome.reclaimedCount) 个孤儿 MCP 进程（释放 \(MacMonitorPresenter.formatBytes(outcome.reclaimedBytes))）",
+                                "Reclaimed \(outcome.reclaimedCount) orphan MCP process(es) (freed \(MacMonitorPresenter.formatBytes(outcome.reclaimedBytes)))"
+                            )
+                        )
+                        self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
+                    }
+                }
+            }
 
         case "check-updates":
             let started = updater.triggerCheck(
@@ -617,6 +708,20 @@ public final class MacMonitorServer: @unchecked Sendable {
             switch outcome {
             case .started:
                 replaceOptimizationUIWorkItems([])
+                let eligibleOrphanPIDs = Set(
+                    currentSnapshot().mcpTopology.servers
+                        .filter { $0.isOrphan && $0.orphanDurationSeconds >= 30 }
+                        .map(\.pid)
+                )
+                if !eligibleOrphanPIDs.isEmpty {
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        let res = ProcessAndMCPAnalyzer.reclaimOrphanMCPProcesses(candidatePIDs: eligibleOrphanPIDs)
+                        if res.reclaimedCount > 0 {
+                            self.autopilot.recordManualOrphanReclaim(count: res.reclaimedCount)
+                        }
+                    }
+                }
                 sendLog(
                     level: "info",
                     message: loc.text("已启动免密一键优化（安全缓存瘦身与残片清理）", "Started passwordless one-click optimization")
@@ -649,8 +754,16 @@ public final class MacMonitorServer: @unchecked Sendable {
                 let itemID = String(actionID.dropFirst("ai-storage-clean::".count))
                 let payloadDict = params["payload"] as? [String: Any] ?? [:]
                 let values = (payloadDict["values"] as? [String: Any]) ?? payloadDict
+                let rawDeleteMode = (values["deleteMode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if rawDeleteMode == "ignore" {
+                    aiStorage.ignoreItem(itemID: itemID, now: now) { [weak self] _ in
+                        self?.requestUIInvalidate(target: "page")
+                    }
+                    replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+                    return
+                }
                 let retention = AIStorageRetentionPolicy(raw: values["retention"] as? String)
-                let deleteMode = AIStorageDeleteMode(raw: values["deleteMode"] as? String)
+                let deleteMode = AIStorageDeleteMode(raw: rawDeleteMode)
                 aiStorage.cleanItem(
                     itemID: itemID,
                     retention: retention,
@@ -661,6 +774,14 @@ public final class MacMonitorServer: @unchecked Sendable {
                     self.workQueue.async { [weak self] in
                         self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
                     }
+                }
+                replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+                return
+            }
+            if actionID.hasPrefix("ai-storage-ignore::") {
+                let itemID = String(actionID.dropFirst("ai-storage-ignore::".count))
+                aiStorage.ignoreItem(itemID: itemID, now: now) { [weak self] _ in
+                    self?.requestUIInvalidate(target: "page")
                 }
                 replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
                 return
@@ -677,16 +798,19 @@ public final class MacMonitorServer: @unchecked Sendable {
             if actionID == "toggle-sort" {
                 let updatedSort: String = stateLock.withLock {
                     options.processSort = options.processSort == "memory" ? "cpu" : "memory"
+                    userPinnedProcessSort = true
                     return options.processSort
                 }
                 persistUIPrefs(processSort: updatedSort)
             }
             let opts = currentOptions()
-            let snap: MacSystemSnapshot
-            if collector.processSnapshotAge(now: now) < 5.0 {
-                let existing = currentSnapshot()
+            let existing = currentSnapshot()
+            let procAge = collector.processSnapshotAge(now: now)
+            // Zero-blocking stale-while-revalidate on live UI clicks: always resort cached processes in <0.1ms
+            // when live timer mode has cached processes, refreshing `/bin/ps` asynchronously if stale (>= 5s).
+            if procAge < 5.0 || (enableTimer && !existing.topProcesses.isEmpty) {
                 let resorted = collector.sortCachedProcesses(sortBy: opts.processSort, limit: 8)
-                snap = MacSystemSnapshot(
+                let snap = MacSystemSnapshot(
                     timestamp: existing.timestamp,
                     hasLiveDelta: existing.hasLiveDelta,
                     hardware: existing.hardware,
@@ -706,14 +830,35 @@ public final class MacMonitorServer: @unchecked Sendable {
                     zombieParents: existing.zombieParents,
                     history: existing.history,
                     localAIRuntimes: existing.localAIRuntimes,
-                    aiProcessFootprint: existing.aiProcessFootprint
+                    aiProcessFootprint: existing.aiProcessFootprint,
+                    mcpTopology: existing.mcpTopology,
+                    doctor: existing.doctor
                 )
                 stateLock.withLock {
                     latestSnapshot = snap
                     latestSnapshotAt = now
                 }
+                if enableTimer && procAge >= 5.0 {
+                    collector.triggerProcessRefreshAsync(minAgeSeconds: 5.0) { [weak self] in
+                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                        self.workQueue.async { [weak self] in
+                            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                            let curOpts = self.currentOptions()
+                            let refreshed = self.collector.collect(
+                                mode: .fast,
+                                processSort: curOpts.processSort,
+                                context: TelemetryCollectionContext(isUIActive: true, menuBarMetric: curOpts.menuBarMetric)
+                            )
+                            self.stateLock.withLock {
+                                self.latestSnapshot = refreshed
+                                self.latestSnapshotAt = .now
+                            }
+                            self.requestUIInvalidate(target: "page")
+                        }
+                    }
+                }
             } else {
-                snap = collector.collect(mode: .withProcesses, processSort: opts.processSort)
+                let snap = collector.collect(mode: .withProcesses, processSort: opts.processSort)
                 stateLock.withLock {
                     latestSnapshot = snap
                     latestSnapshotAt = now
@@ -730,6 +875,9 @@ public final class MacMonitorServer: @unchecked Sendable {
         let optState = optimizer.currentState(now: now)
         let updState = updater.currentState(now: now)
         let dispState = displayPower.currentState(now: now)
+        let (unloadingOllama, reclaimingMCP) = stateLock.withLock {
+            (isUnloadingOllamaModels, isReclaimingOrphanMCPs)
+        }
         sendResponse(
             id: reqID,
             result: MacMonitorPresenter.pageDocument(
@@ -741,8 +889,11 @@ public final class MacMonitorServer: @unchecked Sendable {
                 updates: updState,
                 displayPower: dispState,
                 aiStorage: aiStorage.currentState(now: now),
+                autopilot: autopilot.currentState(smartKeepAwakeActive: dispState.autoKeepAwakeActive),
                 updatesExpanded: currentUpdatesExpanded(),
                 aiStorageExpanded: currentAIStorageExpanded(),
+                isUnloadingOllamaModels: unloadingOllama,
+                isReclaimingOrphanMCPs: reclaimingMCP,
                 now: now
             )
         )
@@ -1044,6 +1195,59 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
 
         displayPower.evaluateSafetyGuards(power: snap.power, thermal: snap.cpu.thermalState, now: now)
+        autopilot.evaluateWorkloadKeepAwake(
+            snapshot: snap,
+            autopilotEnabled: opts.autopilotEnabled,
+            displayPower: displayPower,
+            now: now
+        )
+        autopilot.evaluateOrphanMCPPatrol(
+            snapshot: snap,
+            autopilotEnabled: opts.autopilotEnabled,
+            now: now
+        ) { [weak self] count, bytes in
+            guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+            self.workQueue.async { [weak self] in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                let curLoc = self.currentLocale()
+                self.sendLog(
+                    level: "info",
+                    message: curLoc.text(
+                        "自动巡航已回收 \(count) 个闲置孤儿 MCP 进程（释放 \(MacMonitorPresenter.formatBytes(bytes))）",
+                        "Autopilot reclaimed \(count) idle orphan MCP process(es) (freed \(MacMonitorPresenter.formatBytes(bytes)))"
+                    )
+                )
+                self.refreshAndPush(now: .now, forceProcesses: true, forceInvalidate: false)
+            }
+        }
+        autopilot.evaluateDeferredSilentUpdates(
+            autopilotEnabled: opts.autopilotEnabled,
+            silentAutoUpdate: opts.silentAutoUpdate,
+            updater: updater,
+            now: now,
+            onStateChange: { [weak self] _ in
+                self?.pushUpdateUIState(now: .now)
+            },
+            onCompleted: { [weak self] summary in
+                self?.handleUpdateCompleted(summary: summary)
+            }
+        )
+
+        // Smart Adaptive Process Sorting (2-tick hysteresis; yields permanently once user explicitly toggles sort)
+        stateLock.withLock {
+            guard options.autopilotEnabled && !userPinnedProcessSort else { return }
+            if snap.memory.pressureLevel >= 2 {
+                consecutiveHighMemoryTicks += 1
+                if consecutiveHighMemoryTicks >= 2 && options.processSort != "memory" {
+                    options.processSort = "memory"
+                }
+            } else {
+                consecutiveHighMemoryTicks = 0
+                if options.processSort != "cpu" {
+                    options.processSort = "cpu"
+                }
+            }
+        }
 
         let dispState = displayPower.currentState(now: now)
         let primaryAlert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts, locale: loc)
@@ -1435,6 +1639,27 @@ public final class MacMonitorServer: @unchecked Sendable {
             aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
                 guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                 self.requestUIInvalidate(target: "page")
+            }
+            let snap = currentSnapshot()
+            let opts = currentOptions()
+            autopilot.runIdleAutoHygieneIfEligible(
+                snapshot: snap,
+                autopilotEnabled: opts.autopilotEnabled,
+                optimizerBusy: optimizer.currentState(now: now).isRunning,
+                now: now
+            ) { [weak self] reclaimedBytes, removedCount in
+                guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                let curLoc = self.currentLocale()
+                self.sendLog(
+                    level: "info",
+                    message: curLoc.text(
+                        "自动护航已在空闲期静默清理 \(removedCount) 项无状态缓存（释放 \(MacMonitorPresenter.formatBytes(reclaimedBytes))）",
+                        "Autopilot silently cleaned \(removedCount) stateless cache item(s) during idle (freed \(MacMonitorPresenter.formatBytes(reclaimedBytes)))"
+                    )
+                )
+                self.workQueue.async { [weak self] in
+                    self?.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: false)
+                }
             }
         default:
             break

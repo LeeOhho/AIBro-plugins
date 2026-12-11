@@ -9,9 +9,17 @@ public enum AIStorageItemCategory: String, Codable, Sendable, Equatable {
     case antigravityGenerated
     case minimaxSessions
     case codexArtifacts
+    case claudeSessions
+    case opencodeSessions
+    case agentExtensionTasks
+    case comfyuiOutputs
     case zcodePatcherBackups
     case orphanWorkspaces
     case localModel
+    case ollamaModel
+    case uninstalledAppOrphan
+    case staleInstaller
+    case coldProjectArtifact
     case databaseBloat
 }
 
@@ -55,8 +63,8 @@ public struct AIStorageGovernanceItem: Codable, Sendable, Equatable, Identifiabl
     public let category: AIStorageItemCategory
     public let titleZh: String
     public let titleEn: String
-    public let detailZh: String
-    public let detailEn: String
+    public var detailZh: String
+    public var detailEn: String
     public let symbol: String
     public let bytes: UInt64
     public let itemCount: Int
@@ -68,6 +76,8 @@ public struct AIStorageGovernanceItem: Codable, Sendable, Equatable, Identifiabl
     public let bytesOlderThan30Days: UInt64
     public let largestSingleFileBytes: UInt64
     public let newestModifiedAt: Date?
+    public let modelIdentifier: String?
+    public var isDuplicateModel: Bool
 
     public init(
         id: String,
@@ -86,7 +96,9 @@ public struct AIStorageGovernanceItem: Codable, Sendable, Equatable, Identifiabl
         bytesOlderThan7Days: UInt64 = 0,
         bytesOlderThan30Days: UInt64 = 0,
         largestSingleFileBytes: UInt64 = 0,
-        newestModifiedAt: Date? = nil
+        newestModifiedAt: Date? = nil,
+        modelIdentifier: String? = nil,
+        isDuplicateModel: Bool = false
     ) {
         self.id = id
         self.category = category
@@ -105,6 +117,8 @@ public struct AIStorageGovernanceItem: Codable, Sendable, Equatable, Identifiabl
         self.bytesOlderThan30Days = bytesOlderThan30Days
         self.largestSingleFileBytes = largestSingleFileBytes
         self.newestModifiedAt = newestModifiedAt
+        self.modelIdentifier = modelIdentifier
+        self.isDuplicateModel = isDuplicateModel
     }
 
     public func localizedTitle(_ locale: MonitorLocale) -> String {
@@ -151,13 +165,15 @@ public struct AIStorageGovernanceUIState: Sendable, Equatable {
     public let isCleaningItemID: String?
     public let lastScannedAt: Date?
     public let notice: AIStorageNotice?
+    public let ignoredCount: Int
 
     public static let empty = AIStorageGovernanceUIState(
         items: [],
         isScanning: false,
         isCleaningItemID: nil,
         lastScannedAt: nil,
-        notice: nil
+        notice: nil,
+        ignoredCount: 0
     )
 
     public init(
@@ -165,13 +181,15 @@ public struct AIStorageGovernanceUIState: Sendable, Equatable {
         isScanning: Bool = false,
         isCleaningItemID: String? = nil,
         lastScannedAt: Date? = nil,
-        notice: AIStorageNotice? = nil
+        notice: AIStorageNotice? = nil,
+        ignoredCount: Int = 0
     ) {
         self.items = items
         self.isScanning = isScanning
         self.isCleaningItemID = isCleaningItemID
         self.lastScannedAt = lastScannedAt
         self.notice = notice
+        self.ignoredCount = ignoredCount
     }
 
     public var totalBytes: UInt64 {
@@ -213,10 +231,10 @@ public struct AIStorageCleanOutcome: Sendable, Equatable {
 // MARK: - Tier-2 AI Storage Scanner & Safe Executor
 
 public enum AIStorageScanner {
-    private static let maxEntriesPerRoot = 80_000
-    private static let activeSessionGuardSeconds: TimeInterval = 3_600.0 // Always protect sessions touched within 1h
+    internal static let maxEntriesPerRoot = 80_000
+    internal static let activeSessionGuardSeconds: TimeInterval = 3_600.0 // Always protect sessions touched within 1h
 
-    private struct FolderStats {
+    internal struct FolderStats {
         var totalBytes: UInt64 = 0
         var fileCount: Int = 0
         var bytesOlderThan7Days: UInt64 = 0
@@ -438,7 +456,16 @@ public enum AIStorageScanner {
             }
         }
 
-        // 8. Orphan AI IDE workspaceStorage folders (where target local project folder no longer exists)
+        // 8. Expanded AI Agent sessions, extension tasks & media outputs (Claude Code, OpenCode, Cline/Roo, ComfyUI)
+        if isCancelled?() == true { return [] }
+        items.append(contentsOf: scanExpandedAgentSessionsAndOutputs(
+            homeDirectory: homeDirectory,
+            now: now,
+            minItemBytes: minItemBytes,
+            isCancelled: isCancelled
+        ))
+
+        // 9. Orphan AI IDE workspaceStorage folders (where target local project folder no longer exists)
         if isCancelled?() == true { return [] }
         items.append(contentsOf: scanOrphanWorkspaces(
             homeDirectory: homeDirectory,
@@ -446,16 +473,39 @@ public enum AIStorageScanner {
             isCancelled: isCancelled
         ))
 
-        // 9. Local AI models (HuggingFace / ModelScope / LM Studio cleanable whole; Ollama read-only reveal)
+        // 10. Local AI models (Per-model Ollama manifests, HF, LM Studio, Whisper, PyTorch, Jan, GPT4All, Draw Things + duplicate detection)
         if isCancelled?() == true { return [] }
-        items.append(contentsOf: scanLocalModels(
+        items.append(contentsOf: scanExpandedLocalModels(
             homeDirectory: homeDirectory,
             now: now,
             minModelBytes: minModelBytes,
             isCancelled: isCancelled
         ))
 
-        // 10. Read-only database & conversation archive bloat advisories (NEVER auto-deleted!)
+        // 11. Mole-inspired hygiene governance: uninstalled AI app orphans, stale ~/Downloads installers & >= 30d cold project artifacts
+        if isCancelled?() == true { return [] }
+        items.append(contentsOf: scanUninstalledAppOrphans(
+            homeDirectory: homeDirectory,
+            now: now,
+            minItemBytes: minItemBytes,
+            isCancelled: isCancelled
+        ))
+        if isCancelled?() == true { return [] }
+        items.append(contentsOf: scanStaleDownloadInstallers(
+            homeDirectory: homeDirectory,
+            now: now,
+            minItemBytes: minItemBytes,
+            isCancelled: isCancelled
+        ))
+        if isCancelled?() == true { return [] }
+        items.append(contentsOf: scanColdProjectArtifacts(
+            homeDirectory: homeDirectory,
+            now: now,
+            minItemBytes: minItemBytes,
+            isCancelled: isCancelled
+        ))
+
+        // 12. Read-only database & conversation archive bloat advisories (NEVER auto-deleted!)
         if isCancelled?() == true { return [] }
         items.append(contentsOf: scanDatabaseAndArchiveAdvisories(
             homeDirectory: homeDirectory,
@@ -478,7 +528,8 @@ public enum AIStorageScanner {
         deleteMode: AIStorageDeleteMode,
         now: Date = .now,
         runningBundleIDs: Set<String>?,
-        trashHandler: @Sendable (URL) throws -> Void = defaultTrashHandler
+        trashHandler: @Sendable (URL) throws -> Void = defaultTrashHandler,
+        ollamaModelRemover: @Sendable (String) -> Bool = removeOllamaModel
     ) -> AIStorageCleanOutcome {
         guard item.actionMode != .revealOnly else {
             return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
@@ -507,11 +558,6 @@ public enum AIStorageScanner {
         guard let canonicalHome = SafeDirectorySweeper.verifiedCanonicalDirectory(homeDirectory) else {
             return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
         }
-        let rootURL = URL(fileURLWithPath: item.rootPath, isDirectory: true)
-        guard let canonicalRoot = SafeDirectorySweeper.verifiedCanonicalDirectory(rootURL),
-              SafeDirectorySweeper.isStrictlyInside(canonicalRoot, base: canonicalHome) else {
-            return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
-        }
 
         func dispose(_ target: URL) -> Bool {
             do {
@@ -527,12 +573,71 @@ public enum AIStorageScanner {
             }
         }
 
+        if item.category == .ollamaModel {
+            guard let tag = item.modelIdentifier, !tag.isEmpty else {
+                return AIStorageCleanOutcome(succeeded: false, deleteMode: .permanent)
+            }
+            let ok = ollamaModelRemover(tag)
+            return AIStorageCleanOutcome(
+                succeeded: ok,
+                removedItems: ok ? 1 : 0,
+                reclaimedBytes: ok ? item.bytes : 0,
+                deleteMode: .permanent
+            )
+        }
+
+        if item.category == .staleInstaller {
+            let brewDownloadsURL = canonicalHome.appendingPathComponent("Library/Caches/Homebrew/downloads", isDirectory: true)
+            guard let canonicalDownloads = SafeDirectorySweeper.verifiedCanonicalDirectory(brewDownloadsURL) else {
+                return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
+            }
+            let fileURL = URL(fileURLWithPath: item.rootPath, isDirectory: false)
+            guard let vals = try? fileURL.resourceValues(forKeys: SafeDirectorySweeper.fileSizeResourceKeys),
+                  vals.isSymbolicLink != true,
+                  vals.isRegularFile == true else {
+                return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
+            }
+            let canonicalFile = fileURL.resolvingSymlinksInPath().standardizedFileURL
+            guard SafeDirectorySweeper.isStrictlyInside(canonicalFile, base: canonicalDownloads) else {
+                return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
+            }
+            let bytes = SafeDirectorySweeper.reclaimableRegularFileBytes(values: vals)
+            let ok = dispose(canonicalFile)
+            return AIStorageCleanOutcome(
+                succeeded: ok,
+                removedItems: ok ? 1 : 0,
+                reclaimedBytes: ok ? bytes : 0,
+                deleteMode: deleteMode
+            )
+        }
+
+        let rootURL = URL(fileURLWithPath: item.rootPath, isDirectory: true)
+        guard let canonicalRoot = SafeDirectorySweeper.verifiedCanonicalDirectory(rootURL),
+              SafeDirectorySweeper.isStrictlyInside(canonicalRoot, base: canonicalHome) else {
+            return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
+        }
+
         switch item.category {
-        case .databaseBloat:
+        case .databaseBloat, .ollamaModel, .staleInstaller:
             return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
 
-        case .localModel:
-            // Remove the specific verified model directory as a whole unit
+        case .localModel, .coldProjectArtifact:
+            let stats = collectRegularFileStats(in: canonicalRoot, now: now, isCancelled: nil)
+            let ok = dispose(canonicalRoot)
+            return AIStorageCleanOutcome(
+                succeeded: ok,
+                removedItems: ok ? 1 : 0,
+                reclaimedBytes: ok ? stats.totalBytes : 0,
+                deleteMode: deleteMode
+            )
+
+        case .uninstalledAppOrphan:
+            // Re-verify right before deletion that the app was not reinstalled since scan
+            if let appName = item.owningAppName,
+               let desc = AIEcosystemCatalog.desktopApps.first(where: { $0.displayName == appName }),
+               isDesktopAppCurrentlyInstalledOrShared(desc, homeDirectory: canonicalHome) {
+                return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
+            }
             let stats = collectRegularFileStats(in: canonicalRoot, now: now, isCancelled: nil)
             let ok = dispose(canonicalRoot)
             return AIStorageCleanOutcome(
@@ -581,7 +686,20 @@ public enum AIStorageScanner {
                 dispose: dispose
             )
 
-        case .codexSessions, .codexArchived, .codexGeneratedImages, .minimaxSessions, .codexArtifacts:
+        case .claudeSessions:
+            let cutoff: Date = switch retention {
+            case .keep7Days: now.addingTimeInterval(-7.0 * 86_400.0)
+            case .keep30Days: now.addingTimeInterval(-30.0 * 86_400.0)
+            case .all: now.addingTimeInterval(-activeSessionGuardSeconds)
+            }
+            return removeRegularFilesMatching(
+                in: canonicalRoot,
+                cutoff: cutoff,
+                dispose: dispose
+            )
+
+        case .codexSessions, .codexArchived, .codexGeneratedImages, .minimaxSessions, .codexArtifacts,
+             .opencodeSessions, .agentExtensionTasks, .comfyuiOutputs:
             let cutoff: Date = switch retention {
             case .keep7Days: now.addingTimeInterval(-7.0 * 86_400.0)
             case .keep30Days: now.addingTimeInterval(-30.0 * 86_400.0)
@@ -601,7 +719,7 @@ public enum AIStorageScanner {
 
     // MARK: Private Scanning & Cleanup Helpers
 
-    private static func collectRegularFileStats(
+    internal static func collectRegularFileStats(
         in root: URL,
         now: Date,
         isCancelled: (() -> Bool)?
@@ -760,7 +878,7 @@ public enum AIStorageScanner {
         return AIStorageCleanOutcome(succeeded: true, removedItems: removed, reclaimedBytes: reclaimed)
     }
 
-    private static func removeRegularFilesMatching(
+    internal static func removeRegularFilesMatching(
         in canonicalRoot: URL,
         cutoff: Date,
         dispose: (URL) -> Bool
@@ -870,14 +988,7 @@ public enum AIStorageScanner {
         minItemBytes: UInt64,
         isCancelled: (() -> Bool)?
     ) -> [AIStorageGovernanceItem] {
-        let ides: [(id: String, name: String, folder: String, bundleIDs: [String])] = [
-            ("cursor", "Cursor", "Cursor", ["com.todesktop.230313mzl4w4u92"]),
-            ("vscode", "VS Code", "Code", ["com.microsoft.vscode"]),
-            ("windsurf", "Windsurf", "Windsurf", ["com.exafunction.windsurf"]),
-            ("antigravity", "Antigravity", "Antigravity", ["com.google.antigravity"]),
-            ("trae", "Trae", "Trae", ["com.trae.app", "cn.trae.app"]),
-            ("kiro", "Kiro", "Kiro", ["dev.kiro.desktop", "com.aws.kiro"]),
-        ]
+        let ides = AIEcosystemCatalog.workspaceStorageTargets
 
         var items: [AIStorageGovernanceItem] = []
         for ide in ides {
@@ -907,10 +1018,11 @@ public enum AIStorageScanner {
         return items
     }
 
-    private static func scanLocalModels(
+    internal static func scanBaseLocalModels(
         homeDirectory: URL,
         now: Date,
         minModelBytes: UInt64,
+        includeFallbackOllamaAggregate: Bool,
         isCancelled: (() -> Bool)?
     ) -> [AIStorageGovernanceItem] {
         var items: [AIStorageGovernanceItem] = []
@@ -946,15 +1058,18 @@ public enum AIStorageScanner {
                     itemCount: stats.fileCount,
                     rootPath: canonicalModel.path,
                     actionMode: .cleanableWhole,
-                    newestModifiedAt: stats.newestModifiedAt
+                    newestModifiedAt: stats.newestModifiedAt,
+                    modelIdentifier: display
                 ))
             }
         }
 
         // (b) LM Studio models (`~/.lmstudio/models/<author>/<repo>` or `~/.cache/lm-studio/models/<author>/<repo>`)
+        var seenLMStudioPaths: Set<String> = []
         for rel in [".lmstudio/models", ".cache/lm-studio/models"] {
             let root = homeDirectory.appendingPathComponent(rel, isDirectory: true)
             guard let canonicalRoot = SafeDirectorySweeper.verifiedCanonicalDirectory(root),
+                  seenLMStudioPaths.insert(canonicalRoot.path).inserted,
                   let authors = try? FileManager.default.contentsOfDirectory(
                       at: canonicalRoot,
                       includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
@@ -993,33 +1108,36 @@ public enum AIStorageScanner {
                         actionMode: .cleanableWhole,
                         owningAppName: "LM Studio",
                         blockingBundleIDs: ["ai.elementlabs.lmstudio"],
-                        newestModifiedAt: stats.newestModifiedAt
+                        newestModifiedAt: stats.newestModifiedAt,
+                        modelIdentifier: label
                     ))
                 }
             }
         }
 
-        // (c) Ollama models (`~/.ollama/models/blobs` -> read-only advisory to avoid breaking shared content-addressed blobs)
-        let ollamaBlobs = homeDirectory.appendingPathComponent(".ollama/models/blobs", isDirectory: true)
-        let ollamaRoot = homeDirectory.appendingPathComponent(".ollama/models", isDirectory: true)
-        if let canonicalOllama = SafeDirectorySweeper.verifiedCanonicalDirectory(ollamaBlobs)
-            ?? SafeDirectorySweeper.verifiedCanonicalDirectory(ollamaRoot) {
-            let stats = collectRegularFileStats(in: canonicalOllama, now: now, isCancelled: isCancelled)
-            if stats.totalBytes >= minModelBytes {
-                items.append(AIStorageGovernanceItem(
-                    id: "ollama-models-store",
-                    category: .localModel,
-                    titleZh: "Ollama 本地模型库",
-                    titleEn: "Ollama Local Models",
-                    detailZh: "建议终端执行 ollama list / ollama rm 按需清理",
-                    detailEn: "Use `ollama list` / `ollama rm` to remove unused models",
-                    symbol: "cpu",
-                    bytes: stats.totalBytes,
-                    itemCount: stats.fileCount,
-                    rootPath: canonicalOllama.path,
-                    actionMode: .revealOnly,
-                    newestModifiedAt: stats.newestModifiedAt
-                ))
+        // (c) Fallback aggregate Ollama models (`~/.ollama/models/blobs` -> read-only advisory ONLY when no per-model manifests exist)
+        if includeFallbackOllamaAggregate {
+            let ollamaBlobs = homeDirectory.appendingPathComponent(".ollama/models/blobs", isDirectory: true)
+            let ollamaRoot = homeDirectory.appendingPathComponent(".ollama/models", isDirectory: true)
+            if let canonicalOllama = SafeDirectorySweeper.verifiedCanonicalDirectory(ollamaBlobs)
+                ?? SafeDirectorySweeper.verifiedCanonicalDirectory(ollamaRoot) {
+                let stats = collectRegularFileStats(in: canonicalOllama, now: now, isCancelled: isCancelled)
+                if stats.totalBytes >= minModelBytes {
+                    items.append(AIStorageGovernanceItem(
+                        id: "ollama-models-store",
+                        category: .localModel,
+                        titleZh: "Ollama 本地模型库",
+                        titleEn: "Ollama Local Models",
+                        detailZh: "建议终端执行 ollama list / ollama rm 按需清理",
+                        detailEn: "Use `ollama list` / `ollama rm` to remove unused models",
+                        symbol: "cpu",
+                        bytes: stats.totalBytes,
+                        itemCount: stats.fileCount,
+                        rootPath: canonicalOllama.path,
+                        actionMode: .revealOnly,
+                        newestModifiedAt: stats.newestModifiedAt
+                    ))
+                }
             }
         }
 
@@ -1151,6 +1269,7 @@ public enum AIStorageScanner {
 // MARK: - Asynchronous Governance Coordinator (Background Cached Scan + Safe User-Confirmed Actions)
 
 public protocol AIStorageGoverning: AnyObject, Sendable {
+    func configureDataDirectory(_ path: String?)
     func currentState(now: Date) -> AIStorageGovernanceUIState
     func refreshIfNeeded(
         now: Date,
@@ -1169,8 +1288,30 @@ public protocol AIStorageGoverning: AnyObject, Sendable {
         now: Date,
         onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
     )
+    func ignoreItem(
+        itemID: String,
+        now: Date,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    )
+    func resetIgnoredItems(
+        now: Date,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    )
     func dismissNotice()
     func cancel()
+}
+
+public extension AIStorageGoverning {
+    func configureDataDirectory(_ path: String?) {}
+    func ignoreItem(
+        itemID: String,
+        now: Date,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    ) {}
+    func resetIgnoredItems(
+        now: Date,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    ) {}
 }
 
 public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecked Sendable {
@@ -1181,6 +1322,8 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
     private let runningAppsProvider: any RunningAppBundleProviding
     private let trashHandler: @Sendable (URL) throws -> Void
     private let revealHandler: @Sendable (URL) -> Bool
+    private let ollamaModelRemover: @Sendable (String) -> Bool
+    private let ignoredStore: IgnoredItemsStore
     private let scanTTL: TimeInterval
     private let minItemBytes: UInt64
     private let minModelBytes: UInt64
@@ -1197,6 +1340,8 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
         runningAppsProvider: any RunningAppBundleProviding = ProcessBundleIdentifierProvider(),
         trashHandler: @escaping @Sendable (URL) throws -> Void = AIStorageScanner.defaultTrashHandler,
         revealHandler: @escaping @Sendable (URL) -> Bool = AIStorageGovernanceCoordinator.defaultRevealHandler,
+        ollamaModelRemover: @escaping @Sendable (String) -> Bool = AIStorageScanner.removeOllamaModel,
+        ignoredStore: IgnoredItemsStore = IgnoredItemsStore(),
         scanTTL: TimeInterval = 600.0,
         minItemBytes: UInt64 = 20 * 1_048_576,
         minModelBytes: UInt64 = 200 * 1_048_576
@@ -1205,9 +1350,15 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
         self.runningAppsProvider = runningAppsProvider
         self.trashHandler = trashHandler
         self.revealHandler = revealHandler
+        self.ollamaModelRemover = ollamaModelRemover
+        self.ignoredStore = ignoredStore
         self.scanTTL = max(10.0, scanTTL)
         self.minItemBytes = minItemBytes
         self.minModelBytes = minModelBytes
+    }
+
+    public func configureDataDirectory(_ path: String?) {
+        ignoredStore.configureDataDirectory(path)
     }
 
     public static let defaultRevealHandler: @Sendable (URL) -> Bool = { url in
@@ -1219,17 +1370,37 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
     }
 
     public func currentState(now: Date = .now) -> AIStorageGovernanceUIState {
-        lock.withLock {
+        let ignored = ignoredStore.ignoredIDs()
+        return lock.withLock {
             let validNotice = notice.flatMap { $0.isActive(now: now) ? $0 : nil }
             if validNotice == nil { notice = nil }
+            let visibleItems = ignored.isEmpty ? items : items.filter { !ignored.contains($0.id) }
             return AIStorageGovernanceUIState(
-                items: items,
+                items: visibleItems,
                 isScanning: isScanning,
                 isCleaningItemID: isCleaningItemID,
                 lastScannedAt: lastScannedAt,
-                notice: validNotice
+                notice: validNotice,
+                ignoredCount: ignored.count
             )
         }
+    }
+
+    public func ignoreItem(
+        itemID: String,
+        now: Date = .now,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    ) {
+        ignoredStore.ignore(itemID)
+        onStateChange(currentState(now: now))
+    }
+
+    public func resetIgnoredItems(
+        now: Date = .now,
+        onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
+    ) {
+        ignoredStore.resetAll()
+        onStateChange(currentState(now: now))
     }
 
     public func dismissNotice() {
@@ -1308,7 +1479,8 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
                 deleteMode: deleteMode,
                 now: .now,
                 runningBundleIDs: running,
-                trashHandler: self.trashHandler
+                trashHandler: self.trashHandler,
+                ollamaModelRemover: self.ollamaModelRemover
             )
 
             // Rescan immediately after cleanup so the displayed sizes stay 100% accurate

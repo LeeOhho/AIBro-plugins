@@ -850,7 +850,9 @@ public enum TelemetryAlgorithms {
     /// Aggregates helper/worker processes per runtime and returns an empty list when none are active.
     public static func detectLocalAIRuntimes(
         from processes: [ProcessSnapshot],
-        ollamaModels: [LocalAIModelSnapshot] = []
+        ollamaModels: [LocalAIModelSnapshot] = [],
+        extraModelsByRuntimeID: [String: [LocalAIModelSnapshot]] = [:],
+        ollamaIdleSeconds: TimeInterval = 0
     ) -> [LocalAIRuntimeSnapshot] {
         struct RuntimeMeta {
             let id: String
@@ -878,17 +880,36 @@ public enum TelemetryAlgorithms {
             if lowerName == "lm studio" || lowerName == "lms" || appName == "lm studio" {
                 return RuntimeMeta(id: "lm-studio", name: "LM Studio", symbol: "cpu", port: 1234)
             }
+            if lowerName == "magpie" || appName == "magpie" || lowerCmd.hasSuffix("/magpie") {
+                return RuntimeMeta(id: "magpie", name: "Magpie Gateway", symbol: "arrow.triangle.branch", port: 3425)
+            }
+            if lowerName == "litellm" || lowerCmd.hasSuffix("/litellm") {
+                return RuntimeMeta(id: "litellm", name: "LiteLLM", symbol: "arrow.triangle.branch", port: 4000)
+            }
             if lowerName == "llama-server" || lowerName == "llama-cli" || lowerName == "llama-mtmd-cli" {
                 return RuntimeMeta(id: "llama-cpp", name: "llama.cpp", symbol: "terminal", port: 8080)
             }
             if lowerName.contains("mlx_lm") || lowerName.contains("mlx-lm") || lowerName.contains("mlx_vlm") || lowerCmd.contains("mlx_lm") {
                 return RuntimeMeta(id: "mlx-server", name: "MLX Server", symbol: "sparkles", port: 8080)
             }
+            if lowerName == "jan" || appName == "jan" {
+                return RuntimeMeta(id: "jan", name: "Jan", symbol: "cpu", port: 1337)
+            }
             if lowerName == "vllm" || lowerName == "sglang" || lowerCmd.hasSuffix("/vllm") || lowerCmd.hasSuffix("/sglang") {
                 return RuntimeMeta(id: "vllm", name: lowerName == "sglang" ? "SGLang" : "vLLM", symbol: "bolt.horizontal.circle", port: 8000)
             }
+            if lowerName == "exo" || lowerCmd.hasSuffix("/exo") {
+                return RuntimeMeta(id: "exo", name: "Exo Cluster", symbol: "point.3.connected.trianglepath.dotted", port: 52415)
+            }
+            if lowerName == "local-ai" || lowerName == "localai" || lowerCmd.hasSuffix("/local-ai") {
+                return RuntimeMeta(id: "localai", name: "LocalAI", symbol: "cpu", port: 8080)
+            }
             if lowerName == "comfyui" || appName == "comfyui" || lowerCmd.contains("/comfyui.app/") {
                 return RuntimeMeta(id: "comfyui", name: "ComfyUI", symbol: "photo.on.rectangle", port: 8188)
+            }
+            if lowerName == "whisper-server" || lowerName == "whisper-cli" || appName == "macwhisper" || appName == "superwhisper" {
+                let display = appName == "macwhisper" ? "MacWhisper" : (appName == "superwhisper" ? "Superwhisper" : "Whisper")
+                return RuntimeMeta(id: "whisper", name: display, symbol: "waveform", port: nil)
             }
             if lowerName == "orbstack" || lowerName.hasPrefix("orbstack-") || appName == "orbstack" {
                 return RuntimeMeta(id: "orbstack", name: "OrbStack", symbol: "shippingbox", port: nil)
@@ -897,6 +918,15 @@ public enum TelemetryAlgorithms {
                 || lowerName == "docker desktop" || lowerName == "dockerd" || lowerName == "colima"
                 || appName == "docker" || appName == "docker desktop" {
                 return RuntimeMeta(id: "docker", name: "Docker", symbol: "shippingbox", port: nil)
+            }
+            if lowerName == "podman" || lowerName == "gvproxy" || lowerName.hasPrefix("podman-") {
+                return RuntimeMeta(id: "podman", name: "Podman", symbol: "shippingbox", port: nil)
+            }
+            if lowerName == "limactl" || lowerName.hasPrefix("lima-") {
+                return RuntimeMeta(id: "lima", name: "Lima", symbol: "shippingbox", port: nil)
+            }
+            if lowerName == "container-apiserver" || lowerName == "container-runtime-linux" {
+                return RuntimeMeta(id: "apple-container", name: "Apple Container", symbol: "shippingbox", port: nil)
             }
             return nil
         }
@@ -911,7 +941,13 @@ public enum TelemetryAlgorithms {
         }
 
         return buckets.values.map { acc in
-            LocalAIRuntimeSnapshot(
+            let models: [LocalAIModelSnapshot]
+            if acc.meta.id == "ollama" {
+                models = ollamaModels
+            } else {
+                models = extraModelsByRuntimeID[acc.meta.id] ?? []
+            }
+            return LocalAIRuntimeSnapshot(
                 id: acc.meta.id,
                 name: acc.meta.name,
                 symbol: acc.meta.symbol,
@@ -919,7 +955,9 @@ public enum TelemetryAlgorithms {
                 rssBytes: acc.rssBytes,
                 cpuPercent: acc.cpuPercent,
                 processCount: acc.processCount,
-                loadedModels: acc.meta.id == "ollama" ? ollamaModels : []
+                loadedModels: models,
+                idleSeconds: acc.meta.id == "ollama" && !models.isEmpty ? ollamaIdleSeconds : 0,
+                supportsModelUnload: acc.meta.id == "ollama" && !models.isEmpty
             )
         }
         .sorted { lhs, rhs in
@@ -933,26 +971,20 @@ public enum TelemetryAlgorithms {
         }
     }
 
-    private static let knownAIToolNames: Set<String> = {
-        var names: Set<String> = [
-            "claude", "codex", "gemini", "ollama", "llama-server", "llama-cli",
-            "aider", "goose", "opencode", "lms", "vllm", "sglang",
-            "mlx_lm", "mlx-lm", "comfyui", "kiro-cli", "qodercli",
-            "cursor-agent", "amp", "cline", "antigravity", "cursor",
-            "windsurf", "chatgpt", "chatgpt classic", "lm studio", "cherry studio",
-            "zcode", "codebuddy", "codebuddy ide", "doubao", "豆包",
-            "perplexity", "msty", "anythingllm", "chatwise", "jan",
-            "trae", "trae cn", "kiro", "qoder", "minimax inside code",
-            "minimax agent", "ego lite",
-        ]
-        for desc in AIDesktopAppCatalog.descriptors {
-            names.insert(desc.displayName.lowercased())
-            for appName in desc.appNames {
-                names.insert(appName.lowercased())
-            }
-        }
-        return names
-    }()
+    /// Estimates comfortable Apple Silicon local LLM quantization capacity based on physical Unified Memory.
+    public static func recommendedLocalModelTier(totalMemoryBytes: UInt64, locale: MonitorLocale) -> String {
+        let gb = Double(totalMemoryBytes) / 1_073_741_824.0
+        if gb >= 120 { return locale.text("本地承载 ≤ 120B Q4", "Local fit ≤ 120B Q4") }
+        if gb >= 60 { return locale.text("本地承载 ≤ 70B Q4", "Local fit ≤ 70B Q4") }
+        if gb >= 32 { return locale.text("本地承载 ≤ 32B Q4", "Local fit ≤ 32B Q4") }
+        if gb >= 22 { return locale.text("本地承载 ≤ 14B Q4", "Local fit ≤ 14B Q4") }
+        if gb >= 14 { return locale.text("本地承载 ≤ 8B Q4", "Local fit ≤ 8B Q4") }
+        return locale.text("本地承载 ≤ 4B Q4", "Local fit ≤ 4B Q4")
+    }
+
+    private static var knownAIToolNames: Set<String> {
+        AIEcosystemCatalog.knownAIToolProcessNames
+    }
 
     /// Returns true if an aggregated or standalone process belongs to a curated AI desktop app, CLI, or local LLM runtime.
     public static func isAIToolProcess(name: String, command: String) -> Bool {
