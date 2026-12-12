@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T15:35:24Z",
+  "updatedAt": "2026-12-12T13:52:02Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -192,20 +192,20 @@
     },
     {
       "id": "com.aibro.plugin.attendance",
-      "name": "传音工作助手",
-      "nameEn": "Transsion Work",
-      "version": "2.1.0",
+      "name": "工作助手",
+      "nameEn": "Work Assistant",
+      "version": "2.1.1",
       "minHostVersion": "1.2.4",
-      "summary": "集一键打卡、工作日一键补考勤、16 周出勤节律热力图、90 天趋势、CSV 导出、匿名键盘敲击统计与公司 Wi-Fi 定时断网于一体的传音工作助手（统一共享公司 Wi-Fi 名单与自定义工作日）。",
-      "summaryEn": "All-in-one Transsion Work assistant combining live attendance punching, workday auto-fill, 16-week rhythm heatmap, 90-day trends, CSV export, anonymous keystrokes, and scheduled office Wi-Fi auto-off/on with shared workdays & office Wi-Fi list.",
+      "summary": "集一键打卡、工作日一键补考勤、16 周出勤节律热力图、90 天趋势、CSV 导出、匿名键盘敲击统计与公司 Wi-Fi 定时断网于一体的工作助手（统一共享公司 Wi-Fi 名单与自定义工作日）。",
+      "summaryEn": "Work Assistant combines live attendance punching, workday auto-fill, 16-week rhythm heatmap, 90-day trends, CSV export, anonymous keystrokes, and scheduled office Wi-Fi auto-off/on with shared workdays & office Wi-Fi list.",
       "icon": "briefcase",
       "replaces": [
         "com.aibro.plugin.wifi-schedule"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v2.1.0/attendance-2.1.0-darwin-arm64.tar.gz",
-      "sha256": "35b00cc38261de22680f8fbb618c8a763a07bfe4a3c9294249a43ec0e2e3c919",
-      "sizeBytes": 627610,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v2.1.1/attendance-2.1.1-darwin-arm64.tar.gz",
+      "sha256": "54ca1aa9d7734765328c03515d26b7217a70e561b8fa34bd551cd2e1f9de7a36",
+      "sizeBytes": 627917,
       "capabilities": [
         "companion",
         "ui.page",
@@ -218,8 +218,8 @@
         "popoverCard": true,
         "sidebarPage": {
           "id": "attendance",
-          "title": "传音工作助手",
-          "titleEn": "Transsion Work",
+          "title": "工作助手",
+          "titleEn": "Work Assistant",
           "systemImage": "briefcase",
           "order": 25
         }
