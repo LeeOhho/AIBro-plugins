@@ -13,7 +13,7 @@ AI Bro 自 `v2.2.0` 起将视觉主题彻底插件化：
   - `theme.json` ≤ `64 KiB`；
   - 单个纹理资源 ≤ `2 MiB`；
   - 整包 `.tar.gz` 压缩归档 ≤ `4 MiB`；
-  - 导入与主题工坊保存时自动计算 `text/canvas`、`text/surface` 与 `onPrimary/accent` 的 WCAG 2.1 对比度，低于 AA（4.5:1）给出醒目风险提示，并随时支持快捷键 `⌘⌥⇧R` 应急复位至内置 `暖白`。
+  - 导入与主题工坊保存时自动计算 `text/canvas`、`text/surface` 与 `onPrimary/accent` 的 WCAG 2.1 对比度，低于 AA（4.5:1）给出醒目风险提示，并随时支持快捷键 `⌘⌥⇧R` 应急复位至内置 `暖白`；自 `v2.9.0` 起，全部 16 套内置/经典主题的 `tertiaryText` 均达到 WCAG AA ≥ 4.5:1，且未显式覆盖 `tertiaryText` 的第三方主题由宿主自动按四表面（`canvas`/`sidebar`/`surface`/`objectSubtle`）对比度推导（≥ 4.55:1）。
 
 ## 2. 包形态与文件布局
 
@@ -49,7 +49,7 @@ AI Bro 自 `v2.2.0` 起将视觉主题彻底插件化：
     "accent": "#1B4B82",
     "border": "#C6D3E2",
     "overrides": {
-      "tertiaryText": "#8C9EB2",
+      "tertiaryText": "#475B73",
       "onPrimary": "#FFFFFF",
       "success": "#148256",
       "warning": "#9A5800",
@@ -103,7 +103,7 @@ AI Bro 自 `v2.2.0` 起将视觉主题彻底插件化：
 | `material.grainOpacity` | `Double` | 否（默认 `0.0`） | 范围 `0.0...0.20`，程序化细微颗粒纹理强度 |
 | `material.texture` | `Object?` | 否 | `{ "path": "assets/bg.png", "mode": "tile"\|"fill"\|"fit", "opacity": 0.0...1.0 }`；路径禁止绝对路径与 `..` |
 | `typography.family` | `String` | 否（默认 `"systemSans"`） | `"systemSans"` \| `"rounded"` \| `"serif"` \| `"monospaced"` \| `"custom"` |
-| `typography.customFontName` | `String?` | 否 | 仅当 `family == "custom"` 时生效，引用 macOS 系统已安装字体名，缺失时自动回退无衬线 |
+| `typography.customFontName` | `String?` | 否 | 仅当 `family == "custom"` 时生效，引用 macOS 系统已安装字体名（`v2.9.0+` 完整解析 Regular/Medium/Semibold/Bold 多字重并在数字字体中保留该字体族），缺失时自动回退无衬线 |
 | `typography.numericDesign` | `String` | 否（默认 `"default"`） | `"default"` \| `"monospaced"` \| `"rounded"` |
 | `geometry.cardRadius` | `Double` | 否（默认 `8`） | 范围 `0...18`（pt） |
 | `geometry.controlRadius` | `Double` | 否（默认 `4`） | 范围 `0...14`（pt） |
