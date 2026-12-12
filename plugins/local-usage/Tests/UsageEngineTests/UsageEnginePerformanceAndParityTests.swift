@@ -25,6 +25,113 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         return dir
     }
 
+    // MARK: - Local civil time and linked breakdown
+
+    func testInstrumentProjectionUsesSealedRollupsAndNeverInventsReadings() throws {
+        let root = try makeTempRoot("probe")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let today = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 10)))
+        let now = today.addingTimeInterval(13 * 3600 + 200)
+        let db = try UsageDatabase(url: root.appendingPathComponent("test.db"), clock: { now })
+        func put(_ source: UsageSource, _ hour: Int, _ quarter: Int, _ model: String, _ amount: Int) throws {
+            let ts = today.timeIntervalSince1970 + Double(hour * 3600 + quarter * 900)
+            try db.execute("INSERT INTO usage_model_rollups VALUES(?,?,?,?,?,0,0,0,0,1)",
+                           [source.rawValue, String(ts), model, String(amount), "0"])
+        }
+        try put(.codex, -24 * 88 + 2, 0, "older", 9)
+        try put(.codex, -24, 0, "one", 5)
+        try put(.codex, -24 + 13, 0, "one", 7)
+        try put(.codex, -1, 3, "one", 100)
+        try put(.codex, 0, 0, "one", 8)
+        try put(.droid, 0, 1, "one", 4)
+        try put(.droid, 0, 3, "two", 3)
+        try put(.codex, 13, 0, "one", 2)
+        try put(.cindy, 0, 0, "excluded", 1000)
+        let summary = try db.dashboardSummary(window: .hours24, now: now, calendar: calendar, probeDay: today)
+        XCTAssertEqual(summary.totalTokens.total, 17)
+        let data = try XCTUnwrap(summary.probe?.payload(summary, locale: "zh-Hans"))
+        let points = try XCTUnwrap(data["points"] as? [[String: Any]])
+        XCTAssertEqual(points.count, 24)
+        XCTAssertEqual(points[0]["value"] as? Int64, 15)
+        XCTAssertEqual(points[0]["previous"] as? Int64, 5)
+        XCTAssertEqual(points[0]["samples"] as? [Int64], [8, 4, 0, 3])
+        XCTAssertNil(points[1]["previous"])
+        XCTAssertNil(points[13]["previous"])
+        XCTAssertEqual(points[14]["available"] as? Bool, false)
+        let scanning = UsageScanVisualState.scanning(progress: 0.16, currentSource: nil, completedSources: 0, totalSources: 30)
+        let active = UsageDeclarativePresenter.pageDocument(summary: summary, scanState: scanning)
+        let status = try XCTUnwrap((active["blocks"] as? [[String: Any]])?.first)
+        let metric = try XCTUnwrap((status["items"] as? [[String: Any]])?.first)
+        XCTAssertEqual(metric["label"] as? String, "正在同步")
+        XCTAssertEqual(metric["state"] as? String, "running")
+        XCTAssertNil(metric["progress"])
+        let strip = UsageDeclarativePresenter.menuBarPayload(summary: summary, options: .init(), scanState: scanning)
+        XCTAssertNil(strip["gaugeFraction"])
+        XCTAssertEqual(strip["compactText"] as? String, "同步中")
+        let dates = try XCTUnwrap(data["dates"] as? [[String: Any]])
+        XCTAssertEqual(dates.count, 90)
+        let first = try XCTUnwrap(dates.first?["id"] as? String)
+        XCTAssertEqual(UsageDashboardSummary.selectedDay(actionID: first, now: now, calendar: calendar),
+                       calendar.date(byAdding: .day, value: -89, to: today))
+        XCTAssertNil(UsageDashboardSummary.selectedDay(actionID: "date.1", now: now, calendar: calendar))
+        let yesterday = try db.dashboardSummary(window: .hours24, now: now, calendar: calendar,
+                                                probeDay: today.addingTimeInterval(-86400))
+        XCTAssertEqual(yesterday.totalTokens.total, 112)
+        XCTAssertEqual(yesterday.trendBuckets.last?.totalTokens, 100)
+        let older = try db.dashboardSummary(window: .hours24, now: now, calendar: calendar, probeDay: today.addingTimeInterval(-88 * 86400))
+        XCTAssertEqual(older.totalTokens.total, 9)
+        let legacy = try db.dashboardSummary(window: .hours24, now: now, calendar: calendar)
+        XCTAssertNil(legacy.probe)
+        XCTAssertEqual(legacy.trendBuckets.first?.start, now.addingTimeInterval(-86400))
+        for window in UsageDashboardWindow.allCases {
+            let item = try db.dashboardSummary(window: window, now: now, calendar: calendar, probeDay: today)
+            let doc = UsageDeclarativePresenter.pageDocument(summary: item, locale: "en")
+            let pop = UsageDeclarativePresenter.popoverDocument(summary: item, locale: "en")
+            XCTAssertTrue(JSONSerialization.isValidJSONObject(doc))
+            let block = try XCTUnwrap((doc["blocks"] as? [[String: Any]])?.last)
+            XCTAssertEqual(block["type"] as? String, "linkedProbe")
+            let payload = try XCTUnwrap(block["probe"] as? [String: Any])
+            let compact = try XCTUnwrap((pop["blocks"] as? [[String: Any]])?.last?["probe"] as? [String: Any])
+            XCTAssertEqual(payload as NSDictionary, compact as NSDictionary)
+            if window == .days90 { XCTAssertNil(payload["comparisonTitle"]) }
+            let lines = try XCTUnwrap(payload["series"] as? [[String: Any]])
+            for i in item.trendBuckets.indices {
+                let total = lines.compactMap { ($0["values"] as? [Int64])?[i] }.reduce(0, +)
+                XCTAssertEqual(total, item.trendBuckets[i].totalTokens)
+            }
+        }
+        for i in 0..<80 { try put(.codex, 0, 1, "model\n\(i)", 1) }
+        let many = try db.dashboardSummary(window: .hours24, now: now, calendar: calendar, probeDay: today)
+        let detail = try XCTUnwrap(many.probe?.payload(many, locale: "en"))
+        let dims = try XCTUnwrap(detail["dimensions"] as? [[String: Any]])
+        let names = try XCTUnwrap(dims[1]["members"] as? [[String: String]])
+        XCTAssertEqual(names.count, 64)
+        XCTAssertEqual(names.last?["title"], "Other models")
+        let cells = try XCTUnwrap(detail["series"] as? [[String: Any]])
+        XCTAssertEqual(cells.compactMap { ($0["values"] as? [Int64])?.first }.reduce(0, +), 95)
+    }
+
+    func testInstrumentHandlesMissingAndRepeatedLocalHours() throws {
+        let root = try makeTempRoot("dst")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let db = try UsageDatabase(url: root.appendingPathComponent("test.db"))
+        for (month, day, count) in [(3, 8, 23), (11, 1, 25)] {
+            let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: month, day: day)))
+            let summary = try db.dashboardSummary(window: .hours24, now: start.addingTimeInterval(100_000),
+                                                  calendar: calendar, probeDay: start)
+            let data = try XCTUnwrap(summary.probe?.payload(summary, locale: "en"))
+            let points = try XCTUnwrap(data["points"] as? [[String: Any]])
+            XCTAssertEqual(points.count, count)
+            XCTAssertEqual(Set(points.compactMap { $0["id"] as? String }).count, count)
+            XCTAssertEqual(Set(points.compactMap { $0["title"] as? String }).count, count)
+            XCTAssertNil(data["comparisonTitle"])
+        }
+    }
+
     // MARK: - Codex Metadata Fast-Reject & Parser Correctness
 
     func testCodexReorderedEscapedFieldsAndPayloadProjection() throws {
@@ -501,10 +608,10 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let titles = popRows.compactMap { $0["title"] as? String }
         XCTAssertEqual(titles, [
             "Droid",
-            "kimi-k3",
-            "claude-opus-5-5",
+            "├ kimi-k3",
+            "└ claude-opus-5-5",
             "Codex",
-            "gpt-6.2-sol",
+            "└ gpt-6.2-sol",
         ])
         XCTAssertNil(popRows[0]["indentLevel"])
         XCTAssertEqual(popRows[1]["indentLevel"] as? Int, 1)
@@ -533,10 +640,10 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let legacyRows = try XCTUnwrap(legacyHierarchy["rows"] as? [[String: Any]])
         XCTAssertEqual(legacyRows.compactMap { $0["title"] as? String }, [
             "Droid",
-            "↳ kimi-k3",
-            "↳ claude-opus-5-5",
+            "├ kimi-k3",
+            "└ claude-opus-5-5",
             "Codex",
-            "↳ gpt-6.2-sol",
+            "└ gpt-6.2-sol",
         ])
 
         // 5. Verify English locale & menu bar payload (halfwidth punctuation, zero CJK leaks)
@@ -976,15 +1083,32 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             XCTAssertNil(card["progress"], "Symmetric readout popover KPI cards must omit progress tracks")
         }
         let popRows = try XCTUnwrap(popBlocks[3]["rows"] as? [[String: Any]])
-        XCTAssertLessThanOrEqual(popRows.count, 5, "Popover hierarchy must stay <= 5 rows for constant one-screen height across periods")
-        for row in popRows where (row["indentLevel"] as? Int) == 1 {
-            XCTAssertNil(row["subtitle"], "Popover child rows must stay single-line (secondary metric in secondaryValue)")
-            XCTAssertNil(row["progress"], "Popover child rows must omit progress/wash bars to avoid narrow smudges")
-            XCTAssertEqual((row["visual"] as? [String: Any])?["form"] as? String, "readout")
+        XCTAssertLessThanOrEqual(popRows.count, 5, "Popover collapsed hierarchy must stay <= 5 rows for constant one-screen height across periods")
+        for row in popRows {
+            let rowID = (row["id"] as? String) ?? ""
+            if rowID.hasPrefix("tool-"), !rowID.contains("-model::"), !rowID.hasSuffix("-more") {
+                XCTAssertEqual((row["visual"] as? [String: Any])?["form"] as? String, "wash", "Parent Agent tool rows must carry wash proportion bands for visual separation")
+                XCTAssertNotNil(row["progress"])
+            }
+            if (row["indentLevel"] as? Int) == 1 {
+                XCTAssertNil(row["subtitle"], "Popover child rows must stay single-line (secondary metric in secondaryValue)")
+                XCTAssertNil(row["progress"], "Popover child rows must omit progress/wash bars to avoid narrow smudges")
+                XCTAssertEqual((row["visual"] as? [String: Any])?["form"] as? String, "readout")
+                let childTitle = (row["title"] as? String) ?? ""
+                XCTAssertTrue(childTitle.hasPrefix("├ ") || childTitle.hasPrefix("└ "), "Child model rows must carry explicit tree branch connector: '\(childTitle)'")
+            }
         }
-        if let overflowRow = popRows.first(where: { ($0["id"] as? String) == "tools-overflow" }) {
-            XCTAssertEqual(overflowRow["symbol"] as? String, "square.stack.3d.up", "tools-overflow must carry an SF Symbol so left text aligns with tool rows")
-        }
+        let overflowRow = try XCTUnwrap(popRows.first(where: { ($0["id"] as? String) == "tools-overflow" }))
+        XCTAssertEqual(overflowRow["symbol"] as? String, "square.stack.3d.up", "tools-overflow must carry an SF Symbol so left text aligns with tool rows")
+        XCTAssertEqual((overflowRow["action"] as? [String: Any])?["id"] as? String, "popover.toggleExpand", "tools-overflow must be clickable to expand all tools")
+
+        // Expanded popover reveals all tools + models + bottom Collapse control
+        let popExpanded = UsageDeclarativePresenter.popoverDocument(summary: summary, locale: "zh-Hans", popoverExpanded: true)
+        try assertDocumentContract(popExpanded, label: "popover.expanded")
+        let popExpandedRows = try XCTUnwrap(((popExpanded["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "pop-tool-model-hierarchy" })?["rows"] as? [[String: Any]])
+        XCTAssertGreaterThan(popExpandedRows.count, popRows.count, "Expanded popover must show remaining tools and models")
+        XCTAssertEqual(popExpandedRows.last?["id"] as? String, "popover-tools-collapse")
+        XCTAssertEqual((popExpandedRows.last?["action"] as? [String: Any])?["id"] as? String, "popover.toggleExpand")
 
         // 2. Three-state in-place morphing (same block ID `pop-hero` & `card-total`)
         let scanningState = UsageScanVisualState.scanning(progress: 0.62, currentSource: "Codex", completedSources: 18, totalSources: 30)

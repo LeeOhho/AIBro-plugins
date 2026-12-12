@@ -186,6 +186,7 @@ public struct UsageProjectSummaryRow: Equatable, Sendable {
 }
 
 public struct UsageDashboardSummary: Sendable {
+    var probe: UsageProbeData?
     public var window: UsageDashboardWindow
     public var sourceFilter: UsageSource?
     public var generatedAt: Date
@@ -301,15 +302,18 @@ extension UsageDatabase {
         sourceFilter: UsageSource? = nil,
         includeProjects: Bool = false,
         now: Date,
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        probeDay: Date? = nil
     ) throws -> UsageDashboardSummary {
         let status = try dashboardStatus()
         let revision = status.revision
         let bounds = window.interval(now: now, calendar: calendar)
         let historyFloor = Self.historyStart(now)
-        let startTs = max(historyFloor, bounds.start.timeIntervalSince1970)
-        let endTs = now.timeIntervalSince1970 + 0.001
-        let hasExcludedFiles = (window == .hours24) ? (try hasExcludedFileSelections()) : false
+        // Only the opt-in instrument uses a local civil day. Analysis and old hosts stay rolling.
+        let day = window == .hours24 ? probeDay.flatMap { calendar.dateInterval(of: .day, for: $0) } : nil
+        let startTs = max(historyFloor, (day?.start ?? bounds.start).timeIntervalSince1970)
+        let endTs = min(now.timeIntervalSince1970 + 0.001, (day?.end.timeIntervalSince1970 ?? .infinity) - 0.001)
+        let hasExcludedFiles = (window == .hours24 && day == nil) ? (try hasExcludedFileSelections()) : false
 
         struct Accum {
             var input: Int64 = 0
@@ -352,24 +356,25 @@ extension UsageDatabase {
         var byModel: [String: (accum: Accum, sources: Set<UsageSource>)] = [:]
         var bySource: [UsageSource: Accum] = [:]
 
-        // Prepare chronological trend buckets (24 equal 60-minute rolling windows or 7 / 30 local days)
+        // Rolling hours, actual hours in a civil day, or local days.
         var buckets: [UsageTrendBucket] = []
         var dayStarts: [Double] = []
         var dayKeys: [String] = []
         var nextDayBoundary: Double = 0
-        let rolling24StartTs = bounds.start.timeIntervalSince1970
+        let rolling24StartTs = (day?.start ?? bounds.start).timeIntervalSince1970
 
         switch window {
         case .hours24:
-            buckets.reserveCapacity(24)
-            for idx in 0..<24 {
+            let count = day.map { Int(ceil($0.duration / 3_600)) } ?? 24
+            buckets.reserveCapacity(count)
+            for idx in 0..<count {
                 let sliceStart = rolling24StartTs + Double(idx) * 3_600.0
-                let sliceEnd = sliceStart + 3_600.0
+                let sliceEnd = min(sliceStart + 3_600.0, day?.end.timeIntervalSince1970 ?? .infinity)
                 let startDate = Date(timeIntervalSince1970: sliceStart)
                 let endDate = Date(timeIntervalSince1970: sliceEnd)
                 let startComps = calendar.dateComponents([.hour, .minute], from: startDate)
                 let endComps = calendar.dateComponents([.hour, .minute], from: endDate)
-                let label = String(format: "%02d", endComps.hour ?? 0)
+                let label = String(format: "%02d", (day == nil ? endComps : startComps).hour ?? 0)
                 let tip = String(
                     format: "%02d:%02d–%02d:%02d",
                     startComps.hour ?? 0, startComps.minute ?? 0,
@@ -404,8 +409,9 @@ extension UsageDatabase {
         }
 
         // Execute exact SQL aggregation
+        var probe = probeDay.map { _ in UsageProbeData(calendar: calendar, count: buckets.count, hourly: day != nil) }
         let statement: OpaquePointer
-        if window == .hours24 {
+        if window == .hours24 && day == nil {
             let sourceTable = hasExcludedFiles ? "usage_selected_events" : "usage_events"
             statement = try prepare("""
                 SELECT source, model, CAST((ts - ?) / 3600 AS INTEGER) AS bidx,
@@ -417,7 +423,7 @@ extension UsageDatabase {
                 """, [String(rolling24StartTs), String(startTs), String(endTs), UsageSource.cindy.rawValue])
         } else {
             let startBucket = floor(startTs / 900.0) * 900.0
-            let endBucket = floor(now.timeIntervalSince1970 / 900.0) * 900.0
+            let endBucket = floor((day == nil ? now.timeIntervalSince1970 : endTs) / 900.0) * 900.0
             statement = try prepare("""
                 SELECT source, model, bucket,
                        SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),
@@ -477,19 +483,20 @@ extension UsageDatabase {
             byModel[model] = mEntry
 
             // Assign to trend bucket (with I/O breakdown for dual-track sparkline)
+            let index: Int?
             if window == .hours24 {
-                if !buckets.isEmpty {
-                    let idx = min(buckets.count - 1, max(0, Int(bucketColumn)))
-                    buckets[idx].totalTokens &+= total
-                    buckets[idx].inputTokens &+= posInput
-                    buckets[idx].outputTokens &+= posOutput
-                    buckets[idx].requests &+= max(0, count)
-                }
-            } else if let idx = Self.localDayIndex(for: bucketColumn, dayStarts: dayStarts, upperBound: nextDayBoundary) {
+                index = day == nil ? min(buckets.count - 1, max(0, Int(bucketColumn)))
+                    : Int(floor((bucketColumn - rolling24StartTs) / 3_600))
+            } else {
+                index = Self.localDayIndex(for: bucketColumn, dayStarts: dayStarts, upperBound: nextDayBoundary)
+            }
+            if let idx = index, buckets.indices.contains(idx) {
                 buckets[idx].totalTokens &+= total
                 buckets[idx].inputTokens &+= posInput
                 buckets[idx].outputTokens &+= posOutput
                 buckets[idx].requests &+= max(0, count)
+                probe?.include(source: source, model: model, total: total, at: idx,
+                               offset: bucketColumn - buckets[idx].start.timeIntervalSince1970)
             }
         }
 
@@ -513,7 +520,11 @@ extension UsageDatabase {
         let speedTrend = speedTrendPoints.map(\.tokensPerSecond)
 
         // Equal-length preceding period total for factual period-over-period delta
-        let previousPeriodTotalTokens = try previousPeriodTotal(
+        if probe != nil, window != .days90 {
+            probe?.previous = try probeComparison(buckets: buckets, calendar: calendar, hourly: day != nil,
+                                                  now: now, sourceFilter: sourceFilter, historyFloor: historyFloor)
+        }
+        let previousPeriodTotalTokens = probe != nil ? nil : try previousPeriodTotal(
             window: window,
             sourceFilter: sourceFilter,
             currentStartTs: startTs,
@@ -524,7 +535,10 @@ extension UsageDatabase {
         // On-demand project breakdown (O(1) EXISTS check in default Tools view; full aggregation only in Projects view)
         let projects: [UsageProjectSummaryRow]
         let hasProjects: Bool
-        if includeProjects {
+        if probe != nil {
+            projects = []
+            hasProjects = false
+        } else if includeProjects {
             projects = try projectBreakdown(
                 window: window,
                 sourceFilter: sourceFilter,
@@ -597,7 +611,7 @@ extension UsageDatabase {
             lhs.tokens.total == rhs.tokens.total ? lhs.source.title < rhs.source.title : lhs.tokens.total > rhs.tokens.total
         }
 
-        return UsageDashboardSummary(
+        var result = UsageDashboardSummary(
             window: window,
             sourceFilter: sourceFilter,
             generatedAt: now,
@@ -617,6 +631,8 @@ extension UsageDatabase {
             sources: status.sources,
             roots: []
         )
+        result.probe = probe
+        return result
     }
 
     /// DST-safe binary search over precomputed local-day boundaries (7 or 30 elements) — zero `Calendar` calls inside SQL loops.
@@ -671,7 +687,7 @@ extension UsageDatabase {
         var samplePoints: [UsageSpeedTrendPoint] = []
         samplePoints.reserveCapacity(64)
         var dayCursor = 0
-        let hourKeys = (0..<24).map { String(format: "%02d", $0) }
+        let hourKeys = (0..<max(24, hourLabels.count)).map { String(format: "%02d", $0) }
 
         func accumulateSummary(
             source: String,
@@ -751,7 +767,7 @@ extension UsageDatabase {
             let key: String
             let label: String
             if window == .hours24 {
-                let idx = min(23, max(0, Int(floor((ts - rolling24StartTs) / 3_600.0))))
+                let idx = min(hourKeys.count - 1, max(0, Int(floor((ts - rolling24StartTs) / 3_600.0))))
                 key = hourKeys[idx]
                 if idx < hourLabels.count {
                     let full = hourLabels[idx]
@@ -1098,9 +1114,10 @@ extension UsageMonitor {
         window: UsageDashboardWindow = .hours24,
         source: UsageSource? = nil,
         includeProjects: Bool = false,
-        now: Date = Date()
+        now: Date = Date(),
+        probeDay: Date? = nil
     ) throws -> UsageDashboardSummary {
-        try database.dashboardSummary(window: window, sourceFilter: source, includeProjects: includeProjects, now: now)
+        try database.dashboardSummary(window: window, sourceFilter: source, includeProjects: includeProjects, now: now, probeDay: probeDay)
     }
 
     /// Returns a 91-day (13-week) daily token activity heatmap from pre-aggregated `usage_model_rollups`.
@@ -1132,7 +1149,8 @@ public actor UsageDashboardReader {
         window: UsageDashboardWindow = .hours24,
         source: UsageSource? = nil,
         includeProjects: Bool = false,
-        now: Date = Date()
+        now: Date = Date(),
+        probeDay: Date? = nil
     ) throws -> UsageDashboardSummary {
         // Single read-only transaction guarantees one consistent WAL snapshot across all sub-queries
         // and immediately releases the WAL read-mark on commit.
@@ -1142,7 +1160,8 @@ public actor UsageDashboardReader {
                 window: window,
                 sourceFilter: source,
                 includeProjects: includeProjects,
-                now: now
+                now: now,
+                probeDay: probeDay
             )
             try? database.execute("COMMIT")
             return summary

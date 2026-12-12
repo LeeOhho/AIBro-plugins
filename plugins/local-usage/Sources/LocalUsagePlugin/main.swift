@@ -137,6 +137,7 @@ private struct SummaryCacheKey: Hashable {
     let window: UsageDashboardWindow
     let source: UsageSource?
     let includeProjects: Bool
+    var probeDay: Date? = nil
 }
 
 private struct CachedSummaryEntry {
@@ -165,9 +166,13 @@ private actor LocalUsageCoordinator {
     private var hostCapabilities: Set<String> = []
     private var options = LocalUsageOptions()
     private var activeWindow: UsageDashboardWindow = .hours24
+    private var showsAnalysis = false
+    private var selectedDay: Date?
+    private var usesProbe: Bool { hostCapabilities.contains("ui.linkedProbe") && !showsAnalysis }
     private var focusedTool: UsageSource?
     private var modelsExpanded = false
     private var toolsExpanded = false
+    private var popoverToolsExpanded = false
     private var distributionMode: UsageDistributionMode = .tools
     /// Remembered in the plugin's own data directory: plugin-visual-spec §4.1.3
     /// forbids exposing the period as an optionsSchema default, so the in-page
@@ -324,8 +329,14 @@ private actor LocalUsageCoordinator {
         includeProjects: Bool = false,
         bypassCache: Bool = false
     ) async throws -> UsageDashboardSummary {
-        let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects)
         let now = Date.now
+        let today = Calendar.current.startOfDay(for: now)
+        if let day = selectedDay, day > today || day != Calendar.current.startOfDay(for: day)
+            || (Calendar.current.dateComponents([.day], from: day, to: today).day ?? 90) >= 90 {
+            selectedDay = nil
+        }
+        let probeDay = usesProbe ? (window == .hours24 ? selectedDay ?? today : today) : nil
+        let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects, probeDay: probeDay)
         let todayKey = Self.localDayKey(for: now)
         if !bypassCache, let cached = summaryCache[key] {
             let liveRev = await probeLiveRevisionIfDue(now: now)
@@ -340,14 +351,16 @@ private actor LocalUsageCoordinator {
                 window: window,
                 source: source,
                 includeProjects: includeProjects,
-                now: now
+                now: now,
+                probeDay: probeDay
             )
         } else {
             fresh = try await monitor.dashboardSummary(
                 window: window,
                 source: source,
                 includeProjects: includeProjects,
-                now: now
+                now: now,
+                probeDay: probeDay
             )
         }
         if readEpoch == cacheEpoch {
@@ -405,7 +418,7 @@ private actor LocalUsageCoordinator {
     /// Pre-warms sibling time windows (`24h` / `7d` / `30d` / `90d`) and the 91-day heatmap on the WAL
     /// read-only connection so switching periods or opening the main page hits memory immediately (< 0.1ms).
     private func scheduleSiblingWindowPrewarm() {
-        guard !isShuttingDown, let reader = dashboardReader else { return }
+        guard !usesProbe, !isShuttingDown, let reader = dashboardReader else { return }
         prewarmTask?.cancel()
         let targets = UsageDashboardWindow.allCases.filter { $0 != activeWindow }
         let shouldPrewarmHeatmap = resolvedHostCapabilities().supportsHeatmap
@@ -694,7 +707,8 @@ private actor LocalUsageCoordinator {
         let afterSummary = try await cachedSummary(monitor: monitor, window: activeWindow, source: nil, bypassCache: true)
         let added = max(0, afterSummary.totalTokens.total - beforeTokens)
         let verifiedCount = max(1, (latestSnap?.sources ?? afterSummary.sources).filter(\.enabled).count)
-        scanState = .completed(addedTokens: added, totalSources: verifiedCount)
+        scanState = afterSummary.pendingSources.isEmpty && afterSummary.incompleteSources.isEmpty
+            ? .completed(addedTokens: added, totalSources: verifiedCount) : .idle
         completedNormally = true
         // When invoked inside `page.render` or `page.action`, the fresh page document is returned directly;
         // only invalidate `popover` to avoid triggering a redundant coalesced host `page.render`.
@@ -836,9 +850,7 @@ private actor LocalUsageCoordinator {
                 if let incomingLocale = params["locale"] as? String, !incomingLocale.isEmpty {
                     locale = incomingLocale
                 }
-                if let caps = params["hostCapabilities"] as? [String] {
-                    hostCapabilities = Set(caps)
-                }
+                hostCapabilities = Set(params["hostCapabilities"] as? [String] ?? [])
                 if let rawOpts = params["options"] as? [String: Any] {
                     options.apply(raw: rawOpts)
                 }
@@ -891,6 +903,7 @@ private actor LocalUsageCoordinator {
                     isRefreshing: isRefreshing,
                     supportsRowIndent: caps.supportsRowIndent,
                     scanState: scanState,
+                    popoverExpanded: popoverToolsExpanded,
                     capabilities: caps
                 )
                 writer.writeResponse(id: id, result: doc)
@@ -902,27 +915,7 @@ private actor LocalUsageCoordinator {
                 if forceRefresh {
                     try await runManualRefresh(monitor: owner, returningPageDocument: true)
                 }
-                let summary = try await cachedSummary(
-                    monitor: owner,
-                    window: activeWindow,
-                    source: focusedTool,
-                    includeProjects: distributionMode == .projects
-                )
-                let caps = resolvedHostCapabilities()
-                let needsHeatmap = (activeWindow == .days30 || activeWindow == .days90)
-                let heatmapDays = needsHeatmap ? await cachedHeatmap(monitor: owner, source: focusedTool) : []
-                let doc = UsageDeclarativePresenter.pageDocument(
-                    summary: summary,
-                    locale: locale,
-                    supportsBarsBlock: caps.supportsBarsBlock,
-                    isRefreshing: isRefreshing,
-                    modelsExpanded: modelsExpanded,
-                    toolsExpanded: toolsExpanded,
-                    distributionMode: distributionMode,
-                    scanState: scanState,
-                    heatmapDays: heatmapDays,
-                    capabilities: caps
-                )
+                let doc = try await makePage(monitor: owner)
                 writer.writeResponse(id: id, result: doc)
 
             case "page.action":
@@ -1028,8 +1021,19 @@ private actor LocalUsageCoordinator {
         monitor: UsageMonitor
     ) async throws -> [String: Any] {
         var windowChanged = false
+        var popoverStateChanged = false
         switch actionID {
-        case "window.24h":
+        case "view.analysis" where usesProbe, "view.timeline" where hostCapabilities.contains("ui.linkedProbe"):
+            showsAnalysis = actionID == "view.analysis"
+            windowChanged = true
+        case let id where id.hasPrefix("date.") && usesProbe:
+            if let day = UsageDashboardSummary.selectedDay(actionID: id) {
+                selectedDay = Calendar.current.isDateInToday(day) ? nil : day
+                activeWindow = .hours24
+                invalidateSummaryCache()
+                windowChanged = true
+            }
+        case "probe.day" where usesProbe, "window.24h":
             activeWindow = .hours24
             modelsExpanded = false
             toolsExpanded = false
@@ -1057,6 +1061,9 @@ private actor LocalUsageCoordinator {
             modelsExpanded.toggle()
         case "tools.toggleExpand":
             toolsExpanded.toggle()
+        case "popover.toggleExpand":
+            popoverToolsExpanded.toggle()
+            popoverStateChanged = true
         case "distribution.projects":
             distributionMode = .projects
             persistPreferences()
@@ -1087,17 +1094,25 @@ private actor LocalUsageCoordinator {
             } else {
                 pushMenuBarAndInvalidate(target: "popover", summary: popSummary)
             }
+        } else if popoverStateChanged,
+                  !UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: hostVersion) {
+            notifyInvalidate(target: "popover")
         }
+        return try await makePage(monitor: monitor)
+    }
+
+    private func makePage(monitor: UsageMonitor) async throws -> [String: Any] {
+        let timeline = usesProbe
         let pageSummary = try await cachedSummary(
             monitor: monitor,
             window: activeWindow,
-            source: focusedTool,
-            includeProjects: distributionMode == .projects
+            source: timeline ? nil : focusedTool,
+            includeProjects: !timeline && distributionMode == .projects
         )
         let caps = resolvedHostCapabilities()
-        let needsHeatmap = (activeWindow == .days30 || activeWindow == .days90)
+        let needsHeatmap = !timeline && (activeWindow == .days30 || activeWindow == .days90)
         let heatmapDays = needsHeatmap ? await cachedHeatmap(monitor: monitor, source: focusedTool) : []
-        return UsageDeclarativePresenter.pageDocument(
+        var doc = UsageDeclarativePresenter.pageDocument(
             summary: pageSummary,
             locale: locale,
             supportsBarsBlock: caps.supportsBarsBlock,
@@ -1109,6 +1124,11 @@ private actor LocalUsageCoordinator {
             heatmapDays: heatmapDays,
             capabilities: caps
         )
+        if !timeline && hostCapabilities.contains("ui.linkedProbe") {
+            doc["headerActions"] = [["id": "view.timeline", "title": locale.hasPrefix("en") ? "Timeline" : "时间轴",
+                                      "systemImage": "clock", "style": "quiet"]]
+        }
+        return doc
     }
 }
 

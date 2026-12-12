@@ -34,7 +34,7 @@
 ```json
 {
   "protocolVersion": 1,
-  "hostVersion": "2.9.1",
+  "hostVersion": "3.0.0",
   "locale": "zh-Hans",
   "pluginID": "com.aibro.plugin.mac-monitor",
   "dataDirectory": "/Users/.../Application Support/AI Bro/plugins/data/com.aibro.plugin.mac-monitor",
@@ -57,6 +57,7 @@
     "ui.composition",
     "ui.heatmap",
     "ui.mirrorTrace",
+    "ui.linkedProbe",
     "ui.webView",
     "ui.webView.surfaceContext",
     "host.secrets",
@@ -254,9 +255,27 @@
 - `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行，适配窄窗口多按钮对齐。
 - **380pt 弹层定量高度预算**：详见 [plugin-visual-spec.md §6.1](./plugin-visual-spec.md#61-380pt-弹层物理预算appkit-单层表面)。
 
+#### 3.3.1 联动时间轴（`ui.linkedProbe`，3.0.0 起）
+
+插件仅在握手收到 `ui.linkedProbe` 时发送 `{"type":"linkedProbe","id":"activity","probe":{…}}`，否则继续发送原有图表和列表。适用于可按分类精确加总的非负整数序列。一个页面或弹层只安排一个主时间轴。字段如下。
+
+| 字段 | 约束 |
+|---|---|
+| `groupID`、`dataRevision` | 当前插件的稳定选择组与本批数据版本。主窗口与弹层共用相同语义时使用相同的组和点 ID |
+| `title`、`unit`、`scaleTitle`、`breakdownTitle`、`comparisonTitle?` | 已本地化的区间标题、单位、表盘中心说明、构成区标题和对照说明 |
+| `points` | 2 至 120 个按时间排序的点。各含唯一 `id`、表盘短值 `label`、轴刻度 `tick`、完整读数说明 `title`、整数 `value`。可选 `available: false` 标记尚未发生的点，值须为零且不可声明对照，界面显示破折号。可选 `previous` 表示同口径对照，缺测留空。可选 `samples` 包含 1 至 12 个按顺序排列的子区间值，须精确加总到 `value` |
+| `initialPointID?` | 只能引用本组已有点，缺省为最后一点 |
+| `dimensions` | 两个维度，各含 `title` 和 0 至 64 个 `members`。成员含维度内唯一 `id`、`title`、可选 SF Symbol 名 `symbol` |
+| `series` | 最多 512 条。每条含从零开始的 `row`、`column` 成员索引及与时间点等长的 `values` 数组。每个组合只可出现一次。每列之和必须与对应时间点的值一致 |
+| `periods?`、`dates?` | 最多 6 个周期和 92 个按从早到晚排列的日期选项，每项含唯一 `id`、`title`、可选 `selected`。非空集合恰好一项选中。用户选择时走原有 `page.action`，只传该项 ID，不支持表单和文件选择器 |
+
+所有计数、子项和总量均在 0 至 Int64.max 之间。短文本使用 UTF-8，不含控制字符，长度上限 160 字节，单位 32、表盘说明和短值 48、刻度 24、图标名 80、选项标题 64 字节。不合法时舍弃整个块，其他合法块照常渲染。单帧仍为 4 MiB。
+
+拨盘、方向键、峰值和分类切换只改变宿主视图的临时状态。只共享同一插件同一组仍存在的点 ID，不共享数值。数据版本变化后从新文档取数，旧点消失时回退到初始点。停用或重启后清除选择。不新增存储、网络、凭据或上下文权限。
+
 ### 3.4 `manifest.optionsSchema` 极简配置与宿主渐进呈现规范
 
-- **零配置优先（建议 0 项，硬上限 ≤ 2 项）**：当 `optionsSchema` 为空时，宿主在插件主页面顶栏与插件管理卡片菜单中**自动隐藏设置入口**；仅当 `optionsSchema` 非空时，宿主在主页面顶栏展示 1 枚直达偏好图标按钮，并在插件卡片 `⋯` 菜单中保留「偏好设置…」。
+- **零配置优先（建议 0 项，硬上限 ≤ 2 项）**：当 `optionsSchema` 为空时，宿主在插件主页面顶栏与产品中心管理菜单中**自动隐藏设置入口**；仅当 `optionsSchema` 非空时，宿主在主页面顶栏展示 1 枚直达偏好图标按钮，并在插件卡片 `⋯` 菜单中保留「偏好设置…」。
 - **禁止项**：严禁在 `optionsSchema` 暴露轮询/采样秒数（由插件内部自适应节流）、与页面实时切换重复的默认项（如默认周期/默认排序，应直接通过 `host.storage` 持久化上次选择），或超过 1 个的同类碎片提醒/探测开关（详见 [plugin-visual-spec.md](./plugin-visual-spec.md) 第 4.1 节）。
 - **运维入口由宿主托管**：日志查看、进程重启、权限与 SHA-256 校验、本地目录热重载均由宿主默认收敛至 `⌥ Option` 渐进层或故障横幅就地恢复，插件不得在声明式页面中重复自建。
 
@@ -277,7 +296,7 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 |---|---|---|---|
 | `url` | `String` | 是 | 默认（简体中文）初始入口地址，**强制 HTTPS**，禁止 `localhost` / 回环 / 私有内网 IP |
 | `urlEn` | `String?` | 否 | 可选英文入口地址（`v2.7.2+`，同受公网 HTTPS 与 `allowedOrigins` 校验）；当宿主语言切换至 `"en"` 时优先使用并实时导航，缺省回退 `url` |
-| `textQueryTemplate` | `String?` | 否 | 可选声明式划词/剪贴板一键查询 HTTPS URL 模板（`v2.7.2+`，必须包含 `{{text}}` 占位符且仅允许位于 path/query/fragment，同受公网 HTTPS 与 `allowedOrigins` 双探针校验）。用户主动触发快捷键 `⌘⇧V`、底栏/顶栏按钮、菜单栏右键、`⌘K` 或 macOS 系统「服务 → 用 AI Bro 查询选中文本」时，宿主单次读取选区/剪贴板（最多 `4000` 字符），经 RFC 3986 严格百分号编码填入 `{{text}}` 后以纯 HTTPS URL 导航（零 JS 注入、严禁后台轮询监听） |
+| `textQueryTemplate` | `String?` | 否 | 可选声明式划词/剪贴板一键查询 HTTPS URL 模板（`v2.7.2+`，必须包含 `{{text}}` 占位符且仅允许位于 path/query/fragment，同受公网 HTTPS 与 `allowedOrigins` 双探针校验）。用户主动触发快捷键 `⌘⇧V`、底栏/顶栏按钮、菜单栏右键或 macOS 系统「服务 → 用 AI Bro 查询选中文本」时，宿主单次读取选区/剪贴板（最多 `4000` 字符），经 RFC 3986 严格百分号编码填入 `{{text}}` 后以纯 HTTPS URL 导航（零 JS 注入、严禁后台轮询监听） |
 | `textQueryTemplateEn` | `String?` | 否 | 可选英文查询模板（`v2.7.2+`，同受校验）；宿主为 `"en"` 时优先使用，缺省回退 `textQueryTemplate` |
 | `allowedOrigins` | `[String]` | 是 | 允许在沙箱内直接导航的 HTTPS Origin 白名单（1–16 项，格式 `https://host[:port]`，必须包含 `url` / `urlEn` / `textQueryTemplate*` 的 Origin）；域外链接自动交由系统默认浏览器打开 |
 | `popoverWidth` | `Int?` | 否 | 弹层初始宽度，范围 `360...760`（默认 `460`，用户也可拖拽右下角自由调整并按插件持久化） |
