@@ -591,7 +591,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "2.1.0")
+        #expect(hs["pluginVersion"] as? String == "2.1.1")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -599,7 +599,9 @@ struct AttendanceCoreTests {
         // 2. Render page before clocking in -> verify Direction A visual constraints
         server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: now)
         let page1 = try #require(recorder.response(for: 2))
-        #expect(page1["title"] as? String == "传音工作助手")
+        #expect(page1["title"] as? String == "工作助手")
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "menubar.render", "params": [:]], now: now)
+        #expect(recorder.response(for: 9)?["pluginName"] as? String == "工作助手")
         let headerActions = try #require(page1["headerActions"] as? [[String: Any]])
         #expect(headerActions.count == 2)
         #expect(headerActions[0]["id"] as? String == "punch")
@@ -698,17 +700,19 @@ struct AttendanceCoreTests {
         ], now: later)
         server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.render", "params": [:]], now: later)
         let enPage = try #require(recorder.response(for: 7))
-        #expect(enPage["title"] as? String == "Transsion Work")
+        #expect(enPage["title"] as? String == "Work Assistant")
         let enHeaderActions = try #require(enPage["headerActions"] as? [[String: Any]])
         #expect(enHeaderActions.first?["title"] as? String == "Punch")
 
         server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "menubar.render", "params": [:]], now: later)
         let enMenu = try #require(recorder.response(for: 8))
-        #expect(enMenu["pluginName"] as? String == "Transsion Work")
+        #expect(enMenu["pluginName"] as? String == "Work Assistant")
         #expect(enMenu["compactText"] as? String == "10h00m")
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 10, "method": "popover.render", "params": [:]], now: later)
+        #expect(recorder.response(for: 10)?["title"] as? String == "Work Assistant")
     }
 
-    @Test("Manifest satisfies Transsion Work v2.1.0 replacement, minimal-config, and bilingual contract")
+    @Test("Manifest satisfies Work Assistant replacement, minimal-config, and bilingual contract")
     func manifestValidation() throws {
         let testFile = URL(fileURLWithPath: #filePath)
         let pluginRoot = testFile
@@ -720,9 +724,9 @@ struct AttendanceCoreTests {
         let manifest = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
 
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
-        #expect(manifest["name"] as? String == "传音工作助手")
-        #expect(manifest["nameEn"] as? String == "Transsion Work")
-        #expect(manifest["version"] as? String == "2.1.0")
+        #expect(manifest["name"] as? String == "工作助手")
+        #expect(manifest["nameEn"] as? String == "Work Assistant")
+        #expect(manifest["version"] as? String == "2.1.1")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
         #expect(replaces == ["com.aibro.plugin.wifi-schedule"])
@@ -737,8 +741,8 @@ struct AttendanceCoreTests {
         #expect(options[0]["key"] as? String == "disconnectAlert")
         let slots = try #require(manifest["slots"] as? [String: Any])
         let sidebar = try #require(slots["sidebarPage"] as? [String: Any])
-        #expect(sidebar["title"] as? String == "传音工作助手")
-        #expect(sidebar["titleEn"] as? String == "Transsion Work")
+        #expect(sidebar["title"] as? String == "工作助手")
+        #expect(sidebar["titleEn"] as? String == "Work Assistant")
     }
 
     @Test("Screensaver and lock screen intervals are excluded from active screen-on time")
@@ -2469,7 +2473,7 @@ struct AttendanceCoreTests {
         #expect(wifiProbe.recordedIncludeSavedFlags() == [false, false, true])
     }
 
-    // MARK: - Transsion Work v2.0.0 Fused Suite (Legacy Migration, Shared Workdays & Wi-Fi Scope, Scheduler Runtime, Visual Budget)
+    // MARK: - Work Assistant v2.0.0 Fused Suite (Legacy Migration, Shared Workdays & Wi-Fi Scope, Scheduler Runtime, Visual Budget)
 
     @Test("Lossless one-time migration imports legacy com.aibro.plugin.wifi-schedule/schedule.json idempotently")
     func legacyWifiScheduleMigration() throws {
@@ -2825,7 +2829,7 @@ struct AttendanceCoreTests {
         #expect(deletedBlocks.contains { ($0["id"] as? String) == "wifi-schedule-rules-empty" })
     }
 
-    @Test("Fused Transsion Work UI obeys Direction A visual limits, 380pt Popover height budget, and Menu Bar alert priority")
+    @Test("Fused Work Assistant UI obeys Direction A visual limits, 380pt Popover height budget, and Menu Bar alert priority")
     func fusedVisualBudgetAndMenuBarAlerts() throws {
         let cal = makeShanghaiCalendar()
         let now = makeDate(2026, 12, 11, 22, 27, cal: cal) // 3 minutes before 22:30 disconnect
@@ -2902,7 +2906,7 @@ struct AttendanceCoreTests {
         let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
         #expect(!containsActionForm(in: pop))
         #expect(countPrimaryActions(in: pop) <= 1)
-        #expect(pop["title"] as? String == "传音工作助手")
+        #expect(pop["title"] as? String == "工作助手")
         #expect(!popBlocks.contains { ($0["id"] as? String) == "attendance-popover-wifi-strip" })
         let popWifiBar = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-popover-wifi-actions" })
         let popWifiItems = try #require(popWifiBar["items"] as? [[String: Any]])

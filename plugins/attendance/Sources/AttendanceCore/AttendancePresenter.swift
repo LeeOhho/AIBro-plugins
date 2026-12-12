@@ -2,10 +2,10 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.1.0"
+    public static let pluginVersion = "2.1.1"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
-        locale.t("传音工作助手", "Transsion Work")
+        locale.t("工作助手", "Work Assistant")
     }
 
     private static let isoFormatterLock = NSLock()
