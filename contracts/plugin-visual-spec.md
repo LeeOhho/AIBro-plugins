@@ -1,4 +1,4 @@
-# AI Bro 插件视觉大方向规范（v2.9.0 · Host Visual Direction）
+# AI Bro 插件视觉大方向规范（v2.9.1 · Host Visual Direction）
 
 > **基座唯一视觉权威**：本文件由宿主基座拥有（`AIBro/Contracts/plugin-visual-spec.md`），经 `node scripts/contracts.mjs publish ../AIBro-plugins` 同步至独立插件仓库 `contracts/plugin-visual-spec.md` 并受 `host-contract.json` SHA-256 锁定。
 >
@@ -84,6 +84,7 @@ AI Bro 基座采用 **Direction A（Braun / Leica / Teenage Engineering Field �
 | `type: "heatmap"` (`≤ 371` 格) | 单色 4 阶精密活动热力矩阵 + 0-RPC 悬停读数（窄弹层自动裁保最近周数） | 出勤节律、13–53 周活跃强度 |
 | `list` (`layout: "compact"`) | 闭合卡内紧凑数据行（支持 `indentLevel` 父子树形缩进、`visual.form: "wash"` 整行微浸润排行条、`track` 细轨或 `readout` 纯文本）；与 `secondaryValue` 同名 `badge` 自动去重 | 明细、排行、工具→模型归属、规则管理 |
 | `hero` | 全宽核心遥测面板（大号读数 + 曲线/细轨/分段/单环 + 顶部动作 + 可选 `state` 指示器） | 每页至多 1 个，仅用于唯一绝对核心实时指标 |
+| `progress` 与活动状态 | 任务主卡的细轨和分段可显示火箭，活动指标和列表可显示海浪。分段保留刻度并支持部分填充，比例底色沿用原有业务含义 | 沿用稳定 ID、单位和真实读数，未知总量时省略进度。插件无需自行产生动画帧 |
 | `state`（横切字段） | `running` 原生 `CALayer` 旋转精密弧；`done` 瑞士仪器绿确认勾环 | 异步优化、扫描、更新进度（严禁静态图标或 Emoji 假转圈） |
 | `actions` / `headerActions` | 唯一 `primary` + 其余无图标 `quiet` 自动折叠为等宽 `AIBroChoiceBar` 滑块；其余渲染为硬件键帽 | 周期/视图切换器、主次操作 |
 | `PluginUIAction.form` | 基座统一 Direction A 原生表单（`AIBroTextField` 含密码显隐、`AIBroSelectButton`、`AIBroTextEditor`，≤ 12 字段，密钥必须 `type: "secret"`） | 配置与编辑（遵循零配置优先，推荐 `optionsSchema` 为空或 ≤ 2 项高价值偏好） |

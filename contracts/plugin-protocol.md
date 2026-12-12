@@ -34,7 +34,7 @@
 ```json
 {
   "protocolVersion": 1,
-  "hostVersion": "2.9.0",
+  "hostVersion": "2.9.1",
   "locale": "zh-Hans",
   "pluginID": "com.aibro.plugin.mac-monitor",
   "dataDirectory": "/Users/.../Application Support/AI Bro/plugins/data/com.aibro.plugin.mac-monitor",
@@ -240,6 +240,8 @@
 | `"done"` | 在同一位置切换为瑞士仪器绿（`success`）圆环勾选确认态，并随 `running → done` 触发单次轻阻尼定格过渡 | 即时切换，无缩放动画 |
 
 > 向后兼容：协议版本仍为 `1`；插件可检查 `hostCapabilities.contains("ui.activityState")` 判断宿主是否支持原生动效；旧宿主自动忽略未知的 `state` 键；未知字符串或错误 JSON 类型解码为 `nil`（不丢弃块）。
+
+从 v2.9.1 起，基座可以在相邻的真实 `progress` 值之间连续绘制。任务只需提交最新测量值，保持同一对象的 ID 和单位稳定。未知总量时省略 `progress`。数值到达 1 不会自动触发成功提示，收到成功结果后再发送 `state: "done"`。系统减少动态效果时直接显示最新读数。
 
 #### 3.3.3 其他内置块与交互原语
 

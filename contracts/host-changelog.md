@@ -28,8 +28,15 @@
 | 视觉大方向规范、渲染层自动兜底、图表避让与平滑过渡 | `Contracts/plugin-visual-spec.md` 五条视觉母原则、`scripts/contracts.mjs lint-doc`、单环 `unit: "%"` 去重、长文本 `value` 自动降阶、WebView 进度细线与无闪切页 | `v2.8.1` | 协议仍为 v1；零破坏性变更，所有插件自动继承基座渲染兜底与更平滑的窗口/切页动效 |
 | 菜单栏选中频道悬停防盖灰与按钮单次绘制修复 | `AIBroButton.suppressesHoverBackdrop`、屏幕态单次背景/描边合成与 `PopoverChannelRail` 选中标签悬停保护 | `v2.8.2` | 协议仍为 v1；零破坏性变更，所有插件菜单栏页签与侧栏选中态自动生效 |
 | 全站四维度 UI 精修、8 档整数字阶、Bento 原地复用与 Direction A 表单 | `AIBroType` 8 档整数字阶（`20pt` 标题/`10pt` 底线）、全主题 `tertiaryText` WCAG AA、`AIBroFormControls`、`PluginBentoMetricsBlockView` 原地图表插值与 `KeyActivatableTableView` | `v2.9.0` | 协议仍为 v1；零破坏性变更，所有插件表单、Bento 图表刷新、列表键盘激活与双语报错自动受益 |
+| 连续进度与同窗绘制 | 沿用 `ui.activityState`、`progress` 和声明式图表样式 | `v2.9.1` | 旧基座按原有样式显示同一读数，插件无须提高最低版本 |
 
 ---
+
+## v2.9.1（2026-12-12）
+
+- 任务主卡的细轨和分段进度可以显示火箭。运行中的指标与列表使用波浪或原有比例底色，表盘与分段支持连续推进。已有 `state`、`progress` 与 `visual` 声明直接生效。
+- 同一窗口的图表共享按需启停的显示时钟。复用同一项的 ID、单位与样式时可延续当前读数。总量未知时省略 `progress`，确认成功后再发送 `state: "done"`。
+- 协议仍为 v1，能力、方法、权限与帧上限不变。旧插件无需更新，使用本次视觉改进无需提高 `minHostVersion`。
 
 ## v2.9.0（2026-12-11）
 
