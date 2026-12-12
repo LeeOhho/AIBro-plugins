@@ -1,4 +1,4 @@
-# AI Bro 插件视觉大方向规范（v2.9.1 · Host Visual Direction）
+# AI Bro 插件视觉大方向规范（v3.0.0 · Host Visual Direction）
 
 > **基座唯一视觉权威**：本文件由宿主基座拥有（`AIBro/Contracts/plugin-visual-spec.md`），经 `node scripts/contracts.mjs publish ../AIBro-plugins` 同步至独立插件仓库 `contracts/plugin-visual-spec.md` 并受 `host-contract.json` SHA-256 锁定。
 >
@@ -93,6 +93,10 @@ AI Bro 基座采用 **Direction A（Braun / Leica / Teenage Engineering Field �
 > **Bento 中间可视化缺省优先级**：显式 `visual.form` 优先；未声明时按 `rings > miniBars > sparkline > progress > 纯读数` 选择。
 
 ---
+
+### 联动时间轴
+
+支持 `ui.linkedProbe` 的宿主可用 `linkedProbe` 作为可加总整数序列的主读数。插件提供轴、单位、精确子项与选择 ID，详见协议 §3.3.1。主窗口显示刻度、完整读数、区间合计、构成趋势和分组入口。紧凑弹层保留拨盘、柱阵和首屏明细，过长分类可展开。没有数据时显示空态，缺失对照不得按零计算。无需在同一屏重复添加相同总量的 hero 或 bars。
 
 ## 5. 色彩与双语纪律
 
