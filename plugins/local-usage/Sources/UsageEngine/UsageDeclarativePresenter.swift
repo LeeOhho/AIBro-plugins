@@ -103,7 +103,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 }
 
 /// Builds Host-First native declarative documents (`PluginPageDocument`, `PluginPopoverDocument`, `PluginMenuBarPayload`)
-/// for `com.aibro.plugin.local-usage` (AI 用量 v1.3.1):
+/// for AI Usage. Hosts advertising ui.linkedProbe can switch between timeline and classic analysis.
 /// - Strict Direction A & Host v2.8.1 Five Visual Mother Principles (Row Weight Parity, Zero Visual Smudges, 5-Column Composition).
 /// - 380pt Popover fits comfortably within one-screen budget (zero resize bounce across 24h/7d/30d/90d):
 ///   4-way window rail -> 3-state morphing `pop-hero` (raw smooth curve + hover probe)
@@ -115,7 +115,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.3.1"
+    public static let pluginVersion = "1.4.0"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -520,59 +520,92 @@ public enum UsageDeclarativePresenter {
         return parts.joined(separator: " · ")
     }
 
-    // MARK: - Compact One-Screen Tool -> Model Hierarchy (Popover, Strictly <= 5 Clean Rows)
+    // MARK: - Tool -> Model Hierarchy (Popover: Clear Parent Wash vs Indented Tree Models + Clickable Expand)
 
     private static func buildPopoverToolModelRows(
         tools: [UsageToolGroupRow],
         grandTotal: Int64,
         locale: String,
-        supportsRowIndent: Bool
+        supportsRowIndent: Bool,
+        supportsWash: Bool,
+        expanded: Bool
     ) -> [[String: Any]] {
         guard !tools.isEmpty else { return [] }
 
+        let maxToolTotal = tools.first?.tokens.total ?? 1
         let visibleTools: [UsageToolGroupRow]
         let perToolModelCaps: [Int]
         let overflowTools: [UsageToolGroupRow]
 
-        if tools.count == 1 {
-            // 1 tool + up to 3 models (+ optional 1 "more models" row) => strictly <= 5 rows.
+        if expanded {
+            // Expanded view: show all active tools (up to 15) + their top models, with a collapse row at bottom.
+            visibleTools = Array(tools.prefix(15))
+            let baseCap = visibleTools.count == 1 ? 10 : (visibleTools.count == 2 ? 4 : 2)
+            // Never emit a pointless "1 more model" row when showing that 1 model takes the exact same row height.
+            perToolModelCaps = visibleTools.map { tool in
+                tool.models.count == baseCap + 1 ? tool.models.count : baseCap
+            }
+            overflowTools = Array(tools.dropFirst(visibleTools.count))
+        } else if tools.count == 1 {
+            // 1 tool + up to 3 models (or 4 if total == 4, avoiding a pointless "1 more model" row).
             visibleTools = [tools[0]]
-            perToolModelCaps = [3]
+            perToolModelCaps = [tools[0].models.count == 4 ? 4 : 3]
             overflowTools = []
         } else if tools.count == 2 {
-            // 2 tools + up to 3 models => strictly <= 5 rows (consistent height across all periods).
+            // 2 tools: show up to 3 models in 5 rows; if only 1 extra model exists across both tools (total <= 4 models),
+            // show it directly in row 6 instead of wasting row 6 on "Show 1 more model".
             visibleTools = Array(tools.prefix(2))
-            if tools[0].models.count <= 1 {
+            let m0 = tools[0].models.count
+            let m1 = tools[1].models.count
+            if m0 + m1 <= 4 {
+                perToolModelCaps = [m0, m1]
+            } else if m0 <= 1 {
                 perToolModelCaps = [1, 2]
             } else {
                 perToolModelCaps = [2, 1]
             }
             overflowTools = []
         } else {
-            // Top 2 tools (1 top model each) + 1 aligned overflow row => constant 5 rows across 7d/30d/90d.
+            // Top 2 tools (1 top model each) + clickable overflow row => compact 5 rows until user clicks Expand.
             visibleTools = Array(tools.prefix(2))
             perToolModelCaps = [1, 1]
             overflowTools = Array(tools.dropFirst(2))
         }
 
         var rows: [[String: Any]] = []
+        var totalHiddenModelsInCompact = 0
 
         for (toolIndex, tool) in visibleTools.enumerated() {
             let isLeaderTool = toolIndex == 0
             let toolTitle = localizedSourceTitle(tool.source, locale: locale)
-            rows.append([
+            // Parent Agent Tool row: 24x24 icon tile + subtle wash proportion band creates clear visual
+            // separation from unshaded indented child model rows directly beneath it.
+            var toolRow: [String: Any] = [
                 "id": "tool-\(tool.source.rawValue)",
                 "title": toolTitle,
                 "symbol": toolSymbol(for: tool.source),
                 "secondaryValue": formatShare(tool.tokens.total, of: grandTotal),
                 "value": formatCompactTokens(tool.tokens.total),
                 "badgeTone": isLeaderTool ? "accent" : "neutral",
-            ])
+            ]
+            if supportsWash {
+                toolRow["progress"] = relativeProgress(tool.tokens.total, maxTotal: maxToolTotal)
+                toolRow["visual"] = ["form": "wash"]
+            }
+            rows.append(toolRow)
 
             let cap = perToolModelCaps[toolIndex]
             let visibleModels = Array(tool.models.prefix(cap))
+            let hiddenModelsForTool = max(0, tool.models.count - visibleModels.count)
+            totalHiddenModelsInCompact += hiddenModelsForTool
+
+            let showInlineMoreModelsRow = (expanded && hiddenModelsForTool > 0)
+                || (!expanded && tools.count == 1 && hiddenModelsForTool > 0)
+
             for (mIdx, modelRow) in visibleModels.enumerated() {
                 let isLeaderModel = isLeaderTool && mIdx == 0
+                let isLastChild = (mIdx == visibleModels.count - 1) && !showInlineMoreModelsRow
+                let branchPrefix = isLastChild ? "└ " : "├ "
                 let secondaryText: String
                 if let speed = modelRow.speed, let tps = speed.tokensPerSecond {
                     secondaryText = "\(max(1, Int(tps.rounded()))) tok/s"
@@ -581,53 +614,106 @@ public enum UsageDeclarativePresenter {
                 } else {
                     secondaryText = formatShare(modelRow.tokens.total, of: grandTotal)
                 }
-                // Pure single-line readout child row in 380pt popover: avoids narrow wash smudges behind
-                // the first letter of low-share models and keeps popover comfortably <= 460pt.
+                // Pure unshaded readout child row with explicit tree branch connector (`├` / `└`)
+                // so parent Agent Tool vs subordinate Model is immediately distinct at a glance.
                 rows.append([
                     "id": "tool-\(tool.source.rawValue)-model::\(modelRow.model)",
-                    "title": supportsRowIndent ? modelRow.model : "↳ \(modelRow.model)",
+                    "title": "\(branchPrefix)\(modelRow.model)",
                     "secondaryValue": secondaryText,
                     "value": formatCompactTokens(modelRow.tokens.total),
                     "badgeTone": isLeaderModel ? "accent" : "neutral",
                     "visual": ["form": "readout"],
-                    "indentLevel": 1,
+                    "indentLevel": supportsRowIndent ? 1 : 0,
                 ])
             }
 
-            if tools.count == 1 {
-                let hiddenModels = tool.models.count - visibleModels.count
-                if hiddenModels > 0 {
-                    let hiddenTokens = tool.models.dropFirst(visibleModels.count).reduce(Int64(0)) { $0 &+ $1.tokens.total }
-                    let label = t("其余 \(hiddenModels) 个模型", "\(hiddenModels) more models", locale: locale)
-                    rows.append([
-                        "id": "tool-\(tool.source.rawValue)-more",
-                        "title": supportsRowIndent ? label : "↳ \(label)",
-                        "value": formatCompactTokens(hiddenTokens),
-                        "badgeTone": "neutral",
-                        "indentLevel": 1,
-                    ])
+            if showInlineMoreModelsRow {
+                let hiddenTokens = tool.models.dropFirst(visibleModels.count).reduce(Int64(0)) { $0 &+ $1.tokens.total }
+                let label = t("└ 其余 \(hiddenModelsForTool) 个模型", "└ \(hiddenModelsForTool) more models", locale: locale)
+                var moreRow: [String: Any] = [
+                    "id": "tool-\(tool.source.rawValue)-more",
+                    "title": label,
+                    "value": formatCompactTokens(hiddenTokens),
+                    "badgeTone": "neutral",
+                    "visual": ["form": "readout"],
+                    "indentLevel": supportsRowIndent ? 1 : 0,
+                ]
+                if !expanded && tools.count == 1 {
+                    moreRow["action"] = [
+                        "id": "popover.toggleExpand",
+                        "title": t("展开", "Expand", locale: locale),
+                        "style": "quiet",
+                    ]
                 }
+                rows.append(moreRow)
             }
         }
 
+        if !expanded {
+            if !overflowTools.isEmpty {
+                let overflowTokens = overflowTools.reduce(Int64(0)) { $0 &+ $1.tokens.total }
+                let rawFirstExtra = localizedSourceTitle(overflowTools[0].source, locale: locale)
+                let shortFirstExtra = truncateDisplayWidth(
+                    rawFirstExtra.replacingOccurrences(of: " / Cowork", with: ""),
+                    maxUnits: 12
+                )
+                let label = overflowTools.count == 1
+                    ? t("其余 1 个工具（\(shortFirstExtra)）", "1 more (\(shortFirstExtra))", locale: locale)
+                    : t("其余 \(overflowTools.count) 个工具（\(shortFirstExtra) 等）", "\(overflowTools.count) more (\(shortFirstExtra)…)", locale: locale)
+                // Clickable Expand row: keeps default popover sleek while letting user pull open all tools & models.
+                rows.append([
+                    "id": "tools-overflow",
+                    "symbol": "square.stack.3d.up",
+                    "title": label,
+                    "secondaryValue": formatShare(overflowTokens, of: grandTotal),
+                    "value": formatCompactTokens(overflowTokens),
+                    "badgeTone": "neutral",
+                    "action": [
+                        "id": "popover.toggleExpand",
+                        "title": t("展开", "Expand", locale: locale),
+                        "style": "quiet",
+                    ],
+                ])
+            } else if tools.count == 2 && totalHiddenModelsInCompact > 0 {
+                rows.append([
+                    "id": "tools-overflow",
+                    "symbol": "chevron.down",
+                    "title": t("展开其余 \(totalHiddenModelsInCompact) 个模型", "Show \(totalHiddenModelsInCompact) more models", locale: locale),
+                    "badgeTone": "neutral",
+                    "action": [
+                        "id": "popover.toggleExpand",
+                        "title": t("展开", "Expand", locale: locale),
+                        "style": "quiet",
+                    ],
+                ])
+            }
+            return Array(rows.prefix(6))
+        }
+
+        // Expanded state: add tail summary if >15 tools + clickable Collapse control at bottom.
         if !overflowTools.isEmpty {
             let overflowTokens = overflowTools.reduce(Int64(0)) { $0 &+ $1.tokens.total }
-            let firstExtra = localizedSourceTitle(overflowTools[0].source, locale: locale)
-            let label = overflowTools.count == 1
-                ? t("其余 1 个工具（\(firstExtra)）", "1 more tool (\(firstExtra))", locale: locale)
-                : t("其余 \(overflowTools.count) 个工具（\(firstExtra) 等）", "\(overflowTools.count) more tools (\(firstExtra)…)", locale: locale)
-            // Explicit SF Symbol keeps left text column strictly aligned with parent tools above.
             rows.append([
                 "id": "tools-overflow",
                 "symbol": "square.stack.3d.up",
-                "title": label,
+                "title": t("其余 \(overflowTools.count) 个工具", "\(overflowTools.count) more tools", locale: locale),
                 "secondaryValue": formatShare(overflowTokens, of: grandTotal),
                 "value": formatCompactTokens(overflowTokens),
                 "badgeTone": "neutral",
             ])
         }
-
-        return Array(rows.prefix(5))
+        rows.append([
+            "id": "popover-tools-collapse",
+            "symbol": "chevron.up",
+            "title": t("收起工具列表", "Collapse Tools", locale: locale),
+            "badgeTone": "neutral",
+            "action": [
+                "id": "popover.toggleExpand",
+                "title": t("收起", "Collapse", locale: locale),
+                "style": "quiet",
+            ],
+        ])
+        return Array(rows.prefix(96))
     }
 
     // MARK: - Main Page Tool Distribution Rows (Click-to-Focus)
@@ -802,7 +888,11 @@ public enum UsageDeclarativePresenter {
             let rounded = max(1, Int(tps.rounded()))
             let rawBadge: String
             if let ttft = speed.averageTTFTSeconds, ttft > 0 {
-                let sec = String(format: "%.1f", ttft)
+                // In compact 380pt popover cards, round >=10s TTFT to integer seconds (`首字 11s`) so
+                // `解码速度` never truncates to `解码速...` when a vertical scrollbar narrows the card.
+                let sec = (compact && ttft >= 10.0)
+                    ? "\(Int(ttft.rounded()))"
+                    : String(format: "%.1f", ttft)
                 rawBadge = t("首字 \(sec)s", "TTFT \(sec)s", locale: locale)
             } else {
                 let countStr = compact ? formatCompactTokens(speed.samples) : formatInteger(speed.samples)
@@ -939,7 +1029,18 @@ public enum UsageDeclarativePresenter {
 
         // Live scanning / brief completion confirmation feedback in menu bar
         switch effectiveScan {
-        case let .scanning(progress, currentSource, _, _):
+        case let .scanning(progress, currentSource, complete, total):
+            if summary.probe != nil {
+                let status = t("同步中", "Syncing", locale: locale)
+                let source = currentSource ?? t("本机日志", "Local logs", locale: locale)
+                var result: [String: Any] = [
+                    "pluginID": pluginID, "pluginName": name, "symbol": "arrow.triangle.2.circlepath",
+                    "compactText": status, "standardText": status, "detailedText": "\(status) · \(source)",
+                    "tone": "neutral", "tooltip": "\(name) · \(status) · \(source)", "needsAttention": false
+                ]
+                if total > 0 && complete > 0 { result["gaugeFraction"] = min(1, Double(complete) / Double(total)) }
+                return result
+            }
             let clamped = min(0.96, max(0.08, progress))
             let pct = Int((clamped * 100.0).rounded())
             let srcHint = currentSource ?? t("本地日志", "local logs", locale: locale)
@@ -985,7 +1086,10 @@ public enum UsageDeclarativePresenter {
 
         let total = summary.totalTokens.total
         let compactTotal = total > 0 ? formatCompactTokens(total) : "0"
-        let winPrefix = menuBarWindowToken(summary.window)
+        let day = summary.probe?.hourly == true ? summary.trendBuckets.first?.start : nil
+        let winPrefix = day.flatMap { summary.probe?.dateToken($0, short: true) } ?? menuBarWindowToken(summary.window)
+        let windowName = day.flatMap { summary.probe?.dateToken($0, english: isEnglish(locale)) }
+            ?? windowLongLabel(summary.window, locale: locale)
 
         let compactText: String
         let standardText: String
@@ -1043,8 +1147,8 @@ public enum UsageDeclarativePresenter {
             speedSuffix = ""
         }
         let headerLine = isEnglish(locale)
-            ? "\(name) (\(windowLongLabel(summary.window, locale: locale))): \(formatCompactTokens(total, hero: true)) tokens\(deltaSuffix)\(speedSuffix)"
-            : "\(name)（\(windowLongLabel(summary.window, locale: locale))）：\(formatCompactTokens(total, hero: true)) Token\(deltaSuffix)\(speedSuffix)"
+            ? "\(name) (\(windowName)): \(formatCompactTokens(total, hero: true)) tokens\(deltaSuffix)\(speedSuffix)"
+            : "\(name)（\(windowName)）：\(formatCompactTokens(total, hero: true)) Token\(deltaSuffix)\(speedSuffix)"
         var tipLines = [headerLine]
         for tool in summary.tools.prefix(4) {
             let toolTitle = localizedSourceTitle(tool.source, locale: locale)
@@ -1082,11 +1186,13 @@ public enum UsageDeclarativePresenter {
         isRefreshing: Bool = false,
         supportsRowIndent: Bool = true,
         scanState: UsageScanVisualState = .idle,
+        popoverExpanded: Bool = false,
         capabilities: UsageHostCapabilities = .v28Full
     ) -> [String: Any] {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let total = summary.totalTokens.total
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
+        if let probe = summary.probe { return timeline(probe, summary, resolvedScan, locale, compact: true) }
         let effectiveIndent = supportsRowIndent && capabilities.supportsRowIndent
         var blocks: [[String: Any]] = []
 
@@ -1151,12 +1257,14 @@ public enum UsageDeclarativePresenter {
                 "items": [cacheCard, speedCard],
             ])
 
-            // Block 4: Clean <= 5-row Tool -> Model Hierarchy (zero resize bounce across periods, <= 460pt comfort budget)
+            // Block 4: Tool -> Model Hierarchy (parent wash bar + indented tree models + clickable Expand/Collapse)
             let groupedRows = buildPopoverToolModelRows(
                 tools: summary.tools,
                 grandTotal: total,
                 locale: locale,
-                supportsRowIndent: effectiveIndent
+                supportsRowIndent: effectiveIndent,
+                supportsWash: capabilities.supportsChartStyles,
+                expanded: popoverExpanded
             )
             blocks.append([
                 "type": "list",
@@ -1310,6 +1418,7 @@ public enum UsageDeclarativePresenter {
     ) -> [String: Any] {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
+        if let probe = summary.probe { return timeline(probe, summary, resolvedScan, locale, compact: false) }
         var effectiveCaps = capabilities
         effectiveCaps.supportsBarsBlock = supportsBarsBlock && capabilities.supportsBarsBlock
 
@@ -1348,6 +1457,39 @@ public enum UsageDeclarativePresenter {
             "blocks": blocks,
             "refreshedAt": formatISO8601UTC(summary.generatedAt),
         ]
+    }
+
+    private static func timeline(
+        _ probe: UsageProbeData, _ summary: UsageDashboardSummary, _ scan: UsageScanVisualState,
+        _ locale: String, compact: Bool
+    ) -> [String: Any] {
+        var blocks: [[String: Any]] = []
+        var status: [String: Any]?
+        switch scan {
+        case let .scanning(_, source, completed, total):
+            let value = source ?? t("本机日志", "Local logs", locale: locale)
+            var item: [String: Any] = ["id": "sync", "state": "running", "label": t("正在同步", "Syncing", locale: locale), "value": value]
+            if total > 0 && completed > 0 { item["progress"] = min(1, Double(completed) / Double(total)) }
+            status = item
+        case let .completed(added, _):
+            status = ["id": "sync", "state": "done", "label": t("已同步", "Synced", locale: locale),
+                      "value": "+\(formatCompactTokens(added)) tokens"]
+        case .idle:
+            let missing = summary.incompleteSources.count
+            if missing > 0 {
+                status = ["id": "sync", "label": t("统计不完整", "Partial coverage", locale: locale),
+                          "value": t("\(missing) 个来源", "\(missing) sources", locale: locale)]
+            }
+        }
+        if let status { blocks.append(["type": "metrics", "id": "sync-status", "items": [status]]) }
+        blocks.append(["type": "linkedProbe", "id": "usage-timeline", "probe": probe.payload(summary, locale: locale)])
+        var document: [String: Any] = ["title": t("AI 用量", "AI Usage", locale: locale), "blocks": blocks]
+        if !compact {
+            document["headerActions"] = [["id": "view.analysis", "title": t("更多分析", "Analysis", locale: locale),
+                                           "style": "quiet", "systemImage": "chart.xyaxis.line"]]
+            document["refreshedAt"] = formatISO8601UTC(summary.generatedAt)
+        }
+        return document
     }
 
     private static func buildOverviewBlocks(
