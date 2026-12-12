@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Resident JSON-RPC 2.0 stdio server for `com.aibro.plugin.attendance` (考勤助手).
+/// Resident JSON-RPC 2.0 stdio server for `com.aibro.plugin.attendance` (工作助手).
 ///
 /// Concurrency guarantees:
 /// - Stdin loop handles `plugin.shutdown` immediately so host teardown never stalls.
@@ -192,6 +192,7 @@ public final class AttendanceServer: @unchecked Sendable {
             let hostCaps = params["hostCapabilities"] as? [String] ?? []
             let parsedCaps = AttendanceHostCapabilities(capabilityNames: hostCaps)
             let baseWifi = wifiProbe.currentStatus(includeSavedSSIDs: true)
+            let pluginName = AttendancePresenter.pluginDisplayName(locale: incomingLocale)
             let loadNote: String? = stateLock.withLock {
                 locale = incomingLocale
                 alertMode = incomingAlert
@@ -210,7 +211,7 @@ public final class AttendanceServer: @unchecked Sendable {
                     banner = StatusBanner(
                         title: incomingLocale.t("已自动吸收原「定时断网」配置", "Migrated Wi-Fi Schedule Settings"),
                         message: incomingLocale.t(
-                            "\(note)。原定时规则、自定义工作日与 Wi-Fi 名单已无缝合并至传音工作助手。",
+                            "\(note)。原定时规则、自定义工作日与 Wi-Fi 名单已合并至\(pluginName)。",
                             "Imported your previous Wi-Fi Schedule rules, custom workdays, and Wi-Fi allowlist seamlessly."
                         ),
                         tone: "success"
@@ -256,13 +257,8 @@ public final class AttendanceServer: @unchecked Sendable {
                 let level = loadNote.hasPrefix("已自动从原「定时断网」插件迁移") ? "info" : "warning"
                 sendLog(level: level, message: loadNote)
             }
-            sendLog(
-                level: "info",
-                message: incomingLocale.t(
-                    "传音工作助手 v\(AttendancePresenter.pluginVersion) 已就绪",
-                    "Transsion Work v\(AttendancePresenter.pluginVersion) ready"
-                )
-            )
+            let displayVersion = "\(pluginName) v\(AttendancePresenter.pluginVersion)"
+            sendLog(level: "info", message: incomingLocale.t("\(displayVersion) 已就绪", "\(displayVersion) ready"))
             evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
             pushUpdates(now: now, target: "all", forceMenuBar: true)
 
