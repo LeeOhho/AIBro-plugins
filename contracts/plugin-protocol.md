@@ -8,8 +8,8 @@
 
 所有官方与第三方插件在接入 AI Bro 基座时，必须遵循以下 5 条原则：
 
-1. **以基座 Direction A（精密工业仪器）视觉规范为唯一权威（Host-First Design Language）**
-   - 插件只输出结构化声明式 JSON（`PluginPageDocument`、`PluginPopoverDocument`、`PluginMenuBarPayload`），所有视觉渲染完全交给基座 `AIBroDesignSystem`（实体哑光阳极表面、`4/5/6pt` 机加工倒角、国际信号橙单主色、12 刻度表盘与 16 格 LED 电平条；零毛玻璃、零圆体字、零紫蓝渐变）。详尽组件映射、布局模板与验收清单见 [plugin-visual-spec.md](./plugin-visual-spec.md)。
+1. **以基座视觉规范为唯一权威（Host-First Design Language）**
+   - 插件只输出结构化声明式 JSON（`PluginPageDocument`、`PluginPopoverDocument`、`PluginMenuBarPayload`），所有视觉渲染完全交给基座 `AIBroDesignSystem`（默认 Direction A 实体哑光阳极表面 + `v2.2.0+` 深度主题包支持毛玻璃、字体族、圆角与阴影覆盖；国际信号橙默认主色、8 档整数级字阶、270°/360° 表盘与自适应 LED 电平条）。详尽视觉大方向原则、组件映射与验收清单见 [plugin-visual-spec.md](./plugin-visual-spec.md)。
    - 优先使用独立 Bento 模组卡（`metrics style="bento"`）、内联多核 VU 微柱图（`miniBars`）/ 示波趋势线（`sparkline`）与单行紧凑列表（`list layout="compact"`），确保菜单栏 `380pt` 弹层一屏直读、主页面层次清晰。
    - 严禁硬编码颜色、严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建原生视觉或假定浅/深色背景；若插件需将外部 HTTPS 工具网页作为菜单栏/侧栏微应用承载，必须通过基座受控的 `manifest.webApp` 或声明式 `type: "webView"` 块并声明 `ui.webView` 权限（见 §3.5）。
 2. **中英文双语实时跟随（默认简体中文）**
@@ -34,7 +34,7 @@
 ```json
 {
   "protocolVersion": 1,
-  "hostVersion": "1.3.6",
+  "hostVersion": "2.9.0",
   "locale": "zh-Hans",
   "pluginID": "com.aibro.plugin.mac-monitor",
   "dataDirectory": "/Users/.../Application Support/AI Bro/plugins/data/com.aibro.plugin.mac-monitor",
@@ -52,6 +52,11 @@
     "ui.filePicker",
     "ui.visual",
     "ui.activityState",
+    "ui.chartStyles",
+    "ui.chartRawScale",
+    "ui.composition",
+    "ui.heatmap",
+    "ui.mirrorTrace",
     "ui.webView",
     "ui.webView.surfaceContext",
     "host.secrets",
@@ -151,8 +156,8 @@
 |---|---|---|---|
 | `id` | `String` | 是 | 块唯一 ID |
 | `title` | `String?` | 否 | 可选区段标题（弹层紧凑标题 / 主页面 `AIBroSectionHeader`） |
-| `style` | `String?` | 否 | `"grouped"`（默认，单面板分割）或 `"bento"`（独立 `6pt` 机加工倒角模组卡 `LazyVGrid`，弹层 2 列 / 主页面 3 列，间距 8pt，等高对齐；纯数值卡自动水平+垂直双居中） |
-| `items` | `[PluginUIMetricItem]` | 是 | 最多 8 项 |
+| `style` | `String?` | 否 | `"grouped"`（默认，单面板分割）或 `"bento"`（独立 `surface` 倒角模组卡网格，弹层 2 列 / 主页面 2–3 列，间距 8–10pt，等高对齐且按 `item.id` 原地复用插值；纯数值卡自动水平+垂直双居中） |
+| `items` | `[PluginUIMetricItem]` | 是 | 最多 12 项（v2.8 放宽）；单项可声明 `span: 1...3` 实现不对称 Bento 宽卡 |
 
 **`PluginUIMetricItem` 字段**：
 
@@ -161,33 +166,38 @@
 | `id` / `label` / `value` | `String` | 是 | 标识、简短标签、主数值 |
 | `symbol` | `String?` | 否 | SF Symbol 头部图标（显示在 `label` 左侧） |
 | `badge` / `badgeTone` | `String?` / `PluginUITone?` | 否 | 卡片首行右上角 `3.5pt` 倒角丝印 LED 徽章（默认 `neutral` 哑光灰） |
-| `rings` | `[PluginUIRingItem]?` | 否 | 卡片内 1–4 个横向并排 12 刻度精密环形表盘（适配 `5H`/`日`/`周`/`月` 多周期额度；单项 `{ id, label, value, fraction, tone, detail? }`，悬浮显示 `detail`；未声明 `visual.form` 时以 `rings` 优先、不渲染 `progress`，且当 `item.value` 为纯百分比时不重复打印顶部大字百分比，仅含金额/积分余额时保留上方余额） |
-| `miniBars` | `[Double]?` | 否 | 内置多核 `1.5pt` 切削矩形 VU 微柱图（每项 clamp 至 `0...1`，最多前 24 项，高负载自动切换 warning/critical 色） |
-| `sparkline` / `sparklineSecondary` | `[Double]?` | 否 | 单/双示波趋势曲线（clamp 至 `0...1`，最多最近 60 点） |
+| `rings` | `[PluginUIRingItem]?` | 否 | 卡片内 1–4 个横向并排精密表盘（v2.8 缺省为 **270° 机械仪表弧**，圆心内嵌等宽数值 + 底部开口丝印标签，可通过 `visual.dialStyle: "ring360"` 切换 360° 嵌字环；单项 `{ id, label, value, fraction, tone, detail?, series? }`，悬浮显示 `detail`；未声明 `visual.form` 时以 `rings` 优先、不渲染 `progress`，且当 `item.value` 为纯百分比时不重复打印顶部大字百分比，仅含金额/积分余额时保留上方余额） |
+| `miniBars` | `[Double]?` | 否 | 内置多核天际线微柱图（每项 clamp 至 `0...1`，最多前 24 项，峰值自动高亮） |
+| `sparkline` / `sparklineSecondary` | `[Double]?` | 否 | 单/双轨示波趋势曲线（默认保形单调三次样条 + 真虚线次轨 + 0-RPC 磁吸探针；缺省 clamp 至 `0...1` 最多 60 点；声明 `scale.mode: "raw"` 后保留原始真值最多 240 点并自动绘制 Y 轴刻度与窄幅护栏） |
 | `progress` | `Double?` | 否 | 单标量比例（clamp 至 `0...1`）。**只表达「按比例展示」，不隐含造型**：形态由 `visual.form` 决定，未声明时渲染为连续比例细轨 |
-| `visual` | `PluginUIVisual?` | 否 | 单标量测度的形态选择与边界参数（见 3.1.1），需宿主广播 `ui.visual` |
+| `visual` | `PluginUIVisual?` | 否 | 图表形态、造型变体、卡内构图、色板槽位与刻度开关（见 3.1.1），需宿主广播 `ui.visual` / `ui.chartStyles` |
 | `unit` | `String?` | 否 | 显式单位（≤12 字符）。命中 `value` 后缀时按光学值/单位基线拆分；未声明或未命中时沿用宿主内置单位词表 |
 | `detail` | `String?` | 否 | 底部单行简短元信息 |
 | `tone` | `PluginUITone` | 否 | 语义色：`neutral` / `accent` / `success` / `warning` / `critical` |
+| `span` | `Int?` | 否 | 可选 Bento 跨列宽度（`1...3`，v2.8+），在 3 列主窗 / 2 列弹层中实现不对称宽卡 |
 | `state` | `PluginUIActivityState?` | 否 | 可选声明式运行态（`"idle" \| "running" \| "done"`，见 §3.3.2，需宿主广播 `ui.activityState`）；`running` 在卡片左上图标位渲染原生旋转指示器，`done` 渲染完成确认态；未知值降级为 `nil` |
 
 > 中间可视化区先看 `visual.form`：显式声明时按声明渲染，并压过 `rings` / `miniBars` / `sparkline`。未声明 `visual` 时沿用缺省顺序 **`rings`（1–4 项） > `miniBars`（≥2 项） > `sparkline`（≥2 项） > `progress`（连续细轨）**。形态由插件选择，宿主不再为某个字段指定唯一造型，也不会静默丢弃插件显式给出的可视化。
 
-#### 3.1.1 `visual`：单标量测度形态词汇表（`ui.visual`）
+#### 3.1.1 `visual`：松散约束下的插件图表自主权词汇表（`ui.visual` / `ui.chartStyles` / `ui.chartRawScale`）
 
-`progress` 只表达比例，不表达造型。插件用 `visual` 在宿主提供的形态中选择，宿主仍拥有全部像素与语义色：
+自 `v2.8.0` 起，基座仅守住安全防爆、主题色板和谐、原生工艺下限与窄视口不丢数据 4 条好约束，将数据量纲、图形变体与构图选择权全面下放给插件：
 
-| `visual.form` | 宿主渲染 | 适用 |
+| 字段 | 可选值 / 类型 | 宿主缺省与说明 |
 |---|---|---|
-| 缺省 / 未知值 | **连续比例细轨**（凹槽底轨 + 单色填充，`3–5pt`） | 连续量：CPU / 内存 / 磁盘 / 缓存命中率 |
-| `"segments"` | 分段 LED 电平条，段数由 `visual.segments` 决定 | 有「格」含义的额度与配额 |
-| `"ring"` | 单值 12 刻度精密环形表盘 | 单周期额度、单值达成率 |
-| `"readout"` | 不画图形，仅保留读数 | 只需数值即可判断的指标 |
+| `form` | `"track"` / `"segments"` / `"ring"` / `"readout"` / `"wash"` | 缺省连续刻度细轨；`"wash"` 为列表行整行微浸润背景占比条（v2.8+） |
+| `segments` | `Int`（`4...48`）或 `"auto"` | 未声明或 `"auto"` 时按容器宽度自适应硬件 LED 晶格密度；显式整数 clamp 至 `4...48` |
+| `dialStyle` | `"arc270"` / `"ring360"` | 缺省 **`"arc270"`**（270° 机械仪表弧，圆心嵌字 + 内圈刻度冠）；插件可自选 `"ring360"`（360° 中心嵌字环） |
+| `barStyle` | `"skyline"` / `"capsules"` / `"ranked"` | 缺省 **`"skyline"`**（干净天际线 + 1pt 零基线）；可选 `"capsules"`（轻槽刻度）或 `"ranked"`（水平排行微浸润） |
+| `curveStyle` | `"smooth"` / `"step"` / `"linear"` | 缺省 **`"smooth"`**（Monotone Cubic Hermite 保形样条，绝不超调）；可选 `"step"` 或 `"linear"` |
+| `traceLayout` | `"overlay"` / `"mirror"` | 缺省 `"overlay"`（实线主轨 + 虚线次轨）；`"mirror"` 为中轴零线上下双向镜像示波器（`ui.mirrorTrace`） |
+| `cardLayout` | `"stacked"` / `"split"` | 单环卡默认 **`"split"`**（左读数 + 右表盘，消除死白）；其他卡片默认 `"stacked"`，插件可自由指定 `"split"` |
+| `series` / `secondarySeries` | `"series1"`…`"series6"` | 主题联动 6 槽图表色板（替代手写 RGB，换肤零破皮） |
+| `scale` | `PluginUIChartScale?` | `{ mode: "raw" \| "normalized", unit?, min?, max?, benchmark?, benchmarkLabel?, labels? }`（`ui.chartRawScale`） |
+| `showGrid` / `showTicks` / `showBenchmark` / `thermalGradient` / `interactiveProbe` | `Bool?` | 按需开关水平参考线、四分位/表盘刻度、均值基准线、VU 高负载热区渐变与 0-RPC 悬停探针 |
+| `showsValue` | `Bool?` | 覆盖宿主「有 `rings` 且值为纯百分比时隐藏顶部大字」的缺省判断 |
 
-- `segments`：整数，解码自动 clamp 至 `4...24`，缺省 `16`。
-- `showsValue`：`Bool?`。覆盖宿主「有 `rings` 且值为纯百分比时隐藏顶部大字」的缺省判断；未声明时维持缺省行为。
-- **兜底**：未知 `form`、错误 JSON 类型一律降级为「未声明」，**不会**导致该块解码失败；`visual` 与 `unit` 均为可选，缺省组合的渲染结果与历史版本一致，旧宿主会忽略这些未知键。
-- **行与 hero**：`list` 行只有 `track` / `readout` 两种有效形态，其余取值按细轨降级（行高不足，分段与环形不可读）；`hero` 额外支持 `visual` / `unit` 两个可选键，`progress` 缺省渲染为细轨。
+- **前向兼容兜底**：所有字段均可选；未知枚举或错误 JSON 类型按字段静默降级为缺省，**绝不**导致整块被丢弃。
 
 ### 3.2 `type: "list"`（支持单行紧凑列表）
 
@@ -208,8 +218,8 @@
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `id` | `String` | 是 | 块唯一 ID（刷新前后保持稳定） |
-| `title` | `String` | 是 | 顶部区段标签（`12.5pt Medium`） |
-| `value` | `String` | 是 | 核心大号等宽读数（`25pt Semibold`） |
+| `title` | `String` | 是 | 顶部区段标签（`13pt Medium`） |
+| `value` | `String` | 是 | 核心大号等宽读数（`24pt Semibold`） |
 | `unit` | `String?` | 否 | 显式单位（≤ 12 字符）。命中 `value` 尾部时自动做光学值/单位拆分（尾随带空格保留间隔，紧贴如 `%`/`°C` 保持紧密）；未声明或未命中时按宿主内置词表拆分（`MB/s`、`KB/s`、`GB/s`、`B/s`、`tok/s`、`RPM`、`TB`、`GB`、`MB`、`KB`、`W`、`ms`、`积分`、`pts`、`Token`、`tokens`、`°C`、`%`；含 `·` 或非 `/s` 斜杠的复合读数保持整串不拆） |
 | `subtitle` | `String?` | 否 | 底部补充说明文字（支持自动换行） |
 | `progress` | `Double?` | 否 | 单标量比例（自动 clamp 至 `0...1`） |
@@ -233,16 +243,18 @@
 
 #### 3.3.3 其他内置块与交互原语
 
-- `type: "bars"`：独立多核心竖向切削矩形 VU 柱阵（最多 32 项，带底部等宽核心标签与悬浮读数）。
+- `type: "bars"`：独立精密柱图块（v2.8 上限放宽至 **120 项**，支持 90 天趋势自动抽稀 X 轴；支持可选 `visual` / `scale`，单项支持 `fraction` 或原始 `value`、`highlight` 与 `series`，内置 0-RPC 悬停准星与均值参考线）。
+- `type: "composition"`（`ui.composition`，v2.8+）：堆叠构成条（`{ id, title?, subtitle?, totalText?, segments: [{ id, label, value, valueText?, detail?, tone?, series? }], visual? }`，最多 12 段），内置分段条与图例双向悬停联动高亮。
+- `type: "heatmap"`（`ui.heatmap`，v2.8+）：单色 4 阶活动热力矩阵（`{ id, title?, subtitle?, summary?, cells: [{ id, label?, date?, value, valueText?, level? }], columns?, rows?, visual? }`，最多 371 格 / 53 周），窄弹层自动裁保最近周数，内置 0-RPC 格子悬停探针。
 - `type: "callout"` / `"actions"` / `"empty"`：语义提醒条、操作按钮栏（当 `actions` 含唯一 `primary` 与同排 `quiet` 且无图标/表单/文件选择时自动渲染为单选分段轨）与标准空态。
-- `PluginUIAction.form`：原生弹窗表单（支持 `text` / `secret`（原生安全输入框）/ `multiline` / `toggle` / `choice` / `file`（含原生 `NSOpenPanel` 文件浏览按钮，需宿主广播 `ui.filePicker`），最多 12 字段）。
+- `PluginUIAction.form`：基座统一 Direction A 原生表单（支持 `text` / `secret`（内置密码显隐切换与关闭自动清空）/ `multiline` / `toggle` / `choice` / `file`（含原生 `NSOpenPanel` 文件浏览按钮，需宿主广播 `ui.filePicker`），最多 12 字段）。
 - `PluginUIAction.filePicker`：用户显式点击按钮时由宿主直接调起原生 `NSOpenPanel`（`{ title, prompt?, allowsMultipleSelection?, canChooseDirectories?, allowedExtensions? }`，需宿主广播 `ui.filePicker`），零 RPC 超时风险；用户选定后宿主将 `payload.paths: [String]` 透传至 `page.action`（取消则不发送）。
 - `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行，适配窄窗口多按钮对齐。
-- **380pt 弹层定量高度预算**：详见 [plugin-visual-spec.md §5.1](./plugin-visual-spec.md#51-v27x-380pt-弹层一屏直读定量高度预算)。
+- **380pt 弹层定量高度预算**：详见 [plugin-visual-spec.md §6.1](./plugin-visual-spec.md#61-380pt-弹层物理预算appkit-单层表面)。
 
 ### 3.4 `manifest.optionsSchema` 极简配置与宿主渐进呈现规范
 
-- **零配置优先（建议 0 项，硬上限 ≤ 2 项）**：当 `optionsSchema` 为空时，宿主在插件主页面顶栏与插件中心卡片菜单中**自动隐藏设置入口**；仅当 `optionsSchema` 非空时，宿主在主页面顶栏展示 1 枚直达偏好图标按钮，并在插件卡片 `⋯` 菜单中保留「偏好设置…」。
+- **零配置优先（建议 0 项，硬上限 ≤ 2 项）**：当 `optionsSchema` 为空时，宿主在插件主页面顶栏与插件管理卡片菜单中**自动隐藏设置入口**；仅当 `optionsSchema` 非空时，宿主在主页面顶栏展示 1 枚直达偏好图标按钮，并在插件卡片 `⋯` 菜单中保留「偏好设置…」。
 - **禁止项**：严禁在 `optionsSchema` 暴露轮询/采样秒数（由插件内部自适应节流）、与页面实时切换重复的默认项（如默认周期/默认排序，应直接通过 `host.storage` 持久化上次选择），或超过 1 个的同类碎片提醒/探测开关（详见 [plugin-visual-spec.md](./plugin-visual-spec.md) 第 4.1 节）。
 - **运维入口由宿主托管**：日志查看、进程重启、权限与 SHA-256 校验、本地目录热重载均由宿主默认收敛至 `⌥ Option` 渐进层或故障横幅就地恢复，插件不得在声明式页面中重复自建。
 

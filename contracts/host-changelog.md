@@ -24,8 +24,79 @@
 | 深度主题插件化与双管理架构（`theme-spec.md` v1） | 左侧「插件管理 + 主题管理」，主题包扩展 `--aibro-radius` / `--aibro-font-family` / `--aibro-material` | `v2.2.0` | 插件协议仍为 v1（现有插件零改动，自动随深度主题换肤） |
 | 声明式运行/完成态微动效与定时错槽判定 | `ui.activityState`（`state: "idle" \| "running" \| "done"`）、`host.schedule.list` `lastFiredAt` / `missedSlots`、`PluginMenuBarTone` 兼容 `success` | `v2.7.1` | 协议仍为 v1；旧宿主自动忽略 `state`，兼容旧宿主时菜单栏 `tone` 仍建议发送 `healthy` |
 | `webApp` 划词/剪贴板送译、双语入口、深度主题变量与原生容错 | `manifest.webApp.textQuery`（`textQueryTemplate` / `textQueryTemplateEn`）、`manifest.webApp.locale`（`urlEn`）、`ui.webView.surfaceContext`（`data-aibro-surface` / `data-aibro-pinned` / 19 变量 / 毛玻璃透明） | `v2.7.2` | 协议仍为 v1；旧宿主忽略新增可选字段并沿用 `url` |
+| 松散好约束、全套精密图表引擎、原始量纲、6 槽色板与 3 类新原语 | `ui.chartStyles` / `ui.chartRawScale` / `ui.composition` / `ui.heatmap` / `ui.mirrorTrace`（`series1...series6`、270° 缺省机械表盘 + 360° 自选、`skyline/capsules/ranked`、`smooth/step/linear`、`split` / `span`、`wash` 行） | `v2.8.0` | 协议仍为 v1；现有插件零改动自动获得新图表渲染与 0-RPC 悬停探针；新增 `composition` / `heatmap` 块在旧宿主按未知块安全跳过 |
+| 视觉大方向规范、渲染层自动兜底、图表避让与平滑过渡 | `Contracts/plugin-visual-spec.md` 五条视觉母原则、`scripts/contracts.mjs lint-doc`、单环 `unit: "%"` 去重、长文本 `value` 自动降阶、WebView 进度细线与无闪切页 | `v2.8.1` | 协议仍为 v1；零破坏性变更，所有插件自动继承基座渲染兜底与更平滑的窗口/切页动效 |
+| 菜单栏选中频道悬停防盖灰与按钮单次绘制修复 | `AIBroButton.suppressesHoverBackdrop`、屏幕态单次背景/描边合成与 `PopoverChannelRail` 选中标签悬停保护 | `v2.8.2` | 协议仍为 v1；零破坏性变更，所有插件菜单栏页签与侧栏选中态自动生效 |
+| 全站四维度 UI 精修、8 档整数字阶、Bento 原地复用与 Direction A 表单 | `AIBroType` 8 档整数字阶（`20pt` 标题/`10pt` 底线）、全主题 `tertiaryText` WCAG AA、`AIBroFormControls`、`PluginBentoMetricsBlockView` 原地图表插值与 `KeyActivatableTableView` | `v2.9.0` | 协议仍为 v1；零破坏性变更，所有插件表单、Bento 图表刷新、列表键盘激活与双语报错自动受益 |
 
 ---
+
+## v2.9.0（2026-12-11）
+
+基于 `v2.8.2` 全站四维度深度审查完成一次到位 UI 精修与文档漂移根治（协议仍为 `v1`，100% 向后兼容全部现网插件，插件零改动即可自动受益）：
+
+- **字阶、对比度与主题渲染升级**：
+  - 确立 8 档整数级字阶（`24 / 20 / 18 / 14 / 13 / 12 / 11 / 10pt`，页面标题 `20pt Semibold`，彻底消除 `10.5/12.5/14.5/25pt` 半点数与 `< 10pt` 极小字），修复自定义字体多字重解析与数字字体家族继承；
+  - 全部 16 套内置/经典主题 `tertiaryText` 校准至 WCAG AA ≥ 4.5:1，第三方动态主题缺省 `tertiaryText` 由引擎自动按四表面对比度推导；`AIBroColor.*` 全面动态实时解析（含深浅模式均保持深色的 `scrim` / `shadow`），杜绝固定浅/深切换残色；主题圆角与描边宽度解除硬上限截断。
+- **插件声明式渲染、表单与网页微应用体验升级（插件零改动受益）**：
+  - `PluginDeclarativeBlocksView` 新增 `PluginBentoMetricsBlockView` 按 `block.id` / `item.id` 原地复用 Bento 卡片与图表，刷新时平滑保持 230ms 临界阻尼过渡与悬停探针状态；
+  - `PluginTable` 升级为 `KeyActivatableTableView` 支持 `Return`/`Space` 键盘触发、动态字号行高、`indentLevel > 0` `1pt` 树脊线与 `running → done` 原生完成动效；**弹层内 `list` 块彻底取消 9 行截断与嵌套内部滚动条（全弹层单一外层悬浮细滚动条 `.overlay`）**，声明式弹层最大高度从 `620pt` 放宽至 **`820pt`（并自动随屏幕 `visibleFrame.height - 24` 适配）**，点击「展开」时整窗顺滑下拉告别双下滑栏；`PluginMeasureVisualResolver.isDescriptiveTextValue` 豁免 `tokens/pts/left/ago/days/hrs/mins/secs/把/个/Key` 量词；
+  - `PluginActionFormSheet` 全面升级为统一 Direction A 表单原语（`AIBroTextField` 含安全密码框显隐眼键与关闭自动清空、`AIBroTextEditor`、`AIBroSelectButton`）；
+  - `PluginWebViewHost` 持久化顶栏控件与平滑 `CALayer` 进度细线，修复 `estimatedProgress` 每次回调拆毁重绘工具栏与旋转指示器的 P0 闪烁，并统一底栏与顶栏微栏防重复按钮逻辑。
+- **临界阻尼动效与全站交互细节精修**：
+  - 修复 `AIBroSwitch` / `AIBroChoiceBar` 无效弹簧并升级为真临界阻尼 `CASpringAnimation`（$\zeta = 1.0, \le 290\text{ms}$）；侧栏新增持久化滑行选中胶囊与 Top-5 平滑披露（`展开其余 N 项`）；`PopoverChannelRail` 按钮与胶囊同弹簧同步；`MenuBarController` 锁定入场期间 `intendedTargetMaxY` 顶边锚点并为离轨悬浮态增加底边防裁切；
+  - `PluginsPage` 启用按插件 ID 派生的低饱和工业识别色槽（`AIBroServiceHue`，侧栏保持单色）；`MenuBarStudioView` 支持整行拖拽与右键上下移；全站错误提示统一遵循 `AIBroLocalizedError` 通俗双语规范。
+
+## v2.8.2（2026-12-11）
+
+修复菜单栏弹层顶部已选中信号橙插件名称在鼠标悬停时被灰色悬停底色覆盖的视觉缺陷，以及 `AIBroButton` 屏幕态半透明背景双重叠色问题（协议仍为 `v1`，100% 向后兼容全部现网插件）：
+
+- **`AIBroButton` 悬停抑制与单次绘制修复**：新增 `suppressesHoverBackdrop` 属性与离窗清悬停（`viewDidMoveToWindow`），并避免在屏幕 GPU 渲染态同时通过 `layer.backgroundColor` 与 `draw(_:)` 双重叠加半透明底色和 `0.5pt` 描边（离屏 `cacheDisplay` 仍保持 1:1 自绘）。
+- **菜单栏弹层频道轨与折叠侧栏临时激活行修复**：`PopoverChannelRail` 对当前已选中信号橙标签开启 `suppressesHoverBackdrop`，光标移至顶部选中插件名称上时保持纯粹信号橙胶囊不再盖灰；同步保护 `RootView` 收起态侧栏临时激活行，避免在共享选中胶囊内叠加异色悬停块。
+
+## v2.8.1（2026-12-11）
+
+确立面向全插件生态的 **5 条视觉大方向母原则**，并由基座渲染层自动兜底、补齐 CLI 软性体检，同时集中修复 `v2.8.0` 真机全页审计中发现的图表碰撞、切换动画竞态、WebView 白屏与留白失衡（协议仍为 `v1`，100% 向后兼容全部现网插件）：
+
+- **视觉大方向规范重写与软性体检 CLI**：
+  - 重写 `Contracts/plugin-visual-spec.md`，以「一页一焦点、同行同量级、信号同向与安静底色、动作归位不悬空、双画布严格分工」5 条大方向原则统领全生态插件排版，清除过时口径；
+  - 新增 `node scripts/contracts.mjs lint-doc <file.json|-> [--surface popover|page] [--json]` 软性视觉体检工具，自动提示长文本抢占 `value`、同行高图/纯字混排、红标配绿环极性冲突、单环 `span > 1`、孤立悬浮动作与弹层超高等问题。
+- **基座渲染层自动视觉兜底（插件零改动即可受益）**：
+  - `PluginMeasureVisualResolver.isPurePercentageReadout` 补齐 `unit == "%"` 拆分识别，单环 `rings`（`rings.count == 1`）支持 `cardLayout: "split"` 左数右环构图，修复 `value: "87", unit: "%"` 与 `rings` 并存时重复打印双百分比并撑高卡片的问题；
+  - 新增 `isDescriptiveTextValue` 启发式降阶：当 `value` 含 ≥4 个非数字/非货币文字（如「不支持查额」）时自动降为克制状态字号；
+  - `AIBroBarChartView` 增加均值参考线与 50%/100% 刻度标签碰撞避让及自适应右槽宽；`AIBroTraceChartView` 仅在 `raw`/`mirror` 模式下预留右轴（消除无右轴 46pt 空隙）并扩大右轴起点至实时圆点外缘防压字；`AIBroCompositionView` 在宽窗（≥680pt）支持 5 列与 6 段 3×2 对称消除孤儿行；`AIBroGauge(.track)` 四分刻度移至填充上层保持可见；
+  - `PluginRowCell` `wash` 行补齐 `8pt` 左内距并支持左侧单行标题独立垂直居中，列表行尾无图标 `.quiet` 短操作（如「盯盘」）补齐轻量按钮描边；紧凑弹层 2–3 按钮 `actions` 条自动等宽齐平。
+- **WebView 揭幕、弹层原子缩放与全站切换动效打磨**：
+  - `PluginWebViewSession` 取消 550ms 盲揭幕，改在 `didCommit`/`didFinish` 揭幕并新增 `2pt` 信号橙顶部实时进度条，居中显示加载占位，主窗 `sync()` 改判 `!window.isMiniaturized` 避免被局部遮挡时退回占位；
+  - `MenuBarController` 新增原子 `updatePanelSize(width:height:)` 锚定顶边消除宽高双动画竞态与 `y` 跳动，切入 WebView 频道不再主动抢占系统前台焦点；`PopoverChannelRail` 在 9 插件紧凑轨下改为原位复用按钮并联动弹簧动画，底栏预留缩放手柄边距，正文切页增加 110ms 轻柔淡入；
+  - `RootView` 引入 4 页轻量缓存与「先首帧布局再淡入」消除主窗切页空画布闪烁，补齐 `⌘K` 打开/关闭动效与行高整数对齐+底部渐隐，侧栏收起态临时项 `📌` 收纳进选中胶囊内并保持严格左对齐；`PluginsPage`/`ThemesPage` 固定顶部切换轨避免重挂载打断滑块动效，`PluginsPage` 对零进程 `webApp` 显示「微应用已就绪」；`SettingsPage` 持久化顶部外观条消除 1Hz 重建并为 `MiniThemeDot` 补齐稳定的 `FlippedView` 无障碍树与 `accessibilityPerformPress()`，`MenuBarStudioView` 补齐左列表底缘渐隐并与模拟顶栏首项默认同步。
+
+## v2.8.0（2026-12-11）
+
+基座确立「**只守松散的好约束，把数据、图形造型、构图与密度选择权下放给插件**」原则，完成全套 AppKit / CoreGraphics 精密图表引擎重构与声明式协议松绑扩容（协议仍为 `v1`，100% 向后兼容全部现网插件，现网插件零改动即可自动升级）：
+
+- **基座只守 4 条松散好约束 + 新增 6 槽主题图表色板（`ui.chartStyles`）**：
+  - 基座仅守住「安全隔离与帧防爆」「主题和谐（5 语义 `tone` + 6 槽 `series1...series6`）」「原生 120fps 工艺与无障碍下限」「窄视口自动抽稀不丢数据」；不再替插件限制图形造型与卡内构图；
+  - `PluginUIVisual` 开放 `dialStyle`（缺省 `arc270` 270° 机械仪表弧，可选 `ring360` 360° 嵌字环）、`barStyle`（缺省 `skyline` 天际线，可选 `capsules` / `ranked`）、`curveStyle`（缺省 `smooth` 单调保形三次样条，可选 `step` / `linear`）、`cardLayout`（`stacked` / `split` 左数右图，单环卡默认 `split`）、`series` / `secondarySeries`、`showGrid` / `showTicks` / `showBenchmark` / `thermalGradient` / `interactiveProbe`；
+  - `PluginUIMetricItem` 新增可选 `span`（`1...3`）支持不对称 Bento 宽卡，`PluginUIRowItem` 新增 `visual.form: "wash"` 支持整行微浸润排行条。
+- **解除强制归一化与过紧数据上限（`ui.chartRawScale`）**：
+  - 新增 `PluginUIChartScale`（`mode: "raw" | "normalized"`、`unit`、`min`、`max`、`benchmark`、`benchmarkLabel`、`labels`）；开启 `raw` 模式后 `sparkline` / `sparklineSecondary` 保留原始真值并放宽至最多 `240` 点，宿主自动绘制真实 Y 轴标尺、窄幅防过山车保护与时间锚点（未声明时 100% 沿用旧版 `0...1` 兼容行为）；
+  - `bars` 上限从 `32` 放宽至 `120` 项（支持 90 天趋势按月抽稀 X 轴），`PluginUIBarItem` 新增可选 `value`（`rawValue`）、`highlight` 与 `series`；`segments` 放宽至 `4...48` 并支持 `"segments": "auto"` 按容器宽度自适应 LED 晶格密度。
+- **新增 3 类高阶图表原语（`ui.composition` / `ui.heatmap` / `ui.mirrorTrace`）**：
+  - `type: "composition"`：堆叠构成条（最多 12 段）+ 双向悬停高亮联动图例；
+  - `type: "heatmap"`：单色 4 阶精密活动热力矩阵（最多 371 格 / 53 周，窄弹层自动裁保最近周数清晰可读）；
+  - `visual.traceLayout: "mirror"`：中轴零线上下双向镜像示波器（适配上下行网速 / 磁盘读写）。
+- **原地复用阻尼动效、0-RPC 悬停探针与菜单栏微图升级**：
+  - `PluginDeclarativeBlocksView.apply()` 按 `block.id` 原地复用 `bars` / `hero` / `composition` / `heatmap` 视图并启用 `230ms` 临界阻尼插值（自动遵循 Reduce Motion，静止 0% CPU）；所有图表内置客户端 `NSTrackingArea` 悬停准星与实时读数回传顶栏；
+  - 菜单栏 `AIBroMark.dialImage` 真正渲染同心双弧（外弧主周期 + 内弧 `secondaryFraction`），`barImage` 升级为 5 格精密微 VU 电平条，新增 `sparkImage` 微示波折线渲染能力。
+
+## v2.7.3（2026-12-10）
+
+声明式 UI 交互热区与主窗口刷新可靠性修复（协议仍为 `v1`，完全向后兼容 `v2.7.2` 与全部现网插件，插件无需适配）：
+- **修复声明式单选分段轨热区缩水与 `AXRadioButton` 偏移**：插件返回唯一 `primary` + 其余 `quiet` 且无图标的 `type: "actions"` 块时，宿主改由支持等宽槽位与动态 `AXRadioButton` 子元素的 `AIBroChoiceBar` 渲染，使 380pt 弹层、主窗口与拖拽改宽后的视觉等分槽位、鼠标点击命中、`accessibilityHitTest` 与 `AXRadioButton` 坐标严格 1:1 对齐；文档未变化时选态自动回弹至权威状态，并修正禁用态橙色胶囊文字对比度。
+- **修复主窗口 `page.action` 与刷新结果在遮挡/非前台窗口下被静默扣留及并发乱序**：
+  - `RootView` 仅在主窗口真正关闭、隐藏（`orderOut`）或最小化时停用观察链，不再因临时被其他窗口遮挡或后台 `AXPress` 触发 `occlusionState` 变化而冻结插件正文更新；
+  - `page.action` 在发出 RPC 前分配单调请求令牌确保并发点击“最后一次胜出”，完成后同步递增 `popoverRevisions` 保证弹层与主窗口状态一致；等高文档切换强制触发布局与重绘。
 
 ## v2.7.2（2026-12-10）
 
