@@ -14,6 +14,7 @@ import (
 // All v2.8.0 visual enhancements are strictly gated behind these flags for seamless degradation
 // on v2.2.0–v2.7.3 hosts.
 type renderCapabilities struct {
+	instrument    bool
 	rings         bool
 	visual        bool
 	chartStyles   bool
@@ -23,6 +24,7 @@ type renderCapabilities struct {
 
 func (e *Engine) snapshotCapabilitiesLocked() renderCapabilities {
 	return renderCapabilities{
+		instrument:    e.hostCapabilities["ui.instrument"],
 		rings:         e.hostCapabilities["ui.rings"],
 		visual:        e.hostCapabilities["ui.visual"],
 		chartStyles:   e.hostCapabilities["ui.chartStyles"],

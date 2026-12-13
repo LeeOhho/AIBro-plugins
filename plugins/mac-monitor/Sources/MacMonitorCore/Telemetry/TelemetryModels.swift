@@ -572,6 +572,7 @@ public struct HostUICapabilities: Sendable, Equatable {
     public let supportsChartRawScale: Bool
     public let supportsComposition: Bool
     public let supportsMirrorTrace: Bool
+    public let supportsInstruments: Bool
     public let supportsActivityState: Bool
 
     public static let legacy = HostUICapabilities(
@@ -601,6 +602,7 @@ public struct HostUICapabilities: Sendable, Equatable {
         supportsChartRawScale: Bool = false,
         supportsComposition: Bool = false,
         supportsMirrorTrace: Bool = false,
+        supportsInstruments: Bool = false,
         supportsActivityState: Bool = false
     ) {
         self.supportsBarsBlock = supportsBarsBlock
@@ -609,6 +611,7 @@ public struct HostUICapabilities: Sendable, Equatable {
         self.supportsChartRawScale = supportsChartRawScale
         self.supportsComposition = supportsComposition
         self.supportsMirrorTrace = supportsMirrorTrace
+        self.supportsInstruments = supportsInstruments
         self.supportsActivityState = supportsActivityState
     }
 
@@ -623,6 +626,7 @@ public struct HostUICapabilities: Sendable, Equatable {
             supportsChartRawScale: caps.contains("ui.chartRawScale"),
             supportsComposition: caps.contains("ui.composition"),
             supportsMirrorTrace: caps.contains("ui.mirrorTrace"),
+            supportsInstruments: caps.contains("ui.instrument"),
             supportsActivityState: caps.contains("ui.activityState")
         )
     }

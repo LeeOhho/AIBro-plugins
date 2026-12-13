@@ -5,7 +5,7 @@
     "Host/Sources/AIBroDomain/PluginModels.swift",
     "Host/Resources/Info.plist"
   ],
-  "hostVersion": "3.0.0",
+  "hostVersion": "3.0.1",
   "pluginProtocol": {
     "version": 1,
     "maximumFrameBytes": 4194304,
@@ -27,6 +27,7 @@
       "ui.heatmap",
       "ui.mirrorTrace",
       "ui.linkedProbe",
+      "ui.instrument",
       "ui.webView",
       "ui.webView.surfaceContext",
       "host.secrets",
@@ -38,7 +39,8 @@
       "manifest.replaces",
       "manifest.webApp",
       "manifest.webApp.textQuery",
-      "manifest.webApp.locale"
+      "manifest.webApp.locale",
+      "manifest.webApp.examples"
     ],
     "methods": {
       "menuBarRender": "menubar.render",
@@ -77,9 +79,9 @@
     }
   },
   "documents": {
-    "plugin-protocol.md": "6d974aa07a564617a23903d54b48848e8880f0b321f1f184961d60a10f3329ef",
-    "plugin-visual-spec.md": "0bbfcccc453bb9a5bca3a0ccc177b895b4d3b9292012eeec1bdc2e4d021de985",
+    "plugin-protocol.md": "9f20eac180c6323ac3045034d03570807c7e417b25b9a991d5c4de75429259df",
+    "plugin-visual-spec.md": "5e6460fa65d434cd2b492ef218406938f679012ef55e4a59200c3d1c97924b13",
     "theme-spec.md": "18489924e64f8112d1e2da8f96d7cef5d6c7b3aa219045f37db4ab72cbe36f04",
-    "host-changelog.md": "d33fba99775a897ee5d8f0b77407a5f354224ff2cd2eedba0b366fbae0f2ed01"
+    "host-changelog.md": "2d809a121ffc2292e13316cf1d315d69f547bce5cce42049c1efbfc4cc6279db"
   }
 }

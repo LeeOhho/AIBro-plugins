@@ -3,10 +3,12 @@
   "id": "com.aibro.plugin.google-translate",
   "name": "谷歌翻译",
   "nameEn": "Google Translate",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "minHostVersion": "2.1.0",
-  "summary": "菜单栏与侧栏谷歌翻译，支持划词/剪贴板一键送译（⌘⇧V）、中英双语联动与深度主题自适应。",
-  "summaryEn": "Google Translate in menu bar and sidebar with ⌘⇧V clipboard & selection lookup, bilingual locale sync, and full theme adaptation.",
+  "category": "受控网页",
+  "categoryEn": "Isolated web app",
+  "summary": "先查离线例句，其他文字可选择发送到 Google 翻译。",
+  "summaryEn": "Browse offline examples, or choose to send text to Google Translate.",
   "icon": "character.book.closed",
   "runtime": {
     "kind": "webApp"
@@ -22,6 +24,8 @@
       "id": "google-translate",
       "title": "谷歌翻译",
       "titleEn": "Translate",
+      "compactTitle": "翻译",
+      "compactTitleEn": "Translate",
       "systemImage": "character.book.closed",
       "order": 60
     }
@@ -42,8 +46,19 @@
       "https://translate.google.com",
       "https://translate.google.com.hk"
     ],
-    "popoverWidth": 440,
+    "popoverWidth": 380,
     "popoverHeight": 380,
+    "examples": [
+      {"zh": "让每一次变化都清晰可见。", "en": "Make every change easy to see."},
+      {"zh": "把菜单栏选中的时刻带到主窗口。", "en": "Carry the selected time from the menu bar into the main window."},
+      {"zh": "今天下午三点见。", "en": "See you at three this afternoon."},
+      {"zh": "你好", "en": "Hello"},
+      {"zh": "谢谢", "en": "Thank you"},
+      {"zh": "工作助手", "en": "Work Assistant"},
+      {"zh": "早上好", "en": "Good morning"},
+      {"zh": "时间", "en": "Time"},
+      {"zh": "你好，世界！", "en": "Hello, world!"}
+    ],
     "userAgent": "desktop",
     "showsToolbar": false,
     "allowPin": true,

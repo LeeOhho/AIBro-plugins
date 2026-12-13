@@ -1,0 +1,57 @@
+import Foundation
+import Testing
+@testable import AITasksCore
+
+@Test func sessionInstrumentsRespectSelectionAndLifetime() throws {
+    let caps = HostCapabilities(rawList: ["ui.instrument"])
+    let phases: [AITaskPhase] = [.running,.running,.attention,.done,.done]
+    let labels = ["检查模型用量汇总","整理主题样式与字阶","更新依赖版本","检查本地环境","整理变更说明"]
+    let tools = ["Codex","Claude Code","Cursor","OpenCode","Codex"]
+    var snapshot = AITaskSnapshot(collectedAt: .now, tasks: phases.indices.map { i in
+        AITask(pid: Int32(1+i), toolName: tools[i], elapsedSeconds: 425-12*i, phase: phases[i],
+               project: "Hidden", title: labels[i], facts: TaskFacts(currentTool: i == 0 ? "test" : nil, stepCount: 5))
+    })
+    for i in 0..<80 {
+        let old = snapshot
+        for j in snapshot.tasks.indices {
+            let steps = Int((sin(Double(i*3+j*7)*0.11)+1)*2.3) + (i*7+j*3)%5
+            snapshot.tasks[j].facts.stepCount = (snapshot.tasks[j].facts.stepCount ?? 0) + steps
+        }
+        snapshot.tasks[0].facts.currentTool = ["Read", "Thinking", "Shell", "test"][i/20]
+        snapshot.tasks[1].facts.currentTool = ["Thinking", "Edit"][i/40]
+        snapshot.observe(after: old)
+    }
+    #expect(snapshot.activity.values.allSatisfy { $0.count == 66 })
+    for english in [false, true] {
+        let options = TaskOptions(showProject: false, english: english)
+        let suffix = english ? "-en" : ""
+        let page = TaskPresenter.pageDocument(snapshot: snapshot, options: options, capabilities: caps)
+        try capture("tasks"+suffix, page)
+        try capture("tasks-mini"+suffix, TaskPresenter.popoverDocument(snapshot: snapshot, options: options, capabilities: caps))
+        #expect(!String(decoding: try JSONSerialization.data(withJSONObject: page), as: UTF8.self).contains("Hidden"))
+        for filter in [TaskFilter.running, .attention, .done] {
+            let doc = TaskPresenter.pageDocument(snapshot: snapshot, options: options, capabilities: caps, filter: filter)
+            let blocks = try #require(doc["blocks"] as? [[String: Any]])
+            let list = try #require(blocks[1]["panel"] as? [String: Any])
+            #expect((list["items"] as? [[String: Any]])?.count == phases.filter { filter.matches($0) }.count)
+        }
+    }
+    var idle = AITaskSnapshot.empty
+    idle.observe(after: snapshot)
+    #expect(idle.activity.isEmpty)
+    #expect(snapshot.stages["pid-1"] == [.tool("Read"),.tool("Thinking"),.tool("Shell"),.tool("test")])
+    var next = snapshot
+    next.tasks[0].title = "New session"
+    next.tasks[0].facts.currentTool = "unknown-name"
+    next.observe(after: snapshot)
+    #expect(next.stages["pid-1"] == [.phase(.running)])
+    #expect(next.activity["pid-1"] == nil)
+}
+
+private func capture(_ key: String, _ document: [String: Any]) throws {
+    let bytes = try JSONSerialization.data(withJSONObject: document)
+    #expect(bytes.count < 4_194_304)
+    guard let path = ProcessInfo.processInfo.environment["AIBRO_REVIEW_DIR"] else { return }
+    let root = URL(fileURLWithPath: path, isDirectory: true)
+    try bytes.write(to: root.appendingPathComponent(key + ".json"), options: .atomic)
+}

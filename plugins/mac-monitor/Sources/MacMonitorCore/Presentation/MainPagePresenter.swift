@@ -19,6 +19,8 @@ extension MacMonitorPresenter {
         aiStorageExpanded: Bool = false,
         isUnloadingOllamaModels: Bool = false,
         isReclaimingOrphanMCPs: Bool = false,
+        environmentPage: EnvironmentPage = .system,
+        plan: [OptimizationStepKind] = [],
         now: Date = .now
     ) -> [String: Any] {
         let caps = hostCapabilities ?? HostUICapabilities(
@@ -151,6 +153,11 @@ extension MacMonitorPresenter {
                     "style": "secondary",
                 ],
             ])
+        }
+
+        if caps.supportsInstruments && environmentPage != .advanced {
+            return environmentDocument(snapshot, locale, optimization, updates, aiStorage, environmentPage,
+                                       plan: plan, compact: false, notices: blocks, now: now)
         }
 
         // ━━━ Layer 2: Live Compute & Process Cockpit ━━━
@@ -710,6 +717,12 @@ extension MacMonitorPresenter {
             ])
         }
 
+        if caps.supportsInstruments {
+            headerActions.insert(["id": "environment-system", "title": locale.text("返回", "Back"), "style": "quiet"], at: 0)
+            for i in headerActions.indices where headerActions[i]["id"] as? String == "optimize-now" {
+                headerActions[i]["id"] = "environment-progress"
+            }
+        }
         return [
             "title": localizedPluginName(locale),
             "subtitle": subtitleParts.joined(separator: " · "),

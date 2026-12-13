@@ -62,6 +62,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var hostVersion: String?
     private var hostCapabilities: Set<String> = []
     private var uiPrefsFileURL: URL?
+    private var environmentPage = EnvironmentPage.system
     private var updatesExpanded = false
     private var aiStorageExpanded = false
     private var isUnloadingOllamaModels = false
@@ -365,6 +366,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                     updates: updater.currentState(now: now),
                     displayPower: displayPower.currentState(now: now),
                     hostCapabilities: currentHostUICapabilities(),
+                    environmentPage: stateLock.withLock { environmentPage },
+                    aiStorage: aiStorage.currentState(now: now),
                     now: now
                 )
             )
@@ -407,6 +410,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                     aiStorageExpanded: currentAIStorageExpanded(),
                     isUnloadingOllamaModels: unloadingOllama,
                     isReclaimingOrphanMCPs: reclaimingMCP,
+                    environmentPage: stateLock.withLock { environmentPage },
+                    plan: visiblePlan(now: now),
                     now: now
                 )
             )
@@ -438,6 +443,12 @@ public final class MacMonitorServer: @unchecked Sendable {
             ensureTimerCadence(interval: currentOptions().refreshSeconds)
         }
 
+        if actionID.hasPrefix("environment-"), currentHostUICapabilities().supportsInstruments,
+           let page = EnvironmentPage(rawValue: String(actionID.dropFirst("environment-".count))) {
+            stateLock.withLock { environmentPage = page }
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+            return
+        }
         switch actionID {
         case "toggle-keep-awake":
             let result = displayPower.toggleKeepAwake(now: now)
@@ -745,6 +756,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "optimize-dismiss":
+            stateLock.withLock { if environmentPage == .progress { environmentPage = .system } }
             replaceOptimizationUIWorkItems([])
             optimizer.dismissBanner()
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
@@ -868,6 +880,11 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
     }
 
+    private func visiblePlan(now: Date) -> [OptimizationStepKind] {
+        guard stateLock.withLock({ environmentPage == .progress }) else { return [] }
+        return optimizer.plannedSteps(now: now)
+    }
+
     private func replyCurrentPageAndInvalidatePopover(reqID: Any?, now: Date) {
         let opts = currentOptions()
         let snap = currentSnapshot()
@@ -894,6 +911,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                 aiStorageExpanded: currentAIStorageExpanded(),
                 isUnloadingOllamaModels: unloadingOllama,
                 isReclaimingOrphanMCPs: reclaimingMCP,
+                environmentPage: stateLock.withLock { environmentPage },
+                plan: visiblePlan(now: now),
                 now: now
             )
         )

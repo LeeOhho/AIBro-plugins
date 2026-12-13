@@ -5,6 +5,7 @@ import Foundation
 // MARK: - Asynchronous Serial Optimization Coordinator (100% Passwordless, Cancellable, Honest & Transparent)
 
 public protocol SystemOptimizing: AnyObject, Sendable {
+    func plannedSteps(now: Date) -> [OptimizationStepKind]
     func configureDataDirectory(_ path: String?)
     func currentState(now: Date) -> OptimizationUIState
     func startIfEligible(
@@ -181,7 +182,7 @@ public final class SystemOptimizationCoordinator: SystemOptimizing, @unchecked S
         return .started
     }
 
-    private func plannedSteps(now: Date) -> [OptimizationStepKind] {
+    public func plannedSteps(now: Date) -> [OptimizationStepKind] {
         var steps: [OptimizationStepKind] = [
             .aiUpdaterResiduals,
             .browserAndElectronCaches,

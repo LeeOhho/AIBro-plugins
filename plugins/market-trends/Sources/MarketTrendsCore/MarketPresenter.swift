@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.0.4"
+    public static let pluginVersion = "1.1.0"
 
     // MARK: - Menu Bar Payload
 
@@ -102,8 +102,11 @@ public enum MarketPresenter {
         state: PersistedMarketState,
         options: MarketOptions,
         locale: MarketLocale,
-        now: Date = .now
+        now: Date = .now, instruments: Bool = false, selected: String? = nil
     ) -> [String: Any] {
+        if instruments {
+            return chartDocument(state, options, locale, selected, compact: true, source: "", initial: [])
+        }
         var blocks: [[String: Any]] = [
             rangeActionBar(selected: state.selectedRange, locale: locale, id: "market-popover-range"),
             goldHeroBlock(
@@ -181,7 +184,7 @@ public enum MarketPresenter {
         banner: MarketStatusBanner?,
         locale: MarketLocale,
         lastSyncAt: Date?,
-        now: Date = .now
+        now: Date = .now, instruments: Bool = false, editing: Bool = false, selected: String? = nil
     ) -> [String: Any] {
         let subtitle: String
         let sourceText = localizedSourceLabel(sourceLabel, locale: locale)
@@ -213,6 +216,13 @@ public enum MarketPresenter {
                     "style": "quiet",
                 ],
             ])
+        }
+
+        if instruments {
+            if !editing {
+                return chartDocument(state, options, locale, selected, compact: false, source: subtitle, initial: blocks)
+            }
+            return listEditor(state, options, locale, initial: blocks)
         }
 
         // Block 1: Sliding period selector (Intraday / 5D / 30D)
@@ -864,5 +874,132 @@ public enum MarketPresenter {
         }
 
         return nil
+    }
+}
+
+extension MarketPresenter {
+    private static func chartDocument(_ state: PersistedMarketState, _ options: MarketOptions, _ loc: MarketLocale,
+                                      _ selected: String?, compact: Bool, source: String, initial: [[String: Any]]) -> [String: Any] {
+        let range = state.selectedRange
+        var symbols = state.visibleCharts
+        let selectedID = symbols.first(where: { $0.id == selected })?.id ?? symbols.first?.id
+        if compact {
+            if let active = symbols.first(where: { $0.id == selected }), !symbols.prefix(4).contains(active) {
+                symbols[3] = active
+            }
+            symbols = Array(symbols.prefix(4))
+        }
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        formatter.groupingSize = 3
+        formatter.minimumFractionDigits = 2
+        formatter.maximumFractionDigits = 2
+        let limit = compact ? 96 : 256
+        let lines: [[String: Any]] = symbols.map { inst in
+            let q = state.cachedQuotes[inst.id]
+            let trend = state.cachedTrends[PersistedMarketState.trendKey(instrumentID: inst.id, range: range)]
+            let change = range == .intraday ? q?.changePercent ?? trend?.periodChangePercent : trend?.periodChangePercent
+            let price = q?.price ?? trend?.prices.last
+            let name = switch inst.market {
+            case .goldGlobal: loc.t("国际现货黄金", "Spot gold")
+            case .goldCN: loc.t("上金所黄金", "SGE gold")
+            default: inst.displayName(locale: loc)
+            }
+            var item: [String: Any] = [
+                "id": inst.id, "title": name, "subtitle": inst.symbol,
+                "selected": inst.id == selectedID,
+                "value": price.map { formatPrice($0, market: inst.market, compact: false) } ?? "—",
+                "tone": semanticTone(changePercent: change, convention: options.colorConvention),
+                "status": loc.t("当前周期暂无曲线，点选或刷新重试", "No series yet. Select a row or refresh to retry."),
+                "action": ["id": "inspect-series", "title": name, "payload": ["instrumentId": inst.id]] as [String: Any]
+            ]
+            item["detail"] = q?.quoteTimeText
+            item["badge"] = change.map { formatPercent($0, compact: false) }
+            guard let trend, !trend.prices.isEmpty else { return item }
+            let base = trend.referencePrice ?? trend.prices.first
+            let size = min(limit, trend.prices.count)
+            let labels = trend.sampleLabels
+            var points = [[String: Any]]()
+            for i in 0..<size {
+                // Keep actual observed pairs, including both endpoints. Do not synthesize ticks.
+                let k = i * (trend.prices.count-1) / max(1,size-1)
+                let price = trend.prices[k]
+                guard price.isFinite, price > 0, price < 1e24 else { continue }
+                var label = labels?.count == trend.prices.count ? labels?[k] ?? "" : ""
+                if label.isEmpty { label = "#\(k+1)" }
+                else if label.count == 4 && label.allSatisfy(\.isNumber) { label.insert(":", at: label.index(label.startIndex, offsetBy: 2)) }
+                else if range == .intraday && label.count >= 16 && label.contains(":") {
+                    label = String(label.dropFirst(11).prefix(5))
+                } else if label.count >= 10 && label.prefix(10).contains("-") {
+                    label = String(label.dropFirst(5).prefix(11))
+                }
+                let text = formatter.string(from: NSNumber(value: price)) ?? String(format: "%.2f", price)
+                var point: [String: Any] = ["label": String(label.prefix(20)), "amount": price, "text": inst.market.currencyPrefix+text]
+                if let base, base > 0 {
+                    let delta = (price/base-1)*100
+                    point["change"] = formatPercent(delta, compact: false)
+                    point["tone"] = semanticTone(changePercent: delta, convention: options.colorConvention)
+                }
+                points.append(point)
+            }
+            item["points"] = points
+            return item
+        }
+        var panel: [String: Any] = ["layout": "series", "items": lines]
+        var blocks = initial
+        var doc: [String: Any] = ["title": loc.t("投资趋势", "Market Trends")]
+        if !compact {
+            let title = loc.t("编辑自选","Edit watchlist")
+            let offered = state.chartOptions
+            let choices = offered.map { item -> [String:String] in
+                let name = item.market == .goldGlobal ? loc.t("国际现货黄金", "Spot gold") : item.displayName(locale: loc)
+                return ["value": item.id, "label": name, "caption": item.market == .goldGlobal ? "XAU / USD" : item.symbol]
+            }
+            let field: [String:Any] = ["key":"visible", "label":title, "kind":"multiChoice",
+                                       "choices":choices, "defaultValue":symbols.map(\.id), "required":true]
+            let form: [String:Any] = ["title":title, "submitTitle":loc.t("完成","Done"), "fields":[field]]
+            var edit: [String:Any] = ["id":"watchlist-visible", "title":title, "style":"quiet", "systemImage":"star",
+                                      "form":form, "payload":["offered":offered.map(\.id)]]
+            doc["headerActions"] = [edit]
+            edit["systemImage"] = "pencil"
+            edit["title"] = loc.t("编辑", "Edit")
+            panel["title"] = loc.t("自选行情","Watchlist")
+            panel["actions"] = [edit]
+            panel["choices"] = rangeActionBar(selected: range, locale: loc, id: "ranges")["items"]
+        }
+        blocks.append(["id":"market-series", "type":"instrument", "panel":panel])
+        if !compact {
+            let note = source + loc.t(" · 拖动折线查看采样读数", " · Drag the line to inspect samples")
+            let manage = ["id":"watchlist-edit", "title":loc.t("添加与管理","Manage symbols"), "style":"quiet", "systemImage":"plus"]
+            blocks.append(["type":"instrument","id":"market-note",
+                           "panel":["layout":"note","title":note,"systemImage":"clock","actions":[manage]] as [String:Any]])
+        }
+        doc["blocks"] = blocks
+        return doc
+    }
+
+    private static func listEditor(_ state: PersistedMarketState, _ options: MarketOptions, _ loc: MarketLocale,
+                                   initial: [[String: Any]]) -> [String: Any] {
+        let pinned = resolvePinnedInstrument(state: state, options: options)
+        var blocks = initial
+        let gold: [[String: Any]] = [CoreInstruments.xau, CoreInstruments.au9999].map { inst in
+            ["id":inst.id,"title":inst.displayName(locale: loc),"subtitle":inst.symbol,
+             "selected":state.goldMode.instrumentID == inst.id, "value": state.goldMode.instrumentID == inst.id ? "✓" : "",
+             "action":["id":"set-gold-"+inst.id,"title":inst.displayName(locale: loc)]]
+        }
+        blocks.append(["type":"instrument","id":"gold","panel":["layout":"rows","title":loc.t("黄金报价","Gold quote"),"items":gold] as [String: Any]])
+        if !state.watchlist.isEmpty {
+            let items: [[String: Any]] = state.watchlist.map { inst in
+                ["id":inst.id,"title":inst.displayName(locale: loc),"subtitle":inst.symbol,
+                 "value":pinned.id == inst.id ? loc.t("已置顶","Pinned") : "",
+                 "action":manageWatchlistAction(instrument: inst, isPinned: pinned.id == inst.id, locale: loc)]
+            }
+            blocks.append(["type":"instrument","id":"watch","panel":["layout":"rows","title":loc.t("自选股票","Watchlist"),"items":items] as [String: Any]])
+        }
+        return ["title":loc.t("添加与管理","Manage symbols"),
+                "headerActions":[["id":"watchlist-close","title":loc.t("完成","Done"),"style":"quiet"],addWatchlistAction(locale: loc, style:"primary")],
+                "blocks":blocks]
     }
 }

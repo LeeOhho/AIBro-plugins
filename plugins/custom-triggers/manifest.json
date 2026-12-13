@@ -3,10 +3,12 @@
   "id": "com.aibro.plugin.custom-triggers",
   "name": "自定义触发",
   "nameEn": "Custom Triggers",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "minHostVersion": "1.2.4",
-  "summary": "一键或自动触发本地脚本、.app 应用、文件/文件夹、Shell 命令、网址与 Apple 快捷指令，支持定时、Cron、唤醒、启动及文件变更触发。",
-  "summaryEn": "Trigger local scripts, .app apps, files/folders, shell commands, URLs, and Apple Shortcuts in 1 click or via schedules, cron, wake, launch, and file changes.",
+  "category": "本地执行",
+  "categoryEn": "Local actions",
+  "summary": "把常用动作放在手边，也能按时间触发。",
+  "summaryEn": "Keep local actions close at hand. Launch them manually or on a schedule.",
   "icon": "bolt",
   "runtime": {
     "kind": "executable",
@@ -28,8 +30,10 @@
       "id": "custom-triggers",
       "title": "自定义触发",
       "titleEn": "Custom Triggers",
+      "compactTitle": "触发",
+      "compactTitleEn": "Triggers",
       "systemImage": "bolt",
-      "order": 32
+      "order": 65
     }
   },
   "permissions": [

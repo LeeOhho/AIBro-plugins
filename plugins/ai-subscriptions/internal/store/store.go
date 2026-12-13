@@ -116,13 +116,13 @@ type ProviderRecord struct {
 
 // CodexSnapshot caches the latest read-only official Codex quota result.
 type CodexSnapshot struct {
-	Status          string    `json:"status"` // idle | available | freePlan | signedOut | applicationMissing | unavailable
-	MaskedEmail     string    `json:"maskedEmail,omitempty"`
-	PlanType        string    `json:"planType,omitempty"` // free | go | plus | pro | team | business | enterprise | edu
-	FiveHourPercent *float64  `json:"fiveHourPercent,omitempty"`
-	SevenDayPercent *float64  `json:"sevenDayPercent,omitempty"`
-	FiveHourResetAt string    `json:"fiveHourResetAt,omitempty"`
-	SevenDayResetAt string    `json:"sevenDayResetAt,omitempty"`
+	Status            string    `json:"status"` // idle | available | freePlan | signedOut | applicationMissing | unavailable
+	MaskedEmail       string    `json:"maskedEmail,omitempty"`
+	PlanType          string    `json:"planType,omitempty"` // free | go | plus | pro | team | business | enterprise | edu
+	FiveHourPercent   *float64  `json:"fiveHourPercent,omitempty"`
+	SevenDayPercent   *float64  `json:"sevenDayPercent,omitempty"`
+	FiveHourResetAt   string    `json:"fiveHourResetAt,omitempty"`
+	SevenDayResetAt   string    `json:"sevenDayResetAt,omitempty"`
 	LastCheckedAt     string    `json:"lastCheckedAt,omitempty"`
 	HistoryFiveHour   []float64 `json:"historyFiveHour,omitempty"`
 	HistoryFiveHourAt []string  `json:"historyFiveHourAt,omitempty"`
@@ -163,6 +163,8 @@ type State struct {
 	LocalSubs         []LocalSubSnapshot `json:"localSubs,omitempty"`
 	Providers         []ProviderRecord   `json:"providers"`
 	Focus             FocusTarget        `json:"focus"`
+	QuotaThreshold    int                `json:"quotaThreshold,omitempty"`
+	MuteQuotaAlerts   bool               `json:"muteQuotaAlerts,omitempty"`
 	PageFilter        string             `json:"pageFilter,omitempty"` // "" (all) | attention | periodic | balance
 }
 

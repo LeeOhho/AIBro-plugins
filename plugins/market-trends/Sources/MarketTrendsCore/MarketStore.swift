@@ -50,8 +50,27 @@ public final class MarketStore: @unchecked Sendable {
         flushIfDirty(force: true)
     }
 
+    @discardableResult
+    func setVisibleCharts(_ ids: [String], offered: [String]) -> Bool {
+        let known = state.chartOptions.map(\.id)
+        let visible = Set(ids)
+        guard offered == known, !ids.isEmpty, visible.count == ids.count,
+              visible.isSubset(of: known) else { return false }
+        let hidden = known.filter { !visible.contains($0) }
+        let old = state.hiddenChartIDs
+        state.hiddenChartIDs = hidden.isEmpty ? nil : hidden
+        isDirty = true
+        flushIfDirty(force: true)
+        if fileURL != nil && isDirty {
+            state.hiddenChartIDs = old
+            return false
+        }
+        return true
+    }
+
     public func setGoldMode(_ mode: GoldQuoteMode) {
         guard state.goldMode != mode else { return }
+        state.hiddenChartIDs?.removeAll { $0 == CoreInstruments.xau.id || $0 == CoreInstruments.au9999.id }
         state.goldMode = mode
         isDirty = true
         flushIfDirty(force: true)
@@ -91,6 +110,7 @@ public final class MarketStore: @unchecked Sendable {
         if state.pinnedSymbolOverride == id {
             state.pinnedSymbolOverride = nil
         }
+        state.hiddenChartIDs?.removeAll { $0 == id }
         state.cachedQuotes.removeValue(forKey: id)
         for range in MarketRange.allCases {
             state.cachedTrends.removeValue(forKey: PersistedMarketState.trendKey(instrumentID: id, range: range))

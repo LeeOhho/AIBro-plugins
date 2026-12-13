@@ -318,6 +318,7 @@ public struct MarketTrendSeries: Codable, Sendable, Equatable {
     public let instrumentID: String
     public let range: MarketRange
     public let prices: [Double]
+    public let sampleLabels: [String]?
     public let referencePrice: Double?
     public let periodHigh: Double?
     public let periodLow: Double?
@@ -328,6 +329,7 @@ public struct MarketTrendSeries: Codable, Sendable, Equatable {
         instrumentID: String,
         range: MarketRange,
         prices: [Double],
+        sampleLabels: [String]? = nil,
         referencePrice: Double?,
         periodHigh: Double? = nil,
         periodLow: Double? = nil,
@@ -337,6 +339,7 @@ public struct MarketTrendSeries: Codable, Sendable, Equatable {
         self.instrumentID = instrumentID
         self.range = range
         self.prices = prices
+        self.sampleLabels = sampleLabels?.count == prices.count ? sampleLabels : nil
         self.referencePrice = referencePrice
         self.periodHigh = periodHigh ?? prices.max()
         self.periodLow = periodLow ?? prices.min()
@@ -380,6 +383,21 @@ public struct PersistedMarketState: Codable, Sendable, Equatable {
     public var goldMode: GoldQuoteMode
     public var pinnedSymbolOverride: String?
     public var watchlist: [MarketInstrument]
+    /// Page and popover visibility is independent of subscriptions and menu bar pinning.
+    public var hiddenChartIDs: [String]?
+
+    var chartOptions: [MarketInstrument] {
+        let gold = goldMode == .xau ? CoreInstruments.xau : CoreInstruments.au9999
+        var seen = Set<String>()
+        return ([gold] + CoreInstruments.allIndices + watchlist.prefix(30)).filter { seen.insert($0.id).inserted }
+    }
+
+    var visibleCharts: [MarketInstrument] {
+        let options = chartOptions
+        let hidden = Set(hiddenChartIDs ?? [])
+        let visible = options.filter { !hidden.contains($0.id) }
+        return visible.isEmpty ? options : visible
+    }
     public var cachedQuotes: [String: MarketQuote]
     public var cachedTrends: [String: MarketTrendSeries]
 

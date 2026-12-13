@@ -43,8 +43,16 @@ struct UsageProbeData: Sendable {
 
     private func breakdown(_ summary: UsageDashboardSummary, english: Bool) -> ([[String: Any]], [[String: Any]]) {
         let sources = summary.tools.map(\.source).filter { summary.sourceFilter == nil || $0 == summary.sourceFilter }
+        func symbol(_ source: UsageSource) -> String {
+            switch source {
+            case .codex: "chevron.left.forwardslash.chevron.right"
+            case .claudeCode: "sun.max.fill"
+            case .opencode: "rectangle.split.2x1"
+            default: UsageDeclarativePresenter.toolSymbol(for:source)
+            }
+        }
         let members = sources.map { ["id": $0.rawValue, "title": $0.title,
-                                     "symbol": UsageDeclarativePresenter.toolSymbol(for: $0)] }
+                                     "symbol": symbol($0)] }
         let maxModels = min(64, 512 / max(1, sources.count))
         let grouped = summary.models.count > maxModels
         let models = summary.models.prefix(grouped ? maxModels - 1 : maxModels).map(\.model)

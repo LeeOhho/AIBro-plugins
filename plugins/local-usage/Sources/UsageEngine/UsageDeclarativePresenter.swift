@@ -33,6 +33,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
     public var supportsComposition: Bool
     public var supportsFiveColumnComposition: Bool
     public var supportsHeatmap: Bool
+    public var supportsInspector: Bool
     public var supportsMirrorTrace: Bool
 
     public init(
@@ -43,6 +44,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
         supportsComposition: Bool = true,
         supportsFiveColumnComposition: Bool = true,
         supportsHeatmap: Bool = true,
+        supportsInspector: Bool = false,
         supportsMirrorTrace: Bool = true
     ) {
         self.supportsBarsBlock = supportsBarsBlock
@@ -52,6 +54,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
         self.supportsComposition = supportsComposition
         self.supportsFiveColumnComposition = supportsFiveColumnComposition
         self.supportsHeatmap = supportsHeatmap
+        self.supportsInspector = supportsInspector
         self.supportsMirrorTrace = supportsMirrorTrace
     }
 
@@ -78,6 +81,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
             supportsFiveColumnComposition: hostCapabilities.contains("ui.composition")
                 && UsageDeclarativePresenter.isHostVersionAtLeast(hostVersion, major: 2, minor: 8, patch: 1),
             supportsHeatmap: hostCapabilities.contains("ui.heatmap"),
+            supportsInspector: hostCapabilities.contains("ui.instrument"),
             supportsMirrorTrace: hostCapabilities.contains("ui.mirrorTrace")
         )
     }
@@ -115,7 +119,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.4.0"
+    public static let pluginVersion = "1.4.1"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -1418,7 +1422,7 @@ public enum UsageDeclarativePresenter {
     ) -> [String: Any] {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
-        if let probe = summary.probe { return timeline(probe, summary, resolvedScan, locale, compact: false) }
+        if let probe = summary.probe { return timeline(probe, summary, resolvedScan, locale, compact: false, inspector: capabilities.supportsInspector) }
         var effectiveCaps = capabilities
         effectiveCaps.supportsBarsBlock = supportsBarsBlock && capabilities.supportsBarsBlock
 
@@ -1461,7 +1465,7 @@ public enum UsageDeclarativePresenter {
 
     private static func timeline(
         _ probe: UsageProbeData, _ summary: UsageDashboardSummary, _ scan: UsageScanVisualState,
-        _ locale: String, compact: Bool
+        _ locale: String, compact: Bool, inspector: Bool = false
     ) -> [String: Any] {
         var blocks: [[String: Any]] = []
         var status: [String: Any]?
@@ -1482,11 +1486,22 @@ public enum UsageDeclarativePresenter {
             }
         }
         if let status { blocks.append(["type": "metrics", "id": "sync-status", "items": [status]]) }
-        blocks.append(["type": "linkedProbe", "id": "usage-timeline", "probe": probe.payload(summary, locale: locale)])
+        let analysis = ["id":"view.analysis", "title":t("更多分析","Analysis",locale:locale),
+                        "style":"quiet", "systemImage":"chart.xyaxis.line"]
+        var payload = probe.payload(summary,locale:locale)
+        if inspector {
+            let count = summary.tools.filter { $0.tokens.total > 0 && (summary.sourceFilter == nil || $0.source == summary.sourceFilter) }.count
+            payload["inspector"] = [
+                "title":t("本机来源","Local sources",locale:locale),
+                "caption":t("本机统计 · 不读取会话正文","Local counts · No message content",locale:locale),
+                "count":t("\(count) 个来源", count == 1 ? "1 source" : "\(count) sources",locale:locale),
+                "action":analysis
+            ] as [String:Any]
+        }
+        blocks.append(["type":"linkedProbe", "id":"usage-timeline", "probe":payload])
         var document: [String: Any] = ["title": t("AI 用量", "AI Usage", locale: locale), "blocks": blocks]
         if !compact {
-            document["headerActions"] = [["id": "view.analysis", "title": t("更多分析", "Analysis", locale: locale),
-                                           "style": "quiet", "systemImage": "chart.xyaxis.line"]]
+            if !inspector { document["headerActions"] = [analysis] }
             document["refreshedAt"] = formatISO8601UTC(summary.generatedAt)
         }
         return document

@@ -21,6 +21,9 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private let enableTimers: Bool
 
     private var locale: MarketLocale = .zhHans
+    private var instrumentsEnabled = false
+    private var editingList = false
+    private var selectedMarketID: String?
     private var options: MarketOptions = MarketOptions()
     private var banner: MarketStatusBanner?
     private var sourceLabel: String = "sina+tencent"
@@ -144,6 +147,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             let incomingOptions = params["options"] as? [String: Any] ?? [:]
 
             let loadWarning: String? = stateLock.withLock {
+                instrumentsEnabled = (params["hostCapabilities"] as? [String])?.contains("ui.instrument") == true
                 locale = incomingLocale
                 applyOptionsLocked(incomingOptions, clearPinOverride: false)
                 return store.configure(dataDirectory: dataDirectory)
@@ -194,7 +198,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
         case "popover.render":
             let (doc, shouldRefresh) = stateLock.withLock { () -> ([String: Any], Bool) in
                 lastUIRequestAt = now
-                let rendered = MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now)
+                let rendered = MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now, instruments: instrumentsEnabled, selected: selectedMarketID)
                 let stale = lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
                 return (rendered, stale)
             }
@@ -240,6 +244,37 @@ public final class MarketTrendsServer: @unchecked Sendable {
         let payload = params["payload"] as? [String: Any] ?? [:]
 
         switch actionID {
+        case "watchlist-visible":
+            stateLock.withLock {
+                guard let form = payload["values"] as? [String:Any],
+                      let ids = form["visible"] as? [String], let offered = payload["offered"] as? [String],
+                      store.setVisibleCharts(ids, offered: offered) else {
+                    banner = MarketStatusBanner(title:locale.t("自选未更改", "Watchlist unchanged"),
+                        message:locale.t("请重新打开列表，至少保留一个品种后重试。",
+                                         "Reopen the list and choose at least one symbol before retrying."), tone:"warning")
+                    return
+                }
+                if !ids.contains(selectedMarketID ?? "") { selectedMarketID = store.state.visibleCharts.first?.id }
+                banner = nil
+            }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+            pushUpdates(now: now, target: "popover")
+            queueSelectedTrend(now: now)
+
+        case "watchlist-edit", "watchlist-close":
+            stateLock.withLock { editingList = actionID == "watchlist-edit" }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+
+        case "inspect-series":
+            stateLock.withLock {
+                if let id = payload["instrumentId"] as? String, store.state.visibleCharts.contains(where: { $0.id == id }) {
+                    selectedMarketID = id
+                }
+            }
+            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+            pushUpdates(now: now, target: "popover")
+            queueSelectedTrend(now: now)
+
         case "set-range-1d", "set-range-5d", "set-range-30d":
             let targetRange: MarketRange
             switch actionID {
@@ -256,9 +291,13 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 return !hasAll
             }
             if needsTrendFetch {
-                // Fetch missing range trends concurrently (typically ~250ms) so the switched range renders immediately with curves.
-                refreshCoreTrendsSync(range: targetRange, now: now)
+                fetchQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.refreshCoreTrendsSync(range: targetRange, now: now)
+                    self.pushUpdates(now: .now, target: "all")
+                }
             }
+            queueSelectedTrend(now: now)
             pushUpdates(now: now, target: "popover")
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
@@ -266,6 +305,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             let mode: GoldQuoteMode = actionID == "set-gold-xau" ? .xau : .au9999
             stateLock.withLock {
                 store.setGoldMode(mode)
+                selectedMarketID = mode.instrumentID
                 banner = nil
             }
             pushUpdates(now: now, target: "popover")
@@ -484,6 +524,28 @@ public final class MarketTrendsServer: @unchecked Sendable {
         }
     }
 
+    // Fetch only the selected custom symbol. Pointer movement is entirely host-local.
+    private func queueSelectedTrend(now: Date) {
+        fetchQueue.async { [weak self] in
+            guard let self else { return }
+            let work: (MarketInstrument, MarketRange, MarketQuote?)? = self.stateLock.withLock {
+                guard !self.isShuttingDown,
+                      let item = self.store.state.watchlist.first(where: { $0.id == self.selectedMarketID }) else { return nil }
+                let range = self.store.state.selectedRange
+                if let trend = self.store.trend(for: item.id, range: range), now.timeIntervalSince(trend.fetchedAt) < 60 { return nil }
+                return (item, range, self.store.quote(for: item.id))
+            }
+            guard let (item, range, quote) = work, let series = self.fetcher.fetchTrend(
+                for: item, range: range, currentQuote: quote, now: now) else { return }
+            let show = self.stateLock.withLock {
+                guard !self.isShuttingDown, self.store.state.watchlist.contains(where: { $0.id == item.id }) else { return false }
+                self.store.updateTrend(series, now: now)
+                return self.selectedMarketID == item.id && self.store.state.selectedRange == range
+            }
+            if show { self.pushUpdates(now: .now, target: "all") }
+        }
+    }
+
     private func buildCurrentPageDocument(now: Date) -> [String: Any] {
         stateLock.withLock {
             MarketPresenter.pageDocument(
@@ -493,7 +555,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 banner: banner,
                 locale: locale,
                 lastSyncAt: lastSnapshotSyncAt,
-                now: now
+                now: now, instruments: instrumentsEnabled, editing: editingList, selected: selectedMarketID
             )
         }
     }

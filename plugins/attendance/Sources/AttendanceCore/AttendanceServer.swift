@@ -42,6 +42,7 @@ public final class AttendanceServer: @unchecked Sendable {
     private var selectedMonth: YearMonth
     private var lastObservedDateKey: String
     private var lastObservedMonth: YearMonth
+    private var workPage = WorkPage.attendance
     private var hostCapabilities: AttendanceHostCapabilities = .legacy
     private var wifiHardwareStatus: AttendanceWifiStatus
     private var lastWifiRefreshAt: Date = .distantPast
@@ -162,7 +163,7 @@ public final class AttendanceServer: @unchecked Sendable {
         stopTimer()
         wifiProbe.stopMonitoring()
         cancelAllPendingHostCalls()
-        let keyReading = keyboardProbe.currentReading()
+        let keyReading = stateLock.withLock { store.countsKeys } ? keyboardProbe.currentReading() : nil
         let now = Date()
         let pendingReset: DispatchWorkItem? = stateLock.withLock {
             let item = doneResetWorkItem
@@ -242,7 +243,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
             // Record an immediate live display + Wi-Fi + anonymous keyboard counter sample.
             let isOn = screenProbe.isScreenActivelyOn()
-            let keyReading = keyboardProbe.currentReading()
+            let keyReading = stateLock.withLock { store.countsKeys } ? keyboardProbe.currentReading() : nil
             let isOfficeScoped: Bool = stateLock.withLock {
                 let currentSSID = wifiHardwareStatus.isPowerOn ? wifiHardwareStatus.currentSSID : nil
                 _ = store.recordLiveScreenSample(isScreenOn: isOn, wifiSSID: currentSSID, at: now)
@@ -337,6 +338,10 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
                 let wifiScope = currentWifiScopeLocked()
                 let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
+                if hostCapabilities.instruments {
+                    return AttendancePresenter.workDocument(summary, store:store, wifi:wifiScope, page:.attendance,
+                        banner:banner, compact:true, locale:locale, now:now)
+                }
                 return AttendancePresenter.popoverDocument(
                     summary: summary,
                     wifiScope: wifiScope,
@@ -391,7 +396,23 @@ public final class AttendanceServer: @unchecked Sendable {
         let actionID = params["actionId"] as? String ?? ""
         let payload = params["payload"] as? [String: Any] ?? [:]
 
+        if actionID.hasPrefix("work-tab-"), let target = WorkPage(rawValue:String(actionID.dropFirst(9))) {
+            stateLock.withLock {
+                workPage = target
+                if target != .advanced { selectedMonth = YearMonth(date:now,calendar:store.calendar) }
+            }
+            sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
+            return
+        }
         switch actionID {
+        case "work-count-keys":
+            if let enabled = payload["enabled"] as? Bool {
+                stateLock.withLock { store.setKeyCounting(enabled) }
+                if enabled, let baseline = keyboardProbe.currentReading() {
+                    stateLock.withLock { _ = store.recordKeyboardSample(baseline, at:now) }
+                }
+            }
+            sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
         case "punch":
             let (outcome, loc) = stateLock.withLock { () -> (PunchOutcome, AttendanceLocale) in
                 syncCalendarRolloverLocked(now: now)
@@ -1883,7 +1904,7 @@ public final class AttendanceServer: @unchecked Sendable {
             )
         }
         let isOn = screenProbe.isScreenActivelyOn()
-        let keyReading = keyboardProbe.currentReading()
+        let keyReading = stateLock.withLock { store.countsKeys } ? keyboardProbe.currentReading() : nil
         let (dateChanged, stateTransitioned, minuteChanged, isWorking, hadPendingKeystrokes, viewingCurrentMonth) = stateLock.withLock {
             () -> (Bool, Bool, Bool, Bool, Bool, Bool) in
             let rolledOver = syncCalendarRolloverLocked(now: now)
@@ -2093,6 +2114,10 @@ public final class AttendanceServer: @unchecked Sendable {
             let currentMonth = YearMonth(date: now, calendar: store.calendar)
             let summary = store.monthlySummary(for: selectedMonth, now: now, includeFallbackScreens: true)
             let wifiScope = currentWifiScopeLocked()
+            if hostCapabilities.instruments && workPage != .advanced {
+                return AttendancePresenter.workDocument(summary,store:store,wifi:wifiScope,page:workPage,
+                    banner:banner,compact:false,locale:locale,now:now)
+            }
             let scheduleSnap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
             let chartMetric = store.chartMetric
             let chartRange = store.chartRange
@@ -2102,7 +2127,7 @@ public final class AttendanceServer: @unchecked Sendable {
             let heatmapDays: [HeatmapDayCell] = hostCapabilities.heatmap
                 ? store.heatmapDays(weeks: 16, now: now)
                 : []
-            return AttendancePresenter.pageDocument(
+            var document = AttendancePresenter.pageDocument(
                 summary: summary,
                 wifiScope: wifiScope,
                 workdays: store.workdays,
@@ -2122,6 +2147,11 @@ public final class AttendanceServer: @unchecked Sendable {
                 now: now,
                 calendar: store.calendar
             )
+            if hostCapabilities.instruments, var actions = document["headerActions"] as? [[String:Any]] {
+                actions.insert(["id":"work-tab-attendance","title":locale.t("返回","Back"),"style":"quiet"],at:0)
+                document["headerActions"] = actions
+            }
+            return document
         }
     }
 

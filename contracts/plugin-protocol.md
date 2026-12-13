@@ -14,6 +14,8 @@
    - 严禁硬编码颜色、严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建原生视觉或假定浅/深色背景；若插件需将外部 HTTPS 工具网页作为菜单栏/侧栏微应用承载，必须通过基座受控的 `manifest.webApp` 或声明式 `type: "webView"` 块并声明 `ui.webView` 权限（见 §3.5）。
 2. **中英文双语实时跟随（默认简体中文）**
    - 启动时读取 `plugin.handshake` 参数中的 `locale`（`"zh-Hans"` 或 `"en"`），并在收到宿主通知 `plugin.localeChanged`（`{"locale": "zh-Hans" | "en"}`）时立即切换内存语言态并刷新菜单栏、弹层与主页面内容。
+   - 3.0.1 起，`manifest.json` 可选填成对的 `category` 与 `categoryEn` 作为产品中心的单行用途说明，每项不超过 64 个 UTF-8 字节。缺失或格式无效时显示运行状态，不参与权限判断。
+   - `slots.sidebarPage.compactTitle` 和 `compactTitleEn` 可选，分别用于菜单栏窄标签和主题预览选择器，非空单行、最多 32 个 UTF-8 字节。全名始终用于菜单、辅助功能和主窗口。
    - `manifest.json` 与 `registry.json` 必须补齐 `nameEn`、`summaryEn` 与 `slots.sidebarPage.titleEn`。
 3. **极简克制文案（简化说明文字）**
    - 标题、卡片副标题、徽章、空态与权限说明必须短句直达核心事实，禁止冗长解释、营销话术与重复控件选项含义的副标题。
@@ -255,7 +257,7 @@
 - `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行，适配窄窗口多按钮对齐。
 - **380pt 弹层定量高度预算**：详见 [plugin-visual-spec.md §6.1](./plugin-visual-spec.md#61-380pt-弹层物理预算appkit-单层表面)。
 
-#### 3.3.1 联动时间轴（`ui.linkedProbe`，3.0.0 起）
+#### 3.3.4 联动时间轴（`ui.linkedProbe`，3.0.0 起）
 
 插件仅在握手收到 `ui.linkedProbe` 时发送 `{"type":"linkedProbe","id":"activity","probe":{…}}`，否则继续发送原有图表和列表。适用于可按分类精确加总的非负整数序列。一个页面或弹层只安排一个主时间轴。字段如下。
 
@@ -272,6 +274,21 @@
 所有计数、子项和总量均在 0 至 Int64.max 之间。短文本使用 UTF-8，不含控制字符，长度上限 160 字节，单位 32、表盘说明和短值 48、刻度 24、图标名 80、选项标题 64 字节。不合法时舍弃整个块，其他合法块照常渲染。单帧仍为 4 MiB。
 
 拨盘、方向键、峰值和分类切换只改变宿主视图的临时状态。只共享同一插件同一组仍存在的点 ID，不共享数值。数据版本变化后从新文档取数，旧点消失时回退到初始点。停用或重启后清除选择。不新增存储、网络、凭据或上下文权限。
+
+#### 3.3.5 分组仪表（`ui.instrument`，3.0.1 起）
+
+握手含 `ui.instrument` 时可发送 `{"type":"instrument","id":"stable","panel":{"layout":"meters","items":[{"id":"load","title":"CPU","value":"32","unit":"%","progress":0.32}]}}`。未广播时返回旧块。文档维持 24 / 8 块和 4 MiB 帧上限，非法块单独丢弃。
+
+- `panel` 的 `layout` 必填。可选 `title/subtitle/systemImage/tone` 是区段信息，`actions` 为至多 6 个原有动作。首个面板可提供 `choices`（1 至 6 个动作，恰好一个 primary，不带表单或选取器），用 `tabs: true` 切换下划线导航。改变选择仍由插件回传状态。
+- 表单 choice 字段可加 `slider: true`，2 至 101 个有效选项以步进滑杆呈现。提交值仍为原始选项 value。
+- 在握手有 `ui.instrument` 时，表单字段 `multiChoice` 可把 1 至 36 个 `choices` 呈现为开关列表。每项 `value` 唯一且非空，`label` 为标题，可选 `caption` 为次行，分别最多 256、512、256 字节。默认值和提交值均为已选字符串 value 的无重复数组。`required` 要求至少选一项。取消不提交，插件仍须校验名单。旧基座使用原表单。
+- 同一能力的表单可写 `visibleWhen: {"key":["value"]}`，最多两个条件，全部匹配时才显示、校验、提交该字段。只读取前面可见的 choice 或 toggle（`"true"` 或 `"false"`）选择值，不读取文本和秘密值。每个键至多 128 字节，1 至 36 个匹配值分别不超过 256 字节。插件自行处理未提交的字段，保留原来的值或使用表单约定的默认值。
+- `items` 采用唯一非空 `id` 和 `title`。附加字段为 `subtitle/systemImage/value/unit/badge/detail/status/selected/tone/progress`。进度取 0 到 1，缺失表示未知。可选 `action`、`actions`（最多 8 项）、配对的 `toggle` 动作与 `isOn` 布尔值沿用原有 action 模型。禁止传入凭据。
+- `dials/meters` 最多 12 项，`summary/readings` 最多 4 项。`segments/rows/services/events/commands/storage` 最多 128 项。`histogram` 最多 48 列，title 与 subtitle 分别标注含义和总量。各项 title 为横轴标签，value 为原始读数，progress 为相对高度，缺失即未知。`calendar` 固定 16 周 × 7 日，按周从左到右、周内从上到下排列，周日为首日，缺失日期省略 progress。`note` 不含数据项。
+- `events` 的 `milestones` 可提供 1 至 4 个已观察到的步骤，每个最长 64 个 UTF-8 字节。弹层点选后主窗按同一项的 id 展开，允许携带无表单、无文件选取器的 quiet 动作切换筛选。弹层 `services` 通过同类动作进入详情。
+- `linkedProbe` 可同时声明 `inspector: {title,caption,count,action?}`。摘要在宿主按当前游标对第一维分组求和，title、caption 和 count 分别最多 160、256 和 64 UTF-8 字节，action 沿用页面动作。
+- `motion` 单项，必须有实测 progress。`selected` 标记正在执行。只有 progress 到 1 且 tone 为 success 才绘制成功。基座在本地提供火箭、海浪与脉冲切换，面板不接受 choices，最多一个底部动作。
+- `samples` 为最多 256 个有限采样值。`series` 最多 36 项，各项可带至多 512 个 `points`，按时间顺序提供 `label/amount/text` 及可选 `change/tone`。曲线只用 amount 定位，读数使用对应点的 text。采样与坐标绝对值均须低于 1e24。不得根据插值或缺失的时间点伪造实测值。指针移动不触发 RPC。
 
 ### 3.4 `manifest.optionsSchema` 极简配置与宿主渐进呈现规范
 
@@ -297,6 +314,7 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 | `url` | `String` | 是 | 默认（简体中文）初始入口地址，**强制 HTTPS**，禁止 `localhost` / 回环 / 私有内网 IP |
 | `urlEn` | `String?` | 否 | 可选英文入口地址（`v2.7.2+`，同受公网 HTTPS 与 `allowedOrigins` 校验）；当宿主语言切换至 `"en"` 时优先使用并实时导航，缺省回退 `url` |
 | `textQueryTemplate` | `String?` | 否 | 可选声明式划词/剪贴板一键查询 HTTPS URL 模板（`v2.7.2+`，必须包含 `{{text}}` 占位符且仅允许位于 path/query/fragment，同受公网 HTTPS 与 `allowedOrigins` 双探针校验）。用户主动触发快捷键 `⌘⇧V`、底栏/顶栏按钮、菜单栏右键或 macOS 系统「服务 → 用 AI Bro 查询选中文本」时，宿主单次读取选区/剪贴板（最多 `4000` 字符），经 RFC 3986 严格百分号编码填入 `{{text}}` 后以纯 HTTPS URL 导航（零 JS 注入、严禁后台轮询监听） |
+| `examples` | `[{zh,en}]?` | 否 | `manifest.webApp.examples`。本机双语例句，1–12 组，每句为非空单行纯文本、至多 200 个字符且不超过 800 UTF-8 字节。须同时声明中英文查询模板。只在用户主动发起在线查询后向目标语言对应模板导航，旧宿主忽略并使用原网页。 |
 | `textQueryTemplateEn` | `String?` | 否 | 可选英文查询模板（`v2.7.2+`，同受校验）；宿主为 `"en"` 时优先使用，缺省回退 `textQueryTemplate` |
 | `allowedOrigins` | `[String]` | 是 | 允许在沙箱内直接导航的 HTTPS Origin 白名单（1–16 项，格式 `https://host[:port]`，必须包含 `url` / `urlEn` / `textQueryTemplate*` 的 Origin）；域外链接自动交由系统默认浏览器打开 |
 | `popoverWidth` | `Int?` | 否 | 弹层初始宽度，范围 `360...760`（默认 `460`，用户也可拖拽右下角自由调整并按插件持久化） |
