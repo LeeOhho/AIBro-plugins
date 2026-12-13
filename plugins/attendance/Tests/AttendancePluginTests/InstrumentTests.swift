@@ -68,3 +68,63 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     let root = URL(fileURLWithPath: path, isDirectory: true)
     try bytes.write(to: root.appendingPathComponent(key + ".json"), options: .atomic)
 }
+
+@Test func liveHoursNeverDiluteSettledAverageAndLatestPunchRemainsVisible() throws {
+    var calendar = Calendar(identifier:.gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT:0)!
+    let store = AttendanceStore(calendar:calendar)
+    let now = calendar.date(from:DateComponents(year:2026,month:12,day:13,hour:10))!
+    _ = try store.editDay(dateRaw:"2026-12-12",clockInRaw:"09:00",clockOutRaw:"18:00",now:now).get()
+    _ = store.punch(now:now.addingTimeInterval(-3600))
+    func doc(_ instant:Date, mini:Bool, locale:AttendanceLocale, page:WorkPage = .attendance) -> [String:Any] {
+        let summary = store.monthlySummary(for:YearMonth(date:instant, calendar:calendar),now:instant)
+        return AttendancePresenter.workDocument(summary,store:store,wifi:.init(companySSIDs:[],hardware:.unavailable),
+            page:page,banner:nil,compact:mini,locale:locale,now:instant)
+    }
+    for mini in [false,true] {
+        let document = doc(now,mini:mini,locale:.zhHans)
+        let blocks = try #require(document["blocks"] as? [[String:Any]])
+        let panel = try #require(blocks.first?["panel"] as? [String:Any])
+        let readings = try #require(panel["items"] as? [[String:Any]])
+        #expect(readings.last?["value"] as? String == "9.0")
+        #expect(readings.last?["subtitle"] as? String == "已结算 1 天")
+    }
+    _ = store.punch(now:now)
+    let later = now.addingTimeInterval(60)
+    store.setKeyCounting(false)
+    for l in [AttendanceLocale.zhHans,.en] {
+        let suffix = l == .en ? "-en" : ""
+        let latest = doc(later,mini:false,locale:l)
+        let mini = doc(later,mini:true,locale:l)
+        #expect(String(describing:mini).contains(l.t("末卡 10:00","Last 10:00")))
+        #expect(String(describing:mini).contains(l.t("首卡 09:00","First 09:00")))
+        #expect(String(describing:mini).contains(l.t("更新末卡","Update last punch")))
+        #expect(String(describing:latest).contains(l.t("尚未到这一天","Upcoming day")))
+        let paused = doc(later,mini:false,locale:l,page:.keyboard)
+        #expect(!String(describing:paused).contains("histogram"))
+        #expect(String(describing:paused).contains(l.t("计数已暂停","Counting paused")))
+        try capture("work-recorded"+suffix,latest)
+        try capture("work-recorded-mini"+suffix,mini)
+        try capture("work-paused"+suffix,paused)
+    }
+    let late = calendar.date(from:DateComponents(year:2026,month:12,day:14,hour:21))!
+    _ = store.punch(now:late)
+    let overnight = doc(late.addingTimeInterval(14400),mini:false,locale:.zhHans)
+    #expect(String(describing:overnight).contains("跨夜打卡"))
+    #expect(String(describing:overnight).contains("05:00"))
+    func selectedDay(_ page: [String:Any]) throws -> [String:Any] {
+        let blocks = try #require(page["blocks"] as? [[String:Any]])
+        let grid = try #require(blocks.compactMap { $0["panel"] as? [String:Any] }.first { $0["layout"] as? String == "calendar" })
+        let days = try #require(grid["items"] as? [[String:Any]])
+        let selected = days.filter { $0["selected"] as? Bool == true }
+        #expect(selected.count == 1)
+        return try #require(selected.first)
+    }
+    let active = try selectedDay(overnight)
+    #expect(active["id"] as? String == "2026-12-14")
+    #expect((active["subtitle"] as? String)?.contains("跨夜计时中") == true)
+    #expect(active["value"] as? String == AttendanceTime.formatDuration(minutes:240))
+    let next = try selectedDay(doc(late.addingTimeInterval(8 * 3600),mini:false,locale:.en))
+    #expect(next["id"] as? String == "2026-12-15")
+    try capture("work-overnight",overnight)
+}

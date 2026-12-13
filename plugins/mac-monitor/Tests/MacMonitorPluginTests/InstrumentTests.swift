@@ -65,3 +65,63 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     let root = URL(fileURLWithPath: path, isDirectory: true)
     try bytes.write(to: root.appendingPathComponent(key + ".json"), options: .atomic)
 }
+
+@Test func reviewsRealPlanAndReportsFailuresEvenWithNoSpaceReleased() throws {
+    let now = Date()
+    let caps = HostUICapabilities.from(hostCapabilities:["ui.instrument","ui.form"], hostVersion:nil)
+    let snap = makeFixtureSnapshot(runtimes:[])
+    let summary = OptimizationSummary(completedAt:now, succeededSteps:1, totalSteps:2, reclaimedBytes:0,
+        removedItems:0, durationSeconds:2, totalRuns:1, lifetimeReclaimedBytes:0,
+        breakdowns:[.init(kind:.browserAndElectronCaches, skippedRunningApps:1), .init(kind:.developerToolCaches, succeeded:false)],
+        skippedRunningAppNames:["Example"])
+    for locale in [MonitorLocale.zhHans,.en] {
+        let suffix = locale == .en ? "-en" : ""
+        let plan = Array(OptimizationStepKind.allCases.dropLast())
+        func mini(_ state: OptimizationUIState, _ steps: [OptimizationStepKind]) -> [String:Any] {
+            MacMonitorPresenter.popoverDocument(snapshot:snap, options:MonitorOptions(),locale:locale,
+                optimization:state,hostCapabilities:caps,environmentPage:.progress,plan:steps,now:now)
+        }
+        let ready = mini(.idle,plan)
+        let start = String(describing: ready)
+        #expect(!start.contains("motion"))
+        #expect(!start.contains("LaunchServices"))
+        #expect(start.contains("optimize-now") && start.contains("environment-system"))
+        #expect(start.contains(locale.text("无法撤销","cannot be undone")))
+        #expect(plan.allSatisfy { start.contains($0.localizedTitle(locale)) })
+        #expect(!String(describing:mini(.idle,[])).contains("optimize-now"))
+        let cooldown = OptimizationUIState(phase:.idle,cooldownNotice:.init(remainingSeconds:20,expiresAt:now.addingTimeInterval(20)))
+        #expect(!String(describing:mini(cooldown,plan)).contains("optimize-now"))
+        try capture("env-start-mini"+suffix,ready)
+        let running = OptimizationUIState(phase:.running(stepIndex:2,totalSteps:plan.count,currentStep:plan[1],progressFraction:0.323,
+            reclaimedBytesSoFar:123456,removedItemsSoFar:8,startedAt:now))
+        try capture("env-progress-mini"+suffix,mini(running,plan))
+        let state = OptimizationUIState(phase:.finished(summary:summary, dismissed:false))
+        let result = mini(state,plan)
+        let end = String(describing:result)
+        #expect(!end.contains("optimize-now") && !end.contains("motion") && !end.contains("cleanup-actions-start"))
+        #expect(end.contains("optimize-dismiss") && end.contains(locale.text("已跳过 1","Skipped 1")))
+        #expect(end.contains("1/2") && end.contains("warning"))
+        #expect(end.contains(locale.text("1/2 项未完成","1/2 steps incomplete")))
+        #expect(end.contains(locale.text("未删除文件","No files deleted")) && !end.contains("0 MB"))
+        #expect(end.contains("minus.circle") && end.contains("exclamationmark.circle"))
+        let noFiles = OptimizationSummary(completedAt:now,succeededSteps:1,totalSteps:1,reclaimedBytes:0,removedItems:0,
+            durationSeconds:1,totalRuns:2,lifetimeReclaimedBytes:0,breakdowns:[.init(kind:.developerToolCaches)])
+        let nothing = mini(.init(phase:.finished(summary:noFiles,dismissed:false)),plan)
+        #expect(String(describing:nothing).contains(locale.text("无需清理","Nothing to clean")))
+        #expect(!String(describing:nothing).contains("checkmark.circle"))
+        let removed = OptimizationSummary(completedAt:now,succeededSteps:1,totalSteps:1,reclaimedBytes:0,removedItems:1,
+            durationSeconds:1,totalRuns:3,lifetimeReclaimedBytes:0,breakdowns:[.init(kind:.developerToolCaches,removedItems:1)])
+        let one = mini(.init(phase:.finished(summary:removed,dismissed:false)),plan)
+        #expect(String(describing:one).contains(locale.text("已移除 1 项","Removed 1 item")))
+        #expect(!String(describing:one).contains(locale.text("已释放 0","Reclaimed 0")))
+        try capture("env-result-mini"+suffix,result)
+        let full = MacMonitorPresenter.pageDocument(snapshot:snap,options:MonitorOptions(),hostCapabilities:caps,locale:locale,
+            optimization:state,environmentPage:.progress, plan:plan, now:now)
+        #expect(!String(describing:full).contains("opt-status"))
+        try capture("env-result"+suffix,full)
+        let empty = MacMonitorPresenter.pageDocument(snapshot:snap,options:MonitorOptions(),hostCapabilities:caps,locale:locale,
+            environmentPage:.storage,now:now)
+        #expect(String(describing:empty).contains(locale.text("尚未扫描","not been scanned")))
+        try capture("env-unscanned"+suffix,empty)
+    }
+}

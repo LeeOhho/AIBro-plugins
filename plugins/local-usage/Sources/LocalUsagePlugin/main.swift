@@ -167,6 +167,11 @@ private actor LocalUsageCoordinator {
     private var options = LocalUsageOptions()
     private var activeWindow: UsageDashboardWindow = .hours24
     private var showsAnalysis = false
+    private struct SourcesView {
+        var expanded = false
+        var confirming = false
+    }
+    private var sourcesView: SourcesView?
     private var selectedDay: Date?
     private var usesProbe: Bool { hostCapabilities.contains("ui.linkedProbe") && !showsAnalysis }
     private var focusedTool: UsageSource?
@@ -1023,7 +1028,28 @@ private actor LocalUsageCoordinator {
         var windowChanged = false
         var popoverStateChanged = false
         switch actionID {
+        case "view.sources" where usesProbe && hostCapabilities.contains("ui.instrument"):
+            sourcesView = SourcesView()
+        case "sources.more" where sourcesView != nil:
+            sourcesView?.expanded.toggle()
+        case "sources.confirm" where sourcesView != nil:
+            sourcesView?.confirming = true
+        case "sources.cancel" where sourcesView != nil:
+            sourcesView?.confirming = false
+        case "sources.reindex" where sourcesView?.confirming == true && !isRefreshing:
+            sourcesView?.confirming = false
+            _ = try await monitor.reindex()
+            invalidateSummaryCache()
+            try await runManualRefresh(monitor: monitor, returningPageDocument: true)
+        case let id where sourcesView?.confirming == false && (id.hasPrefix("sources.on.") || id.hasPrefix("sources.off.")):
+            let key = String(id.dropFirst(id.hasPrefix("sources.on.") ? "sources.on.".count : "sources.off.".count))
+            if let source = UsageSource(rawValue: key) {
+                _ = try await monitor.setEnabled(id.hasPrefix("sources.on."), source: source)
+                invalidateSummaryCache()
+                await pushCurrentState(target: "popover")
+            }
         case "view.analysis" where usesProbe, "view.timeline" where hostCapabilities.contains("ui.linkedProbe"):
+            sourcesView = nil
             showsAnalysis = actionID == "view.analysis"
             windowChanged = true
         case let id where id.hasPrefix("date.") && usesProbe:
@@ -1109,6 +1135,10 @@ private actor LocalUsageCoordinator {
             source: timeline ? nil : focusedTool,
             includeProjects: !timeline && distributionMode == .projects
         )
+        if let sourcesView, timeline {
+            return UsageDeclarativePresenter.sourcePage(pageSummary, locale: locale, expanded: sourcesView.expanded,
+                                                        confirming: sourcesView.confirming)
+        }
         let caps = resolvedHostCapabilities()
         let needsHeatmap = !timeline && (activeWindow == .days30 || activeWindow == .days90)
         let heatmapDays = needsHeatmap ? await cachedHeatmap(monitor: monitor, source: focusedTool) : []

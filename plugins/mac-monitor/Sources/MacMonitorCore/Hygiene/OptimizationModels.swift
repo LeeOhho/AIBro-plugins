@@ -41,7 +41,7 @@ public enum OptimizationStepKind: String, CaseIterable, Sendable, Equatable, Cod
     public func localizedTitle(_ locale: MonitorLocale) -> String {
         switch self {
         case .aiUpdaterResiduals:
-            locale.text("清理 AI 应用更新残留与迁移备份", "Clearing AI app updater leftovers")
+            locale.text("清理 AI 应用更新残留与迁移备份", "Clearing AI updater files & migration backups")
         case .browserAndElectronCaches:
             locale.text("清理已关闭浏览器与 AI 桌面缓存", "Clearing inactive browser & AI app caches")
         case .aiToolArtifacts:

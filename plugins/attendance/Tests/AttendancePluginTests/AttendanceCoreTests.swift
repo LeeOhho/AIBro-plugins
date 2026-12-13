@@ -591,7 +591,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "2.2.0")
+        #expect(hs["pluginVersion"] as? String == "2.2.1")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -726,7 +726,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.2.0")
+        #expect(manifest["version"] as? String == "2.2.1")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
         #expect(replaces == ["com.aibro.plugin.wifi-schedule"])
@@ -1723,11 +1723,12 @@ struct AttendanceCoreTests {
         }
 
         let hostWifi = HostWifiBox()
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: nil, savedSSIDs: [], locationAuthStatus: .notDetermined))
         let server = AttendanceServer(
             calendar: cal,
             screenProbe: StubScreenProbe(true),
             keyboardProbe: StubKeyboardProbe(nil),
-            wifiProbe: StubWifiProbe(AttendanceWifiStatus(interfaceName: "en0", isPowerOn: true, currentSSID: nil, savedSSIDs: [], locationAuthStatus: .notDetermined)),
+            wifiProbe: wifiProbe,
             logBackfiller: StubBackfiller(intervals: []),
             writer: { recorder.append($0) },
             hostCaller: { method, _ in hostWifi.handle(method: method) },
@@ -1736,11 +1737,13 @@ struct AttendanceCoreTests {
             now: now
         )
 
+        #expect(wifiProbe.recordedIncludeSavedFlags().isEmpty)
         // 1. Handshake with host.wifi: MUST only call host.wifi.status (NEVER requestAuthorization on cold start!)
         server.handleMessageSync([
             "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
             "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": ["host.wifi"]],
         ], now: now)
+        #expect(wifiProbe.recordedIncludeSavedFlags() == [true])
         #expect(hostWifi.methods().contains("host.wifi.status"))
         #expect(!hostWifi.methods().contains("host.wifi.requestAuthorization"))
 
@@ -2464,6 +2467,7 @@ struct AttendanceCoreTests {
             now: now
         )
         server.handleMessageSync(["jsonrpc": "2.0", "id": 1, "method": "plugin.handshake", "params": ["protocolVersion": 1]], now: now)
+        #expect(wifiProbe.recordedIncludeSavedFlags() == [true])
         wifiProbe.clearRecordedFlags()
 
         // After TTL expires (>8s): menubar & popover pass includeSavedSSIDs == false; page passes true

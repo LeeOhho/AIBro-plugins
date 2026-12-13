@@ -48,3 +48,38 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     let root = URL(fileURLWithPath: path, isDirectory: true)
     try bytes.write(to: root.appendingPathComponent(key + ".json"), options: .atomic)
 }
+
+@Test func pauseAndManualConfigurationStayDistinctAndUnpinnedRunCanStop() throws {
+    let now = Date(timeIntervalSince1970:1_797_100_000)
+    var pinned = CustomScriptTrigger(id:"one",name:"生成周报",scriptPath:"/example/report.sh")
+    pinned.showInMenuBar = true
+    var other = CustomScriptTrigger(id:"two",name:"整理文件",scriptPath:"/example/tidy.sh",schedule:.init(kind:.workdays,timeMinutes:1110))
+    other.showInMenuBar = false
+    let log = TriggerExecutionLogEntry(timestamp:now,scriptID:"one",scriptName:"生成周报",source:.manual,outcome:.failed,outputSummary:"Example failed")
+    let config = CustomTriggersConfig(scripts:[pinned,other],globalPaused:true,logs:[log])
+    let running = ["two":ActiveScriptRunInfo(runID:"a",scriptID:"two",scriptName:"整理文件",source:.manual,startedAt:now.addingTimeInterval(-35))]
+    let snap = TriggerScheduleEngine.buildSnapshot(config:config,now:now,calendar:.current)
+    for locale in [TriggerLocale.zhHans,.en] {
+        let suffix = locale == .en ? "-en" : ""
+        let doc = TriggerPresenter.pageDocument(config:config,snapshot:snap,activeRuns:running,banner:nil,hostSupportsFilePicker:true,
+                                                 homeDirectory:"/example",locale:locale,now:now,instruments:true)
+        let mini = TriggerPresenter.popoverDocument(config:config,snapshot:snap,activeRuns:running,hostSupportsFilePicker:true,
+                                                    homeDirectory:"/example",locale:locale,now:now,instruments:true)
+        let blocks = try #require(doc["blocks"] as? [[String:Any]])
+        let panel = try #require(blocks[0]["panel"] as? [String:Any])
+        let items = try #require(panel["items"] as? [[String:Any]])
+        #expect(items[0]["toggle"] == nil && items[0]["isOn"] == nil)
+        #expect(items[1]["toggle"] != nil)
+        let actions = try #require(items[0]["actions"] as? [[String:Any]])
+        #expect(actions.last?["id"] as? String == "edit-schedule-one")
+        #expect(String(describing:actions.last).contains("visibleWhen"))
+        #expect(String(describing:mini).contains("stop-two"))
+        #expect(String(describing:doc).contains("stop-two"))
+        #expect(!String(describing:doc).contains("stop-all"))
+        #expect(String(describing:doc).contains("inspect-log-"))
+        let recent = try #require(blocks[1]["panel"] as? [String:Any])
+        #expect((recent["actions"] as? [[String:Any]])?.first?["style"] as? String == "destructive")
+        try capture("trigger-running"+suffix,doc)
+        try capture("trigger-running-mini"+suffix,mini)
+    }
+}

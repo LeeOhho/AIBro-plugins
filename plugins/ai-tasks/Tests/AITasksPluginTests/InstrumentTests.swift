@@ -55,3 +55,37 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     let root = URL(fileURLWithPath: path, isDirectory: true)
     try bytes.write(to: root.appendingPathComponent(key + ".json"), options: .atomic)
 }
+
+@Test func idleWaitingAndUrgentTasksAreDistinct() throws {
+    let caps = HostCapabilities(rawList:["ui.instrument"])
+    for en in [false,true] {
+        let opts = TaskOptions(showProject:false,english:en)
+        let suffix = en ? "-en" : ""
+        let idle = TaskPresenter.pageDocument(snapshot:.empty,options:opts,capabilities:caps)
+        #expect((idle["blocks"] as? [[String:Any]])?.count == 1)
+        try capture("tasks-idle"+suffix,idle)
+        let phases: [AITaskPhase] = [.running,.waiting,.done,.failed,.attention]
+        let snapshot = AITaskSnapshot(collectedAt:.now,tasks:phases.indices.map { i in
+            AITask(pid:Int32(i+1),toolName:["Codex","Cursor","OpenCode","Example","Claude Code"][i],
+                   elapsedSeconds:3900,phase:phases[i],project:nil)
+        })
+        let doc = TaskPresenter.pageDocument(snapshot:snapshot,options:opts,capabilities:caps)
+        let mini = TaskPresenter.popoverDocument(snapshot:snapshot,options:opts,capabilities:caps)
+        for d in [doc,mini] {
+            let blocks = try #require(d["blocks"] as? [[String:Any]])
+            let panel = try #require(blocks.first { $0["id"] as? String == "sessions" }?["panel"] as? [String:Any])
+            let rows = try #require(panel["items"] as? [[String:Any]])
+            #expect(rows.first?["id"] as? String == "pid-4")
+            #expect(rows[1]["id"] as? String == "pid-5")
+            #expect(rows.first?["value"] as? String == "1:05:00")
+            #expect((rows.first?["detail"] as? String)?.contains("Example") == true)
+            #expect(rows.first?["detail"] as? String != "Example")
+            #expect(rows.first?["badge"] == nil)
+            #expect((rows[1]["detail"] as? String)?.contains("Claude Code") == true)
+            #expect(rows[2]["detail"] == nil)
+        }
+        #expect(!TaskFilter.running.matches(.waiting))
+        try capture("tasks-attention"+suffix,doc)
+        try capture("tasks-attention-mini"+suffix,mini)
+    }
+}

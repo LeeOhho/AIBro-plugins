@@ -61,6 +61,7 @@ extension UsageMonitor {
 
     /// Explicit user action. Replay metadata, preserving history from files no longer available.
     public func reindex() async throws -> UsageSnapshot {
+        guard !collectionInProgress else { throw UsageReadError.interrupted }
         resetDiscovery()
         try cancelHistoryRebuild()
         try UsageStorageMigration.removeCandidate(database.url.appendingPathExtension("rebuild"))

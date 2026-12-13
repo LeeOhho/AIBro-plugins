@@ -41,7 +41,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.4.0"
+    public static let pluginVersion = "2.4.1"
 
     internal static func formatISO8601(_ date: Date) -> String {
         date.formatted(.iso8601)
@@ -120,7 +120,7 @@ public enum MacMonitorPresenter {
         if kb >= 1 {
             return String(format: "%.0f KB", kb)
         }
-        return "0 MB"
+        return bytes == 0 ? "0 MB" : "\(bytes) B"
     }
 
     /// Decimal (base-1000) byte formatting matching macOS Finder & Storage Settings for disk volumes.

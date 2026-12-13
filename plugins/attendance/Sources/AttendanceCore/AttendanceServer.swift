@@ -85,9 +85,8 @@ public final class AttendanceServer: @unchecked Sendable {
         }
         self.screenProbe = screenProbe ?? CoreGraphicsScreenProbe()
         self.keyboardProbe = keyboardProbe ?? CoreGraphicsKeyboardProbe()
-        let resolvedWifiProbe = wifiProbe ?? CoreWLANWifiProbe()
-        self.wifiProbe = resolvedWifiProbe
-        self.wifiHardwareStatus = resolvedWifiProbe.currentStatus()
+        self.wifiProbe = wifiProbe ?? CoreWLANWifiProbe()
+        self.wifiHardwareStatus = .unavailable
         self.logBackfiller = logBackfiller ?? MacOSScreenLogBackfiller()
         self.customWriter = writer
         self.customHostCaller = hostCaller
@@ -192,13 +191,12 @@ public final class AttendanceServer: @unchecked Sendable {
             let incomingAlert = DisconnectAlertMode(rawOption: options["disconnectAlert"])
             let hostCaps = params["hostCapabilities"] as? [String] ?? []
             let parsedCaps = AttendanceHostCapabilities(capabilityNames: hostCaps)
-            let baseWifi = wifiProbe.currentStatus(includeSavedSSIDs: true)
             let pluginName = AttendancePresenter.pluginDisplayName(locale: incomingLocale)
             let loadNote: String? = stateLock.withLock {
                 locale = incomingLocale
                 alertMode = incomingAlert
                 hostCapabilities = parsedCaps
-                wifiHardwareStatus = applyHostWifiCapabilityFallback(baseWifi, supportsHostWifi: parsedCaps.hostWifi)
+                hasCompletedInitialWifiRefresh = false
                 lastWifiRefreshAt = .distantPast
                 lastMenuBarSignature = nil
                 backfillActivityState = .idle
@@ -229,14 +227,9 @@ public final class AttendanceServer: @unchecked Sendable {
                 "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
             ])
 
-            if parsedCaps.hostWifi {
-                refreshWifiStatus(requestAuthorization: false, force: true, includeSavedSSIDs: true, now: now)
-            } else {
-                stateLock.withLock {
-                    hasCompletedInitialWifiRefresh = true
-                    lastWifiRefreshAt = now
-                }
-            }
+            // Read the hardware once, after acknowledging the handshake. The first
+            // screen sample and schedule evaluation both use this merged snapshot.
+            refreshWifiStatus(requestAuthorization: false, force: true, includeSavedSSIDs: true, now: now)
             if parsedCaps.hostSchedule {
                 registerMidnightSchedule()
             }
@@ -337,11 +330,11 @@ public final class AttendanceServer: @unchecked Sendable {
                     includeFallbackScreens: false
                 )
                 let wifiScope = currentWifiScopeLocked()
-                let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
                 if hostCapabilities.instruments {
                     return AttendancePresenter.workDocument(summary, store:store, wifi:wifiScope, page:.attendance,
                         banner:banner, compact:true, locale:locale, now:now)
                 }
+                let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
                 return AttendancePresenter.popoverDocument(
                     summary: summary,
                     wifiScope: wifiScope,
@@ -711,6 +704,9 @@ public final class AttendanceServer: @unchecked Sendable {
 
         case "toggle-pause":
             let (paused, loc) = stateLock.withLock { () -> (Bool, AttendanceLocale) in
+                if let desired = payload["paused"] as? Bool, desired == store.wifiSchedule.globalPaused {
+                    return (desired,locale)
+                }
                 let isPaused = store.toggleWifiGlobalPaused(now: now)
                 banner = nil
                 return (isPaused, locale)
@@ -736,7 +732,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 handleEditWifiRule(ruleID: ruleID, payload: payload, requestID: requestID, now: now)
             } else if actionID.hasPrefix("toggle-rule-") {
                 let ruleID = (payload["ruleId"] as? String) ?? String(actionID.dropFirst("toggle-rule-".count))
-                handleToggleWifiRule(ruleID: ruleID, requestID: requestID, now: now)
+                handleToggleWifiRule(ruleID: ruleID, desired: payload["enabled"] as? Bool, requestID: requestID, now: now)
             } else {
                 sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
             }
@@ -1319,9 +1315,12 @@ public final class AttendanceServer: @unchecked Sendable {
         rearmScheduleAndRespond(now: now, requestID: requestID)
     }
 
-    private func handleToggleWifiRule(ruleID: String, requestID: Any?, now: Date) {
+    private func handleToggleWifiRule(ruleID: String, desired: Bool?, requestID: Any?, now: Date) {
         let (toggled, loc) = stateLock.withLock { () -> (WifiScheduleRule?, AttendanceLocale) in
             syncCalendarRolloverLocked(now: now)
+            if let desired, let rule = store.wifiSchedule.rules.first(where: { $0.id == ruleID }), rule.enabled == desired {
+                return (rule,locale)
+            }
             let updated = store.toggleWifiRule(id: ruleID, now: now)
             banner = nil
             return (updated, locale)
@@ -1836,7 +1835,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
         return stateLock.withLock {
             let previous = wifiHardwareStatus
-            if merged.isPowerOn && !wifiHardwareStatus.isPowerOn {
+            if hasCompletedInitialWifiRefresh && merged.isPowerOn && !wifiHardwareStatus.isPowerOn {
                 store.clearPendingAllowedWifiDisconnect()
             }
             if merged.lastError == nil, wifiHardwareStatus.lastError != nil, merged.isPowerOn == wifiHardwareStatus.isPowerOn {

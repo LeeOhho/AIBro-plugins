@@ -91,6 +91,7 @@ type ScheduleFiredEvent struct {
 // Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
 type Engine struct {
 	instrumentWindow       string
+	showDirectory          bool
 	host                   hostrpc.HostClient
 	codex                  CodexReader
 	prober                 APIProber
@@ -1976,14 +1977,19 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		if validWindow(p.Filter) {
 			e.mu.Lock()
 			e.instrumentWindow = p.Filter
+			e.showDirectory = false
 			e.mu.Unlock()
 			e.invalidateUI("all", false)
 		}
 	case "view.alerts":
 		e.setQuotaAlerts(ctx, p.Values)
+	case "view.quotas":
+		e.mu.Lock()
+		e.showDirectory = false
+		e.mu.Unlock()
 	case "view.directory":
 		e.mu.Lock()
-		e.instrumentWindow = "directory"
+		e.showDirectory = true
 		e.mu.Unlock()
 	case "view.setFilter":
 		e.handleSetPageFilter(ctx, p.Filter)

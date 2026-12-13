@@ -131,7 +131,7 @@ struct UsageProbeData: Sendable {
         ]
         data["initialPointID"] = initial ?? points.last(where: { $0["available"] == nil })?["id"]
         if !previous.isEmpty {
-            data["comparisonTitle"] = hourly ? (english ? "Same hour yesterday" : "较前日同一小时")
+            data["comparisonTitle"] = hourly ? (english ? "Same hour yesterday" : "较前一天同一小时")
                 : (english ? "Previous period" : "较上一周期")
         }
         if hourly {

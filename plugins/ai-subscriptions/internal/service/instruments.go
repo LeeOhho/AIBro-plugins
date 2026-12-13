@@ -55,7 +55,7 @@ func alertsAction(st store.State, en bool) UIAction {
 	}
 	title := tr(en, "额度提醒", "Quota alerts")
 	return UIAction{ID: "view.alerts", Title: title, SystemImage: "bell", Style: "quiet",
-		Form: &UIFormSpec{Title: title, Subtitle: tr(en, "在侧栏标记低额度，登录和连接异常始终显示。", "Flag low quota in the sidebar. Sign-in and connection errors remain visible."),
+		Form: &UIFormSpec{Title: title, Subtitle: tr(en, "在侧栏标记低额度。登录和连接问题可在管理订阅中查看。", "Flag low quota in the sidebar. Check account issues under Manage subscriptions."),
 			SubmitTitle: tr(en, "保存", "Save"), Fields: []UIFormField{
 				{Key: "enabled", Kind: "toggle", Label: tr(en, "低额度提醒", "Low quota alerts"), DefaultValue: !st.MuteQuotaAlerts},
 				{Key: "threshold", Kind: "choice", Label: tr(en, "剩余额度低于", "Remaining below"), DefaultValue: strconv.Itoa(quotaPercent(st)), Required: true, Choices: options, Slider: true},
@@ -173,7 +173,9 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 	}
 	for _, s := range visibleLocalSubscriptions(st, opts, en) {
 		id := "dir-local-" + s.ID
-		qs[id] = s.Quotas
+		if s.Status == "available" {
+			qs[id] = s.Quotas
+		}
 		locals[id] = s
 	}
 	aggregates := map[string]ProviderAggregation{}
@@ -182,6 +184,9 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 		id := "dir-provider-" + p.ID
 		agg := AggregateProviderLocalized(p, en)
 		qs[id], aggregates[id], providers[id] = agg.CombinedQuotas, agg, p
+	}
+	if !mini && window == "directory" {
+		return accountDirectory(rows, qs, locals, aggregates, st, en), true
 	}
 	available := map[string]bool{}
 	localWindows := map[string]bool{}
@@ -229,7 +234,7 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 
 	alert := alertsAction(st, en)
 	type row = map[string]any
-	var plans, services []row
+	var plans, services, balances []row
 	for _, r := range rows {
 		if r.ID == "dir-add-factory" {
 			continue
@@ -240,6 +245,11 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 		}
 		q, found := inWindow(qs[r.ID], window)
 		if agg, isAPI := aggregates[r.ID]; isAPI {
+			// Only usable readings compete for space in the tray. Keep the edit
+			// route and the reason for missing quota in the full window.
+			if agg.EnabledCount == 0 || (mini && agg.ReadableCount == 0) {
+				continue
+			}
 			provider := providers[r.ID]
 			entry["subtitle"], entry["systemImage"], entry["action"] = r.Subtitle, "terminal", r.Action
 			if !mini {
@@ -266,8 +276,6 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 			}
 			status, tone := tr(en, "正常", "Active"), "success"
 			switch {
-			case agg.EnabledCount == 0:
-				status, tone = tr(en, "未启用", "Inactive"), "neutral"
 			case providerAlert(provider, agg, 0):
 				status, tone = tr(en, "需处理", "Check"), "warning"
 			case agg.ReadableCount == 0:
@@ -288,7 +296,9 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 			if r.State == ActivityRunning {
 				status, tone = tr(en, "更新中", "Updating"), "accent"
 			}
-			entry["status"], entry["tone"] = status, tone
+			if tone != "neutral" || r.Value == "" || r.Value == "—" {
+				entry["status"], entry["tone"] = status, tone
+			}
 			services = append(services, entry)
 			continue
 		}
@@ -314,10 +324,8 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 			if s.ID == store.FactoryLocalID {
 				entry["systemImage"] = "rectangle.split.2x1"
 			}
-			if s.ID == store.FactoryLocalID && s.Status != "available" {
-				entry["status"], entry["tone"] = factoryCardStatus(s.Status, en), factoryErrorTone(s.Status)
-				entry["detail"] = factoryStatus(s.Status, en)
-				found = false
+			if s.Status != "available" {
+				continue
 			}
 		}
 		if found {
@@ -342,24 +350,27 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 			}
 			if t, err := time.Parse(time.RFC3339, q.ResetAt); err == nil {
 				stamp := "01-02 15:04"
-				if mini || window == "fiveHour" {
+				if window == "fiveHour" {
 					stamp = "15:04"
 				}
 				entry["subtitle"] = t.Local().Format(stamp)
 			}
-		} else if entry["status"] == nil {
-			entry["value"], entry["tone"] = "—", "neutral"
-			entry["status"] = tr(en, "无此周期", "No window")
-			if len(qs[r.ID]) == 0 {
-				entry["status"] = tr(en, "暂无额度", "No quota")
+		} else {
+			// A missing window is neither zero nor a quota. Keep monetary
+			// balances in their own rows; other periods remain selectable.
+			if len(extractPeriodicQuotas(qs[r.ID])) == 0 && len(qs[r.ID]) > 0 && r.Value != "" && r.Value != "—" {
+				entry["value"] = r.Value
+				balances = append(balances, entry)
 			}
-			if len(extractPeriodicQuotas(qs[r.ID])) == 0 && r.Value != "" && r.Value != "—" {
-				entry["value"], entry["status"] = r.Value, tr(en, "余额", "Balance")
-			}
+			continue
 		}
 		plans = append(plans, entry)
 	}
-	doc := PageDocument{Title: pluginTitle(en), HeaderActions: []UIAction{alert}}
+	manage := UIAction{ID: "view.directory", Title: tr(en, "管理订阅", "Manage subscriptions"), Style: "quiet"}
+	doc := PageDocument{Title: pluginTitle(en)}
+	if !mini {
+		doc.HeaderActions = []UIAction{alert, manage}
+	}
 	add := func(id string, p row) {
 		if len(doc.Blocks) == 0 && len(choices) > 1 {
 			p["choices"] = choices
@@ -383,17 +394,30 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 			services = services[:4]
 		}
 	}
-	if len(plans) > 12 || len(services) > 128 {
+	if len(plans) > 12 || len(services) > 128 || len(balances) > 128 {
 		return PageDocument{}, false
 	}
 	if len(plans) > 0 {
 		deck := row{"layout": "dials", "items": plans}
 		if mini {
 			deck["title"] = tr(en, "可用额度", "Remaining")
-		} else {
-			deck["actions"] = []UIAction{alert}
+		}
+		if len(choices) == 1 {
+			if mini {
+				deck["title"] = choices[0].Title + " · " + tr(en, "剩余额度", "Remaining")
+			}
+			if !mini {
+				for _, plan := range plans {
+					if status, ok := plan["status"].(string); ok {
+						plan["status"] = choices[0].Title + " · " + status
+					}
+				}
+			}
 		}
 		add("quota-deck", deck)
+	}
+	if len(balances) > 0 {
+		add("quota-balances", row{"layout": "rows", "title": tr(en, "余额", "Balances"), "items": balances})
 	}
 	actions := []UIAction{quickAddAction("secondary", en), *scanLocalAPIsAction(tr(en, "扫描本机 API", "Scan local APIs"), "quiet", en), factoryAddAction(en, "quiet"), *addProviderAction(tr(en, "命名与批量添加", "Name & add multiple keys"), "quiet", en)}
 	if len(services) > 0 {
@@ -402,18 +426,76 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 			p["title"], p["actions"] = tr(en, "自定义 API", "API accounts"), actions
 		}
 		add("quota-services", p)
-	} else if !mini {
+	} else if !mini && len(doc.Blocks) > 0 {
 		add("quota-add", row{"layout": "note", "title": tr(en, "自定义 API", "API accounts"), "actions": actions})
 	}
-	if !mini {
-		text := tr(en, fmt.Sprintf("剩余额度低于 %d%% 时提醒", quotaPercent(st)), fmt.Sprintf("Alert below %d%% remaining", quotaPercent(st)))
-		if st.MuteQuotaAlerts {
-			text = tr(en, "已关闭低额度提醒", "Low quota alerts off")
+	if len(doc.Blocks) == 0 {
+		message := tr(en, "在主窗口管理订阅或添加服务。", "Manage subscriptions in the main window.")
+		if !mini {
+			message = tr(en, "打开管理订阅查看登录状态，或添加其他服务。", "Manage subscriptions to check sign-in or add a service.")
+			doc.HeaderActions = []UIAction{manage, quickAddAction("primary", en)}
 		}
-		alert.Title = tr(en, "管理提醒", "Edit alerts")
-		alert.SystemImage = ""
-		add("quota-alert", row{"layout": "note", "title": text, "systemImage": "bell", "actions": []UIAction{alert,
-			{ID: "view.directory", Style: "quiet", Title: tr(en, "完整订阅列表与筛选", "Directory and filters")}}})
+		doc.Blocks = []UIBlock{{Type: "empty", ID: "quota-unavailable", Title: tr(en, "暂无可读额度", "No quota readings"), SystemImage: "key.horizontal", Message: message}}
 	}
-	return doc, len(doc.Blocks) > 0
+	return doc, true
+}
+
+// Management owns the complete account list, including unavailable accounts.
+// Apply the chosen filter to the rows themselves, not a second grid above them.
+func accountDirectory(rows []UIRowItem, quotas map[string][]store.QuotaItem, locals map[string]store.LocalSubSnapshot, apis map[string]ProviderAggregation, st store.State, en bool) PageDocument {
+	doc := PageDocument{Title: tr(en, "管理订阅", "Manage subscriptions"), HeaderActions: []UIAction{
+		{ID: "view.quotas", Title: tr(en, "返回额度", "Back to quotas"), Style: "secondary", SystemImage: "chevron.left"},
+		*scanLocalAPIsAction(tr(en, "扫描本机 API", "Scan local APIs"), "quiet", en), quickAddAction("primary", en),
+	}}
+	var shown []UIRowItem
+	count, issues := 0, 0
+	for _, r := range rows {
+		if r.ID != "dir-add-factory" {
+			count++
+		}
+	}
+	filter := ""
+	if count >= mainPageFilterMinSubscriptions {
+		filter = normalizePageFilter(st.PageFilter)
+	}
+	for _, r := range rows {
+		if r.ID == "dir-add-factory" {
+			if filter == "" {
+				shown = append(shown, r)
+			}
+			continue
+		}
+		qs := quotas[r.ID]
+		fraction := fractionFromQuota(qs)
+		attention := fraction != nil && *fraction < quotaThreshold(st)
+		if a, ok := apis[r.ID]; ok {
+			attention = attention || a.HasAttention
+		}
+		if a, ok := locals[r.ID]; ok && a.ID == store.FactoryLocalID && a.Status != "available" {
+			r.Subtitle = factoryCardStatus(a.Status, en)
+			r.Value = ""
+			if r.Action != nil {
+				r.Action.Title = tr(en, "管理账号", "Manage accounts")
+			}
+			attention = true
+		}
+		if attention {
+			issues++
+		}
+		periodic := len(extractPeriodicQuotas(qs)) > 0
+		if filter == "attention" && !attention || filter == "periodic" && !periodic || filter == "balance" && (periodic || len(qs) == 0) {
+			continue
+		}
+		shown = append(shown, r)
+	}
+	if count >= mainPageFilterMinSubscriptions {
+		doc.Blocks = append(doc.Blocks, buildMainPageFilterRail(filter, issues, en))
+	}
+	if len(shown) > 0 {
+		doc.Blocks = append(doc.Blocks, UIBlock{ID: "subscriptions-directory", Type: "list", Layout: "compact", Rows: shown})
+	} else {
+		doc.Blocks = append(doc.Blocks, UIBlock{ID: "filter-empty", Type: "empty", Title: tr(en, "没有匹配的订阅", "No matching subscriptions"), Action: &UIAction{ID: "view.setFilter", Title: tr(en, "查看全部", "Show all"), Style: "quiet", Payload: map[string]any{"filter": ""}}})
+	}
+	doc.Blocks = append(doc.Blocks, UIBlock{ID: "account-import", Type: "actions", Items: []UIAction{*addProviderAction(tr(en, "命名与批量添加", "Name and import keys"), "quiet", en)}})
+	return doc
 }

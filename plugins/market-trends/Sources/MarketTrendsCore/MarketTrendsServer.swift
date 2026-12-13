@@ -28,6 +28,8 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private var banner: MarketStatusBanner?
     private var sourceLabel: String = "sina+tencent"
     private var lastSnapshotSyncAt: Date?
+    private var lastSnapshotAttemptAt: Date?
+    private var missedQuotes = Set<String>()
     private var lastUIRequestAt: Date = .distantPast
     private var lastTrendSyncAtByRange: [MarketRange: Date] = [:]
     private var snapshotInFlight = false
@@ -80,15 +82,25 @@ public final class MarketTrendsServer: @unchecked Sendable {
         }
         let snapshot = fetcher.fetchBatchQuotes(instruments: instruments, now: now)
         stateLock.withLock {
-            if !snapshot.quotes.isEmpty {
-                store.updateQuotes(snapshot.quotes, now: now)
-                sourceLabel = snapshot.primarySourceLabel
-                lastSnapshotSyncAt = now
-            }
+            _ = recordQuotesLocked(snapshot, requested:instruments, now:now)
         }
         if includeTrends {
             refreshCoreTrendsSync(range: activeRange, now: now)
         }
+    }
+
+    // A successful quote for one symbol says nothing about any other cached quote.
+    private func recordQuotesLocked(_ update: SnapshotFetchResult, requested: [MarketInstrument], now: Date) -> Bool {
+        if let previous = lastSnapshotAttemptAt, now < previous { return false }
+        lastSnapshotAttemptAt = now
+        let previous = missedQuotes
+        let quotes = update.quotes.filter { $0.value.price.isFinite && $0.value.price > 0 }
+        missedQuotes = Set(requested.map(\.id)).subtracting(quotes.keys)
+        guard !quotes.isEmpty else { return previous != missedQuotes }
+        store.updateQuotes(quotes, now:now)
+        sourceLabel = update.primarySourceLabel
+        lastSnapshotSyncAt = now
+        return true
     }
 
     private func refreshCoreTrendsSync(range: MarketRange, now: Date) {
@@ -191,15 +203,15 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
         case "menubar.render":
             let payload = stateLock.withLock {
-                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now)
+                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now, missed: missedQuotes)
             }
             sendResponse(id: requestID, result: payload)
 
         case "popover.render":
             let (doc, shouldRefresh) = stateLock.withLock { () -> ([String: Any], Bool) in
                 lastUIRequestAt = now
-                let rendered = MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now, instruments: instrumentsEnabled, selected: selectedMarketID)
-                let stale = lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
+                let rendered = MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now, instruments: instrumentsEnabled, selected: selectedMarketID, missed: missedQuotes)
+                let stale = lastSnapshotAttemptAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
                 return (rendered, stale)
             }
             sendResponse(id: requestID, result: doc)
@@ -211,12 +223,17 @@ public final class MarketTrendsServer: @unchecked Sendable {
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
             stateLock.withLock { lastUIRequestAt = now }
             if forceRefresh {
-                refreshAllSync(now: now, includeTrends: true)
-                pushUpdates(now: now, target: "popover")
+                if enableTimers && instrumentsEnabled {
+                    triggerAsyncRefresh(includeTrends:true,forceTrends:true)
+                    queueSelectedTrend(now:now)
+                } else {
+                    refreshAllSync(now: now, includeTrends: true)
+                    pushUpdates(now: now, target: "popover")
+                }
             } else if enableTimers {
                 let (isEmpty, isStale) = stateLock.withLock { () -> (Bool, Bool) in
                     let empty = store.state.cachedQuotes.isEmpty
-                    let stale = lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
+                    let stale = lastSnapshotAttemptAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
                     return (empty, stale)
                 }
                 if isEmpty || isStale {
@@ -415,7 +432,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 let trendInterval = MarketSchedule.recommendedTrendInterval(for: instruments, range: activeRange, at: now)
 
                 // Small 0.5s tolerance prevents 4.9s elapsed intervals from skipping an entire timer tick.
-                let snapDue = self.lastSnapshotSyncAt.map { now.timeIntervalSince($0) >= (snapInterval - 0.5) } ?? true
+                let snapDue = self.lastSnapshotAttemptAt.map { now.timeIntervalSince($0) >= (snapInterval - 0.5) } ?? true
                 let trendDue = self.lastTrendSyncAtByRange[activeRange].map { now.timeIntervalSince($0) >= (trendInterval - 0.5) } ?? true
                 return (snapDue, trendDue)
             }
@@ -461,12 +478,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 var snapUpdated = false
                 self.stateLock.withLock {
                     self.snapshotInFlight = false
-                    if !snap.quotes.isEmpty {
-                        self.store.updateQuotes(snap.quotes, now: now)
-                        self.sourceLabel = snap.primarySourceLabel
-                        self.lastSnapshotSyncAt = now
-                        snapUpdated = true
-                    }
+                    snapUpdated = self.recordQuotesLocked(snap,requested:instruments,now:now)
                 }
                 if snapUpdated && !self.stateLock.withLock({ self.isShuttingDown }) {
                     // Push fresh prices to menu bar and UI immediately without waiting for trend curves.
@@ -555,7 +567,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 banner: banner,
                 locale: locale,
                 lastSyncAt: lastSnapshotSyncAt,
-                now: now, instruments: instrumentsEnabled, editing: editingList, selected: selectedMarketID
+                now: now, instruments: instrumentsEnabled, editing: editingList, selected: selectedMarketID, missed: missedQuotes
             )
         }
     }
@@ -563,7 +575,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private func pushUpdates(now: Date, target: String, forceMenuBarPush: Bool = false) {
         let (payload, isUIActive) = stateLock.withLock {
             (
-                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now),
+                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now, missed: missedQuotes),
                 now.timeIntervalSince(lastUIRequestAt) <= 90
             )
         }

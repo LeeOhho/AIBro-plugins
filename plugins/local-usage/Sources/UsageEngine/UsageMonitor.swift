@@ -74,7 +74,7 @@ public actor UsageMonitor {
     var discoveryEntries = 0
     var replayPreparation: [UsageSource: UsageReplayPreparation] = [:]
     var replayChangedFiles: [UsageSource: Set<URL>] = [:]
-    private var collectionInProgress = false
+    private(set) var collectionInProgress = false
     /// Bounded parallel file-parsing concurrency (Magpie scanReaders strategy: half of cores, capped at 6).
     static let parallelReaderLimit = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount / 2))
     /// Overall wall-clock budget per `collect()` RPC so catch-up drains gigabytes rapidly while staying responsive.
@@ -148,8 +148,11 @@ public actor UsageMonitor {
     public func setEnabled(_ enabled: Bool, source: UsageSource) throws -> UsageSnapshot {
         if !enabled, historySources.contains(source) { try cancelHistoryRebuild() }
         var status = try database.read(UsageSourceStatus.self, table: "usage_config", id: source.rawValue) ?? UsageSourceStatus(source: source)
+        guard status.enabled != enabled else { return try snapshot() }
         status.enabled = enabled
         status.pending = nil
+        status.incomplete = nil
+        status.lastCheckedAt = nil
         status.message = enabled ? "等待首次采集" : "采集已关闭，历史按 90 天保留"
         try database.save(status, table: "usage_config", id: source.rawValue)
         return try snapshot()
@@ -188,6 +191,8 @@ public actor UsageMonitor {
             catch { status.message = "读取受阻，统计可能不完整；请检查工具数据目录权限后重试"; status.incomplete = true }
             // Freeze the correction boundary while its isolated historical rebuild is running.
             if status.pending != true, !historySources.contains(source) { try database.sealHistory(source: source) }
+            // A page action can disable a source while the collector is suspended.
+            if try database.read(UsageSourceStatus.self, table: "usage_config", id: source.rawValue)?.enabled == false { return false }
             status.lastCheckedAt = .now
             try database.save(status, table: "usage_config", id: source.rawValue)
             await Task.yield()

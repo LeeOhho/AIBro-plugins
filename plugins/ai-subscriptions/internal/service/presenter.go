@@ -193,6 +193,9 @@ func (e *Engine) RenderPage() PageDocument {
 		switchNote = e.factorySwitchNoteEn
 	}
 	window := e.instrumentWindow
+	if e.showDirectory {
+		window = "directory"
+	}
 	scanCopy := cloneScanSessionForRender(e.scanSession)
 	e.mu.RUnlock()
 
@@ -222,7 +225,7 @@ func (e *Engine) RenderPage() PageDocument {
 		})
 	}
 
-	if caps.instrument && window != "directory" {
+	if caps.instrument {
 		if doc, ok := subscriptionInstruments(st, opts, activity, window, false, en); ok {
 			doc.Blocks = append(blocks, doc.Blocks...)
 			return doc
@@ -309,9 +312,6 @@ func (e *Engine) RenderPage() PageDocument {
 		)
 	}
 
-	if caps.instrument && window == "directory" {
-		headerActions = append([]UIAction{{ID: "view.window", Title: tr(en, "返回仪表", "Back to dials"), Style: "quiet", SystemImage: "chevron.left", Payload: map[string]any{"filter": ""}}}, headerActions...)
-	}
 	refreshedISO := ""
 	if !lastUpdated.IsZero() {
 		refreshedISO = lastUpdated.UTC().Format(time.RFC3339)
