@@ -284,6 +284,9 @@ public final class TriggerServer: @unchecked Sendable {
             rearmAndRespond(now: now, requestID: requestID)
         case "toggle-pause":
             let (paused, loc) = stateLock.withLock { () -> (Bool, TriggerLocale) in
+                if let desired = payload["paused"] as? Bool, desired == store.config.globalPaused {
+                    return (desired,locale)
+                }
                 let isPaused = store.toggleGlobalPaused(now: now)
                 banner = nil
                 return (isPaused, locale)
@@ -629,7 +632,8 @@ public final class TriggerServer: @unchecked Sendable {
 
     private func handleManualRun(scriptID: String, payload: [String: Any], requestID: Any?, now: Date) {
         let values = (payload["values"] as? [String: Any]) ?? payload
-        if values["confirmed"] != nil && !boolValue(values["confirmed"]) {
+        let requiresConfirmation = stateLock.withLock { store.script(id: scriptID)?.confirmBeforeRun == true }
+        if (requiresConfirmation || values["confirmed"] != nil) && !boolValue(values["confirmed"]) {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
             return
         }

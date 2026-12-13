@@ -2,7 +2,7 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.2.0"
+    public static let pluginVersion = "1.2.1"
 
     /// Maximum triggers per declarative `list` block (`33 × 3 = 99 <= 100` protocol row cap).
     public static let maxScriptsPerListBlock = 33
@@ -192,6 +192,19 @@ public enum TriggerPresenter {
             ]
         }
 
+        let pinnedScripts = config.scripts.filter(\.showInMenuBar)
+        let displayPool = pinnedScripts.isEmpty ? config.scripts : pinnedScripts
+        let maxPopoverRows = 8
+        let visibleScripts = Array(displayPool.prefix(maxPopoverRows))
+        if instruments {
+            // Keep a stop action reachable even if an automatic run wasn't pinned.
+            let running = config.scripts.filter { activeRuns[$0.id] != nil }
+            let visible = Array((running + displayPool.filter { activeRuns[$0.id] == nil }).prefix(maxPopoverRows))
+            let block = commandPanel(visible, activeRuns, config.globalPaused, hostSupportsFilePicker,
+                                     homeDirectory, locale, now, calendar, mini: true)
+            return ["title": locale.t("自定义触发", "Custom Triggers"), "blocks": [block]]
+        }
+
         // Module 1: 2-column Bento summary (zero duplicate label/badge wording)
         let runningCount = activeRuns.count
         let kpi1: [String: Any]
@@ -232,16 +245,7 @@ public enum TriggerPresenter {
             "items": [kpi1, kpi2],
         ])
 
-        // Module 2: One-click trigger list (pinned first; fallback to all if none pinned)
-        let pinnedScripts = config.scripts.filter(\.showInMenuBar)
-        let displayPool = pinnedScripts.isEmpty ? config.scripts : pinnedScripts
-        let maxPopoverRows = 8
-        let visibleScripts = Array(displayPool.prefix(maxPopoverRows))
-        if instruments {
-            let block = commandPanel(visibleScripts, activeRuns, config.globalPaused, hostSupportsFilePicker,
-                                     homeDirectory, locale, now, calendar, mini: true)
-            return ["title": locale.t("自定义触发", "Custom Triggers"), "blocks": [block]]
-        }
+        // Module 2: Quick triggers
         let listTitle: String = {
             if displayPool.count > maxPopoverRows {
                 return locale.t("一键触发（前 \(maxPopoverRows)/\(displayPool.count)）", "Quick Triggers (\(maxPopoverRows) of \(displayPool.count))")
@@ -320,7 +324,7 @@ public enum TriggerPresenter {
         instruments: Bool = false
     ) -> [String: Any] {
         let hasScripts = !config.scripts.isEmpty
-        let subtitle = buildPageSubtitle(
+        let subtitle = instruments && hasScripts ? "" : buildPageSubtitle(
             config: config,
             snapshot: snapshot,
             activeRuns: activeRuns,
@@ -331,14 +335,14 @@ public enum TriggerPresenter {
 
         // Header actions: strictly <= 2 buttons, <= 1 primary across the entire page.
         var headerActions: [[String: Any]] = []
-        if hasScripts {
+        if hasScripts && !instruments {
             if hostSupportsFilePicker {
                 headerActions.append(importFilesAction(locale: locale, style: "primary"))
                 headerActions.append(newTriggerAction(hostSupportsFilePicker: true, locale: locale, style: "secondary", compactForm: instruments))
             } else {
                 headerActions.append(newTriggerAction(hostSupportsFilePicker: false, locale: locale, style: "primary", compactForm: instruments))
             }
-        } else if hostSupportsFilePicker {
+        } else if !hasScripts && hostSupportsFilePicker {
             // Empty state: primary action sits in the empty block (Finder picker); secondary opens form for Commands/URLs/Shortcuts.
             headerActions.append(newTriggerAction(hostSupportsFilePicker: true, locale: locale, style: "secondary", compactForm: instruments))
         }
@@ -377,6 +381,68 @@ public enum TriggerPresenter {
                 "action": emptyAction,
             ])
         } else {
+            // Build actions once for either layout.
+            var toolbarItems: [[String: Any]] = []
+            if snapshot.armedScheduleCount > 0 || config.globalPaused {
+                toolbarItems.append([
+                    "id": "toggle-pause",
+                    "title": config.globalPaused
+                        ? locale.t("恢复自动触发", "Resume Automation")
+                        : locale.t("暂停自动触发", "Pause Automation"),
+                    "systemImage": config.globalPaused ? "play.circle" : "pause.circle",
+                    "payload": ["paused": !config.globalPaused],
+                    "style": "secondary",
+                ])
+            }
+            if activeRuns.count > (instruments ? 1 : 0) {
+                toolbarItems.append([
+                    "id": "stop-all",
+                    "title": locale.t("停止全部", "Stop All"),
+                    "systemImage": "stop.circle",
+                    "style": "destructive",
+                ])
+            }
+            if !config.logs.isEmpty {
+                toolbarItems.append([
+                    "id": "clear-logs",
+                    "title": locale.t("清空记录", "Clear Logs"),
+                    "systemImage": "trash",
+                    "style": "destructive",
+                ])
+            }
+            if instruments {
+                let toolbar = toolbarItems.filter { ($0["id"] as? String) == "toggle-pause" || ($0["id"] as? String) == "stop-all" }
+                let clear = toolbarItems.filter { $0["id"] as? String == "clear-logs" }
+                blocks.append(commandPanel(config.scripts, activeRuns, config.globalPaused, hostSupportsFilePicker,
+                                           homeDirectory, locale, now, calendar, mini: false))
+                if !config.logs.isEmpty {
+                    let entries: [[String: Any]] = config.logs.prefix(10).map { log in
+                        let row = logRow(log, locale: locale, calendar: calendar)
+                        var item: [String: Any] = ["id": log.id, "title": log.scriptName,
+                            "subtitle": TriggerTimeHelper.formatMonthDayClock(log.timestamp, calendar: calendar) + " · " + log.source.label(locale:locale),
+                            "tone": log.outcome == .succeeded ? "success" : (row["badgeTone"] as? String ?? "neutral")]
+                        item["status"] = row["value"]
+                        if log.outputSummary?.isEmpty == false || log.outputDetail?.isEmpty == false {
+                            item["action"] = ["id":"inspect-log-"+log.id,"title":locale.t("查看输出","View output"),
+                                              "style":"quiet","payload":["logId":log.id]] as [String:Any]
+                        }
+                        return item
+                    }
+                    blocks.append(["type": "instrument", "id": "recent", "panel": [
+                        "layout": "rows", "title": locale.t("最近记录", "Recent runs"), "items": entries, "actions":clear] as [String: Any]])
+                }
+                var footer = [[String:Any]]()
+                if hostSupportsFilePicker { footer.append(importFilesAction(locale: locale, style: "quiet")) }
+                if !footer.isEmpty || config.globalPaused {
+                    let note = config.globalPaused ? locale.t("自动触发已暂停，仍可手动运行。", "Automation paused. Manual runs remain available.")
+                        : locale.t("点按名称可更改触发条件。","Select a name to change its schedule.")
+                    blocks.append(["type": "instrument", "id": "commands-note", "panel": [
+                        "layout": "note", "title": note, "actions": footer] as [String: Any]])
+                }
+                let create = newTriggerAction(hostSupportsFilePicker: hostSupportsFilePicker, locale: locale, style: "primary", compactForm: instruments)
+                return ["title": locale.t("自定义触发", "Custom Triggers"), "headerActions": [create] + toolbar, "blocks": blocks]
+            }
+
             // 1. 3-column Bento KPI strip
             let pinnedCount = config.scripts.filter(\.showInMenuBar).count
             let enrolledCard: [String: Any] = [
@@ -409,69 +475,12 @@ public enum TriggerPresenter {
                 "items": [enrolledCard, scheduleCard, activityCard],
             ])
 
-            // 2. Global toolbar (only shown when relevant, <= 3 items)
-            var toolbarItems: [[String: Any]] = []
-            if snapshot.armedScheduleCount > 0 {
-                toolbarItems.append([
-                    "id": "toggle-pause",
-                    "title": config.globalPaused
-                        ? locale.t("恢复自动触发", "Resume Automation")
-                        : locale.t("暂停自动触发", "Pause Automation"),
-                    "systemImage": config.globalPaused ? "play.circle" : "pause.circle",
-                    "style": "secondary",
-                ])
-            }
-            if !activeRuns.isEmpty {
-                toolbarItems.append([
-                    "id": "stop-all",
-                    "title": locale.t("停止全部", "Stop All"),
-                    "systemImage": "stop.circle",
-                    "style": "destructive",
-                ])
-            }
-            if !config.logs.isEmpty {
-                toolbarItems.append([
-                    "id": "clear-logs",
-                    "title": locale.t("清空记录", "Clear Logs"),
-                    "systemImage": "trash",
-                    "style": "quiet",
-                ])
-            }
             if !toolbarItems.isEmpty {
                 blocks.append([
                     "type": "actions",
                     "id": "custom-triggers-page-toolbar",
                     "items": Array(toolbarItems.prefix(3)),
                 ])
-            }
-
-            if instruments {
-                let toolbar = toolbarItems
-                blocks.removeAll { ($0["type"] as? String) != "callout" }
-                blocks.append(commandPanel(config.scripts, activeRuns, config.globalPaused, hostSupportsFilePicker,
-                                           homeDirectory, locale, now, calendar, mini: false))
-                if !config.logs.isEmpty {
-                    let entries: [[String: Any]] = config.logs.prefix(10).map { log in
-                        let row = logRow(log, locale: locale, calendar: calendar)
-                        var item: [String: Any] = ["id": log.id, "title": log.scriptName,
-                            "subtitle": TriggerTimeHelper.formatMonthDayClock(log.timestamp, calendar: calendar),
-                            "tone": log.outcome == .succeeded ? "success" : (row["badgeTone"] as? String ?? "neutral")]
-                        item["status"] = row["value"]
-                        item["action"] = row["action"]
-                        return item
-                    }
-                    blocks.append(["type": "instrument", "id": "recent", "panel": [
-                        "layout": "rows", "title": locale.t("最近记录", "Recent runs"), "items": entries] as [String: Any]])
-                }
-                var footer = [[String: Any]]()
-                if hostSupportsFilePicker { footer.append(importFilesAction(locale: locale, style: "quiet")) }
-                footer.append(contentsOf: toolbar)
-                let note = config.globalPaused ? locale.t("自动触发已暂停，仍可手动运行。", "Automation paused. Manual runs remain available.")
-                    : locale.t("运行将执行实际操作。点击名称可编辑触发条件。", "Run performs the action. Select a name to edit its schedule.")
-                blocks.append(["type": "instrument", "id": "commands-note", "panel": [
-                    "layout": "note", "systemImage": "checkmark.shield", "title": note, "actions": footer] as [String: Any]])
-                let create = newTriggerAction(hostSupportsFilePicker: hostSupportsFilePicker, locale: locale, style: "primary", compactForm: instruments)
-                return ["title": locale.t("自定义触发", "Custom Triggers"), "headerActions": [create], "blocks": blocks]
             }
 
             // 3. Enrolled triggers hierarchical tree list (chunked so every list strictly satisfies <= 100 rows)
@@ -1018,14 +1027,14 @@ public enum TriggerPresenter {
             if script.runMode == .terminal && !compact {
                 return locale.t("终端运行", "Terminal")
             }
-            return locale.t("触发", "Run")
+            return locale.t("运行", "Run")
         case .shellCommand:
             if script.runMode == .terminal && !compact {
                 return locale.t("终端运行", "Terminal")
             }
-            return locale.t("触发", "Run")
+            return locale.t("运行", "Run")
         case .shortcut:
-            return locale.t("触发", "Run")
+            return locale.t("运行", "Run")
         }
     }
 
@@ -1111,7 +1120,8 @@ public enum TriggerPresenter {
     private static func editScheduleAction(
         _ script: CustomScriptTrigger,
         locale: TriggerLocale,
-        calendar: Calendar
+        calendar: Calendar,
+        conditional: Bool = false
     ) -> [String: Any] {
         let kindChoices: [[String: Any]] = TriggerScheduleKind.allCases.map { kind in
             [
@@ -1144,7 +1154,7 @@ public enum TriggerPresenter {
             }
         }()
 
-        let fields: [[String: Any]] = [
+        var fields: [[String: Any]] = [
             [
                 "key": "scheduleKind",
                 "label": locale.t("触发条件", "Trigger Condition"),
@@ -1183,6 +1193,20 @@ public enum TriggerPresenter {
                 "defaultValue": script.schedule.enabled,
             ],
         ]
+
+        if conditional {
+            let conditions: [String: (String, [TriggerScheduleKind])] = [
+                "scheduleTime": (locale.t("执行时间","Run at"), [.daily,.workdays,.weekly,.monthly,.once]),
+                "scheduleRule": (locale.t("周期规则","Recurrence rule"), [.interval,.weekly,.monthly,.cron]),
+                "watchPath": (locale.t("监听路径","Watch path"), [.fileWatch]),
+                "scheduleEnabled": (locale.t("启用自动触发","Enable Automation"), TriggerScheduleKind.allCases.filter { $0 != .manual })
+            ]
+            for i in fields.indices {
+                guard let key = fields[i]["key"] as? String, let (label,kinds) = conditions[key] else { continue }
+                fields[i]["visibleWhen"] = ["scheduleKind": kinds.map(\.rawValue)]
+                fields[i]["label"] = label
+            }
+        }
 
         return [
             "id": "edit-schedule-\(script.id)",
@@ -1655,19 +1679,29 @@ extension TriggerPresenter {
                 if run["style"] as? String == "secondary" { run["style"] = "quiet" }
                 actions.append(run)
             }
+            if active[s.id] != nil {
+                item["subtitle"] = loc.t("运行中","Running") + " · " + (entry["subtitle"] as? String ?? "")
+            } else if let issue = entry["badge"] as? String, s.lastOutcome?.isError == true {
+                item["subtitle"] = loc.t("上次","Last run · ") + issue
+            } else if paused && s.schedule.isArmed {
+                item["subtitle"] = loc.t("自动触发已暂停","Automation paused")
+            } else if mini {
+                item["subtitle"] = s.targetKind.shortLabel(locale:loc)
+            } else {
+                item["subtitle"] = s.schedule.summary(locale: loc, homeDirectory: home, calendar: calendar)
+            }
             if !mini {
-                let schedule = editScheduleAction(s, locale: loc, calendar: calendar)
+                var schedule = editScheduleAction(s, locale: loc, calendar: calendar, conditional:true)
+                schedule["title"] = loc.t("设置自动触发","Set schedule")
                 item["action"] = schedule
                 var edit = editScriptAction(s, hostSupportsFilePicker: picker, locale: loc)
                 edit["systemImage"] = "pencil"
                 actions.append(edit)
-                item["subtitle"] = active[s.id] != nil ? entry["subtitle"] :
-                    s.schedule.summary(locale: loc, homeDirectory: home, calendar: calendar)
-                item["isOn"] = s.schedule.isArmed
                 if s.schedule.kind == .manual {
-                    item["toggle"] = schedule
+                    actions.append(schedule)
                 } else {
-                    item["toggle"] = ["id": "set-schedule-enabled", "title": loc.t("启用定时", "Enable schedule"),
+                    item["isOn"] = s.schedule.isArmed
+                    item["toggle"] = ["id": "set-schedule-enabled", "title": loc.t("启用触发条件","Enable rule"),
                                       "payload": ["scriptId": s.id, "enabled": !s.schedule.enabled] as [String: Any]] as [String: Any]
                 }
             }

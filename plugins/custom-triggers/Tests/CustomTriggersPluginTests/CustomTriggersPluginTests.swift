@@ -853,6 +853,14 @@ final class CustomTriggersPluginTests: XCTestCase {
         ], now: t0)
         XCTAssertNil(server.currentActiveRunsSnapshot()[urlID])
 
+        // A stale action without the required confirmation must never start a run.
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": "missingConfirm", "method": "page.action",
+            "params": ["actionId": "run-\(urlID)", "payload": ["scriptId": urlID]]
+        ], now:t0)
+        XCTAssertNil(server.currentActiveRunsSnapshot()[urlID])
+        XCTAssertFalse(server.currentConfigSnapshot().logs.contains { $0.scriptID == urlID })
+
         // 3. Move scriptID to top of list via edit form
         server.handleMessageSync([
             "jsonrpc": "2.0",

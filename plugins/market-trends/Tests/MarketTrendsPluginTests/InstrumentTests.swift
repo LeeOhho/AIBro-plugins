@@ -77,3 +77,32 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     let legacy = try JSONDecoder().decode(PersistedMarketState.self, from: JSONEncoder().encode(restored.state))
     #expect(legacy.visibleCharts.map(\.id) == offered)
 }
+
+@Test func missingQuotesStayDistinctFromEmptyChartsAndRealZeroChange() throws {
+    var state = PersistedMarketState()
+    let symbols = state.visibleCharts
+    let first = symbols[0]
+    let now = Date(timeIntervalSince1970:1_797_100_000)
+    state.cachedQuotes[first.id] = MarketQuote(instrumentID:first.id,price:100,previousClose:100,source:"Fixture",quoteTimeText:"15:59",fetchedAt:now)
+    let missed = Set(symbols.map(\.id))
+    for l in [MarketLocale.en,.zhHans] {
+        let suffix = l == .en ? "-en" : ""
+        let page = MarketPresenter.pageDocument(state:state,options:MarketOptions(),sourceLabel:"Fixture",banner:nil,
+            locale:l,lastSyncAt:now,now:now,instruments:true,missed:missed)
+        let mini = MarketPresenter.popoverDocument(state:state,options:MarketOptions(),locale:l,now:now,instruments:true,missed:missed)
+        for sample in [page,mini] {
+            let blocks = try #require(sample["blocks"] as? [[String:Any]])
+            let panel = try #require(blocks[0]["panel"] as? [String:Any])
+            let groups = try #require(panel["items"] as? [[String:Any]])
+            #expect((groups[0]["detail"] as? String)?.contains(l.t("缓存","Cached")) == true)
+            #expect((groups[0]["detail"] as? String)?.contains("-") == true)
+            #expect(groups[0]["subtitle"] as? String == first.symbol)
+            #expect(groups[0]["points"] == nil && groups[0]["badge"] != nil)
+            #expect(groups[1]["value"] as? String == "—" && groups[1]["badge"] == nil)
+            #expect(groups[1]["detail"] as? String == l.t("暂无报价","No quote"))
+            #expect(!String(describing:sample).contains("5 core trackers"))
+        }
+        try capture("market-offline"+suffix,page)
+        try capture("market-offline-mini"+suffix,mini)
+    }
+}

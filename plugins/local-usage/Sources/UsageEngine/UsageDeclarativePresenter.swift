@@ -119,7 +119,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.4.1"
+    public static let pluginVersion = "1.4.2"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -1479,11 +1479,7 @@ public enum UsageDeclarativePresenter {
             status = ["id": "sync", "state": "done", "label": t("已同步", "Synced", locale: locale),
                       "value": "+\(formatCompactTokens(added)) tokens"]
         case .idle:
-            let missing = summary.incompleteSources.count
-            if missing > 0 {
-                status = ["id": "sync", "label": t("统计不完整", "Partial coverage", locale: locale),
-                          "value": t("\(missing) 个来源", "\(missing) sources", locale: locale)]
-            }
+            break
         }
         if let status { blocks.append(["type": "metrics", "id": "sync-status", "items": [status]]) }
         let analysis = ["id":"view.analysis", "title":t("更多分析","Analysis",locale:locale),
@@ -1492,8 +1488,8 @@ public enum UsageDeclarativePresenter {
         if inspector {
             let count = summary.tools.filter { $0.tokens.total > 0 && (summary.sourceFilter == nil || $0.source == summary.sourceFilter) }.count
             payload["inspector"] = [
-                "title":t("本机来源","Local sources",locale:locale),
-                "caption":t("本机统计 · 不读取会话正文","Local counts · No message content",locale:locale),
+                "title":t("时段明细","Period details",locale:locale),
+                "caption":coverageCaption(summary, locale: locale),
                 "count":t("\(count) 个来源", count == 1 ? "1 source" : "\(count) sources",locale:locale),
                 "action":analysis
             ] as [String:Any]
@@ -1501,7 +1497,9 @@ public enum UsageDeclarativePresenter {
         blocks.append(["type":"linkedProbe", "id":"usage-timeline", "probe":payload])
         var document: [String: Any] = ["title": t("AI 用量", "AI Usage", locale: locale), "blocks": blocks]
         if !compact {
-            if !inspector { document["headerActions"] = [analysis] }
+            if inspector {
+                document["headerActions"] = [["id":"view.sources", "title":t("采集来源","Sources",locale:locale), "style":"quiet"]]
+            } else { document["headerActions"] = [analysis] }
             document["refreshedAt"] = formatISO8601UTC(summary.generatedAt)
         }
         return document

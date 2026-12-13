@@ -287,7 +287,7 @@
 - `dials/meters` 最多 12 项，`summary/readings` 最多 4 项。`segments/rows/services/events/commands/storage` 最多 128 项。`histogram` 最多 48 列，title 与 subtitle 分别标注含义和总量。各项 title 为横轴标签，value 为原始读数，progress 为相对高度，缺失即未知。`calendar` 固定 16 周 × 7 日，按周从左到右、周内从上到下排列，周日为首日，缺失日期省略 progress。`note` 不含数据项。
 - `events` 的 `milestones` 可提供 1 至 4 个已观察到的步骤，每个最长 64 个 UTF-8 字节。弹层点选后主窗按同一项的 id 展开，允许携带无表单、无文件选取器的 quiet 动作切换筛选。弹层 `services` 通过同类动作进入详情。
 - `linkedProbe` 可同时声明 `inspector: {title,caption,count,action?}`。摘要在宿主按当前游标对第一维分组求和，title、caption 和 count 分别最多 160、256 和 64 UTF-8 字节，action 沿用页面动作。
-- `motion` 单项，必须有实测 progress。`selected` 标记正在执行。只有 progress 到 1 且 tone 为 success 才绘制成功。基座在本地提供火箭、海浪与脉冲切换，面板不接受 choices，最多一个底部动作。
+- `motion` 单项，必须有实测 progress。`selected` 标记正在执行。只有 progress 到 1 且 tone 为 success 才绘制成功。动效由基座按显示空间与系统动态偏好在本地决定。插件无需提供样式选项，面板不接受 choices，最多一个底部动作。
 - `samples` 为最多 256 个有限采样值。`series` 最多 36 项，各项可带至多 512 个 `points`，按时间顺序提供 `label/amount/text` 及可选 `change/tone`。曲线只用 amount 定位，读数使用对应点的 text。采样与坐标绝对值均须低于 1e24。不得根据插值或缺失的时间点伪造实测值。指针移动不触发 RPC。
 
 ### 3.4 `manifest.optionsSchema` 极简配置与宿主渐进呈现规范

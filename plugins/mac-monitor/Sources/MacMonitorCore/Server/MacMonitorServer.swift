@@ -368,6 +368,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                     hostCapabilities: currentHostUICapabilities(),
                     environmentPage: stateLock.withLock { environmentPage },
                     aiStorage: aiStorage.currentState(now: now),
+                    plan: visiblePlan(now: now),
                     now: now
                 )
             )
@@ -658,7 +659,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                             "，释放磁盘 \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))",
                             ", freed \(MacMonitorPresenter.formatBytes(summary.reclaimedBytes))"
                         )
-                        : currentLoc.text("，当前无过期缓存", ", already clean")
+                        : currentLoc.text("，释放不足 1 KB", ", freed less than 1 KB")
                     let skippedPart = summary.skippedRunningApps > 0
                         ? currentLoc.text(
                             "，跳过 \(summary.skippedRunningApps) 个运行中应用",

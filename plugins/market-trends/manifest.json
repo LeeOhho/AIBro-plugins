@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.market-trends",
   "name": "投资趋势",
   "nameEn": "Market Trends",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "minHostVersion": "2.2.0",
   "category": "公开行情",
   "categoryEn": "Market data",

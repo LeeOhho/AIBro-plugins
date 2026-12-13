@@ -5,7 +5,7 @@
     "Host/Sources/AIBroDomain/PluginModels.swift",
     "Host/Resources/Info.plist"
   ],
-  "hostVersion": "3.0.1",
+  "hostVersion": "3.0.2",
   "pluginProtocol": {
     "version": 1,
     "maximumFrameBytes": 4194304,
@@ -79,9 +79,9 @@
     }
   },
   "documents": {
-    "plugin-protocol.md": "9f20eac180c6323ac3045034d03570807c7e417b25b9a991d5c4de75429259df",
+    "plugin-protocol.md": "b4e21ab4218950cb087a96d952dc6959373e257d3ba888938da809efee038aa8",
     "plugin-visual-spec.md": "5e6460fa65d434cd2b492ef218406938f679012ef55e4a59200c3d1c97924b13",
     "theme-spec.md": "18489924e64f8112d1e2da8f96d7cef5d6c7b3aa219045f37db4ab72cbe36f04",
-    "host-changelog.md": "2d809a121ffc2292e13316cf1d315d69f547bce5cce42049c1efbfc4cc6279db"
+    "host-changelog.md": "5a4cda0bb52fe163c81fe111bdba1b6912ff635a04a6e0710a589c7a405f860c"
   }
 }

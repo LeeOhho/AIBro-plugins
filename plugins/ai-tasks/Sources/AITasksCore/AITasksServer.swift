@@ -28,7 +28,7 @@ public final class AITasksServer: @unchecked Sendable {
     private var concurrencyHistory: [Double] = []
     private var lastConcurrencySampleAt: Date = .distantPast
     private var lastPushedFingerprint: TaskRenderFingerprint?
-    private var lastBadgeCount: Int?
+    private var lastBadge: String?
     private var lastActiveAt: Date?
     private var currentPollInterval: TimeInterval = 0
     private var timer: DispatchSourceTimer?
@@ -168,18 +168,8 @@ public final class AITasksServer: @unchecked Sendable {
                 )
                 if fp != previousFP {
                     stateLock.withLock { lastPushedFingerprint = fp }
-                    if caps.instrument {
-            let running = snapshot.tasks.filter { TaskFilter.running.matches($0.phase) }.count
-            let changed = stateLock.withLock {
-                guard running != lastBadgeCount else { return false }
-                lastBadgeCount = running
-                return true
-            }
-            if changed {
-                sendNotification(method: "host.badge", params: running > 0 ? ["count": running, "tone": "accent"] : [:])
-            }
-        }
-        sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
+                    if caps.instrument { pushBadge(snapshot, english:current.english) }
+                    sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
                     sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
                 }
                 updateTimerCadence(now: now)
@@ -256,6 +246,19 @@ public final class AITasksServer: @unchecked Sendable {
         updateTimerCadence(now: now)
     }
 
+    private func pushBadge(_ snapshot: AITaskSnapshot, english: Bool) {
+        let count = snapshot.tasks.filter { TaskFilter.attention.matches($0.phase) }.count
+        let label = count == 0 ? "" : (english ? "Check \(count)" : "待处理 \(count)")
+        let changed = stateLock.withLock {
+            guard label != lastBadge else { return false }
+            lastBadge = label
+            return true
+        }
+        if changed {
+            sendNotification(method: "host.badge", params: label.isEmpty ? [:] : ["text":label,"tone":"warning"])
+        }
+    }
+
     private func pushCurrent(force: Bool) {
         let (snapshot, current, caps, filter, history, previous) = stateLock.withLock {
             (latest, options, hostCapabilities, activeFilter, concurrencyHistory, lastPushedFingerprint)
@@ -269,6 +272,7 @@ public final class AITasksServer: @unchecked Sendable {
         )
         guard force || fingerprint != previous else { return }
         stateLock.withLock { lastPushedFingerprint = fingerprint }
+        if caps.instrument { pushBadge(snapshot, english:current.english) }
         sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
         sendNotification(method: "host.ui.invalidate", params: ["target": "all"])
     }

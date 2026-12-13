@@ -858,8 +858,10 @@ func handshakeLocaleAndAdaptivePolling() {
     let pushed = box.messages.first { ($0["method"] as? String) == "host.menubar.push" }
     let params = pushed?["params"] as? [String: Any]
     #expect(params?["pluginName"] as? String == "AI Tasks")
-    #expect(params?["compactText"] as? String == "CDX 10s")
-    #expect(params?["standardText"] as? String == "Codex 10s · AIBro")
+    #expect(params?["compactText"] as? String == "Waiting")
+    #expect(params?["standardText"] as? String == "Codex · Waiting · AIBro")
+    #expect(params?["detailedText"] as? String == "Codex · 10s · AIBro · Waiting")
+    #expect(params?["gaugeFraction"] as? Double == 0)
     #expect(params?["tone"] as? String == "neutral")
 
     box.clear()
@@ -1205,4 +1207,24 @@ private final class ResponseBox: @unchecked Sendable {
     func clear() {
         lock.withLock { storage.removeAll() }
     }
+}
+
+@Test func backgroundAttentionBadgeFollowsSessionWithoutPageRefresh() {
+    let now = Date(timeIntervalSince1970:1_796_500_000)
+    let collector = StubCollector(), box = ResponseBox()
+    collector.snapshot = AITaskSnapshot(collectedAt:now,tasks:[])
+    let server = AITasksServer(collector:collector,writer:{box.append($0)},enableTimer:false)
+    server.handleMessageSync(["jsonrpc":"2.0","id":1,"method":"plugin.handshake",
+        "params":["protocolVersion":1,"locale":"zh-Hans","hostCapabilities":["ui.instrument"]]], now:now)
+    func poll(_ value: AITaskPhase, _ elapsed: Int) -> [[String:Any]] {
+        box.clear()
+        let instant = now.addingTimeInterval(Double(elapsed))
+        collector.snapshot = AITaskSnapshot(collectedAt:instant,tasks:[
+            AITask(pid:4,toolName:"Codex",elapsedSeconds:elapsed,phase:value,project:nil)])
+        server.pollOnceSync(now:instant)
+        return box.messages.filter { $0["method"] as? String == "host.badge" }.compactMap { $0["params"] as? [String:Any] }
+    }
+    #expect(poll(.attention,5).first?["text"] as? String == "待处理 1")
+    #expect(poll(.attention,10).isEmpty)
+    #expect(poll(.running,15).first?.isEmpty == true)
 }

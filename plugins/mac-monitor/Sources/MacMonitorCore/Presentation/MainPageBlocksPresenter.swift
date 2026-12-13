@@ -75,11 +75,13 @@ extension MacMonitorPresenter {
                 return nil
             }
 
-            let allOK = summary.succeededSteps == summary.totalSteps
+            let allOK = summary.totalSteps > 0 && summary.succeededSteps == summary.totalSteps
             let hasFreed = summary.reclaimedBytes >= 1_024
             let hasRemoved = summary.removedItems > 0
 
-            let title: String = if hasFreed {
+            let title: String = if !allOK {
+                locale.text("清理完成 \(summary.succeededSteps)/\(summary.totalSteps) 项", "\(summary.succeededSteps)/\(summary.totalSteps) steps completed")
+            } else if hasFreed {
                 locale.text(
                     "优化完成 · 已释放 \(formatBytes(summary.reclaimedBytes))",
                     "Optimized · Freed \(formatBytes(summary.reclaimedBytes))"
@@ -137,6 +139,8 @@ extension MacMonitorPresenter {
                         "Protected \(summary.skippedRunningApps) running apps\(namePart) — quit them to free more"
                     ))
                 }
+            } else if !allOK {
+                subParts.append(locale.text("有项目未完成，请查看清理结果", "Check the cleanup results for unfinished steps"))
             } else if summary.didCompactLaunchServices {
                 subParts.append(locale.text(
                     "无过期缓存或残片 · 已整理关联库",
@@ -161,7 +165,7 @@ extension MacMonitorPresenter {
                 "symbol": allOK ? "checkmark.circle" : "exclamationmark.triangle",
                 "title": title,
                 "subtitle": subParts.joined(separator: " · "),
-                "badge": allOK ? locale.text("完成", "Done") : locale.text("部分跳过", "Partial"),
+                "badge": allOK ? locale.text("完成", "Done") : locale.text("未完成", "Incomplete"),
                 "badgeTone": allOK ? "success" : "warning",
             ]
             if allOK {

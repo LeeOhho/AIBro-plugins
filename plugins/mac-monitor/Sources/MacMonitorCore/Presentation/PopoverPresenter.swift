@@ -13,11 +13,13 @@ extension MacMonitorPresenter {
         hostCapabilities: HostUICapabilities = .legacy,
         environmentPage: EnvironmentPage = .system,
         aiStorage: AIStorageGovernanceUIState = .empty,
+        plan: [OptimizationStepKind] = [],
         now: Date = .now
     ) -> [String: Any] {
-        if hostCapabilities.supportsInstruments && !updates.shouldShowBanner(now: now, compact: true) {
+        if hostCapabilities.supportsInstruments {
+            let update = updateBannerBlock(state: updates, now: now, compact: true, locale: locale)
             return environmentDocument(snapshot, locale, optimization, updates, aiStorage, environmentPage,
-                                       plan: [], compact: true, notices: [], now: now)
+                                       plan: plan, compact: true, notices: update.map { [$0] } ?? [], now: now)
         }
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())

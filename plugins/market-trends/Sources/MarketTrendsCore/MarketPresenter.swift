@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.1.0"
+    public static let pluginVersion = "1.1.1"
 
     // MARK: - Menu Bar Payload
 
@@ -10,7 +10,7 @@ public enum MarketPresenter {
         state: PersistedMarketState,
         options: MarketOptions,
         locale: MarketLocale,
-        now: Date = .now
+        now: Date = .now, missed: Set<String> = []
     ) -> [String: Any] {
         let pluginName = locale.t("投资趋势", "Market Trends")
         let target = resolvePinnedInstrument(state: state, options: options)
@@ -37,16 +37,18 @@ public enum MarketPresenter {
         }
 
         let tooltip = buildTooltip(state: state, locale: locale, now: now)
+        let failed = missed.contains(target.id)
+        let cached = quote != nil ? locale.t("缓存", "Cached") : locale.t("暂无报价", "No quote")
 
         return [
             "pluginID": pluginID,
             "pluginName": pluginName,
             "symbol": "chart.line.uptrend.xyaxis",
-            "compactText": compact,
-            "standardText": standard,
-            "detailedText": detailed,
-            "tone": tone,
-            "tooltip": tooltip,
+            "compactText": failed ? shortName + " " + cached : compact,
+            "standardText": failed ? shortName + " " + cached : standard,
+            "detailedText": failed ? shortName + " " + cached : detailed,
+            "tone": failed ? "neutral" : tone,
+            "tooltip": failed ? locale.t("本次刷新未取得报价", "Quote refresh failed") + "\n" + tooltip : tooltip,
             "needsAttention": false,
         ]
     }
@@ -102,10 +104,10 @@ public enum MarketPresenter {
         state: PersistedMarketState,
         options: MarketOptions,
         locale: MarketLocale,
-        now: Date = .now, instruments: Bool = false, selected: String? = nil
+        now: Date = .now, instruments: Bool = false, selected: String? = nil, missed: Set<String> = []
     ) -> [String: Any] {
         if instruments {
-            return chartDocument(state, options, locale, selected, compact: true, source: "", initial: [])
+            return chartDocument(state, options, locale, selected, compact: true, source: "", initial: [], now: now, missed:missed)
         }
         var blocks: [[String: Any]] = [
             rangeActionBar(selected: state.selectedRange, locale: locale, id: "market-popover-range"),
@@ -184,7 +186,7 @@ public enum MarketPresenter {
         banner: MarketStatusBanner?,
         locale: MarketLocale,
         lastSyncAt: Date?,
-        now: Date = .now, instruments: Bool = false, editing: Bool = false, selected: String? = nil
+        now: Date = .now, instruments: Bool = false, editing: Bool = false, selected: String? = nil, missed: Set<String> = []
     ) -> [String: Any] {
         let subtitle: String
         let sourceText = localizedSourceLabel(sourceLabel, locale: locale)
@@ -220,7 +222,7 @@ public enum MarketPresenter {
 
         if instruments {
             if !editing {
-                return chartDocument(state, options, locale, selected, compact: false, source: subtitle, initial: blocks)
+                return chartDocument(state, options, locale, selected, compact: false, source: sourceText, initial: blocks, now:now, missed:missed)
             }
             return listEditor(state, options, locale, initial: blocks)
         }
@@ -879,7 +881,8 @@ public enum MarketPresenter {
 
 extension MarketPresenter {
     private static func chartDocument(_ state: PersistedMarketState, _ options: MarketOptions, _ loc: MarketLocale,
-                                      _ selected: String?, compact: Bool, source: String, initial: [[String: Any]]) -> [String: Any] {
+                                      _ selected: String?, compact: Bool, source: String, initial: [[String: Any]],
+                                      now: Date, missed: Set<String>) -> [String: Any] {
         let range = state.selectedRange
         var symbols = state.visibleCharts
         let selectedID = symbols.first(where: { $0.id == selected })?.id ?? symbols.first?.id
@@ -897,11 +900,16 @@ extension MarketPresenter {
         formatter.minimumFractionDigits = 2
         formatter.maximumFractionDigits = 2
         let limit = compact ? 96 : 256
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier:"en_US_POSIX")
+        stamp.dateFormat = "MM-dd HH:mm"
         let lines: [[String: Any]] = symbols.map { inst in
-            let q = state.cachedQuotes[inst.id]
+            let q = state.cachedQuotes[inst.id].flatMap { $0.price.isFinite && $0.price > 0 ? $0 : nil }
             let trend = state.cachedTrends[PersistedMarketState.trendKey(instrumentID: inst.id, range: range)]
             let change = range == .intraday ? q?.changePercent ?? trend?.periodChangePercent : trend?.periodChangePercent
-            let price = q?.price ?? trend?.prices.last
+            let price = q?.price ?? trend?.prices.last(where: { $0.isFinite && $0 > 0 })
+            let isCached = missed.contains(inst.id)
+            let delayed = MarketSchedule.sessionState(for:inst.market,at:now)
             let name = switch inst.market {
             case .goldGlobal: loc.t("国际现货黄金", "Spot gold")
             case .goldCN: loc.t("上金所黄金", "SGE gold")
@@ -912,11 +920,23 @@ extension MarketPresenter {
                 "selected": inst.id == selectedID,
                 "value": price.map { formatPrice($0, market: inst.market, compact: false) } ?? "—",
                 "tone": semanticTone(changePercent: change, convention: options.colorConvention),
-                "status": loc.t("当前周期暂无曲线，点选或刷新重试", "No series yet. Select a row or refresh to retry."),
+                "status": price == nil ? loc.t("暂无报价，刷新后重试","No quote. Refresh to retry.") :
+                    loc.t("该周期暂无曲线","No series for this period"),
                 "action": ["id": "inspect-series", "title": name, "payload": ["instrumentId": inst.id]] as [String: Any]
             ]
-            item["detail"] = q?.quoteTimeText
-            item["badge"] = change.map { formatPercent($0, compact: false) }
+            if let q {
+                if isCached {
+                    item["detail"] = loc.t("缓存","Cached") + " · " + stamp.string(from:q.fetchedAt)
+                } else {
+                    let time = formatQuoteMonthDayTime(q.quoteTimeText) ?? stamp.string(from:q.fetchedAt)
+                    item["detail"] = delayed == .closed ? loc.t("非交易时段","Off hours") + " · " + time : time
+                }
+            } else if let trend, price != nil {
+                item["detail"] = loc.t("曲线末值","Last sample") + " · " + stamp.string(from:trend.fetchedAt)
+            } else {
+                item["detail"] = loc.t("暂无报价","No quote")
+            }
+            item["badge"] = price == nil ? nil : change.map { formatPercent($0, compact: false) }
             guard let trend, !trend.prices.isEmpty else { return item }
             let base = trend.referencePrice ?? trend.prices.first
             let size = min(limit, trend.prices.count)
@@ -951,7 +971,7 @@ extension MarketPresenter {
         var blocks = initial
         var doc: [String: Any] = ["title": loc.t("投资趋势", "Market Trends")]
         if !compact {
-            let title = loc.t("编辑自选","Edit watchlist")
+            let title = loc.t("选择显示的品种","Choose visible symbols")
             let offered = state.chartOptions
             let choices = offered.map { item -> [String:String] in
                 let name = item.market == .goldGlobal ? loc.t("国际现货黄金", "Spot gold") : item.displayName(locale: loc)
@@ -959,22 +979,30 @@ extension MarketPresenter {
             }
             let field: [String:Any] = ["key":"visible", "label":title, "kind":"multiChoice",
                                        "choices":choices, "defaultValue":symbols.map(\.id), "required":true]
-            let form: [String:Any] = ["title":title, "submitTitle":loc.t("完成","Done"), "fields":[field]]
-            var edit: [String:Any] = ["id":"watchlist-visible", "title":title, "style":"quiet", "systemImage":"star",
+            let form: [String:Any] = ["title":title, "subtitle":loc.t("至少选择一个。取消勾选只会隐藏，不会从自选中删除。","Choose at least one. Unchecked symbols stay in your watchlist."),
+                                     "submitTitle":loc.t("应用","Apply"), "fields":[field]]
+            let edit: [String:Any] = ["id":"watchlist-visible", "title":title, "style":"quiet", "systemImage":"star",
                                       "form":form, "payload":["offered":offered.map(\.id)]]
             doc["headerActions"] = [edit]
-            edit["systemImage"] = "pencil"
-            edit["title"] = loc.t("编辑", "Edit")
             panel["title"] = loc.t("自选行情","Watchlist")
-            panel["actions"] = [edit]
+            panel["actions"] = [["id":"watchlist-edit", "title":loc.t("添加与管理","Manage symbols"), "style":"quiet", "systemImage":"plus"]]
             panel["choices"] = rangeActionBar(selected: range, locale: loc, id: "ranges")["items"]
         }
         blocks.append(["id":"market-series", "type":"instrument", "panel":panel])
         if !compact {
-            let note = source + loc.t(" · 拖动折线查看采样读数", " · Drag the line to inspect samples")
-            let manage = ["id":"watchlist-edit", "title":loc.t("添加与管理","Manage symbols"), "style":"quiet", "systemImage":"plus"]
+            let failures = symbols.filter { missed.contains($0.id) }
+            let activeQuote = selectedID.flatMap { state.cachedQuotes[$0] }
+            let feed = activeQuote.map { localizedSourceLabel($0.source,locale:loc) } ?? source
+            var note = loc.t("已显示 \(symbols.count) 项", "\(symbols.count) visible")
+            if !feed.isEmpty { note += " · " + feed }
+            if !failures.isEmpty {
+                note += loc.t(" · \(failures.count) 项未更新"," · \(failures.count) not updated")
+            } else if let quote = activeQuote {
+                note += loc.t(" · 获取于 "," · Fetched ") + stamp.string(from:quote.fetchedAt)
+            }
             blocks.append(["type":"instrument","id":"market-note",
-                           "panel":["layout":"note","title":note,"systemImage":"clock","actions":[manage]] as [String:Any]])
+                           "panel":["layout":"note","title":note,"tone":failures.isEmpty ? "neutral" : "warning",
+                                    "systemImage":failures.isEmpty ? "clock" : "exclamationmark.circle"] as [String:Any]])
         }
         doc["blocks"] = blocks
         return doc
