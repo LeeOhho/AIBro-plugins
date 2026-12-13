@@ -90,11 +90,12 @@ type ScheduleFiredEvent struct {
 
 // Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
 type Engine struct {
-	host            hostrpc.HostClient
-	codex           CodexReader
-	prober          APIProber
-	localScanner    LocalSubsScanner
-	localAPIScanner LocalAPIScanner
+	instrumentWindow       string
+	host                   hostrpc.HostClient
+	codex                  CodexReader
+	prober                 APIProber
+	localScanner           LocalSubsScanner
+	localAPIScanner        LocalAPIScanner
 	factoryClient          localsubs.FactoryClient
 	factoryActiveReader    localsubs.FactoryActiveReader
 	factoryKeyProvider     *localsubs.CachedDroidKeyProvider
@@ -168,16 +169,16 @@ func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProbe
 		factoryBindPollEvery: 400 * time.Millisecond,
 		factoryBindTimeout:   5 * time.Minute,
 		now:                  time.Now,
-		state:            store.NewDefaultState(),
-		options:          DefaultOptions(),
-		locale:           "zh-Hans",
-		hostCapabilities: make(map[string]bool),
-		loadedCh:         make(chan struct{}),
-		busyCredIDs:      make(map[string]bool),
-		busyFactory:      make(map[string]bool),
-		sem:              make(chan struct{}, maxConcurrentProbes),
-		hostSems:         make(map[string]chan struct{}),
-		optionsCh:        make(chan struct{}, 1),
+		state:                store.NewDefaultState(),
+		options:              DefaultOptions(),
+		locale:               "zh-Hans",
+		hostCapabilities:     make(map[string]bool),
+		loadedCh:             make(chan struct{}),
+		busyCredIDs:          make(map[string]bool),
+		busyFactory:          make(map[string]bool),
+		sem:                  make(chan struct{}, maxConcurrentProbes),
+		hostSems:             make(map[string]chan struct{}),
+		optionsCh:            make(chan struct{}, 1),
 	}
 }
 
@@ -1971,11 +1972,27 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 	case "focus.next":
 		e.handleFocusNext(ctx)
 
+	case "view.window":
+		if validWindow(p.Filter) {
+			e.mu.Lock()
+			e.instrumentWindow = p.Filter
+			e.mu.Unlock()
+			e.invalidateUI("all", false)
+		}
+	case "view.alerts":
+		e.setQuotaAlerts(ctx, p.Values)
+	case "view.directory":
+		e.mu.Lock()
+		e.instrumentWindow = "directory"
+		e.mu.Unlock()
 	case "view.setFilter":
 		e.handleSetPageFilter(ctx, p.Filter)
 
 	case "subscription.manage":
 		e.handleManageSubscription(ctx, p.Values)
+
+	case "provider.quickAdd":
+		e.quickAdd(ctx, p.Values)
 
 	case "provider.add":
 		e.handleAddProvider(ctx, p.Values)

@@ -28,6 +28,7 @@ public final class AITasksServer: @unchecked Sendable {
     private var concurrencyHistory: [Double] = []
     private var lastConcurrencySampleAt: Date = .distantPast
     private var lastPushedFingerprint: TaskRenderFingerprint?
+    private var lastBadgeCount: Int?
     private var lastActiveAt: Date?
     private var currentPollInterval: TimeInterval = 0
     private var timer: DispatchSourceTimer?
@@ -167,7 +168,18 @@ public final class AITasksServer: @unchecked Sendable {
                 )
                 if fp != previousFP {
                     stateLock.withLock { lastPushedFingerprint = fp }
-                    sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
+                    if caps.instrument {
+            let running = snapshot.tasks.filter { TaskFilter.running.matches($0.phase) }.count
+            let changed = stateLock.withLock {
+                guard running != lastBadgeCount else { return false }
+                lastBadgeCount = running
+                return true
+            }
+            if changed {
+                sendNotification(method: "host.badge", params: running > 0 ? ["count": running, "tone": "accent"] : [:])
+            }
+        }
+        sendNotification(method: "host.menubar.push", params: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
                     sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
                 }
                 updateTimerCadence(now: now)
@@ -184,7 +196,7 @@ public final class AITasksServer: @unchecked Sendable {
             )
 
         case "page.action":
-            let actionID = (params["actionID"] as? String) ?? (params["id"] as? String) ?? ""
+            let actionID = (params["actionId"] as? String) ?? (params["actionID"] as? String) ?? (params["id"] as? String) ?? ""
             if actionID.hasPrefix("filter:"),
                let selected = TaskFilter(rawValue: String(actionID.dropFirst("filter:".count))) {
                 stateLock.withLock { activeFilter = selected }
@@ -267,7 +279,7 @@ public final class AITasksServer: @unchecked Sendable {
         guard let snapshot = collector.collect(showProject: showProject) else { return nil }
         var state = stateLock.withLock { lifecycleState }
         let tasks = TaskSession.refineLifecycle(tasks: snapshot.tasks, now: now, state: &state)
-        let stamped = AITaskSnapshot(
+        var stamped = AITaskSnapshot(
             collectedAt: now,
             tasks: tasks,
             hasOpenAIHosts: snapshot.hasOpenAIHosts
@@ -275,6 +287,7 @@ public final class AITasksServer: @unchecked Sendable {
         let activeCount = Double(tasks.filter { $0.phase != .done }.count)
         stateLock.withLock {
             lifecycleState = state
+            if hostCapabilities.instrument { stamped.observe(after: latest) }
             latest = stamped
             if !tasks.isEmpty {
                 lastActiveAt = now

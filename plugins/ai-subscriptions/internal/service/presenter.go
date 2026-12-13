@@ -192,6 +192,7 @@ func (e *Engine) RenderPage() PageDocument {
 	if en && e.factorySwitchNoteEn != "" {
 		switchNote = e.factorySwitchNoteEn
 	}
+	window := e.instrumentWindow
 	scanCopy := cloneScanSessionForRender(e.scanSession)
 	e.mu.RUnlock()
 
@@ -221,6 +222,12 @@ func (e *Engine) RenderPage() PageDocument {
 		})
 	}
 
+	if caps.instrument && window != "directory" {
+		if doc, ok := subscriptionInstruments(st, opts, activity, window, false, en); ok {
+			doc.Blocks = append(blocks, doc.Blocks...)
+			return doc
+		}
+	}
 	// 1. Primary Bento Small-Card Grid (auto-detected local subscriptions that have readable quota + merged API cards)
 	topCards, periodGroups := buildSubscriptionCards(st, opts, caps, activity, false, en)
 
@@ -302,6 +309,9 @@ func (e *Engine) RenderPage() PageDocument {
 		)
 	}
 
+	if caps.instrument && window == "directory" {
+		headerActions = append([]UIAction{{ID: "view.window", Title: tr(en, "返回仪表", "Back to dials"), Style: "quiet", SystemImage: "chevron.left", Payload: map[string]any{"filter": ""}}}, headerActions...)
+	}
 	refreshedISO := ""
 	if !lastUpdated.IsZero() {
 		refreshedISO = lastUpdated.UTC().Format(time.RFC3339)
@@ -2274,9 +2284,15 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	caps := e.snapshotCapabilitiesLocked()
 	activity := e.snapshotActivityLocked()
 	en := isEnglishLocale(e.locale)
+	window := e.instrumentWindow
 	factoryPinUntil := e.factoryPopoverPinUntil
 	e.mu.RUnlock()
 
+	if caps.instrument {
+		if doc, ok := subscriptionInstruments(st, opts, activity, window, true, en); ok {
+			return PopoverDocument{Title: doc.Title, BadgeTone: "neutral", Blocks: doc.Blocks}
+		}
+	}
 	fView := resolveFactoryView(st, opts, en)
 	promoteFactory := fView.ManualOverride || (!factoryPinUntil.IsZero() && e.now().Before(factoryPinUntil))
 
@@ -2704,8 +2720,9 @@ func (e *Engine) ComputeBadge() *BadgePayload {
 	e.mu.RUnlock()
 
 	issues := 0
+	threshold := quotaThreshold(st)
 	if enableCodex && isCodexVisible(st.Codex) {
-		if frac := codexPrimaryFraction(st.Codex); frac != nil && *frac < 0.20 {
+		if frac := codexPrimaryFraction(st.Codex); frac != nil && *frac < threshold {
 			issues++
 		}
 	}
@@ -2714,12 +2731,12 @@ func (e *Engine) ComputeBadge() *BadgePayload {
 			issues++
 			continue
 		}
-		if frac := fractionFromQuota(ls.Quotas); frac != nil && *frac < 0.20 {
+		if frac := fractionFromQuota(ls.Quotas); frac != nil && *frac < threshold {
 			issues++
 		}
 	}
 	for _, p := range st.Providers {
-		if AggregateProvider(p).HasAttention {
+		if agg := AggregateProvider(p); providerAlert(p, agg, threshold) {
 			issues++
 		}
 	}

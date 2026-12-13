@@ -3,8 +3,10 @@
   "id": "com.aibro.plugin.market-trends",
   "name": "投资趋势",
   "nameEn": "Market Trends",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "minHostVersion": "2.2.0",
+  "category": "公开行情",
+  "categoryEn": "Market data",
   "summary": "实时查看纳指 100、标普 500、国际与国内金价、上证指数、恒生指数与自选股走势。",
   "summaryEn": "Track NASDAQ 100, S&P 500, spot & SGE gold, SSE, Hang Seng, and custom watchlist trends.",
   "icon": "chart.line.uptrend.xyaxis",
@@ -29,6 +31,8 @@
       "id": "market-trends",
       "title": "投资趋势",
       "titleEn": "Market Trends",
+      "compactTitle": "投资趋势",
+      "compactTitleEn": "Markets",
       "systemImage": "chart.line.uptrend.xyaxis",
       "order": 30
     }

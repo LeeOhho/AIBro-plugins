@@ -375,10 +375,13 @@ public enum MarketFeedParsers {
               let rows = dataNode["data"] as? [String] else {
             return nil
         }
+        var labels: [String] = []
         let prices = rows.compactMap { line -> Double? in
             let cols = line.split(separator: " ")
             guard cols.count >= 2 else { return nil }
-            return positiveDouble(String(cols[1]))
+            guard let price = positiveDouble(String(cols[1])) else { return nil }
+            labels.append(String(cols[0]))
+            return price
         }
         guard prices.count >= 2 else { return nil }
         var ref = fallbackPrevClose
@@ -391,7 +394,7 @@ public enum MarketFeedParsers {
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: .intraday,
-            prices: prices,
+            prices: prices, sampleLabels: labels,
             referencePrice: ref ?? prices.first,
             source: "tencent",
             fetchedAt: now
@@ -415,6 +418,7 @@ public enum MarketFeedParsers {
             ($0["date"] as? String ?? "") < ($1["date"] as? String ?? "")
         }
         var prices: [Double] = []
+        var labels: [String] = []
         var firstPrec: Double?
         for bucket in sorted {
             if firstPrec == nil {
@@ -425,6 +429,7 @@ public enum MarketFeedParsers {
                 let cols = line.split(separator: " ")
                 if cols.count >= 2, let p = positiveDouble(String(cols[1])) {
                     prices.append(p)
+                    labels.append((bucket["date"] as? String ?? "") + " " + String(cols[0]))
                 }
             }
         }
@@ -432,7 +437,7 @@ public enum MarketFeedParsers {
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: .fiveDay,
-            prices: prices,
+            prices: prices, sampleLabels: labels,
             referencePrice: firstPrec ?? prices.first,
             source: "tencent",
             fetchedAt: now
@@ -457,6 +462,7 @@ public enum MarketFeedParsers {
         guard !rawBars.isEmpty else { return nil }
         let slice = Array(rawBars.suffix(max(2, barsCount)))
         var closes: [Double] = []
+        var labels: [String] = []
         var highs: [Double] = []
         var lows: [Double] = []
         var firstOpen: Double?
@@ -467,6 +473,7 @@ public enum MarketFeedParsers {
             }
             if let close = jsonDouble(bar[2]), close > 0 {
                 closes.append(close)
+                labels.append(bar[0] as? String ?? "")
             }
             if let high = jsonDouble(bar[3]), high > 0 {
                 highs.append(high)
@@ -479,7 +486,7 @@ public enum MarketFeedParsers {
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: range,
-            prices: closes,
+            prices: closes, sampleLabels: labels,
             referencePrice: firstOpen ?? closes.first,
             periodHigh: highs.max(),
             periodLow: lows.min(),
@@ -503,6 +510,7 @@ public enum MarketFeedParsers {
         }
         struct Bar {
             let day: String
+            let label: String
             let open: Double?
             let close: Double
             let high: Double?
@@ -517,7 +525,7 @@ public enum MarketFeedParsers {
             }
             let day = String(d.prefix(10))
             bars.append(Bar(
-                day: day,
+                day: day, label: d,
                 open: jsonDouble(item["o"]).flatMap { $0 > 0 ? $0 : nil },
                 close: close,
                 high: jsonDouble(item["h"]).flatMap { $0 > 0 ? $0 : nil },
@@ -537,6 +545,7 @@ public enum MarketFeedParsers {
         let filtered = bars.filter { keptDays.contains($0.day) }
         guard filtered.count >= 2 else { return nil }
 
+        let labels = filtered.map(\.label)
         let prices = filtered.map(\.close)
         let ref: Double?
         if range == .intraday {
@@ -547,7 +556,7 @@ public enum MarketFeedParsers {
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: range,
-            prices: prices,
+            prices: prices, sampleLabels: labels,
             referencePrice: ref,
             periodHigh: filtered.compactMap(\.high).max(),
             periodLow: filtered.compactMap(\.low).min(),
@@ -570,6 +579,7 @@ public enum MarketFeedParsers {
             return nil
         }
         var prices: [Double] = []
+        var labels: [String] = []
         var prevClose = fallbackPrevClose
         for (idx, row) in rows.enumerated() {
             if idx == 0 && row.count >= 6 {
@@ -578,16 +588,18 @@ public enum MarketFeedParsers {
                 }
                 if let p = jsonDouble(row[5]), p > 0 {
                     prices.append(p)
+                    labels.append(row[4] as? String ?? "")
                 }
             } else if row.count >= 2, let p = jsonDouble(row[1]), p > 0 {
                 prices.append(p)
+                labels.append(row[0] as? String ?? "")
             }
         }
         guard prices.count >= 2 else { return nil }
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: .intraday,
-            prices: prices,
+            prices: prices, sampleLabels: labels,
             referencePrice: prevClose ?? prices.first,
             source: "sina",
             fetchedAt: now
@@ -610,10 +622,12 @@ public enum MarketFeedParsers {
             return nil
         }
         var prices: [Double] = []
+        var labels: [String] = []
         var prevFromFeed: Double?
         for (idx, row) in rows.enumerated() {
             guard row.count >= 2, let p = jsonDouble(row[1]), p > 0 else { continue }
             prices.append(p)
+            labels.append(row[0] as? String ?? "")
             if idx == 0 && row.count >= 6 {
                 prevFromFeed = jsonDouble(row[5]).flatMap { $0 > 0 ? $0 : nil }
             }
@@ -629,7 +643,7 @@ public enum MarketFeedParsers {
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: .intraday,
-            prices: prices,
+            prices: prices, sampleLabels: labels,
             referencePrice: fallbackPrevClose ?? prevFromFeed ?? prices.first,
             source: "sina",
             fetchedAt: now
@@ -652,6 +666,7 @@ public enum MarketFeedParsers {
         }
         let slice = Array(rows.suffix(max(2, barsCount)))
         var closes: [Double] = []
+        var labels: [String] = []
         var highs: [Double] = []
         var lows: [Double] = []
         var firstOpen: Double?
@@ -661,7 +676,10 @@ public enum MarketFeedParsers {
             let highVal = jsonDouble(row["high"] ?? row["h"]).flatMap { $0 > 0 ? $0 : nil }
             let lowVal = jsonDouble(row["low"] ?? row["l"]).flatMap { $0 > 0 ? $0 : nil }
             if firstOpen == nil { firstOpen = openVal }
-            if let c = closeVal { closes.append(c) }
+            if let c = closeVal {
+                closes.append(c)
+                labels.append(row["date"] as? String ?? row["d"] as? String ?? row["day"] as? String ?? "")
+            }
             if let h = highVal { highs.append(h) }
             if let l = lowVal { lows.append(l) }
         }
@@ -675,7 +693,7 @@ public enum MarketFeedParsers {
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: range,
-            prices: closes,
+            prices: closes, sampleLabels: labels,
             referencePrice: firstOpen ?? closes.first,
             periodHigh: highs.max(),
             periodLow: lows.min(),
@@ -697,17 +715,20 @@ public enum MarketFeedParsers {
               rows.count >= 2 else {
             return nil
         }
+        var labels: [String] = []
         let prices = rows.compactMap { row -> Double? in
             let parts = row.split(separator: ",")
             guard parts.count >= 3 else { return nil }
-            return positiveDouble(String(parts[2]))
+            guard let price = positiveDouble(String(parts[2])) else { return nil }
+            labels.append(String(parts[0]))
+            return price
         }
         guard prices.count >= 2 else { return nil }
         let preClose = jsonDouble(payload["preClose"]).flatMap { $0 > 0 ? $0 : nil }
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: range,
-            prices: prices,
+            prices: prices, sampleLabels: labels,
             referencePrice: preClose ?? prices.first,
             source: "eastmoney",
             fetchedAt: now

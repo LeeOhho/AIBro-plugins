@@ -3,8 +3,10 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "minHostVersion": "2.2.0",
+  "category": "访问服务",
+  "categoryEn": "Service access",
   "summary": "监测本机 AI 订阅、Factory 多账号切换与自定义 API 额度。",
   "summaryEn": "Track local AI subscriptions, switch Factory Droid accounts, and monitor custom API quotas.",
   "icon": "key.horizontal",
@@ -37,6 +39,8 @@
       "id": "ai-subscriptions",
       "title": "AI 订阅",
       "titleEn": "AI Subscriptions",
+      "compactTitle": "AI 订阅",
+      "compactTitleEn": "AI Plans",
       "systemImage": "key.horizontal",
       "order": 10
     }

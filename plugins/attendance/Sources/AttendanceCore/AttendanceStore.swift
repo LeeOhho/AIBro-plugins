@@ -30,6 +30,24 @@ public final class AttendanceStore {
     private var lastLiveSampleWasOn = false
     private var lastLiveSampleSSID: String?
     private var lastKeyboardSampleAt: TimeInterval?
+    // A single volatile histogram for the current session. Never persist hourly activity.
+    private var bucketDate: String?
+    private(set) var observedHours = [Int?](repeating: nil, count: 24)
+    var countsKeys: Bool { ledger.keyboardCountingEnabled }
+
+    func setKeyCounting(_ enabled: Bool) {
+        guard enabled != countsKeys else { return }
+        ledger.keyboardCountingEnabled = enabled
+        ledger.needsKeyboardBaseline = true
+        ledger.keyboardCheckpoint = nil
+        lastKeyboardSampleAt = nil
+        hasInProcessKeyboardSample = false
+        saveNow()
+    }
+
+    func hours(on date: String) -> [Int?] {
+        bucketDate == date ? observedHours : Array(repeating: nil, count: 24)
+    }
     private var hasInProcessKeyboardSample = false
     private var screenDirty = false
     private var lastScreenSaveAt: Date = .distantPast
@@ -1492,6 +1510,7 @@ public final class AttendanceStore {
     /// Returns the non-negative delta added to today's count.
     @discardableResult
     public func recordKeyboardSample(_ reading: KeyboardCounterReading, at now: Date) -> Int {
+        guard countsKeys else { return 0 }
         let nowTS = now.timeIntervalSince1970
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
         let bootDateKey: String? = reading.bootTimeSeconds > 0
@@ -1534,6 +1553,22 @@ public final class AttendanceStore {
             delta = 0
         }
 
+        if ledger.needsKeyboardBaseline {
+            // Discard the disabled interval, including across a process restart.
+            delta = 0
+            ledger.needsKeyboardBaseline = false
+        }
+        if bucketDate != todayKey {
+            bucketDate = todayKey
+            observedHours = Array(repeating: nil, count: 24)
+        }
+        // Never attribute a launch total or an unknown interval across hours to one column.
+        if wasInProcess, let prior = lastKeyboardSampleAt, nowTS >= prior,
+           let previous, previous.lastBootTime == reading.bootTimeSeconds, previous.lastDateKey == todayKey,
+           calendar.isDate(Date(timeIntervalSince1970: prior), equalTo: now, toGranularity: .hour) {
+            let hour = calendar.component(.hour, from: now)
+            if observedHours.indices.contains(hour) { observedHours[hour] = (observedHours[hour] ?? 0) + delta }
+        }
         lastKeyboardSampleAt = nowTS
 
         let hadTodayEntry = ledger.dailyKeystrokes[todayKey] != nil
@@ -2613,6 +2648,30 @@ public final class AttendanceStore {
     }
 
     /// Single-pass `O(log N + W*7 + K)` 16-week attendance rhythm heatmap aligned to ISO Monday.
+    // The new grid starts on Sunday. One batched query covers all visible dates,
+    // including the extra leading Sunday when the legacy Monday grid ends midweek.
+    func workCalendar(now: Date, compact: Bool) -> [(DayAttendanceSnapshot, Bool)] {
+        let today = calendar.startOfDay(for: now)
+        let first = compact ? -29 : -(105 + calendar.component(.weekday, from: today) - 1)
+        let screens = compact ? [:] : Dictionary(uniqueKeysWithValues: heatmapDays(weeks: 17, now: now).compactMap { cell in
+            cell.screen.map { (cell.dateKey, $0) }
+        })
+        let overnight = activeOvernightShift(at: now)?.dateKey
+        let earliest = ledger.installedDateKey ?? AttendanceTime.dateKey(for: now, calendar: calendar)
+        return (first..<(first + (compact ? 30 : 112))).compactMap { offset in
+            guard let date = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
+            let key = AttendanceTime.dateKey(for: date, calendar: calendar)
+            let rec = ledger.records[key]
+            let live = offset == 0 ? rec?.clockInMinutes.map { max(0,AttendanceTime.minutesOfDay(for: now, calendar: calendar) - $0) } : nil
+            let day = DayAttendanceSnapshot(dateKey:key,date:date,isToday:offset == 0,record:rec,screen:screens[key],
+                                            fallbackScreen:nil,liveWorkMinutes:live,keystrokes:ledger.dailyKeystrokes[key])
+            let missing = !compact && offset <= 0 && screens[key] != nil && proposedAutoFillRecord(
+                dateKey:key,dayDate:date,screen:screens[key],isToday:offset == 0,activeOvernightDateKey:overnight,
+                minAllowedDateKey:earliest,now:now) != nil
+            return (day, missing)
+        }
+    }
+
     public func heatmapDays(weeks: Int = 16, now: Date) -> [HeatmapDayCell] {
         let clampedWeeks = min(52, max(4, weeks))
         let todayStart = calendar.startOfDay(for: now)

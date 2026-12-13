@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.9.1"
+	PluginVersion = "1.10.0"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -58,6 +58,7 @@ type OptionChoice struct {
 }
 
 type UIFormField struct {
+	Slider       bool           `json:"slider,omitempty"`
 	Key          string         `json:"key"`
 	Label        string         `json:"label"`
 	Kind         string         `json:"kind"` // text | secret | multiline | toggle | choice
@@ -183,6 +184,7 @@ type UIBarItem struct {
 }
 
 type UIBlock struct {
+	Panel              map[string]any         `json:"panel,omitempty"`
 	Type               string                 `json:"type"` // hero | metrics | bars | composition | list | callout | actions | empty
 	ID                 string                 `json:"id"`
 	Title              string                 `json:"title,omitempty"`

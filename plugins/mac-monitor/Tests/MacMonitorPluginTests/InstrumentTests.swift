@@ -1,0 +1,67 @@
+import Foundation
+import Testing
+@testable import MacMonitorCore
+
+@Test func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
+    let runtime = LocalAIRuntimeSnapshot(id:"ollama", name:"Ollama", symbol:"cpu", rssBytes:5_000_000_000,
+        loadedModels:[.init(name:"Qwen 3 · 8B", sizeBytes:5_200_000_000, vramBytes:3_100_000_000)])
+    let snap = makeFixtureSnapshot(runtimes:[runtime])
+    let versions = [("Codex CLI","0.128.0"),("Claude Code","2.1.8"),("Node.js","24.0.0"),("Python","3.13.7"),("Homebrew","5.0.2")]
+    let tools = versions.map { EnvironmentSoftwareItem(id:$0.0, name:$0.0, kind:.cli, sourceLabel:"CLI", installedVersion:$0.1) }
+    let updates = EnvironmentUpdateUIState(phase:.idle, items:tools, lastCheckedAt:.now)
+    let cleanable = ["Codex", "Xcode", "SwiftPM"].enumerated().map { i, name in
+        AIStorageGovernanceItem(id:name, category: i == 0 ? .codexArtifacts : .coldProjectArtifact,
+            titleZh:name, titleEn:name, detailZh:"构建缓存", detailEn:"Build cache", symbol:"folder",
+            bytes:UInt64(1_400_000_000/(i+1)), itemCount:3, rootPath:"/fixture/"+name, actionMode:.cleanableWithAgeFilter)
+    }
+    let storage = AIStorageGovernanceUIState(items:cleanable,lastScannedAt:.now)
+    let caps = HostUICapabilities.from(hostCapabilities: ["ui.instrument","ui.form"], hostVersion: nil)
+    #expect(caps.supportsInstruments)
+    #expect(!HostUICapabilities.from(hostCapabilities: [], hostVersion: "3.0.1").supportsInstruments)
+    let phase = OptimizationPhase.running(stepIndex: 2, totalSteps: 6, currentStep: .browserAndElectronCaches,
+        progressFraction: 0.323, reclaimedBytesSoFar: 123456, removedItemsSoFar: 8, startedAt: .now)
+    for locale in [MonitorLocale.zhHans,.en] {
+        let suffix = locale == .en ? "-en" : ""
+        let mini = MacMonitorPresenter.popoverDocument(snapshot:snap, options:MonitorOptions(), locale:locale, hostCapabilities:caps)
+        try capture("env-mini"+suffix,mini)
+        for (name, section, running) in [("env", EnvironmentPage.system, false),("env-tools",.tools,false),
+                                      ("env-storage",.storage,false),("env-start",.progress,false),("env-progress",.progress,true)] {
+            let doc = MacMonitorPresenter.pageDocument(snapshot:snap, options:MonitorOptions(), hostCapabilities:caps, locale:locale,
+                optimization:running ? OptimizationUIState(phase:phase) : .idle, updates:updates, aiStorage:storage,
+                environmentPage:section, plan:OptimizationStepKind.allCases)
+            let blocks = try #require(doc["blocks"] as? [[String:Any]])
+            let panel = try #require(blocks.first?["panel"] as? [String:Any])
+            let items = try #require(panel["items"] as? [[String:Any]])
+            let actions = try #require(doc["headerActions"] as? [[String:Any]])
+            #expect(!actions.contains { $0["id"] as? String == "optimize-now" })
+            if section == .system {
+                #expect(panel["layout"] as? String == "meters")
+                #expect(items.count == 4)
+                #expect(actions.first?["id"] as? String == "environment-progress")
+            }
+            if section == .tools {
+                #expect(items.count == versions.count)
+                #expect(items.first?["subtitle"] as? String == versions.first?.1)
+            }
+            if section == .storage {
+                let list = try #require(blocks[1]["panel"] as? [String:Any])
+                let rows = try #require(list["items"] as? [[String:Any]])
+                #expect(rows.count == cleanable.count)
+                #expect((rows.first?["action"] as? [String:Any])?["form"] != nil)
+            }
+            if running {
+                #expect(items.first?["progress"] as? Double == 0.323)
+                #expect(panel["actions"] == nil)
+            }
+            try capture(name+suffix,doc)
+        }
+    }
+}
+
+private func capture(_ key: String, _ document: [String: Any]) throws {
+    let bytes = try JSONSerialization.data(withJSONObject: document)
+    #expect(bytes.count < 4_194_304)
+    guard let path = ProcessInfo.processInfo.environment["AIBRO_REVIEW_DIR"] else { return }
+    let root = URL(fileURLWithPath: path, isDirectory: true)
+    try bytes.write(to: root.appendingPathComponent(key + ".json"), options: .atomic)
+}

@@ -585,6 +585,29 @@ public final class TriggerStore: @unchecked Sendable {
     }
 
     @discardableResult
+    func setScheduleEnabled(id: String, enabled: Bool, now: Date) -> Bool {
+        guard let i = config.scripts.firstIndex(where: { $0.id == id }),
+              config.scripts[i].schedule.kind != .manual else { return false }
+        var item = config.scripts[i]
+        if item.schedule.enabled == enabled { return true }
+        if enabled, item.schedule.kind == .once, (item.schedule.onceAt ?? .distantPast) <= now { return false }
+        // Retain fired slots so toggling cannot re-run the current slot.
+        item.schedule.enabled = enabled
+        item.schedule.updatedAt = now
+        if enabled && item.schedule.kind == .interval { item.schedule.lastScheduledAt = now }
+        item.updatedAt = now
+        let prior = config.scripts[i]
+        config.scripts[i] = item
+        dirty = true
+        flushIfDirty()
+        if fileURL != nil && dirty {
+            config.scripts[i] = prior
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
     public func toggleGlobalPaused(now: Date = .now) -> Bool {
         config.globalPaused.toggle()
         config.lastTickAt = now

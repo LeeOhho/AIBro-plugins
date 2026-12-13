@@ -283,7 +283,7 @@ final class MockCollector: TelemetryCollecting, @unchecked Sendable {
     }
 }
 
-func makeFixtureSnapshot(now: Date = .now) -> MacSystemSnapshot {
+func makeFixtureSnapshot(now: Date = .now, runtimes: [LocalAIRuntimeSnapshot] = []) -> MacSystemSnapshot {
     MacSystemSnapshot(
         timestamp: now,
         hardware: HardwareSnapshot(modelName: "Mac mini", chipName: "Apple M6", osVersion: "macOS 27.0.1", refreshRateHz: 120, uptimeSeconds: 90_000),
@@ -353,7 +353,8 @@ func makeFixtureSnapshot(now: Date = .now) -> MacSystemSnapshot {
             diskRead: [0.20, 0.65, 0.40, 0.30],
             diskWrite: [0.05, 0.15, 0.10, 0.08],
             powerWatts: [0.18, 0.22, 0.20, 0.19]
-        )
+        ),
+        localAIRuntimes: runtimes
     )
 }
 
@@ -537,7 +538,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.3.2")
+    #expect(obj["version"] as? String == "2.4.0")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")

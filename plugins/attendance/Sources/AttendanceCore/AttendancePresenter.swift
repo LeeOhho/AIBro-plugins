@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.1.1"
+    public static let pluginVersion = "2.2.0"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")
@@ -3032,6 +3032,7 @@ public enum AttendancePresenter {
             ],
             [
                 "key": "customWeekdays",
+                "visibleWhen": ["dayScope": ["custom"]],
                 "label": locale.t("指定星期（仅选「指定星期」时生效）", "Custom Weekdays (for Custom days scope)"),
                 "kind": "text",
                 "placeholder": locale.t("例如：1,3,5 或 1-5 或 周一、三、五", "e.g. 1,3,5 or 1-5 or Mon,Wed,Fri"),
@@ -3240,5 +3241,169 @@ public enum AttendancePresenter {
             row["badge"] = badge
         }
         return row
+    }
+}
+
+enum WorkPage: String, Sendable { case attendance, keyboard, wifi, advanced }
+
+extension AttendancePresenter {
+    private typealias Wire = [String: Any]
+
+    /// All measurements are projections of the same store as the monthly detail,
+    /// including the first/last-punch rule and the office Wi-Fi boundary.
+    static func workDocument(_ summary: MonthlyAttendanceSummary, store: AttendanceStore, wifi: AttendanceWifiScopeState,
+                             page: WorkPage, banner: StatusBanner?, compact: Bool, locale l: AttendanceLocale,
+                             now: Date) -> [String: Any] {
+        let t = l.t
+        let calendar = store.calendar, today = summary.today
+        let schedule = store.wifiSchedule, rules = schedule.rules
+        let tabs: [(WorkPage,String)] = [(.attendance,t("考勤","Attendance")),(.keyboard,t("键盘","Keystrokes")),(.wifi,"Wi-Fi")]
+        let more: Wire = ["id":"work-tab-advanced","title":t("月报与管理","Reports & settings"),"style":"quiet","systemImage":"ellipsis.circle"]
+        let addRule = addWifiRuleAction(workdays:store.workdays,locale:l)
+        var blocks = [Wire]()
+        func add(_ layout: String, _ id: String, _ rows: [Wire], title: String? = nil, detail: String? = nil,
+                 symbol: String? = nil, actions: [Wire] = []) {
+            var panel: Wire = ["layout":layout,"items":rows]
+            panel["title"] = title
+            panel["subtitle"] = detail
+            panel["systemImage"] = symbol
+            if !actions.isEmpty { panel["actions"] = actions }
+            if !compact && blocks.isEmpty {
+                panel["tabs"] = true
+                panel["choices"] = tabs.map { ["id":"work-tab-"+$0.0.rawValue,"title":$0.1,"style":$0.0 == page ? "primary" : "quiet"] }
+            }
+            blocks.append(["type":"instrument","id":id,"panel":panel])
+        }
+        func scheduleSwitch(_ title: String) -> Wire {
+            var row: Wire = ["id":"schedule","title":title]
+            if rules.isEmpty {
+                row["action"] = addRule
+                row["value"] = t("新建","Add")
+            } else {
+                row["isOn"] = !schedule.globalPaused
+                row["toggle"] = ["id":"toggle-pause","title":title,"style":"quiet"]
+                if !compact {
+                    row["subtitle"] = schedule.globalPaused ? t("全部暂停","All paused") :
+                        t("已启用 \(rules.filter(\.enabled).count) 条规则","\(rules.filter(\.enabled).count) enabled rules")
+                }
+            }
+            return row
+        }
+        if page == .attendance {
+            let days = store.workCalendar(now:now,compact:compact)
+            let recent = days.filter { $0.0.date <= now }.suffix(30).compactMap { $0.0.effectiveWorkMinutes }.filter { $0 > 0 }
+            let avg = recent.isEmpty ? "—" : String(format:"%.1f",Double(recent.reduce(0,+))/60/Double(recent.count))
+            let overnight = summary.activeOvernight
+            let active = today.isWorking || overnight != nil
+            let duration = today.liveWorkMinutes ?? overnight?.liveWorkMinutes
+            let time = (today.record ?? overnight?.record)?.clockInMinutes.map { AttendanceTime.formatClockMinutes($0,locale:l) }
+            let detail = time.map { $0 + (overnight == nil ? t(" · 已上班"," · Clocked in") : t(" · 跨夜"," · Overnight")) }
+            let stats: [Wire] = [
+                ["id":"today","title":overnight == nil ? t("今日工时","Today") : t("跨夜工时","Overnight"),
+                 "value":duration.map { AttendanceTime.formatDuration(minutes:$0) } ?? "—",
+                 "subtitle":detail ?? t("尚未打卡","No punch yet"), "tone":active ? "success" : "neutral",
+                 "status":active ? t("计时中","Active") : t("未开始","Idle")],
+                ["id":"avg","title":t("近 30 天 · 日均","30-day average"),"value":avg,"unit":recent.isEmpty ? "" : "h",
+                 "subtitle":t("\(recent.count) 个工作日","\(recent.count) workdays")]
+            ]
+            let punch: Wire = ["id":"punch","title":active ? t("下班打卡","Clock out") : t("上班打卡","Clock in"),
+                               "style":"primary","systemImage":"clock"]
+            add("readings","time",stats,actions:[punch])
+            if compact {
+                let count = summary.chartDays.filter { $0.record?.isEmpty == false }.count
+                let month: Wire = ["id":"month","title":t("本月记录","This month"),"value":t("\(count) 天","\(count) days")]
+                add("rows","quick-work",[month,scheduleSwitch(t("工作 Wi-Fi","Work Wi-Fi"))])
+            } else {
+                let autoCount = summary.fillableMissingDaysCount
+                var actions = [Wire]()
+                if autoCount > 0 {
+                    actions.append(["id":"auto-fill-missing","title":t("本月补卡 \(autoCount) 天","Fill \(autoCount) this month"),
+                                    "systemImage":"calendar","style":"quiet","payload":["month":summary.month.id]])
+                }
+                let cells = days.map { day, missing -> Wire in
+                    let d = calendar.dateComponents([.year,.month,.day], from:day.date)
+                    let short = String(format:"%02d/%02d",d.month ?? 0,d.day ?? 0)
+                    let title = l == .en ? day.dateKey : "\(d.year ?? 0)年\(d.month ?? 0)月\(d.day ?? 0)日"
+                    var row: Wire = ["id":day.dateKey,"title":title,"badge":short,"selected":day.isToday]
+                    guard day.date <= now else { return row }
+                    if let record = day.record, !record.isEmpty {
+                        row["subtitle"] = punchRangeText(record, locale:l)
+                        if day.isWorking && record.clockOutMinutes == nil, let start = record.clockInMinutes {
+                            row["subtitle"] = AttendanceTime.formatClockMinutes(start,locale:l)+t(" – 计时中"," – In progress")
+                        }
+                    } else { row["subtitle"] = t("无记录","No record") }
+                    if missing { row["status"] = t("可补卡","Can fill") }
+                    if let minutes = day.effectiveWorkMinutes, minutes > 0 {
+                        row["value"] = AttendanceTime.formatDuration(minutes:minutes)
+                        row["progress"] = minutes < 460 ? 0.09 : minutes < 496 ? 0.39 : minutes < 536 ? 0.68 : 1
+                    }
+                    row["action"] = editActionForDay(day,isOfficeWifiScoped:summary.isOfficeWifiScoped,locale:l,calendar:calendar)
+                    return row
+                }
+                if cells.count == 112 {
+                    let first = cells[0]["badge"] as? String ?? "", last = cells[111]["badge"] as? String ?? ""
+                    add("calendar","attendance-grid",cells,title:t("16 周出勤节律","16 weeks of attendance"),
+                        detail:first+" – "+last,actions:actions)
+                }
+                add("note","settlement",[],title:t("当日持续计时，次日按首末打卡结算。","Live until midnight. Settled from first and last punches."),
+                    symbol:"clock",actions:[more])
+            }
+        } else if page == .keyboard {
+            let hours = store.hours(on:today.dateKey)
+            let maxCount = max(1,hours.compactMap { $0 }.max() ?? 0)
+            let current = calendar.component(.hour,from:now)
+            let readings = hours.enumerated().map { hour, count -> Wire in
+                let key = String(format:"%02d",hour)
+                var item: Wire = ["id":key,"title":key,"selected":current == hour]
+                if let count {
+                    item["value"] = AttendanceTime.formatCount(count)
+                    item["progress"] = Double(count)/Double(maxCount)
+                }
+                return item
+            }
+            add("histogram","keystrokes",readings,title:t("今日键盘敲击","Keystrokes today"),
+                detail:today.keystrokes.map(AttendanceTime.formatCount) ?? "—")
+            let label = t("匿名计数","Anonymous count")
+            let toggle: Wire = ["id":"work-count-keys","title":label,"payload":["enabled":!store.countsKeys]]
+            let privacy: Wire = ["id":"privacy","title":label,"subtitle":t("只保留累计次数，不记录按键内容。","Only totals are stored. No key contents."),
+                                 "toggle":toggle,"isOn":store.countsKeys]
+            add("rows","key-privacy",[privacy],title:t("隐私","Privacy"))
+            add("note","key-info",[],title:t("分时柱仅统计本次运行可归属到该小时的增量。","Hourly bars include only observations made in that hour this session."),
+                symbol:"shield",actions:[more])
+        } else {
+            let networks = wifi.companySSIDs
+            let work: Wire = ["id":"network","title":t("工作网络","Work network"),
+                              "value":networks.isEmpty ? t("未配置","Not configured") : formatCompanySSIDSummary(networks,locale:l),
+                              "action":editCompanyWifisAction(wifiScope:wifi,wifiSchedule:schedule,locale:l)]
+            let offOnly = !rules.isEmpty && rules.allSatisfy(\.isOffOnly)
+            let scheduleRow = scheduleSwitch(offOnly ? t("定时断开","Scheduled disconnect") : t("定时开关","Wi-Fi schedules"))
+            var rows = [scheduleRow,work]
+            for rule in rules.prefix(120) {
+                var row = wifiPageRuleRow(rule,workdays:store.workdays,locale:l)
+                if rule.name.isEmpty {
+                    row["title"] = rule.isOffOnly ? t("断开时间","Disconnect at")
+                        : rule.isOnOnly ? t("开启时间","Connect at") : t("断开与恢复","Disconnect & resume")
+                    if rule.isOffOnly, let off = rule.offTimeMinutes { row["value"] = ScheduleTime.formatClockMinutes(off) }
+                    if rule.isOnOnly, let on = rule.onTimeMinutes { row["value"] = ScheduleTime.formatClockMinutes(on) }
+                }
+                row["isOn"] = rule.enabled
+                row["toggle"] = ["id":"toggle-rule-"+rule.id,"title":rule.displayName(locale:l),"payload":["ruleId":rule.id]] as Wire
+                rows.append(row)
+            }
+            let workdaysOnly = !rules.isEmpty && rules.allSatisfy { $0.dayScope == .workdays }
+            let section = workdaysOnly ? t("工作日 Wi-Fi 定时","Workday Wi-Fi schedules") : t("Wi-Fi 定时","Wi-Fi schedules")
+            add("rows","network-schedule",rows,title:section,
+                actions:rules.isEmpty ? [] : [addRule, editWorkdaysAction(workdays:store.workdays,locale:l)])
+            add("note","wifi-info",[],title:t("仅启用的规则会在指定日期执行。","Enabled rules run on their scheduled days."),symbol:"clock",actions:[more])
+            if let err = wifi.hardware.lastError {
+                blocks.append(["type":"callout","id":"wifi-error","title":err.localizedTitle(locale:l),
+                               "message":err.localizedMessage(locale:l),"tone":"warning"])
+            }
+        }
+        if let banner {
+            blocks.insert(["type":"callout","id":"notice","title":banner.title,"message":banner.message,"tone":banner.tone,
+                           "action":["id":banner.actionID ?? "dismiss-banner","title":banner.actionTitle ?? t("知道了","Dismiss"),"style":"quiet"]],at:0)
+        }
+        return ["title":pluginDisplayName(locale:l),"blocks":blocks,"refreshedAt":formatISO8601(now)]
     }
 }

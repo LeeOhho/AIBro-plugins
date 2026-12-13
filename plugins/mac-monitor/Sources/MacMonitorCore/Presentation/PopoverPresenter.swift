@@ -11,8 +11,14 @@ extension MacMonitorPresenter {
         updates: EnvironmentUpdateUIState = .empty,
         displayPower: DisplayPowerState = .initial,
         hostCapabilities: HostUICapabilities = .legacy,
+        environmentPage: EnvironmentPage = .system,
+        aiStorage: AIStorageGovernanceUIState = .empty,
         now: Date = .now
     ) -> [String: Any] {
+        if hostCapabilities.supportsInstruments && !updates.shouldShowBanner(now: now, compact: true) {
+            return environmentDocument(snapshot, locale, optimization, updates, aiStorage, environmentPage,
+                                       plan: [], compact: true, notices: [], now: now)
+        }
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
         let portName = localizedNetworkPort(snapshot.network.interfaceDisplayName, locale)

@@ -36,6 +36,7 @@ public final class TriggerServer: @unchecked Sendable {
     private var locale: TriggerLocale = .zhHans
     private var notifyMode: TriggerNotifyMode = .failuresOnly
     private var hostSupportsFilePicker = false
+    private var instruments = false
     private var banner: TriggerStatusBanner?
     private var activeRuns: [String: ActiveScriptRunInfo] = [:]
     private var activeHandles: [String: any ScriptRunHandle] = [:]
@@ -192,6 +193,7 @@ public final class TriggerServer: @unchecked Sendable {
                 locale = incomingLocale
                 notifyMode = incomingNotify
                 hostSupportsFilePicker = supportsPicker
+                instruments = hostCaps.contains("ui.instrument")
                 let warning = store.configure(dataDirectory: dataDirectory, now: now, locale: incomingLocale)
                 return (warning, store.config.scripts.count)
             }
@@ -269,6 +271,17 @@ public final class TriggerServer: @unchecked Sendable {
         case "add-script":
             handleAddTrigger(payload: payload, requestID: requestID, now: now)
 
+        case "set-schedule-enabled":
+            stateLock.withLock {
+                guard let id = payload["scriptId"] as? String, let enabled = payload["enabled"] as? Bool,
+                      store.setScheduleEnabled(id: id, enabled: enabled, now: now) else {
+                    banner = TriggerStatusBanner(title: locale.t("未更改", "Not changed"),
+                        message: locale.t("请检查当前触发条件后重试。", "Check the schedule and try again."), tone: "warning")
+                    return
+                }
+                banner = nil
+            }
+            rearmAndRespond(now: now, requestID: requestID)
         case "toggle-pause":
             let (paused, loc) = stateLock.withLock { () -> (Bool, TriggerLocale) in
                 let isPaused = store.toggleGlobalPaused(now: now)
@@ -1059,7 +1072,7 @@ public final class TriggerServer: @unchecked Sendable {
                 homeDirectory: store.homeDirectory,
                 locale: locale,
                 now: now,
-                calendar: store.calendar
+                calendar: store.calendar, instruments: instruments
             )
         }
     }
@@ -1076,7 +1089,7 @@ public final class TriggerServer: @unchecked Sendable {
                 homeDirectory: store.homeDirectory,
                 locale: locale,
                 now: now,
-                calendar: store.calendar
+                calendar: store.calendar, instruments: instruments
             )
         }
     }

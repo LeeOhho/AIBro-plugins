@@ -1,4 +1,4 @@
-# AI Bro 插件视觉大方向规范（v3.0.0 · Host Visual Direction）
+# AI Bro 插件视觉大方向规范（v3.0.1 · Host Visual Direction）
 
 > **基座唯一视觉权威**：本文件由宿主基座拥有（`AIBro/Contracts/plugin-visual-spec.md`），经 `node scripts/contracts.mjs publish ../AIBro-plugins` 同步至独立插件仓库 `contracts/plugin-visual-spec.md` 并受 `host-contract.json` SHA-256 锁定。
 >
@@ -69,6 +69,8 @@ AI Bro 基座采用 **Direction A（Braun / Leica / Teenage Engineering Field �
 ---
 
 ## 4. 声明式块与视觉形态词汇表
+
+3.0.1 起，`ui.instrument` 的可选分组仪表使用同一表面容纳同类读数。主窗表盘带刻度、单位与重置说明，弹层可改用小表盘或 16 格。运行状态、开关和触发动作分别声明。日历使用 16 列，曲线选点保留原始标签。暗色、减少动态和切换只读预览由基座统一处理。短表单按内容高度呈现，多选列表单行一个开关，确认后统一提交。详见插件协议 §3.3.5。
 
 基座只守住 **安全隔离、主题色板和谐、原生工艺下限、窄视口自动抽稀** 4 条松散好约束；在此边界内，插件自主选择最贴合自身数据的形态与密度：
 

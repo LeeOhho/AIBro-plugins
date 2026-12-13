@@ -316,6 +316,7 @@ func hostScheduleRegistrationAndDispatchWithLegacyFallback() throws {
 // MARK: - Host v2.7.0 CancellationError Protection (Invalidate Coalescing & Quantized Menu Bar Dedupe)
 
 final class BurstSpyOptimizer: SystemOptimizing, @unchecked Sendable {
+    func plannedSteps(now: Date) -> [OptimizationStepKind] { [] }
     private let lock = NSLock()
     private var state: OptimizationUIState = .idle
     private var savedOnStateChange: (@Sendable (OptimizationUIState) -> Void)?

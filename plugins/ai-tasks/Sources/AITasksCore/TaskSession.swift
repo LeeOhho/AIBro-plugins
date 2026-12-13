@@ -50,6 +50,46 @@ struct AITaskSnapshot: Equatable, Sendable {
     var tasks: [AITask]
     /// True when at least one known AI desktop/CLI host process is running on this machine.
     var hasOpenAIHosts: Bool = false
+    /// In-memory count of observed changes per sample, scoped to this live session.
+    var activity: [String: [Double]] = [:]
+    var stages: [String: [Stage]] = [:]
+
+    // Only a closed vocabulary is kept. Never retain command lines, task
+    // contents, paths, project names or unknown child process names here.
+    enum Stage: Equatable, Sendable {
+        case phase(AITaskPhase)
+        case tool(String)
+
+        init(_ task: AITask) {
+            if task.phase == .running, let name = task.facts.currentTool,
+               ["Shell", "Edit", "Thinking", "Writing", "Web", "Compacting",
+                "Subagent", "Image", "Sleep", "Read", "test", "pytest", "xctest"].contains(name) {
+                self = .tool(name)
+            } else { self = .phase(task.phase) }
+        }
+    }
+
+    mutating func observe(after previous: Self) {
+        let earlier = Dictionary(previous.tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        activity.removeAll(keepingCapacity: true)
+        stages.removeAll(keepingCapacity: true)
+        for task in tasks.prefix(128) {
+            let stage = Stage(task)
+            stages[task.id] = [stage]
+            guard let old = earlier[task.id], old.toolName == task.toolName, old.title == task.title,
+                  (old.elapsedSeconds ?? 0) <= (task.elapsedSeconds ?? Int.max) else { continue }
+            var samples = previous.activity[task.id] ?? []
+            let steps = max(0, (task.facts.stepCount ?? 0) - (old.facts.stepCount ?? 0))
+            let changes = [old.phase != task.phase, old.facts.currentTool != task.facts.currentTool,
+                           old.facts.fileCount != task.facts.fileCount, old.facts.openTodos != task.facts.openTodos]
+            let sample = Double(steps) + Double(changes.filter { $0 }.count)
+            samples.append(sample)
+            activity[task.id] = Array(samples.suffix(66))
+            var recent = previous.stages[task.id] ?? [Stage(old)]
+            if recent.last != stage { recent.append(stage) }
+            stages[task.id] = Array(recent.suffix(4))
+        }
+    }
 
     static let empty = AITaskSnapshot(collectedAt: .distantPast, tasks: [], hasOpenAIHosts: false)
 }

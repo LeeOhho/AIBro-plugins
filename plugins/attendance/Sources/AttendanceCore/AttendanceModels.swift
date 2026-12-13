@@ -30,6 +30,7 @@ public struct AttendanceHostCapabilities: Equatable, Sendable {
     public var chartStyles: Bool
     public var chartRawScale: Bool
     public var composition: Bool
+    public var instruments = false
     public var heatmap: Bool
 
     public init(
@@ -64,6 +65,7 @@ public struct AttendanceHostCapabilities: Equatable, Sendable {
         self.chartStyles = set.contains("ui.chartStyles")
         self.chartRawScale = set.contains("ui.chartRawScale")
         self.composition = set.contains("ui.composition")
+        self.instruments = set.contains("ui.instrument")
         self.heatmap = set.contains("ui.heatmap")
     }
 
@@ -662,6 +664,8 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var weekendCleanupVersion: Int
     /// Daily anonymous keyboard press totals (`"YYYY-MM-DD": count`).
     public var dailyKeystrokes: [String: Int]
+    public var keyboardCountingEnabled = true
+    public var needsKeyboardBaseline = false
     /// Last WindowServer counter checkpoint for crash/restart-safe delta accumulation.
     public var keyboardCheckpoint: KeyboardCounterCheckpoint?
     /// Local calendar date (`YYYY-MM-DD`) when this plugin was first installed/initialized.
@@ -737,7 +741,7 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, records, screenIntervals, liveInactiveIntervals, lastBackfillTimestamp
-        case backfillVersion, weekendCleanupVersion, dailyKeystrokes, keyboardCheckpoint
+        case backfillVersion, weekendCleanupVersion, dailyKeystrokes, keyboardCheckpoint, keyboardCountingEnabled, needsKeyboardBaseline
         case installedDateKey, preInstallCleanupVersion, autoFillExcludedDates
         case companySSIDs, wifiScreenIntervals
         case chartMetric, chartRange, archivedDailyScreen, archivedDailyWifiScreen
@@ -753,6 +757,8 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         lastBackfillTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .lastBackfillTimestamp)
         backfillVersion = try c.decodeIfPresent(Int.self, forKey: .backfillVersion) ?? 1
         weekendCleanupVersion = try c.decodeIfPresent(Int.self, forKey: .weekendCleanupVersion) ?? 0
+        keyboardCountingEnabled = try c.decodeIfPresent(Bool.self, forKey: .keyboardCountingEnabled) ?? true
+        needsKeyboardBaseline = try c.decodeIfPresent(Bool.self, forKey: .needsKeyboardBaseline) ?? !keyboardCountingEnabled
         dailyKeystrokes = try c.decodeIfPresent([String: Int].self, forKey: .dailyKeystrokes) ?? [:]
         keyboardCheckpoint = try c.decodeIfPresent(KeyboardCounterCheckpoint.self, forKey: .keyboardCheckpoint)
         installedDateKey = try c.decodeIfPresent(String.self, forKey: .installedDateKey)

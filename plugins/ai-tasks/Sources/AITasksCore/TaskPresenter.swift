@@ -1,6 +1,7 @@
 import Foundation
 
 struct HostCapabilities: Equatable, Sendable {
+    var instrument: Bool = false
     var visual: Bool = false
     var activityState: Bool = false
     var chartStyles: Bool = false
@@ -33,6 +34,7 @@ struct HostCapabilities: Equatable, Sendable {
 
     init(rawList: [String]) {
         let set = Set(rawList)
+        instrument = set.contains("ui.instrument")
         self.visual = set.contains("ui.visual")
         self.activityState = set.contains("ui.activityState")
         self.chartStyles = set.contains("ui.chartStyles")
@@ -45,11 +47,15 @@ enum TaskFilter: String, Equatable, Sendable {
     case all
     case running
     case attention
+    case done
+    case analysis
 
     func matches(_ phase: AITaskPhase) -> Bool {
         switch self {
-        case .all:
+        case .all, .analysis:
             return true
+        case .done:
+            return phase == .done
         case .running:
             return phase == .running || phase == .waiting
         case .attention:
@@ -96,7 +102,7 @@ struct TaskRenderFingerprint: Equatable, Sendable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.2.0"
+    static let pluginVersion = "1.3.0"
 
     private static let shortToolCodes: [String: String] = [
         "AntiGravity": "AG",
@@ -143,7 +149,7 @@ enum TaskPresenter {
                     title: task.title,
                     project: options.showProject ? task.project : nil,
                     phase: task.phase,
-                    formattedElapsed: TaskSession.formatElapsed(task.elapsedSeconds),
+                    formattedElapsed: capabilities.instrument ? duration(task.elapsedSeconds) : TaskSession.formatElapsed(task.elapsedSeconds),
                     facts: task.facts
                 )
             },
@@ -267,6 +273,9 @@ enum TaskPresenter {
         options: TaskOptions,
         capabilities: HostCapabilities = .none
     ) -> [String: Any] {
+        if capabilities.instrument {
+            return instruments(snapshot, options: options, filter: .all, mini: true)
+        }
         let english = options.english
         return [
             "title": english ? "AI Tasks" : "AI 任务",
@@ -281,6 +290,9 @@ enum TaskPresenter {
         filter: TaskFilter = .all,
         concurrencyHistory: [Double] = []
     ) -> [String: Any] {
+        if capabilities.instrument && filter != .analysis {
+            return instruments(snapshot, options: options, filter: filter, mini: false)
+        }
         let english = options.english
         let active = snapshot.tasks.filter { $0.phase != .done }
         let runningCount = active.filter { $0.phase == .running }.count
@@ -319,6 +331,10 @@ enum TaskPresenter {
         ]
         let formatter = ISO8601DateFormatter()
         document["refreshedAt"] = formatter.string(from: snapshot.collectedAt == .distantPast ? .now : snapshot.collectedAt)
+        if filter == .analysis {
+            document["headerActions"] = [["id": "filter:all", "style": "quiet", "systemImage": "chevron.left",
+                                          "title": english ? "Back to sessions" : "返回会话"]]
+        }
         return document
     }
 
@@ -832,6 +848,8 @@ enum TaskPresenter {
     static func localizedToolToken(_ token: String, english: Bool) -> String {
         guard !english else { return token }
         switch token {
+        case "Read": return "读取"
+        case "test", "pytest", "xctest": return "执行测试"
         case "Shell": return "命令"
         case "Edit": return "改文件"
         case "Thinking": return "思考"
@@ -891,8 +909,11 @@ enum TaskPresenter {
             }
         }
         switch toolName {
-        case "AntiGravity", "Cursor Agent", "WorkBuddy":
-            return "sparkles"
+        case "Codex", "Codex CLI": return "chevron.left.chevron.right"
+        case "Claude", "Claude Code": return "sun.max.fill"
+        case "Cursor", "Cursor Agent": return "cube"
+        case "OpenCode", "opencode": return "rectangle.split.2x1"
+        case "AntiGravity", "WorkBuddy": return "sparkles"
         default:
             return "terminal"
         }
@@ -948,5 +969,96 @@ enum TaskPresenter {
     private static func menuProject(_ project: String?) -> String? {
         guard let project, !project.isEmpty, project.count <= 16 else { return nil }
         return project
+    }
+}
+
+extension TaskPresenter {
+    private static func duration(_ seconds: Int?) -> String {
+        guard let n = seconds, n >= 0 else { return "—" }
+        if n >= 3600 { return String(format: "%d:%02d:%02d", n/3600, n/60%60, n%60) }
+        return String(format: "%02d:%02d", n/60, n%60)
+    }
+
+    private static func instruments(_ snapshot: AITaskSnapshot, options: TaskOptions, filter: TaskFilter, mini: Bool) -> [String: Any] {
+        let en = options.english
+        let tasks = snapshot.tasks
+        func t(_ zh: String, _ english: String) -> String { en ? english : zh }
+        var blocks = [[String: Any]]()
+        func add(_ id: String, _ panel: [String: Any]) {
+            blocks.append(["id": id, "type": "instrument", "panel": panel])
+        }
+        let groups: [(TaskFilter, String, String)] = [
+            (.running, t("运行中", "Active"), "waveform"),
+            (.attention, tasks.contains { $0.phase == .failed } ? t("需处理", "Needs attention") : t("等待决定", "Needs input"), "clock"),
+            (.done, t("近期完成", "Recently completed"), "checkmark.circle"),
+        ]
+        let counts = groups.map { group in tasks.filter { group.0.matches($0.phase) }.count }
+        if !mini {
+            let board: [[String: Any]] = groups.enumerated().map { i, g in
+                let target = filter == g.0 ? TaskFilter.all : g.0
+                return ["id": g.0.rawValue, "title": g.1, "systemImage": g.2, "value": String(counts[i]),
+                        "selected": filter == g.0, "action": ["id": "filter:" + target.rawValue, "title": g.1, "style": "quiet"]]
+            }
+            add("counts", ["layout": "summary", "items": board])
+        }
+        var seen = Set<String>()
+        let filtered = tasks.filter { filter.matches($0.phase) && seen.insert($0.id).inserted }
+        var rows = [[String: Any]]()
+        for (i, task) in filtered.prefix(mini ? 3 : 128).enumerated() {
+            let title = resolvedRowTitle(for: task, options: options, indent: 0)
+            let status = task.phase == .attention ? t("等待确认", "Needs input") : phaseLabel(task.phase, english: en)
+            let tool = task.facts.currentTool.map { localizedToolToken($0, english: en) }
+            let detail = detailLine(for: task, options: options, rowTitle: title, indent: 1, omittedSecondary: nil)
+            let tone = task.phase == .running ? "success" : (task.phase == .done ? "neutral" : badgeTone(task.phase))
+            var item: [String: Any] = [
+                "id": task.id, "systemImage": toolSymbol(for: task.toolName, phase: nil),
+                "title": String((mini ? task.toolName : title).prefix(110)),
+                "subtitle": mini ? (title == task.toolName ? detail : title) : (title == task.toolName ? detail : task.toolName),
+                "status": task.phase == .running ? tool ?? status : status, "tone": tone,
+                "value": duration(task.elapsedSeconds), "selected": i == 0 && !mini,
+                "detail": detail.isEmpty ? task.toolName : detail,
+                "badge": [task.facts.model, secondaryFact(for: task, english: en), status].compactMap { $0 }.joined(separator: " · "),
+            ]
+            if mini {
+                item["action"] = ["id": "filter:all", "title": t("显示会话", "Show session"), "style": "quiet"]
+            } else {
+                item["samples"] = snapshot.activity[task.id]
+                if let stages = snapshot.stages[task.id], stages.count > 1 {
+                    item["milestones"] = stages.map { stage in
+                        switch stage {
+                        case .phase(let value): return phaseLabel(value, english: en)
+                        case .tool(let name): return localizedToolToken(name, english: en)
+                        }
+                    }
+                }
+            }
+            rows.append(item)
+        }
+        if rows.isEmpty {
+            let idle = tasks.isEmpty
+            blocks.append(["type": "empty", "id": "no-sessions", "systemImage": "waveform",
+                           "title": idle ? t("当前没有活动会话", "No active sessions") : t("筛选结果为空", "No matching sessions"),
+                           "message": idle ? t("检测到本机会话后会自动显示。", "Local sessions will appear here.") :
+                            t("再次点按上方筛选项可显示全部。", "Select the active filter again to show all.")])
+        } else {
+            let activity = t("\(counts[0]) 个运行中", "\(counts[0]) active")
+            var panel: [String: Any] = ["layout": "events", "title": mini ? activity : t("本机会话", "Local sessions"), "items": rows]
+            if mini && counts[1] > 0 {
+                panel["subtitle"] = t("\(counts[1]) " + (tasks.contains { $0.phase == .failed } ? "个需处理" : "个待确认"), "\(counts[1]) need attention")
+                panel["tone"] = "warning"
+            } else if !mini { panel["subtitle"] = t("耗时 · 分 / 秒", "Elapsed · min / sec") }
+            add("sessions", panel)
+        }
+        var doc: [String: Any] = ["title": t("AI 任务", "AI Tasks")]
+        if !mini {
+            add("privacy", ["layout": "note", "systemImage": "lock",
+                            "title": t("波形记录会话状态变化。批准和停止操作请回到原应用。", "Waves show session changes. Approve or stop in the source app."),
+                            "actions": [["id": "filter:analysis", "title": t("并发趋势", "Concurrency"), "style": "quiet"]]])
+            if filter != .all {
+                doc["headerActions"] = [["id": "filter:all", "title": t("显示全部", "Show All"), "style": "quiet"]]
+            }
+        }
+        doc["blocks"] = blocks
+        return doc
     }
 }
