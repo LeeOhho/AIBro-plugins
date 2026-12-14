@@ -67,7 +67,7 @@ func TestKnownBalanceRecoversAfterLegacyUnsupportedAndTemporaryFailures(t *testi
 			if agg.ReadableCount != 0 || agg.Summary != tr(en, "查额暂不可用", "Quota unavailable") || len(agg.CombinedQuotas) != 0 {
 				t.Fatal("Stale reading in total")
 			}
-			page, ok := renderSubscriptionEditPage(snapshot, Options{}, editTarget{Kind: "provider", ProviderID: "relay"}, renderCapabilities{}, renderActivity{}, nil, "", now, en)
+			page, ok := renderSubscriptionEditPage(snapshot, Options{}, editTarget{Kind: "provider", ProviderID: "relay"}, renderCapabilities{}, renderActivity{}, keychainImportHints{}, nil, "", now, en)
 			data, _ := json.Marshal(page)
 			if !ok || !strings.Contains(string(data), tr(en, "上次 ", "Last ")+"$12.34") || !strings.Contains(string(data), "provider.refresh") {
 				t.Fatal("Missing last-known value or recovery action")

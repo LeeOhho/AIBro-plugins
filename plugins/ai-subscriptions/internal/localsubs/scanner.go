@@ -108,7 +108,8 @@ type Scanner struct {
 }
 
 // NewDefaultScanner constructs a scanner with all built-in read-only local tool probers.
-// ZCodeKeyProvider is cached in memory (with 30-min denial cooldown) so macOS Keychain is queried at most once.
+// By default ZCodeKeyProvider returns ErrZCodeKeychainUnavailable (never accesses macOS Keychain directly);
+// main.go injects a vault-only provider backed by AI Bro Host's AES-GCM secret store.
 func NewDefaultScanner() *Scanner {
 	zcodeKeyCache := NewCachedZCodeKeyProvider(DefaultZCodeKeychainKey)
 	return NewScanner(Env{ZCodeKeyProvider: zcodeKeyCache.Get}, DefaultProbers()...)

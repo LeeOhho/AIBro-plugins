@@ -101,10 +101,11 @@ func main() {
 	probeSvc := probe.NewService()
 	codexReader := codex.NewReader("aibro-plugin-ai-subscriptions", service.PluginVersion)
 	engine := service.NewEngine(rpcClient, codexReader, probeSvc)
-	engine.SetLocalScanner(localsubs.NewDefaultScanner())
+	zcodeKeyCache := localsubs.NewCachedZCodeKeyProvider(engine.HostVaultZCodeKeyProvider)
+	engine.EnableHostVaultKeyImport(zcodeKeyCache.ClearNegativeCache)
+	engine.SetLocalScanner(localsubs.NewScanner(localsubs.Env{ZCodeKeyProvider: zcodeKeyCache.Get}, localsubs.DefaultProbers()...))
 	engine.SetLocalAPIScanner(localsubs.NewDefaultAPIScanner())
 	engine.SetFactoryActiveReader(localsubs.DefaultFactoryActiveReader)
-	engine.SetFactoryKeyProvider(localsubs.DefaultDroidKeychainKey)
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer func() {

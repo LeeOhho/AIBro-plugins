@@ -346,11 +346,17 @@ func (e *Engine) importCurrentLocalFactory(ctx context.Context, silent bool) {
 		return
 	}
 
+	if !silent {
+		if !e.ensureFactoryVaultKeyOnUserClick(ctx) {
+			return
+		}
+	}
+
 	payload, _, err := e.decryptDroidBlobWithRetry(blob)
 	if err != nil {
 		if !silent {
 			if errors.Is(err, localsubs.ErrFactoryKeychainUnavailable) {
-				e.factoryNotice("未能读取 macOS 钥匙串中的 Droid 密钥，请先在终端登录一次 Droid CLI。", "Could not read Droid key from macOS Keychain. Sign in with Droid CLI once first.")
+				e.factoryNotice("凭据仓尚未导入 Factory 解密密钥，请先点击「导入 Factory 密钥」。", "Factory decryption key is not in the vault yet. Click Import Factory key first.")
 			} else {
 				e.factoryNotice("无法解析本机 Droid 登录快照，请通过「添加账号」重新登录。", "Could not decrypt local Droid login snapshot. Use Add Account to sign in again.")
 			}
@@ -556,7 +562,7 @@ func (e *Engine) finishAddFactoryLogin(runCtx context.Context, session *localsub
 	payload, _, err := e.decryptDroidBlobWithRetry(blob)
 	if err != nil {
 		if errors.Is(err, localsubs.ErrFactoryKeychainUnavailable) {
-			e.factoryNotice("未能读取 macOS 钥匙串中的 Droid 密钥，无法收录账号。", "Could not read Droid key from macOS Keychain.")
+			e.factoryNotice("终端登录已完成，但凭据仓尚未导入 Factory 解密密钥。请点击「导入 Factory 密钥」由基座一次性导入后再点「收录本机账号」。", "Terminal login finished, but the Factory decryption key is not in the vault yet. Click Import Factory key once, then import the account.")
 		} else {
 			e.factoryNotice("登录快照无法解析，请重新尝试添加账号。", "Could not decrypt login snapshot. Try adding the account again.")
 		}
@@ -631,12 +637,18 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 		)
 		return
 	}
-	// Validate target snapshot is decryptable with current keychain key before touching ~/.factory/.
+	// Ensure Factory decryption key is in AI Bro's vault on this explicit user click before
+	// validating target snapshot or touching ~/.factory/.
+	if !e.ensureFactoryVaultKeyOnUserClick(ctx) {
+		e.factoryMu.Unlock()
+		return
+	}
+	// Validate target snapshot is decryptable with current vault key before touching ~/.factory/.
 	_, key, decErr := e.decryptDroidBlobWithRetry(targetBlob)
 	if decErr != nil {
 		e.factoryMu.Unlock()
 		if errors.Is(decErr, localsubs.ErrFactoryKeychainUnavailable) {
-			e.factoryNotice("未能读取 macOS 钥匙串中的 Droid 密钥，未切换账号。", "Could not read Droid key from macOS Keychain. Account was not switched.")
+			e.factoryNotice("凭据仓尚未导入 Factory 解密密钥，未切换账号。请先点击「导入 Factory 密钥」。", "Factory decryption key is not in the vault yet. Account was not switched; click Import Factory key first.")
 		} else {
 			e.factoryNotice(
 				fmt.Sprintf("「%s」的登录快照校验失败，请重新登录后再切换。", targetLabel),
@@ -1081,7 +1093,7 @@ func factoryStatus(status string, en bool) string {
 	case "missing_snapshot", "missing_key":
 		return tr(en, "缺少登录快照，请重新登录", "Login snapshot missing. Sign in again.")
 	case "keychain_unavailable":
-		return tr(en, "未能读取本机 Droid 钥匙串密钥", "Could not read Droid key from macOS Keychain")
+		return tr(en, "需由 AI Bro 基座一次性导入 Factory 解密密钥至凭据仓，导入后后续刷新与升级均不再弹密码框。", "Import the Factory decryption key once via AI Bro Host into the encrypted vault so future refreshes and updates need no Keychain prompt.")
 	case "forbidden":
 		return tr(en, "无权读取", "Permission denied")
 	case "rate_limited":

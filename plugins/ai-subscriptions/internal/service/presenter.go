@@ -197,11 +197,13 @@ func (e *Engine) RenderPage() PageDocument {
 	scanCopy := cloneScanSessionForRender(e.scanSession)
 	e.mu.RUnlock()
 
+	hints := e.computeKeychainImportHints(st, opts)
+
 	if scanCopy != nil {
 		return renderScanResultsPage(scanCopy, bannerCopy, activity.enabled, en)
 	}
 	if editCopy != nil {
-		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, caps, activity, bannerCopy, switchNote, lastUpdated, en); ok {
+		if editDoc, ok := renderSubscriptionEditPage(st, opts, *editCopy, caps, activity, hints, bannerCopy, switchNote, lastUpdated, en); ok {
 			return editDoc
 		}
 	}
@@ -224,7 +226,7 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	if caps.instrument {
-		if doc, ok := subscriptionInstruments(st, opts, caps, activity, directory, isRefreshing, lastUpdated, false, false, en); ok {
+		if doc, ok := subscriptionInstruments(st, opts, caps, activity, hints, directory, isRefreshing, lastUpdated, false, false, en); ok {
 			doc.Blocks = append(blocks, doc.Blocks...)
 			return doc
 		}
@@ -299,6 +301,21 @@ func (e *Engine) RenderPage() PageDocument {
 				},
 			},
 		)
+	}
+
+	if hints.NeedsFactory || hints.NeedsZCode {
+		var importActs []UIAction
+		if hints.NeedsFactory {
+			importActs = append(importActs, keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en))
+		}
+		if hints.NeedsZCode {
+			importActs = append(importActs, keychainImportAction(hostKeychainZCodeProfile, "secondary", false, en))
+		}
+		blocks = append(blocks, UIBlock{
+			Type:  "actions",
+			ID:    "keychain-import-actions",
+			Items: importActs,
+		})
 	}
 
 	// Header Actions (strictly <= 2 actions, <= 1 primary button)
@@ -1684,6 +1701,7 @@ func renderSubscriptionEditPage(
 	target editTarget,
 	caps renderCapabilities,
 	activity renderActivity,
+	hints keychainImportHints,
 	bannerCopy *statusBanner,
 	switchNote string,
 	lastUpdated time.Time,
@@ -2044,7 +2062,7 @@ func renderSubscriptionEditPage(
 
 	case "local":
 		if target.LocalID == store.FactoryLocalID {
-			return renderFactoryPage(st, opts, caps, activity, switchNote, en, backAction, blocks), true
+			return renderFactoryPage(st, opts, caps, activity, hints, switchNote, en, backAction, blocks), true
 		}
 		if !opts.EnableLocalAutoDetect {
 			return PageDocument{}, false
@@ -2311,20 +2329,61 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	activity := e.snapshotActivityLocked()
 	en := isEnglishLocale(e.locale)
 	factoryPinUntil := e.factoryPopoverPinUntil
+	var popBanner *statusBanner
+	if e.banner != nil && e.banner.ShowInPopover {
+		b := *e.banner
+		if en {
+			if b.TitleEn != "" {
+				b.Title = b.TitleEn
+			}
+			if b.MessageEn != "" {
+				b.Message = b.MessageEn
+			}
+		}
+		popBanner = &b
+	}
 	e.mu.RUnlock()
 
+	hints := e.computeKeychainImportHints(st, opts)
 	fView := resolveFactoryView(st, opts, en)
 	promoteFactory := fView.ManualOverride || (!factoryPinUntil.IsZero() && e.now().Before(factoryPinUntil))
 
+	prependPopoverBanner := func(in []UIBlock) []UIBlock {
+		if popBanner == nil {
+			return in
+		}
+		bannerBlock := UIBlock{
+			Type:    "callout",
+			ID:      "status-banner",
+			Title:   popBanner.Title,
+			Message: popBanner.Message,
+			Tone:    popBanner.Tone,
+			Action: &UIAction{
+				ID:    "banner.dismiss",
+				Title: tr(en, "知道了", "Dismiss"),
+				Style: "quiet",
+			},
+		}
+		out := make([]UIBlock, 0, min(len(in)+1, 8))
+		out = append(out, bannerBlock)
+		for _, blk := range in {
+			if len(out) >= 8 {
+				break
+			}
+			out = append(out, blk)
+		}
+		return out
+	}
+
 	if caps.instrument {
-		if doc, ok := subscriptionInstruments(st, opts, caps, activity, false, false, time.Time{}, promoteFactory, true, en); ok {
+		if doc, ok := subscriptionInstruments(st, opts, caps, activity, hints, false, false, time.Time{}, promoteFactory, true, en); ok {
 			badgeText := ""
 			badgeTone := "neutral"
 			if badge := e.ComputeBadge(); badge != nil && badge.Count != nil && *badge.Count > 0 {
 				badgeText = tr(en, fmt.Sprintf("%d 项需关注", *badge.Count), fmt.Sprintf("%d attention", *badge.Count))
 				badgeTone = "warning"
 			}
-			return PopoverDocument{Title: doc.Title, Badge: badgeText, BadgeTone: badgeTone, Blocks: doc.Blocks}
+			return PopoverDocument{Title: doc.Title, Badge: badgeText, BadgeTone: badgeTone, Blocks: prependPopoverBanner(doc.Blocks)}
 		}
 	}
 
@@ -2397,15 +2456,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	// The host popover footer already provides a native refresh button (forceRefresh: true);
 	// keep popover quick actions strictly scoped to global plugin-wide actions (menu bar pin).
 	// Provider-specific account switching (e.g. Factory) lives exclusively inside its own detail page.
-	var quickActions []UIAction
-	if countSwitchableFocusTargets(st, opts) >= 2 {
-		quickActions = append(quickActions, UIAction{
-			ID:          "focus.next",
-			Title:       tr(en, "切换盯盘", "Next Pin"),
-			SystemImage: "menubar.rectangle",
-			Style:       "secondary",
-		})
-	}
+	quickActions := buildPopoverQuickActions(st, opts, hints, en)
 	if len(quickActions) > 0 {
 		blocks = append(blocks, UIBlock{
 			Type:  "actions",
@@ -2413,6 +2464,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 			Items: quickActions,
 		})
 	}
+	blocks = prependPopoverBanner(blocks)
 
 	badgeText := ""
 	badgeTone := "neutral"

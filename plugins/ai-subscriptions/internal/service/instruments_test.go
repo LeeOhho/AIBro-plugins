@@ -93,7 +93,7 @@ func TestOptionAOneCardPerPeriodicAndUnifiedServices(t *testing.T) {
 
 	for _, mini := range []bool{false, true} {
 		for _, english := range []bool{false, true} {
-			doc, ok := subscriptionInstruments(st, opts, caps, renderActivity{}, false, false, time.Now(), false, mini, english)
+			doc, ok := subscriptionInstruments(st, opts, caps, renderActivity{}, keychainImportHints{}, false, false, time.Now(), false, mini, english)
 			if !ok {
 				t.Fatalf("expected Option A layout (mini=%v, en=%v)", mini, english)
 			}

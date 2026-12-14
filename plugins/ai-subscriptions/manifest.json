@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "minHostVersion": "2.2.0",
   "category": "访问服务",
   "categoryEn": "Service access",
@@ -48,7 +48,12 @@
   "permissions": [
     {
       "kind": "local.codexRuntime",
-      "reason": "监测本机已登录 AI 工具额度（含 Codex、Factory、MiniMax、WorkBuddy、zCode 等）；在用户主动触发时只读扫描自定义 API，并通过 macOS 登录钥匙串在内存中读取 Factory 加密登录快照与 zCode 凭据解密密钥（ZCode Credential Encryption）以查询额度，及经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不落盘明文令牌）"
+      "reason": "监测本机已登录 AI 工具额度（含 Codex、Factory、MiniMax、WorkBuddy、zCode 等）；在用户主动触发时只读扫描自定义 API，并经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不直接读取 macOS 钥匙串或落盘明文令牌）"
+    },
+    {
+      "kind": "system.keychainImport",
+      "reason": "仅在用户显式点击时请求 AI Bro 基座白名单代读一次 Factory / zCode 解密密钥并转存至基座 AES-GCM 加密凭据仓，后续刷新与升级永久零密码框。",
+      "reasonEn": "Only on explicit user click, ask AI Bro Host to read the allowlisted Factory or zCode decryption key once and migrate it into the Host AES-GCM vault for passwordless future refreshes."
     },
     {
       "kind": "network.userConfiguredOrigins",
@@ -56,7 +61,8 @@
     },
     {
       "kind": "secrets.pluginVault",
-      "reason": "通过基座 AES-GCM 加密凭据仓安全保管用户录入的 API Key 与 Factory 加密登录快照，插件绝不落盘明文密钥"
+      "reason": "通过基座 AES-GCM 加密凭据仓安全保管用户录入的 API Key、Factory 加密登录快照与一次性导入的 Factory / zCode 解密密钥，插件绝不落盘明文密钥。",
+      "reasonEn": "Store API keys, encrypted Factory login snapshots, and one-time imported Factory/zCode decryption keys inside the Host AES-GCM vault without writing plaintext secrets to disk."
     },
     {
       "kind": "storage.pluginKV",

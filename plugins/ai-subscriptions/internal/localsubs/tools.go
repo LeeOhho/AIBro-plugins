@@ -710,14 +710,9 @@ func fetchZhipuQuotaLimit(ctx context.Context, env Env, root, authHeader string)
 	return parseZhipuQuotaLimit(body)
 }
 
-func loadZCodeAuth(env Env) (zcodeAuth, bool) {
-	home := env.home()
-	if home == "" {
-		return zcodeAuth{}, false
-	}
+func resolveZCodeDataRoot(home string) (dataRoot string, site string) {
+	dataRoot = home
 	settingDir := filepath.Join(home, ".zcode", "v2")
-	dataRoot := home
-	var site string
 	if rawSetting, err := os.ReadFile(filepath.Join(settingDir, "setting.json")); err == nil {
 		var s struct {
 			DataBaseDir          string `json:"dataBaseDir"`
@@ -732,6 +727,40 @@ func loadZCodeAuth(env Env) (zcodeAuth, bool) {
 			}
 		}
 	}
+	return dataRoot, site
+}
+
+// ResolveZCodeOSCredentialsPath inspects zCode's local credentials.json in strictly read-only mode
+// (zero Keychain access, zero network) and reports its path and whether any value uses `enc:v2:os:`.
+func ResolveZCodeOSCredentialsPath(env Env) (string, bool) {
+	home := env.home()
+	if home == "" {
+		return "", false
+	}
+	dataRoot, _ := resolveZCodeDataRoot(home)
+	credPath := filepath.Join(dataRoot, ".zcode", "v2", "credentials.json")
+	raw, err := os.ReadFile(credPath)
+	if err != nil || len(raw) > 512*1024 {
+		return "", false
+	}
+	var creds map[string]string
+	if json.Unmarshal(raw, &creds) != nil || len(creds) == 0 {
+		return "", false
+	}
+	for _, v := range creds {
+		if strings.HasPrefix(strings.TrimSpace(v), "enc:v2:os:") {
+			return credPath, true
+		}
+	}
+	return credPath, false
+}
+
+func loadZCodeAuth(env Env) (zcodeAuth, bool) {
+	home := env.home()
+	if home == "" {
+		return zcodeAuth{}, false
+	}
+	dataRoot, site := resolveZCodeDataRoot(home)
 
 	var apiKey, jwtTok string
 	credPath := filepath.Join(dataRoot, ".zcode", "v2", "credentials.json")

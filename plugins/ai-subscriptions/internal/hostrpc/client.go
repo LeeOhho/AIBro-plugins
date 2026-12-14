@@ -81,12 +81,20 @@ type ScheduleListItem struct {
 	MissedSlots int    `json:"missedSlots"`
 }
 
+// KeychainImportResult mirrors the response of host.keychain.importOnce (host v3.2.0+).
+type KeychainImportResult struct {
+	Imported bool   `json:"imported"`
+	VaultKey string `json:"vaultKey"`
+	Reason   string `json:"reason"`
+}
+
 // HostClient abstracts all Plugin -> Host reverse RPC calls and push notifications.
 type HostClient interface {
 	SecretGet(ctx context.Context, key string) (string, bool, error)
 	SecretSet(ctx context.Context, key, value string) error
 	SecretDelete(ctx context.Context, key string) error
 	SecretList(ctx context.Context) ([]string, error)
+	KeychainImportOnce(ctx context.Context, profile, accountHint, vaultKey string, force bool) (*KeychainImportResult, error)
 
 	StorageGet(ctx context.Context, key string, dst any) (bool, error)
 	StorageSet(ctx context.Context, key string, value any) error
@@ -319,6 +327,30 @@ func (c *StdioClient) StorageSet(ctx context.Context, key string, value any) err
 func (c *StdioClient) StorageDelete(ctx context.Context, key string) error {
 	_, err := c.Call(ctx, "host.storage.delete", map[string]any{"key": key})
 	return err
+}
+
+// KeychainImportOnce asks the signed AI Bro Host to perform a strictly allowlisted one-time
+// macOS Keychain read and migrate the key directly into this plugin's AES-GCM vault (host v3.2.0+).
+func (c *StdioClient) KeychainImportOnce(ctx context.Context, profile, accountHint, vaultKey string, force bool) (*KeychainImportResult, error) {
+	params := map[string]any{
+		"profile": profile,
+		"force":   force,
+	}
+	if accountHint != "" {
+		params["accountHint"] = accountHint
+	}
+	if vaultKey != "" {
+		params["vaultKey"] = vaultKey
+	}
+	raw, err := c.Call(ctx, "host.keychain.importOnce", params)
+	if err != nil {
+		return nil, err
+	}
+	var resp KeychainImportResult
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 // ExportLegacyProviders invokes the permission-gated host migration RPC when advertised in hostCapabilities.

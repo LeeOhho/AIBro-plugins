@@ -57,11 +57,12 @@ func DefaultOptions() Options {
 }
 
 type statusBanner struct {
-	Title     string
-	TitleEn   string // optional English title kept across locale changes
-	Message   string
-	MessageEn string // optional English text for notices kept across locale changes
-	Tone      string // accent | success | warning | critical
+	Title         string
+	TitleEn       string // optional English title kept across locale changes
+	Message       string
+	MessageEn     string // optional English text for notices kept across locale changes
+	Tone          string // accent | success | warning | critical | neutral
+	ShowInPopover bool   // surface feedback callout inside 380pt popover too (e.g. one-time keychain import)
 }
 
 type editTarget struct {
@@ -114,8 +115,16 @@ type Engine struct {
 	factorySwitchNoteEn    string
 	now                    func() time.Time
 
-	mu                   sync.RWMutex
-	state                store.State
+	mu                    sync.RWMutex
+	usingHostFactoryVault bool
+	factoryVaultKeyState  atomic.Int32
+	zcodeVaultKeyState    atomic.Int32
+	localKeychainProbe    LocalKeychainProbe
+	localKeychainProbeAt  time.Time
+	cachedHasFactoryFile  bool
+	cachedHasZCodeOSFile  bool
+	onZCodeKeyImported    func()
+	state                 store.State
 	options              Options
 	locale               string
 	hostCapabilities     map[string]bool
@@ -215,6 +224,7 @@ func (e *Engine) SetFactoryEnv(env localsubs.Env) {
 // SetFactoryKeyProvider overrides the Droid AES-256 encryption key provider (used in unit tests).
 func (e *Engine) SetFactoryKeyProvider(loader localsubs.DroidKeyProvider) {
 	e.mu.Lock()
+	e.usingHostFactoryVault = false
 	e.factoryKeyProvider = localsubs.NewCachedDroidKeyProvider(loader)
 	e.mu.Unlock()
 }
@@ -768,6 +778,7 @@ func (e *Engine) loadInitialState(ctx context.Context) {
 		}
 		e.mu.Unlock()
 		e.refreshFactoryLocalActive(true)
+		e.probeImportedKeyVaultState(ctx)
 		e.seedSavedSignatures(st)
 		e.loadedFlag.Store(true)
 		e.migrateFactoryToLoginSnapshots(ctx)
@@ -1935,6 +1946,8 @@ type actionPayload struct {
 	FocusKind    string         `json:"focusKind,omitempty"`
 	CandidateID  string         `json:"candidateId,omitempty"`
 	Filter       string         `json:"filter,omitempty"`
+	Profile      string         `json:"profile,omitempty"`
+	Force        bool           `json:"force,omitempty"`
 	Values       map[string]any `json:"values,omitempty"`
 }
 
@@ -1950,6 +1963,9 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 	switch actionID {
 	case "banner.dismiss":
 		e.setBanner(nil)
+
+	case "keychain.importOnce":
+		e.handleKeychainImportOnce(ctx, p)
 
 	case "refresh.all":
 		e.setBanner(nil)

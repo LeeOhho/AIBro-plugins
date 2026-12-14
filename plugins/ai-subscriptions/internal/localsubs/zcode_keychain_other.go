@@ -10,11 +10,17 @@ func DefaultZCodeKeychainKey(string) ([]byte, error) {
 	return nil, ErrZCodeKeychainUnavailable
 }
 
+func DecodeZCodeAES256Key(string) ([]byte, bool) {
+	return nil, false
+}
+
 type CachedZCodeKeyProvider struct{}
 
 func NewCachedZCodeKeyProvider(func(string) ([]byte, error)) *CachedZCodeKeyProvider {
 	return &CachedZCodeKeyProvider{}
 }
+
+func (*CachedZCodeKeyProvider) ClearNegativeCache() {}
 
 func (*CachedZCodeKeyProvider) Get(string) ([]byte, error) {
 	return nil, ErrZCodeKeychainUnavailable

@@ -3,49 +3,23 @@
 package localsubs
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"os/exec"
 	"strings"
-	"time"
 )
 
-const (
-	droidKeychainService = "Factory CLI"
-)
-
-var droidKeychainAccounts = []string{
-	"auth-encryption-key-security-cli",
-	"auth-encryption-key",
+// DefaultDroidKeychainKey intentionally never spawns /usr/bin/security or touches macOS Keychain
+// directly. Per AI Bro v3.2.0 Host Permission Ownership, all macOS Keychain lookups are mediated
+// exclusively by the signed AI Bro Host via `host.keychain.importOnce` into the plugin AES-GCM vault.
+func DefaultDroidKeychainKey() ([]byte, error) {
+	return nil, ErrFactoryKeychainUnavailable
 }
 
-// DefaultDroidKeychainKey reads Droid CLI's AES-256 encryption key strictly in memory
-// from the macOS login keychain via /usr/bin/security (the same binary Droid uses when
-// creating the item). Never writes the key to disk, logs, or environment variables.
-func DefaultDroidKeychainKey() ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-
-	for _, acct := range droidKeychainAccounts {
-		cmd := exec.CommandContext(
-			ctx,
-			"/usr/bin/security",
-			"find-generic-password",
-			"-s", droidKeychainService,
-			"-a", acct,
-			"-w",
-		)
-		out, err := cmd.Output()
-		if err != nil {
-			continue
-		}
-		if key, ok := decodeDroidAES256Key(strings.TrimSpace(string(out))); ok {
-			return key, nil
-		}
-	}
-	return nil, ErrFactoryKeychainUnavailable
+// DecodeDroidAES256Key normalizes a 32-byte Droid AES-256 encryption key encoded as raw bytes,
+// Base64, hex, or hex-wrapped Base64/hex.
+func DecodeDroidAES256Key(raw string) ([]byte, bool) {
+	return decodeDroidAES256Key(raw)
 }
 
 func decodeDroidAES256Key(raw string) ([]byte, bool) {
@@ -62,7 +36,6 @@ func decodeDroidAES256Key(raw string) ([]byte, bool) {
 		if len(b) == 32 {
 			return b, true
 		}
-		// macOS `security -w` hex-encodes items when they contain non-UTF-8/trailing bytes.
 		inner := strings.TrimSpace(string(b))
 		if b2, err := base64.StdEncoding.DecodeString(inner); err == nil && len(b2) == 32 {
 			return b2, true
@@ -77,5 +50,5 @@ func decodeDroidAES256Key(raw string) ([]byte, bool) {
 	return nil, false
 }
 
-// ErrFactoryKeychainUnavailable indicates Droid's macOS login keychain encryption key could not be read.
+// ErrFactoryKeychainUnavailable indicates Droid's encryption key is not yet imported into AI Bro's AES-GCM vault.
 var ErrFactoryKeychainUnavailable = errors.New("factory keychain encryption key unavailable")

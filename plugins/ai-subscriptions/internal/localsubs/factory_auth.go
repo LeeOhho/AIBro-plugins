@@ -21,8 +21,8 @@ import (
 // Droid's auth.v2.loginkeychain blobs strictly in memory.
 type DroidKeyProvider func() ([]byte, error)
 
-// CachedDroidKeyProvider caches the in-memory 32-byte Droid encryption key to avoid
-// spawning /usr/bin/security repeatedly on every parallel quota refresh.
+// CachedDroidKeyProvider caches the in-memory 32-byte Droid encryption key read from
+// the AI Bro Host AES-GCM vault to avoid redundant host.secrets.get calls on parallel refreshes.
 type CachedDroidKeyProvider struct {
 	mu     sync.Mutex
 	loader DroidKeyProvider

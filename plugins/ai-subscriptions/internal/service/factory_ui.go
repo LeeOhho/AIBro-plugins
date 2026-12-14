@@ -421,7 +421,7 @@ func factoryCardStatus(status string, en bool) string {
 	case "missing_snapshot", "missing_key":
 		return tr(en, "缺少登录", "No login")
 	case "keychain_unavailable":
-		return tr(en, "钥匙串不可读", "Keychain err")
+		return tr(en, "待导入密钥", "Key needed")
 	case "forbidden":
 		return tr(en, "无权读取", "No access")
 	case "rate_limited":
@@ -801,7 +801,7 @@ func factoryDirectoryRow(s store.LocalSubSnapshot, isFocused bool, view factoryR
 	}
 }
 
-func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, activity renderActivity, switchNote string, en bool, back UIAction, blocks []UIBlock) PageDocument {
+func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, activity renderActivity, hints keychainImportHints, switchNote string, en bool, back UIAction, blocks []UIBlock) PageDocument {
 	view := resolveFactoryView(st, opts, en)
 	accounts, a := view.Accounts, view.Selected
 
@@ -835,6 +835,17 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	}
 
 	doc := PageDocument{Title: "Factory", Subtitle: subtitle, HeaderActions: []UIAction{back, factoryPageAddAction(en, activity.bindingFactoryID)}, RefreshedAt: a.CheckedAt, Blocks: blocks}
+	if hints.NeedsFactory && (len(accounts) == 0 || a.Status != "keychain_unavailable") {
+		act := keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en)
+		doc.Blocks = append(doc.Blocks, UIBlock{
+			Type:    "callout",
+			ID:      "factory-keychain-import",
+			Tone:    "neutral",
+			Title:   tr(en, "由基座一次导入 Factory 解密密钥", "One-time Factory key import via AI Bro"),
+			Message: tr(en, "点击后由 AI Bro 基座只读一次钥匙串并存入 AES-GCM 加密凭据仓，后续刷新与升级均不再弹密码框。", "AI Bro reads the Keychain item once into its AES-GCM vault so future refreshes and updates never prompt again."),
+			Action:  &act,
+		})
+	}
 	if view.LocalActive != nil && view.ActiveAccountID == "" && (view.LocalActive.Identity.UserID != "" || view.LocalActive.AuthBlobSHA256 != "") && len(savedAccounts) > 0 {
 		tierSuffix := ""
 		if tier := formatFactoryTier(view.LocalActive.Tier); tier != "" {
@@ -967,7 +978,12 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 		if len(accounts) == 1 {
 			calloutTitle = factoryCardStatus(a.Status, en)
 		}
-		doc.Blocks = append(doc.Blocks, UIBlock{Type: "callout", ID: "factory-quota-status", Tone: factoryErrorTone(a.Status), Title: calloutTitle, Message: factoryStatus(a.Status, en)})
+		statusCallout := UIBlock{Type: "callout", ID: "factory-quota-status", Tone: factoryErrorTone(a.Status), Title: calloutTitle, Message: factoryStatus(a.Status, en)}
+		if a.Status == "keychain_unavailable" {
+			act := keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en)
+			statusCallout.Action = &act
+		}
+		doc.Blocks = append(doc.Blocks, statusCallout)
 	} else {
 		if trend := buildFactoryTrendBlock(a, caps, en); trend != nil {
 			doc.Blocks = append(doc.Blocks, *trend)

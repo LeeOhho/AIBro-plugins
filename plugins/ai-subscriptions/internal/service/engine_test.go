@@ -71,6 +71,15 @@ func (f *fakeHostClient) SecretList(_ context.Context) ([]string, error) {
 	return keys, nil
 }
 
+func (f *fakeHostClient) KeychainImportOnce(_ context.Context, _, _, vaultKey string, _ bool) (*hostrpc.KeychainImportResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.secrets[vaultKey]; ok {
+		return &hostrpc.KeychainImportResult{Imported: true, VaultKey: vaultKey, Reason: "alreadyInVault"}, nil
+	}
+	return &hostrpc.KeychainImportResult{Imported: false, VaultKey: vaultKey, Reason: "notFound"}, nil
+}
+
 func (f *fakeHostClient) StorageGet(_ context.Context, key string, dst any) (bool, error) {
 	f.mu.Lock()
 	raw, ok := f.storage[key]
