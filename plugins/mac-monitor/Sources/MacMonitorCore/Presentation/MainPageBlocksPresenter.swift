@@ -420,9 +420,52 @@ extension MacMonitorPresenter {
 
     internal static func aiStorageCleanupFormSpec(
         for item: AIStorageGovernanceItem,
-        locale: MonitorLocale
+        locale: MonitorLocale,
+        supportsVisibleWhen: Bool = false
     ) -> [String: Any] {
         var fields: [[String: Any]] = []
+
+        // Place `deleteMode` FIRST so `retention` can declare `visibleWhen: {"deleteMode": ["trash", "permanent"]}`
+        // on Host v3.0.1+ (`ui.instrument`), cleanly hiding retention choices when whitelisting/ignoring.
+        if item.category == .ollamaModel {
+            fields.append([
+                "key": "deleteMode",
+                "label": locale.text("处理方式", "Action"),
+                "kind": "choice",
+                "defaultValue": "permanent",
+                "choices": [
+                    [
+                        "value": "permanent",
+                        "label": locale.text("通过 Ollama 安全卸载该模型（推荐，自动回收无引用层）", "Remove via Ollama API (Safe blob reference cleanup)"),
+                    ],
+                    [
+                        "value": "ignore",
+                        "label": locale.text("加入白名单（保留并不再提示此模型）", "Whitelist / Ignore (Keep & Hide This Model)"),
+                    ],
+                ],
+            ])
+        } else {
+            fields.append([
+                "key": "deleteMode",
+                "label": locale.text("处理方式", "Action"),
+                "kind": "choice",
+                "defaultValue": "trash",
+                "choices": [
+                    [
+                        "value": "trash",
+                        "label": locale.text("移至废纸篓（推荐，可随时撤销）", "Move to Trash (Recommended, Reversible)"),
+                    ],
+                    [
+                        "value": "permanent",
+                        "label": locale.text("永久删除（立即释放磁盘空间）", "Delete Permanently (Free Disk Immediately)"),
+                    ],
+                    [
+                        "value": "ignore",
+                        "label": locale.text("加入白名单（保留并不再提示此项）", "Whitelist / Ignore (Keep & Hide This Item)"),
+                    ],
+                ],
+            ])
+        }
 
         if item.actionMode == .cleanableWithAgeFilter {
             let label7d = item.bytesOlderThan7Days >= 1_024
@@ -444,7 +487,7 @@ extension MacMonitorPresenter {
             // Safety invariant: NEVER default to `"all"` when recent sessions have 0 stale bytes —
             // prefer conservative `"30d"` when >30d history exists, otherwise `"7d"`.
             let safeDefaultRetention = item.bytesOlderThan30Days >= 1_024 ? "30d" : "7d"
-            fields.append([
+            var retentionField: [String: Any] = [
                 "key": "retention",
                 "label": locale.text("清理范围（按最后活跃时间）", "Retention (by Last Activity)"),
                 "kind": "choice",
@@ -454,47 +497,11 @@ extension MacMonitorPresenter {
                     ["value": "7d", "label": label7d],
                     ["value": "all", "label": labelAll],
                 ],
-            ])
-        }
-
-        if item.category == .ollamaModel {
-            fields.append([
-                "key": "deleteMode",
-                "label": locale.text("处理方式", "Action"),
-                "kind": "choice",
-                "defaultValue": "permanent",
-                "choices": [
-                    [
-                        "value": "permanent",
-                        "label": locale.text("通过 Ollama 安全卸载该模型（推荐，自动回收无引用层）", "Remove via Ollama API (Safe blob reference cleanup)"),
-                    ],
-                    [
-                        "value": "ignore",
-                        "label": locale.text("加入白名单（保留并不再提示此模型）", "Whitelist / Ignore (Keep & Hide This Model)"),
-                    ],
-                ],
-            ])
-        } else {
-            fields.append([
-                "key": "deleteMode",
-                "label": locale.text("删除方式", "Delete Mode"),
-                "kind": "choice",
-                "defaultValue": "trash",
-                "choices": [
-                    [
-                        "value": "trash",
-                        "label": locale.text("移至废纸篓（推荐，可随时撤销）", "Move to Trash (Recommended, Reversible)"),
-                    ],
-                    [
-                        "value": "permanent",
-                        "label": locale.text("永久删除（立即释放磁盘空间）", "Delete Permanently (Free Disk Immediately)"),
-                    ],
-                    [
-                        "value": "ignore",
-                        "label": locale.text("加入白名单（保留并不再提示此项）", "Whitelist / Ignore (Keep & Hide This Item)"),
-                    ],
-                ],
-            ])
+            ]
+            if supportsVisibleWhen {
+                retentionField["visibleWhen"] = ["deleteMode": ["trash", "permanent"]]
+            }
+            fields.append(retentionField)
         }
 
         let ownerHint: String = if let owner = item.owningAppName, !item.blockingBundleIDs.isEmpty {

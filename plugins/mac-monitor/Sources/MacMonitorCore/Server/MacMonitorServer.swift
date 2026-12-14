@@ -62,7 +62,8 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var hostVersion: String?
     private var hostCapabilities: Set<String> = []
     private var uiPrefsFileURL: URL?
-    private var environmentPage = EnvironmentPage.system
+    private var mainEnvironmentPage = EnvironmentPage.system
+    private var popoverEnvironmentPage = EnvironmentPage.system
     private var updatesExpanded = false
     private var aiStorageExpanded = false
     private var isUnloadingOllamaModels = false
@@ -286,7 +287,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     self.aiStorage.refreshIfNeeded(now: .now, force: false) { [weak self] state in
                         guard let self, !state.isScanning, !state.items.isEmpty, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                        self.requestUIInvalidate(target: "page")
+                        self.requestUIInvalidate(target: "all")
                     }
                 }
                 ensureTimerCadence(interval: opts.refreshSeconds)
@@ -352,9 +353,20 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "popover.render":
             let opts = currentOptions()
             let loc = currentLocale()
+            let popPage = stateLock.withLock { popoverEnvironmentPage }
+            if enableTimer && popPage == .storage {
+                aiStorage.refreshIfNeeded(now: now, force: false) { [weak self] state in
+                    guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.requestUIInvalidate(target: "all")
+                }
+            }
             let snap = snapshotForUIRequest(target: "popover", now: now, options: opts)
             if enableTimer {
                 ensureTimerCadence(interval: opts.refreshSeconds)
+            }
+            let dispStateForPopover = displayPower.currentState(now: now)
+            let (popUnloadingOllama, popReclaimingMCP) = stateLock.withLock {
+                (isUnloadingOllamaModels, isReclaimingOrphanMCPs)
             }
             sendResponse(
                 id: reqID,
@@ -364,11 +376,14 @@ public final class MacMonitorServer: @unchecked Sendable {
                     locale: loc,
                     optimization: optimizer.currentState(now: now),
                     updates: updater.currentState(now: now),
-                    displayPower: displayPower.currentState(now: now),
+                    displayPower: dispStateForPopover,
                     hostCapabilities: currentHostUICapabilities(),
-                    environmentPage: stateLock.withLock { environmentPage },
+                    environmentPage: popPage,
                     aiStorage: aiStorage.currentState(now: now),
-                    plan: visiblePlan(now: now),
+                    autopilot: autopilot.currentState(smartKeepAwakeActive: dispStateForPopover.autoKeepAwakeActive),
+                    isUnloadingOllamaModels: popUnloadingOllama,
+                    isReclaimingOrphanMCPs: popReclaimingMCP,
+                    plan: visiblePlan(for: popPage, now: now),
                     now: now
                 )
             )
@@ -384,7 +399,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             if enableTimer {
                 aiStorage.refreshIfNeeded(now: now, force: forceRefresh) { [weak self] state in
                     guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                    self.requestUIInvalidate(target: "page")
+                    self.requestUIInvalidate(target: "all")
                 }
             }
             let snap = snapshotForUIRequest(target: "page", now: now, options: opts, forceRefresh: forceRefresh)
@@ -392,8 +407,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                 ensureTimerCadence(interval: opts.refreshSeconds)
             }
             let dispStateForPage = displayPower.currentState(now: now)
-            let (unloadingOllama, reclaimingMCP) = stateLock.withLock {
-                (isUnloadingOllamaModels, isReclaimingOrphanMCPs)
+            let (unloadingOllama, reclaimingMCP, mainPage) = stateLock.withLock {
+                (isUnloadingOllamaModels, isReclaimingOrphanMCPs, mainEnvironmentPage)
             }
             sendResponse(
                 id: reqID,
@@ -411,8 +426,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                     aiStorageExpanded: currentAIStorageExpanded(),
                     isUnloadingOllamaModels: unloadingOllama,
                     isReclaimingOrphanMCPs: reclaimingMCP,
-                    environmentPage: stateLock.withLock { environmentPage },
-                    plan: visiblePlan(now: now),
+                    environmentPage: mainPage,
+                    plan: visiblePlan(for: mainPage, now: now),
                     now: now
                 )
             )
@@ -444,9 +459,19 @@ public final class MacMonitorServer: @unchecked Sendable {
             ensureTimerCadence(interval: currentOptions().refreshSeconds)
         }
 
+        if actionID.hasPrefix("pop-env-"), currentHostUICapabilities().supportsInstruments,
+           let rawPage = EnvironmentPage(rawValue: String(actionID.dropFirst("pop-env-".count))) {
+            let page: EnvironmentPage = rawPage == .advanced ? .system : rawPage
+            stateLock.withLock { popoverEnvironmentPage = page }
+            triggerLazyScanForEnvironmentTab(page, now: now)
+            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
+            return
+        }
         if actionID.hasPrefix("environment-"), currentHostUICapabilities().supportsInstruments,
-           let page = EnvironmentPage(rawValue: String(actionID.dropFirst("environment-".count))) {
-            stateLock.withLock { environmentPage = page }
+           let rawPage = EnvironmentPage(rawValue: String(actionID.dropFirst("environment-".count))) {
+            let page: EnvironmentPage = rawPage == .advanced ? .system : rawPage
+            stateLock.withLock { mainEnvironmentPage = page }
+            triggerLazyScanForEnvironmentTab(page, now: now)
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
             return
         }
@@ -485,7 +510,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "rescan-ai-storage":
             aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
                 guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.requestUIInvalidate(target: "page")
+                self.requestUIInvalidate(target: "all")
             }
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
@@ -495,7 +520,7 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         case "ai-storage-reset-ignored":
             aiStorage.resetIgnoredItems(now: now) { [weak self] _ in
-                self?.requestUIInvalidate(target: "page")
+                self?.requestUIInvalidate(target: "all")
             }
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
@@ -681,7 +706,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                             self.aiStorage.refreshIfNeeded(now: .now, force: true) { [weak self] state in
                                 guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                                self.requestUIInvalidate(target: "page")
+                                self.requestUIInvalidate(target: "all")
                             }
                         }
                         let piggybackUpdateCheck = DispatchWorkItem { [weak self] in
@@ -757,7 +782,10 @@ public final class MacMonitorServer: @unchecked Sendable {
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "optimize-dismiss":
-            stateLock.withLock { if environmentPage == .progress { environmentPage = .system } }
+            stateLock.withLock {
+                if mainEnvironmentPage == .progress { mainEnvironmentPage = .system }
+                if popoverEnvironmentPage == .progress { popoverEnvironmentPage = .system }
+            }
             replaceOptimizationUIWorkItems([])
             optimizer.dismissBanner()
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
@@ -770,7 +798,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 let rawDeleteMode = (values["deleteMode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if rawDeleteMode == "ignore" {
                     aiStorage.ignoreItem(itemID: itemID, now: now) { [weak self] _ in
-                        self?.requestUIInvalidate(target: "page")
+                        self?.requestUIInvalidate(target: "all")
                     }
                     replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
                     return
@@ -794,7 +822,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             if actionID.hasPrefix("ai-storage-ignore::") {
                 let itemID = String(actionID.dropFirst("ai-storage-ignore::".count))
                 aiStorage.ignoreItem(itemID: itemID, now: now) { [weak self] _ in
-                    self?.requestUIInvalidate(target: "page")
+                    self?.requestUIInvalidate(target: "all")
                 }
                 replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
                 return
@@ -803,7 +831,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 let itemID = String(actionID.dropFirst("ai-storage-reveal::".count))
                 aiStorage.revealItem(itemID: itemID, now: now) { [weak self] _ in
                     guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                    self.requestUIInvalidate(target: "page")
+                    self.requestUIInvalidate(target: "all")
                 }
                 replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
                 return
@@ -866,7 +894,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                                 self.latestSnapshot = refreshed
                                 self.latestSnapshotAt = .now
                             }
-                            self.requestUIInvalidate(target: "page")
+                            self.requestUIInvalidate(target: "all")
                         }
                     }
                 }
@@ -881,8 +909,33 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
     }
 
-    private func visiblePlan(now: Date) -> [OptimizationStepKind] {
-        guard stateLock.withLock({ environmentPage == .progress }) else { return [] }
+    private func triggerLazyScanForEnvironmentTab(_ page: EnvironmentPage, now: Date) {
+        guard enableTimer else { return }
+        switch page {
+        case .storage:
+            aiStorage.refreshIfNeeded(now: now, force: false) { [weak self] state in
+                guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                self.requestUIInvalidate(target: "all")
+            }
+        case .tools:
+            let updState = updater.currentState(now: now)
+            if updState.items.isEmpty && !updState.isBusy {
+                _ = updater.triggerCheck(
+                    now: now,
+                    silentAutoUpdateAfterCheck: false,
+                    onStateChange: { [weak self] _ in
+                        self?.pushUpdateUIState(now: .now)
+                    },
+                    onSilentCompleted: { _ in }
+                )
+            }
+        case .system, .progress, .advanced:
+            break
+        }
+    }
+
+    private func visiblePlan(for page: EnvironmentPage, now: Date) -> [OptimizationStepKind] {
+        guard page == .progress else { return [] }
         return optimizer.plannedSteps(now: now)
     }
 
@@ -893,8 +946,8 @@ public final class MacMonitorServer: @unchecked Sendable {
         let optState = optimizer.currentState(now: now)
         let updState = updater.currentState(now: now)
         let dispState = displayPower.currentState(now: now)
-        let (unloadingOllama, reclaimingMCP) = stateLock.withLock {
-            (isUnloadingOllamaModels, isReclaimingOrphanMCPs)
+        let (unloadingOllama, reclaimingMCP, mainPage) = stateLock.withLock {
+            (isUnloadingOllamaModels, isReclaimingOrphanMCPs, mainEnvironmentPage)
         }
         sendResponse(
             id: reqID,
@@ -912,8 +965,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                 aiStorageExpanded: currentAIStorageExpanded(),
                 isUnloadingOllamaModels: unloadingOllama,
                 isReclaimingOrphanMCPs: reclaimingMCP,
-                environmentPage: stateLock.withLock { environmentPage },
-                plan: visiblePlan(now: now),
+                environmentPage: mainPage,
+                plan: visiblePlan(for: mainPage, now: now),
                 now: now
             )
         )
@@ -1608,7 +1661,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             if missed > 0 {
                 aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
                     guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                    self.requestUIInvalidate(target: "page")
+                    self.requestUIInvalidate(target: "all")
                 }
             }
         } else {
@@ -1658,7 +1711,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         case Self.aiStorageRescanScheduleID:
             aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
                 guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.requestUIInvalidate(target: "page")
+                self.requestUIInvalidate(target: "all")
             }
             let snap = currentSnapshot()
             let opts = currentOptions()

@@ -13,13 +13,30 @@ extension MacMonitorPresenter {
         hostCapabilities: HostUICapabilities = .legacy,
         environmentPage: EnvironmentPage = .system,
         aiStorage: AIStorageGovernanceUIState = .empty,
+        autopilot: AutopilotUIState = .empty,
+        isUnloadingOllamaModels: Bool = false,
+        isReclaimingOrphanMCPs: Bool = false,
         plan: [OptimizationStepKind] = [],
         now: Date = .now
     ) -> [String: Any] {
         if hostCapabilities.supportsInstruments {
-            let update = updateBannerBlock(state: updates, now: now, compact: true, locale: locale)
-            return environmentDocument(snapshot, locale, optimization, updates, aiStorage, environmentPage,
-                                       plan: plan, compact: true, notices: update.map { [$0] } ?? [], now: now)
+            return environmentDocument(EnvironmentRenderContext(
+                snapshot: snapshot,
+                options: options,
+                locale: locale,
+                capabilities: hostCapabilities,
+                optimization: optimization,
+                updates: updates,
+                displayPower: displayPower,
+                storage: aiStorage,
+                autopilot: autopilot,
+                isUnloadingOllamaModels: isUnloadingOllamaModels,
+                isReclaimingOrphanMCPs: isReclaimingOrphanMCPs,
+                page: environmentPage,
+                plan: plan,
+                compact: true,
+                now: now
+            ))
         }
         let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
         let memInt = Int((snapshot.memory.usedFraction * 100).rounded())

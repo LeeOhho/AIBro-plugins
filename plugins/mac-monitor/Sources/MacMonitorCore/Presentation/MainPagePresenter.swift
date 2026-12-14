@@ -27,28 +27,239 @@ extension MacMonitorPresenter {
             supportsBarsBlock: supportsBarsBlock,
             supportsFormAction: supportsFormAction
         )
-        let effectiveBarsBlock = caps.supportsBarsBlock
+        if caps.supportsInstruments {
+            return environmentDocument(EnvironmentRenderContext(
+                snapshot: snapshot,
+                options: options,
+                locale: locale,
+                capabilities: caps,
+                optimization: optimization,
+                updates: updates,
+                displayPower: displayPower,
+                storage: aiStorage,
+                autopilot: autopilot,
+                isUnloadingOllamaModels: isUnloadingOllamaModels,
+                isReclaimingOrphanMCPs: isReclaimingOrphanMCPs,
+                page: environmentPage,
+                plan: plan,
+                compact: false,
+                now: now
+            ))
+        }
+
         let effectiveFormAction = caps.supportsFormAction
-        let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
-        let gpuInt = snapshot.gpu.deviceUtilization.map { Int($0.rounded()) }
-        let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
-        let portName = localizedNetworkPort(snapshot.network.interfaceDisplayName, locale)
+        var blocks = mainLayer1Notices(
+            snapshot: snapshot,
+            options: options,
+            locale: locale,
+            optimization: optimization,
+            updates: updates,
+            displayPower: displayPower,
+            now: now
+        )
+
+        // ━━━ Layer 2: Live Compute & Process Cockpit ━━━
+        let memComposition = caps.supportsComposition ? memoryCompositionBlock(snapshot: snapshot, locale: locale) : nil
+        let primaryCards = buildPrimaryTelemetryCards(
+            snapshot: snapshot,
+            caps: caps,
+            locale: locale,
+            hasMemoryComposition: memComposition != nil
+        )
+
+        let updatesSection = environmentUpdatesBlocks(
+            state: updates,
+            options: options,
+            doctor: snapshot.doctor,
+            autopilot: autopilot,
+            expanded: updatesExpanded,
+            locale: locale
+        )
+
+        blocks.append([
+            "type": "metrics",
+            "id": "page-metrics",
+            "style": "bento",
+            "items": primaryCards,
+        ])
+
+        // 2b. Host v2.8.0+ Unified Memory Composition Bar (`type: "composition"` with hover-linked legend)
+        if let memComposition {
+            blocks.append(memComposition)
+        }
+
+        // 2c. Conditional Local AI Runtimes (Ollama loaded models / LM Studio / llama.cpp / MLX / Docker / OrbStack + MCP)
+        if let localAIBlock = localAIRuntimesBlock(
+            snapshot: snapshot,
+            supportsWashRows: caps.supportsChartStyles,
+            isUnloadingOllamaModels: isUnloadingOllamaModels,
+            isReclaimingOrphanMCPs: isReclaimingOrphanMCPs,
+            locale: locale
+        ) {
+            blocks.append(localAIBlock)
+        }
+
+        // 2d. Compact App-Grouped High-Usage Processes List immediately below telemetry cockpit for direct diagnosis
+        blocks.append(buildMainProcessesBlock(
+            snapshot: snapshot,
+            options: options,
+            caps: caps,
+            locale: locale,
+            limit: 6
+        ))
+
+        // ━━━ Layer 3: AI Environment Maintenance & Governance (Storage + AI Software & CLIs) ━━━
+        let aiStorageBlocks = aiStorageGovernanceBlocks(
+            state: aiStorage,
+            expanded: aiStorageExpanded,
+            supportsFormAction: effectiveFormAction,
+            supportsWashRows: caps.supportsChartStyles,
+            locale: locale,
+            now: now
+        )
+        if !aiStorageBlocks.isEmpty {
+            blocks.append(contentsOf: aiStorageBlocks)
+        }
+
+        if !updatesSection.blocks.isEmpty {
+            blocks.append(contentsOf: updatesSection.blocks)
+        }
+
+        // ━━━ Layer 4: Deep Hardware Micro-View & Peripherals (Per-Core VU Matrix + Extra Volumes / BT) ━━━
+        if let barsBlock = buildPerCoreCPUBarsBlock(snapshot: snapshot, caps: caps, locale: locale) {
+            blocks.append(barsBlock)
+        }
+
+        let hasHeaderUpdateAction = updates.pendingUpdateCount > 0 || updates.isUpdating
+        if let peripheralsBlock = peripheralsListBlock(
+            snapshot: snapshot,
+            displayPower: displayPower,
+            showKeepAwakeRow: hasHeaderUpdateAction,
+            supportsWashRows: caps.supportsChartStyles,
+            locale: locale,
+            now: now
+        ) {
+            blocks.append(peripheralsBlock)
+        }
+
+        let subtitle = hardwareSubtitle(
+            snapshot: snapshot,
+            displayPower: displayPower,
+            autopilot: autopilot,
+            locale: locale
+        )
+
+        // Anchored `headerActions` (strictly <= 2 buttons, <= 275pt across zh-Hans & en):
+        // - Pending updates: `[一键更新 (N) (primary)]` + `[一键优化 (secondary)]` (Keep Awake docks into `page-peripherals`).
+        // - Steady state: `[一键优化 (primary)]` + `[屏幕常亮 (secondary)]` (zero floating quick-controls bar below header!).
+        var headerActions: [[String: Any]] = []
+        if hasHeaderUpdateAction {
+            headerActions.append([
+                "id": "update-all",
+                "title": updates.isUpdating
+                    ? locale.text("更新中…", "Updating…")
+                    : locale.text("一键更新 (\(updates.pendingUpdateCount))", "Update (\(updates.pendingUpdateCount))"),
+                "systemImage": updates.isUpdating ? "arrow.triangle.2.circlepath" : "arrow.down.circle",
+                "style": updates.isUpdating ? "secondary" : "primary",
+            ])
+            headerActions.append([
+                "id": "optimize-now",
+                "title": optimization.isRunning
+                    ? locale.text("优化中…", "Optimizing…")
+                    : locale.text("一键优化", "Optimize"),
+                "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
+                "style": "secondary",
+            ])
+        } else {
+            headerActions.append([
+                "id": "optimize-now",
+                "title": optimization.isRunning
+                    ? locale.text("优化中…", "Optimizing…")
+                    : locale.text("一键优化", "Optimize"),
+                "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
+                "style": optimization.isRunning ? "secondary" : "primary",
+            ])
+            let headerAwakeTitle: String
+            let headerAwakeSymbol: String
+            let headerAwakeStyle: String
+            if displayPower.keepAwakeEnabled {
+                if displayPower.keepAwakePauseReason != nil {
+                    headerAwakeTitle = locale.text("常亮暂停", "Awake Paused")
+                    headerAwakeSymbol = "cup.and.saucer"
+                    headerAwakeStyle = "quiet"
+                } else if let dur = displayPower.formattedAwakeDuration(now: now, locale: locale) {
+                    headerAwakeTitle = locale.text("常亮中 · \(dur)", "Awake · \(dur)")
+                    headerAwakeSymbol = "cup.and.saucer.fill"
+                    headerAwakeStyle = "secondary"
+                } else {
+                    headerAwakeTitle = locale.text("常亮中", "Awake On")
+                    headerAwakeSymbol = "cup.and.saucer.fill"
+                    headerAwakeStyle = "secondary"
+                }
+            } else {
+                headerAwakeTitle = locale.text("屏幕常亮", "Keep Awake")
+                headerAwakeSymbol = "cup.and.saucer"
+                headerAwakeStyle = "secondary"
+            }
+            headerActions.append([
+                "id": "toggle-keep-awake",
+                "title": headerAwakeTitle,
+                "systemImage": headerAwakeSymbol,
+                "style": headerAwakeStyle,
+            ])
+        }
+
+        return [
+            "title": localizedPluginName(locale),
+            "subtitle": subtitle,
+            "headerActions": headerActions,
+            "blocks": blocks,
+            "refreshedAt": formatISO8601(snapshot.timestamp),
+        ]
+    }
+
+    // MARK: - Shared Main Window Section Builders (Reused by Legacy & v3.0.1+ Instrument Tabs)
+
+    internal static func hardwareSubtitle(
+        snapshot: MacSystemSnapshot,
+        displayPower: DisplayPowerState,
+        autopilot: AutopilotUIState,
+        locale: MonitorLocale
+    ) -> String {
+        var subtitleParts = [
+            snapshot.hardware.chipName,
+            formatBytes(snapshot.memory.totalBytes),
+            snapshot.hardware.osVersion,
+        ]
+        if displayPower.keepAwakeEnabled {
+            if let pauseReason = displayPower.keepAwakePauseReason {
+                subtitleParts.append(pauseReason.localizedLabel(locale))
+            } else {
+                subtitleParts.append(locale.text("屏幕常亮中", "Keep Awake On"))
+            }
+        } else if displayPower.autoKeepAwakeActive || autopilot.smartKeepAwakeActive {
+            subtitleParts.append(locale.text("智能防休眠中", "Smart Awake"))
+        } else if snapshot.hardware.uptimeSeconds > 0 {
+            subtitleParts.append(locale.text(
+                "已运行 \(localizedUptime(snapshot.hardware.uptimeSeconds, locale))",
+                "Up \(localizedUptime(snapshot.hardware.uptimeSeconds, locale))"
+            ))
+        }
+        return subtitleParts.joined(separator: " · ")
+    }
+
+    internal static func mainLayer1Notices(
+        snapshot: MacSystemSnapshot,
+        options: MonitorOptions,
+        locale: MonitorLocale,
+        optimization: OptimizationUIState,
+        updates: EnvironmentUpdateUIState,
+        displayPower: DisplayPowerState,
+        now: Date
+    ) -> [[String: Any]] {
         let thermalStr = localizedThermal(snapshot.cpu.thermalState, locale)
-
-        let loadPrefix = locale.text("负载", "Load")
-        let coreDetail = [
-            localizedTopology(snapshot.cpu, locale),
-            String(format: "%@ %.2f", loadPrefix, snapshot.cpu.load1),
-        ].joined(separator: " · ")
-        let gpuDetailParts: [String] = [
-            snapshot.gpu.rendererUtilization.map { locale.text("渲染 \(Int($0.rounded()))%", "Render \(Int($0.rounded()))%") },
-            snapshot.gpu.inUseMemoryBytes.map { locale.text("显存 \(formatBytes($0))", "VRAM \(formatBytes($0))") },
-        ].compactMap { $0 }
-
         var blocks: [[String: Any]] = []
 
-        // ━━━ Layer 1: Urgent Objective Alerts, Active Operations & Quick Controls ━━━
-        // 1a. Objective Alert Callouts ALWAYS come first so critical anomalies are never buried below controls.
         for failing in snapshot.disks where failing.smartStatus == .failing {
             blocks.append([
                 "type": "callout",
@@ -126,12 +337,10 @@ extension MacMonitorPresenter {
             ])
         }
 
-        // 1a-ii. Cross-Layer Causal Insights & Local AI Doctor Findings (0 blocks when healthy)
         for insight in EnvironmentInsightEngine.synthesizeInsights(snapshot: snapshot, locale: locale).prefix(3) {
             blocks.append(insight.toCalloutBlock())
         }
 
-        // 1b. Live Update or Optimization status strip (strictly <= 1 `hero` per page) + external display recovery callout
         if let updBanner = updateBannerBlock(state: updates, now: now, compact: false, locale: locale) {
             blocks.append(updBanner)
         } else if let optBanner = optimizationCalloutBlock(state: optimization, now: now, compact: false, locale: locale) {
@@ -154,16 +363,30 @@ extension MacMonitorPresenter {
                 ],
             ])
         }
+        return blocks
+    }
 
-        if caps.supportsInstruments && environmentPage != .advanced {
-            return environmentDocument(snapshot, locale, optimization, updates, aiStorage, environmentPage,
-                                       plan: plan, compact: false, notices: blocks, now: now)
-        }
+    internal static func buildPrimaryTelemetryCards(
+        snapshot: MacSystemSnapshot,
+        caps: HostUICapabilities,
+        locale: MonitorLocale,
+        hasMemoryComposition: Bool
+    ) -> [[String: Any]] {
+        let effectiveBarsBlock = caps.supportsBarsBlock
+        let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
+        let gpuInt = snapshot.gpu.deviceUtilization.map { Int($0.rounded()) }
+        let memInt = Int((snapshot.memory.usedFraction * 100).rounded())
+        let portName = localizedNetworkPort(snapshot.network.interfaceDisplayName, locale)
+        let loadPrefix = locale.text("负载", "Load")
+        let coreDetail = [
+            localizedTopology(snapshot.cpu, locale),
+            String(format: "%@ %.2f", loadPrefix, snapshot.cpu.load1),
+        ].joined(separator: " · ")
+        let gpuDetailParts: [String] = [
+            snapshot.gpu.rendererUtilization.map { locale.text("渲染 \(Int($0.rounded()))%", "Render \(Int($0.rounded()))%") },
+            snapshot.gpu.inUseMemoryBytes.map { locale.text("显存 \(formatBytes($0))", "VRAM \(formatBytes($0))") },
+        ].compactMap { $0 }
 
-        // ━━━ Layer 2: Live Compute & Process Cockpit ━━━
-        // Hardware controls are anchored directly into `headerActions` (Keep Awake) and `page-peripherals`
-        // (External Display + Keep Awake fallback when updates occupy header slot 2), eliminating floating bars.
-        // 2a. Streamlined 3x2 Primary Bento Cockpit (Row 1 = 3 live 46pt waveforms, Row 2 = 3 compact gauges)
         let hasLiveDelta = snapshot.hasLiveDelta
         let pageRxFormatted = formatRateWithUnit(snapshot.network.rxBytesPerSec)
         var netDetailParts = [hasLiveDelta ? "↑ \(formatRate(snapshot.network.txBytesPerSec, compact: true))" : "↑ —"]
@@ -230,7 +453,6 @@ extension MacMonitorPresenter {
                     netCard["sparklineSecondary"] = TelemetryAlgorithms.quantizeSeriesForJSON(pageTxTrace, decimals: 3, maxPoints: 60)
                 }
             } else {
-                // Keep Row 1 height parity (`track` alongside `m-cpu` & `m-gpu`) during the brief single-sample warm-up tick.
                 let logFraction = min(1.0, max(0.02, log1p(max(0, snapshot.network.rxBytesPerSec)) / log1p(10_485_760.0)))
                 netCard["progress"] = TelemetryAlgorithms.quantizeNumberForJSON(logFraction, decimals: 3)
                 netCard["visual"] = ["form": "track"]
@@ -245,15 +467,11 @@ extension MacMonitorPresenter {
             "detail": coreDetail,
             "tone": hasLiveDelta ? loadTone(percent: snapshot.cpu.usagePercent) : "neutral",
         ]
-        if hasLiveDelta {
-            cpuCard["unit"] = "%"
-        }
+        if hasLiveDelta { cpuCard["unit"] = "%" }
         if let cpuTemp = snapshot.sensors.cpuTempCelsius {
             cpuCard["badge"] = formatTemp(cpuTemp)
             cpuCard["badgeTone"] = tempTone(cpuTemp)
         }
-        // Emit strictly the single highest-priority visual channel (`miniBars > sparkline > progress`),
-        // and omit inline miniBars when the dedicated full-width per-core `bars` block is shown.
         if !hasLiveDelta {
             cpuCard["visual"] = ["form": "readout"]
         } else if !effectiveBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
@@ -298,9 +516,7 @@ extension MacMonitorPresenter {
             "detail": gpuDetailParts.isEmpty ? snapshot.gpu.modelName : gpuDetailParts.joined(separator: " · "),
             "tone": snapshot.gpu.deviceUtilization.map { loadTone(percent: $0) } ?? "neutral",
         ]
-        if gpuInt != nil {
-            gpuCard["unit"] = "%"
-        }
+        if gpuInt != nil { gpuCard["unit"] = "%" }
         if let gpuTemp = snapshot.sensors.gpuTempCelsius {
             gpuCard["badge"] = formatTemp(gpuTemp)
             gpuCard["badgeTone"] = tempTone(gpuTemp)
@@ -330,14 +546,12 @@ extension MacMonitorPresenter {
             gpuCard["visual"] = ["form": "readout"]
         }
 
-        // Pre-compute unified memory composition so `m-mem.detail` avoids duplicating Swap / Compressed below it.
-        let memComposition = caps.supportsComposition ? memoryCompositionBlock(snapshot: snapshot, locale: locale) : nil
-
-        // Memory card: coherent polarity (`warning` on pressure 2, `critical` on pressure 4) + non-redundant detail.
         let memBadgeTone = snapshot.memory.pressureLevel >= 4 ? "critical" : (snapshot.memory.pressureLevel >= 2 ? "warning" : "neutral")
         let pressureStr = localizedPressure(snapshot.memory.pressureLevel, locale)
         var memDetailParts = ["\(formatBytes(snapshot.memory.usedBytes)) / \(formatBytes(snapshot.memory.totalBytes))"]
-        if memComposition == nil {
+        if snapshot.aiProcessFootprint.totalRSSBytes >= 256 * 1_048_576 {
+            memDetailParts.append("AI \(formatBytes(snapshot.aiProcessFootprint.totalRSSBytes))")
+        } else if !hasMemoryComposition {
             if snapshot.memory.swapUsedBytes > 0 {
                 memDetailParts.append("Swap \(formatBytes(snapshot.memory.swapUsedBytes))")
             } else if snapshot.memory.compressedBytes >= 536_870_912 {
@@ -354,7 +568,7 @@ extension MacMonitorPresenter {
         }
         var memCard: [String: Any] = [
             "id": "m-mem",
-            "label": locale.text("内存", "Memory"),
+            "label": locale.text("统一内存", "Memory"),
             "symbol": "memorychip",
             "value": "\(memInt)%",
             "unit": "%",
@@ -370,7 +584,6 @@ extension MacMonitorPresenter {
 
         var primaryCards: [[String: Any]] = [netCard, cpuCard, gpuCard, memCard]
 
-        // Disk card: unified `usedFraction` + 16-segment LED bar + optical GB/TB unit + absorbs Disk I/O & SMART status.
         if let rootDisk = snapshot.disks.first {
             let avail = formatDiskBytesWithUnit(rootDisk.availableBytes)
             let usedPct = Int((rootDisk.usedFraction * 100).rounded())
@@ -409,49 +622,23 @@ extension MacMonitorPresenter {
                 "visual": pageDiskVisual,
                 "tone": diskTone(rootDisk),
             ]
-            if !avail.unit.isEmpty {
-                diskCard["unit"] = avail.unit
-            }
+            if !avail.unit.isEmpty { diskCard["unit"] = avail.unit }
             primaryCards.append(diskCard)
         }
 
         primaryCards.append(primarySixthCard(snapshot: snapshot, caps: caps, locale: locale))
+        return primaryCards
+    }
 
-        let updatesSection = environmentUpdatesBlocks(
-            state: updates,
-            options: options,
-            doctor: snapshot.doctor,
-            autopilot: autopilot,
-            expanded: updatesExpanded,
-            locale: locale
-        )
-
-        blocks.append([
-            "type": "metrics",
-            "id": "page-metrics",
-            "style": "bento",
-            "items": primaryCards,
-        ])
-
-        // 2b. Host v2.8.0+ Unified Memory Composition Bar (`type: "composition"` with hover-linked legend)
-        if let memComposition {
-            blocks.append(memComposition)
-        }
-
-        // 2c. Conditional Local AI Runtimes (Ollama loaded models / LM Studio / llama.cpp / MLX / Docker / OrbStack + MCP)
-        if let localAIBlock = localAIRuntimesBlock(
-            snapshot: snapshot,
-            supportsWashRows: caps.supportsChartStyles,
-            isUnloadingOllamaModels: isUnloadingOllamaModels,
-            isReclaimingOrphanMCPs: isReclaimingOrphanMCPs,
-            locale: locale
-        ) {
-            blocks.append(localAIBlock)
-        }
-
-        // 2d. Compact App-Grouped High-Usage Processes List immediately below telemetry cockpit for direct diagnosis
+    internal static func buildMainProcessesBlock(
+        snapshot: MacSystemSnapshot,
+        options: MonitorOptions,
+        caps: HostUICapabilities,
+        locale: MonitorLocale,
+        limit: Int
+    ) -> [String: Any] {
         let runawayByPID = Dictionary(uniqueKeysWithValues: snapshot.processAlerts.map { ($0.pid, $0) })
-        let topPageProcs = Array(snapshot.topProcesses.prefix(6))
+        let topPageProcs = Array(snapshot.topProcesses.prefix(limit))
         let pagePeakCPU = max(100.0, topPageProcs.map(\.cpuPercent).max() ?? 100.0)
         let pagePeakRSS = max(Double(snapshot.memory.totalBytes) * 0.25, Double(topPageProcs.map(\.rssBytes).max() ?? 1))
         var procRows: [[String: Any]] = topPageProcs.map { proc in
@@ -505,7 +692,6 @@ extension MacMonitorPresenter {
             procRows.append(zombieRow)
         }
 
-        // Anchor sort toggle cleanly inside `page-processes` footer row (v2.8.1 Principle 4: zero floating action bar).
         let nudgeMemorySort = options.processSort != "memory" && snapshot.memory.pressureLevel >= 2
         let sortRowTitle: String = if options.processSort == "memory" {
             locale.text("当前按内存排序", "Sorted by Memory")
@@ -547,189 +733,70 @@ extension MacMonitorPresenter {
                 ))
             }
         }
-        blocks.append([
+        return [
             "type": "list",
             "id": "page-processes",
             "title": procTitleParts.joined(separator: " · "),
             "layout": "compact",
             "rows": procRows,
-        ])
+        ]
+    }
 
-        // ━━━ Layer 3: AI Environment Maintenance & Governance (Storage + AI Software & CLIs) ━━━
-        let aiStorageBlocks = aiStorageGovernanceBlocks(
-            state: aiStorage,
-            expanded: aiStorageExpanded,
-            supportsFormAction: effectiveFormAction,
-            supportsWashRows: caps.supportsChartStyles,
-            locale: locale,
-            now: now
-        )
-        if !aiStorageBlocks.isEmpty {
-            blocks.append(contentsOf: aiStorageBlocks)
-        }
-
-        if !updatesSection.blocks.isEmpty {
-            blocks.append(contentsOf: updatesSection.blocks)
-        }
-
-        // ━━━ Layer 4: Deep Hardware Micro-View & Peripherals (Per-Core VU Matrix + Extra Volumes / BT) ━━━
-        if effectiveBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty {
-            let coreSlice = Array(snapshot.cpu.perCoreUsage.prefix(32))
-            let peakCorePct = coreSlice.max() ?? 0
-            let hottestIndex = peakCorePct >= 25.0 ? coreSlice.firstIndex(of: peakCorePct) : nil
-            let coreItems: [[String: Any]] = coreSlice.enumerated().map { idx, pct in
-                let rounded = Int(pct.rounded())
-                var item: [String: Any] = [
-                    "id": "core-\(idx)",
-                    "label": "C\(idx + 1)",
-                    "fraction": TelemetryAlgorithms.quantizeNumberForJSON(min(1.0, max(0.0, pct / 100.0)), decimals: 3),
-                    "valueText": "\(rounded)%",
-                    "tone": loadTone(percent: pct),
-                ]
-                if caps.supportsChartStyles && caps.supportsChartRawScale {
-                    item["value"] = TelemetryAlgorithms.quantizeNumberForJSON(min(100.0, max(0.0, pct)), decimals: 1)
-                    if idx == hottestIndex {
-                        item["highlight"] = true
-                    }
-                }
-                return item
-            }
-            var barsBlock: [String: Any] = [
-                "type": "bars",
-                "id": "page-cpu-cores",
-                "title": locale.text("CPU 各核心负载", "Per-Core CPU Load"),
-                "subtitle": locale.text(
-                    "\(localizedTopology(snapshot.cpu, locale)) · 平均 \(cpuInt)%",
-                    "\(localizedTopology(snapshot.cpu, locale)) · Avg \(cpuInt)%"
-                ),
-                "items": coreItems,
+    internal static func buildPerCoreCPUBarsBlock(
+        snapshot: MacSystemSnapshot,
+        caps: HostUICapabilities,
+        locale: MonitorLocale
+    ) -> [String: Any]? {
+        guard caps.supportsBarsBlock, !snapshot.cpu.perCoreUsage.isEmpty else { return nil }
+        let cpuInt = Int(snapshot.cpu.usagePercent.rounded())
+        let coreSlice = Array(snapshot.cpu.perCoreUsage.prefix(32))
+        let peakCorePct = coreSlice.max() ?? 0
+        let hottestIndex = peakCorePct >= 25.0 ? coreSlice.firstIndex(of: peakCorePct) : nil
+        let coreItems: [[String: Any]] = coreSlice.enumerated().map { idx, pct in
+            let rounded = Int(pct.rounded())
+            var item: [String: Any] = [
+                "id": "core-\(idx)",
+                "label": "C\(idx + 1)",
+                "fraction": TelemetryAlgorithms.quantizeNumberForJSON(min(1.0, max(0.0, pct / 100.0)), decimals: 3),
+                "valueText": "\(rounded)%",
+                "tone": loadTone(percent: pct),
             ]
             if caps.supportsChartStyles && caps.supportsChartRawScale {
-                barsBlock["visual"] = [
-                    "barStyle": "skyline",
-                    "thermalGradient": true,
-                    "showBenchmark": true,
-                    "interactiveProbe": true,
-                    "series": "series1",
-                ]
-                barsBlock["scale"] = [
-                    "mode": "raw",
-                    "unit": "%",
-                    "min": 0,
-                    "max": 100,
-                    "benchmark": TelemetryAlgorithms.quantizeNumberForJSON(snapshot.cpu.usagePercent, decimals: 1),
-                    "benchmarkLabel": locale.text("均值", "Avg"),
-                ]
-            }
-            blocks.append(barsBlock)
-        }
-
-        let hasHeaderUpdateAction = updates.pendingUpdateCount > 0 || updates.isUpdating
-        if let peripheralsBlock = peripheralsListBlock(
-            snapshot: snapshot,
-            displayPower: displayPower,
-            showKeepAwakeRow: hasHeaderUpdateAction,
-            supportsWashRows: caps.supportsChartStyles,
-            locale: locale,
-            now: now
-        ) {
-            blocks.append(peripheralsBlock)
-        }
-
-        // Concise Hardware Subtitle (max 4 scannable facts + live keep-awake indicator)
-        var subtitleParts = [
-            snapshot.hardware.chipName,
-            formatBytes(snapshot.memory.totalBytes),
-            snapshot.hardware.osVersion,
-        ]
-        if displayPower.keepAwakeEnabled {
-            if let pauseReason = displayPower.keepAwakePauseReason {
-                subtitleParts.append(pauseReason.localizedLabel(locale))
-            } else {
-                subtitleParts.append(locale.text("屏幕常亮中", "Keep Awake On"))
-            }
-        } else if displayPower.autoKeepAwakeActive || autopilot.smartKeepAwakeActive {
-            subtitleParts.append(locale.text("智能防休眠中", "Smart Awake"))
-        } else if snapshot.hardware.uptimeSeconds > 0 {
-            subtitleParts.append(locale.text(
-                "已运行 \(localizedUptime(snapshot.hardware.uptimeSeconds, locale))",
-                "Up \(localizedUptime(snapshot.hardware.uptimeSeconds, locale))"
-            ))
-        }
-
-        // Anchored `headerActions` (strictly <= 2 buttons, <= 275pt across zh-Hans & en):
-        // - Pending updates: `[一键更新 (N) (primary)]` + `[一键优化 (secondary)]` (Keep Awake docks into `page-peripherals`).
-        // - Steady state: `[一键优化 (primary)]` + `[屏幕常亮 (secondary)]` (zero floating quick-controls bar below header!).
-        var headerActions: [[String: Any]] = []
-        if hasHeaderUpdateAction {
-            headerActions.append([
-                "id": "update-all",
-                "title": updates.isUpdating
-                    ? locale.text("更新中…", "Updating…")
-                    : locale.text("一键更新 (\(updates.pendingUpdateCount))", "Update (\(updates.pendingUpdateCount))"),
-                "systemImage": updates.isUpdating ? "arrow.triangle.2.circlepath" : "arrow.down.circle",
-                "style": updates.isUpdating ? "secondary" : "primary",
-            ])
-            headerActions.append([
-                "id": "optimize-now",
-                "title": optimization.isRunning
-                    ? locale.text("优化中…", "Optimizing…")
-                    : locale.text("一键优化", "Optimize"),
-                "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
-                "style": "secondary",
-            ])
-        } else {
-            headerActions.append([
-                "id": "optimize-now",
-                "title": optimization.isRunning
-                    ? locale.text("优化中…", "Optimizing…")
-                    : locale.text("一键优化", "Optimize"),
-                "systemImage": optimization.isRunning ? "arrow.triangle.2.circlepath" : "wrench.and.screwdriver",
-                "style": optimization.isRunning ? "secondary" : "primary",
-            ])
-            let headerAwakeTitle: String
-            let headerAwakeSymbol: String
-            let headerAwakeStyle: String
-            if displayPower.keepAwakeEnabled {
-                if displayPower.keepAwakePauseReason != nil {
-                    headerAwakeTitle = locale.text("常亮暂停", "Awake Paused")
-                    headerAwakeSymbol = "cup.and.saucer"
-                    headerAwakeStyle = "quiet"
-                } else if let dur = displayPower.formattedAwakeDuration(now: now, locale: locale) {
-                    headerAwakeTitle = locale.text("常亮中 · \(dur)", "Awake · \(dur)")
-                    headerAwakeSymbol = "cup.and.saucer.fill"
-                    headerAwakeStyle = "secondary"
-                } else {
-                    headerAwakeTitle = locale.text("常亮中", "Awake On")
-                    headerAwakeSymbol = "cup.and.saucer.fill"
-                    headerAwakeStyle = "secondary"
+                item["value"] = TelemetryAlgorithms.quantizeNumberForJSON(min(100.0, max(0.0, pct)), decimals: 1)
+                if idx == hottestIndex {
+                    item["highlight"] = true
                 }
-            } else {
-                headerAwakeTitle = locale.text("屏幕常亮", "Keep Awake")
-                headerAwakeSymbol = "cup.and.saucer"
-                headerAwakeStyle = "secondary"
             }
-            headerActions.append([
-                "id": "toggle-keep-awake",
-                "title": headerAwakeTitle,
-                "systemImage": headerAwakeSymbol,
-                "style": headerAwakeStyle,
-            ])
+            return item
         }
-
-        if caps.supportsInstruments {
-            headerActions.insert(["id": "environment-system", "title": locale.text("返回", "Back"), "style": "quiet"], at: 0)
-            for i in headerActions.indices where headerActions[i]["id"] as? String == "optimize-now" {
-                headerActions[i]["id"] = "environment-progress"
-            }
-        }
-        return [
-            "title": localizedPluginName(locale),
-            "subtitle": subtitleParts.joined(separator: " · "),
-            "headerActions": headerActions,
-            "blocks": blocks,
-            "refreshedAt": formatISO8601(snapshot.timestamp),
+        var barsBlock: [String: Any] = [
+            "type": "bars",
+            "id": "page-cpu-cores",
+            "title": locale.text("CPU 各核心负载", "Per-Core CPU Load"),
+            "subtitle": locale.text(
+                "\(localizedTopology(snapshot.cpu, locale)) · 平均 \(cpuInt)%",
+                "\(localizedTopology(snapshot.cpu, locale)) · Avg \(cpuInt)%"
+            ),
+            "items": coreItems,
         ]
+        if caps.supportsChartStyles && caps.supportsChartRawScale {
+            barsBlock["visual"] = [
+                "barStyle": "skyline",
+                "thermalGradient": true,
+                "showBenchmark": true,
+                "interactiveProbe": true,
+                "series": "series1",
+            ]
+            barsBlock["scale"] = [
+                "mode": "raw",
+                "unit": "%",
+                "min": 0,
+                "max": 100,
+                "benchmark": TelemetryAlgorithms.quantizeNumberForJSON(snapshot.cpu.usagePercent, decimals: 1),
+                "benchmarkLabel": locale.text("均值", "Avg"),
+            ]
+        }
+        return barsBlock
     }
 
     /// Adaptive 6th Bento card on the main page:
