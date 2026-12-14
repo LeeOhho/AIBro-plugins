@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T05:49:55Z",
+  "updatedAt": "2026-12-14T05:56:07Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -108,15 +108,15 @@
       "id": "com.aibro.plugin.mac-monitor",
       "name": "AI 环境",
       "nameEn": "AI Environment",
-      "version": "2.4.2",
+      "version": "2.5.0",
       "minHostVersion": "1.1.0",
       "summary": "查看实时负载、开发工具和本机存储，按需运行优化。",
       "summaryEn": "Check system load, developer tools and storage, then run optimizations when needed.",
       "icon": "cpu",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.4.2/mac-monitor-2.4.2-darwin-arm64.tar.gz",
-      "sha256": "b3f838f285d139f615daf0a2b86b7b33fc6410a5d91a4f047be57ba8926b5df4",
-      "sizeBytes": 1236983,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.5.0/mac-monitor-2.5.0-darwin-arm64.tar.gz",
+      "sha256": "f4c579d895f7804df05b982ef7325ab58264071b7caa29ae7c61f37812366e19",
+      "sizeBytes": 1280597,
       "capabilities": [
         "companion",
         "ui.page",
