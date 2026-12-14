@@ -835,7 +835,7 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 	}
 
 	doc := PageDocument{Title: "Factory", Subtitle: subtitle, HeaderActions: []UIAction{back, factoryPageAddAction(en, activity.bindingFactoryID)}, RefreshedAt: a.CheckedAt, Blocks: blocks}
-	if hints.NeedsFactory && (len(accounts) == 0 || a.Status != "keychain_unavailable") {
+	if hints.NeedsFactory && !hints.ManagedInSettings && (len(accounts) == 0 || a.Status != "keychain_unavailable") {
 		act := keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en)
 		doc.Blocks = append(doc.Blocks, UIBlock{
 			Type:    "callout",
@@ -979,7 +979,7 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 			calloutTitle = factoryCardStatus(a.Status, en)
 		}
 		statusCallout := UIBlock{Type: "callout", ID: "factory-quota-status", Tone: factoryErrorTone(a.Status), Title: calloutTitle, Message: factoryStatus(a.Status, en)}
-		if a.Status == "keychain_unavailable" {
+		if a.Status == "keychain_unavailable" && !hints.ManagedInSettings {
 			act := keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en)
 			statusCallout.Action = &act
 		}

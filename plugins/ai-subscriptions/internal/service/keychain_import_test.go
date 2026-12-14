@@ -112,16 +112,101 @@ func TestKeychainImportNeverTriggeredInBackgroundOrColdStart(t *testing.T) {
 		t.Fatal("expected vault providers to consult host.secrets.get")
 	}
 
-	// Low-noise guidance must appear on Main Page and Popover ONLY because local files exist and vault is empty.
+	// Main Page and 380pt Popover MUST NEVER display Keychain import buttons ("no quota = not shown",
+	// zero clutter in Popover bottom bar, zero `...` overflow menu).
 	pageRaw, _ := json.Marshal(eng.RenderPage())
-	if !strings.Contains(string(pageRaw), "keychain.importOnce") || !strings.Contains(string(pageRaw), "导入 Factory 密钥") {
-		t.Fatalf("expected low-noise Factory import guidance on main page: %s", pageRaw)
+	if strings.Contains(string(pageRaw), "keychain.importOnce") || strings.Contains(string(pageRaw), "Factory 密钥") || strings.Contains(string(pageRaw), "zCode 密钥") {
+		t.Fatalf("main page must not render Keychain import buttons: %s", pageRaw)
 	}
 	popRaw, _ := json.Marshal(eng.RenderPopover())
-	if !strings.Contains(string(popRaw), "keychain.importOnce") {
-		t.Fatalf("expected low-noise import action in popover: %s", popRaw)
+	if strings.Contains(string(popRaw), "keychain.importOnce") || strings.Contains(string(popRaw), "Factory 密钥") || strings.Contains(string(popRaw), "zCode 密钥") {
+		t.Fatalf("380pt popover must not render Keychain import buttons: %s", popRaw)
 	}
 	eng.Stop()
+}
+
+func TestHostV321ManagedInSettingsZeroButtonsAndVaultUpdatedNotification(t *testing.T) {
+	ctx := context.Background()
+	host := newKeychainTestHost()
+	eng := NewEngine(host, nil, nil)
+	eng.ApplyHostCapabilities([]string{
+		"ui.instrument", "ui.rings",
+		"host.keychain.importOnce",
+		"host.keychain.managedInSettings",
+	})
+
+	tmp := t.TempDir()
+	fdir := filepath.Join(tmp, ".factory")
+	_ = os.MkdirAll(fdir, 0o700)
+	_ = os.WriteFile(filepath.Join(fdir, "auth.v2.loginkeychain"), []byte("opaque-encrypted-blob-1234567890"), 0o600)
+	zdir := filepath.Join(tmp, ".zcode", "v2")
+	_ = os.MkdirAll(zdir, 0o700)
+	zCredPath := filepath.Join(zdir, "credentials.json")
+	_ = os.WriteFile(zCredPath, []byte(`{"zcodejwttoken":"enc:v2:os:0123456789abcdef01234567:iv.tag.ct"}`), 0o600)
+
+	var zcodeCleared atomic.Int32
+	eng.SetFactoryEnv(localsubs.Env{HomeDir: tmp, Getenv: func(string) string { return "" }})
+	eng.EnableHostVaultKeyImport(func() { zcodeCleared.Add(1) })
+	eng.SetLocalKeychainProbe(func() (bool, bool) { return true, true })
+	eng.loadedFlag.Store(true)
+	eng.options = Options{EnableCodex: true, EnableLocalAutoDetect: true}
+	eng.state.Codex = store.CodexSnapshot{Status: "available", PlanType: "pro", SevenDayPercent: rawFloatPtr(83)}
+	eng.state.Factory = store.FactoryState{
+		SchemaVersion: 2,
+		Selected:      "fa-kc",
+		Accounts: []store.FactoryAccount{{
+			ID: "fa-kc", Label: "user@example.com", Status: "keychain_unavailable",
+		}},
+	}
+
+	// 1. On Host v3.2.1+ (`host.keychain.managedInSettings`), ZERO Keychain import buttons appear
+	// across Main Page, 380pt Popover, Manage Subscriptions, and Factory Detail!
+	for _, surface := range []struct {
+		name string
+		doc  any
+	}{
+		{"main", eng.RenderPage()},
+		{"popover", eng.RenderPopover()},
+		{"manage", eng.HandleAction(ctx, "view.directory", nil)},
+		{"factory-detail", eng.HandleAction(ctx, "edit.open", mustJSON(t, map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}))},
+	} {
+		raw, _ := json.Marshal(surface.doc)
+		if strings.Contains(string(raw), "keychain.importOnce") || strings.Contains(string(raw), "Factory 密钥") || strings.Contains(string(raw), "zCode 密钥") {
+			t.Fatalf("v3.2.1 managedInSettings surface %q must render ZERO keychain import buttons: %s", surface.name, raw)
+		}
+	}
+	// Factory detail callout still explains where to re-authorize in Host Settings -> Permissions.
+	if raw, _ := json.Marshal(eng.RenderPage()); !strings.Contains(string(raw), "设置 → 权限管理") {
+		t.Fatalf("expected Factory keychain_unavailable callout to reference Host Settings -> Permissions: %s", raw)
+	}
+
+	// 2. Host populates vault and pushes `plugin.vaultUpdated` -> plugin clears negative caches,
+	// updates vault flags, reads keys purely from host.secrets.get, and NEVER calls KeychainImportOnce.
+	testKey32 := sha256.Sum256([]byte("host-v321-synced-vault-key"))
+	testKeyB64 := base64.StdEncoding.EncodeToString(testKey32[:])
+	host.mu.Lock()
+	host.secrets[hostKeychainFactoryVaultKey] = testKeyB64
+	host.secrets[hostKeychainZCodeVaultKey] = testKeyB64
+	host.mu.Unlock()
+
+	eng.HandleVaultUpdated(ctx,
+		[]string{hostKeychainFactoryVaultKey, hostKeychainZCodeVaultKey},
+		[]string{hostKeychainFactoryProfile, hostKeychainZCodeProfile},
+	)
+	eng.Stop()
+
+	if host.importCallCount() != 0 {
+		t.Fatalf("plugin.vaultUpdated handling must NEVER call host.keychain.importOnce, got %d calls", host.importCallCount())
+	}
+	if zcodeCleared.Load() == 0 {
+		t.Fatal("expected plugin.vaultUpdated to clear zCode negative cache")
+	}
+	if fk, err := eng.HostVaultDroidKeyProvider(); err != nil || len(fk) != 32 {
+		t.Fatalf("expected Factory vault key readable after plugin.vaultUpdated, got len=%d err=%v", len(fk), err)
+	}
+	if zk, err := eng.HostVaultZCodeKeyProvider(zCredPath); err != nil || len(zk) != 32 {
+		t.Fatalf("expected zCode vault key readable after plugin.vaultUpdated, got len=%d err=%v", len(zk), err)
+	}
 }
 
 func TestKeychainImportOnceAllBranchesBilingualAndNoDuplicateRead(t *testing.T) {
@@ -314,9 +399,10 @@ func TestKeychainImportOnceAllBranchesBilingualAndNoDuplicateRead(t *testing.T) 
 		}
 	})
 
-	// 6. Factory detail page shows 1-click import button on keychain_unavailable status.
-	t.Run("Factory detail page callout exposes 1-click keychain import", func(t *testing.T) {
-		eng, _ := setupEngine([]string{"ui.instrument", "ui.rings", "host.keychain.importOnce"})
+	// 6. On v3.2.0-only hosts (without managedInSettings), Manage Subscriptions exposes ONE unified
+	// "同步本机钥匙串" action (never split per tool), and Factory detail exposes 1-click fallback.
+	t.Run("v3.2.0-only fallback uses single unified button in Manage and Factory detail", func(t *testing.T) {
+		eng, host := setupEngine([]string{"ui.instrument", "ui.rings", "host.keychain.importOnce"})
 		defer eng.Stop()
 		eng.state.Factory = store.FactoryState{
 			SchemaVersion: 2,
@@ -325,10 +411,47 @@ func TestKeychainImportOnceAllBranchesBilingualAndNoDuplicateRead(t *testing.T) 
 				ID: "fa-kc", Label: "user@example.com", Status: "keychain_unavailable",
 			}},
 		}
-		doc := eng.HandleAction(ctx, "edit.open", mustJSON(t, map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}))
+		dirDoc := eng.HandleAction(ctx, "view.directory", nil)
+		rawDir, _ := json.Marshal(dirDoc)
+		if !strings.Contains(string(rawDir), "同步本机钥匙串") || strings.Contains(string(rawDir), "Factory 密钥") || strings.Contains(string(rawDir), "zCode 密钥") {
+			t.Fatalf("expected single unified sync button (never split per tool) on v3.2.0 Manage directory: %s", rawDir)
+		}
+
+		// Clicking profile="all" imports both missing local profiles in one click.
+		host.kcHandler = func(_, _, vaultKey string, _ bool) (*hostrpc.KeychainImportResult, error) {
+			host.mu.Lock()
+			host.secrets[vaultKey] = testKeyB64
+			host.mu.Unlock()
+			return &hostrpc.KeychainImportResult{Imported: true, VaultKey: vaultKey, Reason: "imported"}, nil
+		}
+		allDoc := eng.HandleAction(ctx, "keychain.importOnce", mustJSON(t, map[string]any{"profile": "all"}))
+		if host.importCallCount() != 2 {
+			t.Fatalf("expected profile='all' to import both missing profiles once, got %d calls", host.importCallCount())
+		}
+		if raw, _ := json.Marshal(allDoc); !strings.Contains(string(raw), "已完成一次导入") {
+			t.Fatalf("expected combined success banner after profile='all', got %s", raw)
+		}
+
+		// Re-clicking profile="all" hits vault fast-path with ZERO extra Keychain calls!
+		_ = eng.HandleAction(ctx, "keychain.importOnce", mustJSON(t, map[string]any{"profile": "all"}))
+		if host.importCallCount() != 2 {
+			t.Fatalf("second profile='all' click must NOT call KeychainImportOnce again, got %d calls", host.importCallCount())
+		}
+
+		// Factory detail fallback on v3.2.0 still works cleanly when vault is empty.
+		eng2, _ := setupEngine([]string{"ui.instrument", "ui.rings", "host.keychain.importOnce"})
+		defer eng2.Stop()
+		eng2.state.Factory = store.FactoryState{
+			SchemaVersion: 2,
+			Selected:      "fa-kc",
+			Accounts: []store.FactoryAccount{{
+				ID: "fa-kc", Label: "user@example.com", Status: "keychain_unavailable",
+			}},
+		}
+		doc := eng2.HandleAction(ctx, "edit.open", mustJSON(t, map[string]any{"focusKind": "local", "localId": store.FactoryLocalID}))
 		raw, _ := json.Marshal(doc)
 		if !strings.Contains(string(raw), `"id":"keychain.importOnce"`) || !strings.Contains(string(raw), "导入 Factory 密钥") {
-			t.Fatalf("expected Factory detail page to expose 1-click keychain.importOnce action, got %s", raw)
+			t.Fatalf("expected v3.2.0 Factory detail fallback to expose keychain.importOnce action, got %s", raw)
 		}
 	})
 }

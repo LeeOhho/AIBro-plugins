@@ -76,6 +76,11 @@ type scheduleFiredParams struct {
 	Coalesced     bool    `json:"coalesced,omitempty"`
 }
 
+type vaultUpdatedParams struct {
+	Keys     []string `json:"keys,omitempty"`
+	Profiles []string `json:"profiles,omitempty"`
+}
+
 type probeParams struct {
 	PayloadBase64 string `json:"payloadBase64"`
 }
@@ -199,6 +204,11 @@ func main() {
 					Coalesced:     sp.Coalesced,
 				})
 			}
+
+		case "plugin.vaultUpdated":
+			var vp vaultUpdatedParams
+			_ = json.Unmarshal(msg.Params, &vp)
+			engine.HandleVaultUpdated(rootCtx, vp.Keys, vp.Profiles)
 
 		case "plugin.handshake":
 			var hp handshakeParams

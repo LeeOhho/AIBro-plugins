@@ -1093,7 +1093,7 @@ func factoryStatus(status string, en bool) string {
 	case "missing_snapshot", "missing_key":
 		return tr(en, "缺少登录快照，请重新登录", "Login snapshot missing. Sign in again.")
 	case "keychain_unavailable":
-		return tr(en, "需由 AI Bro 基座一次性导入 Factory 解密密钥至凭据仓，导入后后续刷新与升级均不再弹密码框。", "Import the Factory decryption key once via AI Bro Host into the encrypted vault so future refreshes and updates need no Keychain prompt.")
+		return tr(en, "请在 AI Bro「设置 → 权限管理」完成钥匙串授权，授权后将由基座转存加密凭据仓并自动读取额度。", "Authorize Keychain access in AI Bro Settings → Permissions; once stored in the encrypted vault, quotas load automatically.")
 	case "forbidden":
 		return tr(en, "无权读取", "Permission denied")
 	case "rate_limited":

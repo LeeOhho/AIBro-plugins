@@ -578,33 +578,15 @@ func subscriptionInstruments(
 				quickAddAction("primary", en),
 				*scanLocalAPIsAction(tr(en, "扫描本机 API", "Scan local APIs"), "secondary", en),
 			}
-			emptyAct := ptrAction(factoryAddAction(en, "secondary"))
-			emptyMsg := tr(en, "可一键扫描本机 AI 工具已配置的 API，或手动添加服务与 Factory 账号。", "Scan APIs from local AI tools, or add a custom service or Factory account.")
-			if hints.NeedsFactory {
-				act := keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en)
-				emptyAct = &act
-				emptyMsg = tr(en, "检测到本机 Factory 加密登录，可点击下方按钮由 AI Bro 基座一次性导入解密密钥至凭据仓，或扫描本机 API。", "Local encrypted Factory login detected. Import the decryption key once via AI Bro Host into the vault, or scan local APIs.")
-			} else if hints.NeedsZCode {
-				act := keychainImportAction(hostKeychainZCodeProfile, "secondary", false, en)
-				emptyAct = &act
-				emptyMsg = tr(en, "检测到本机 zCode 加密凭据，可点击下方按钮由 AI Bro 基座一次性导入解密密钥至凭据仓，或扫描本机 API。", "Local encrypted zCode credentials detected. Import the decryption key once via AI Bro Host into the vault, or scan local APIs.")
-			}
 			doc.Blocks = []UIBlock{
 				{
 					Type:        "empty",
 					ID:          "quota-empty",
 					Title:       tr(en, "暂无订阅", "No subscriptions yet"),
 					SystemImage: "key.horizontal",
-					Message:     emptyMsg,
-					Action:      emptyAct,
+					Message:     tr(en, "可一键扫描本机 AI 工具已配置的 API，或手动添加服务与 Factory 账号。", "Scan APIs from local AI tools, or add a custom service or Factory account."),
+					Action:      ptrAction(factoryAddAction(en, "secondary")),
 				},
-			}
-			if hints.NeedsFactory && hints.NeedsZCode {
-				doc.Blocks = append(doc.Blocks, UIBlock{
-					Type:  "actions",
-					ID:    "keychain-import-actions",
-					Items: []UIAction{keychainImportAction(hostKeychainZCodeProfile, "secondary", false, en)},
-				})
 			}
 		} else {
 			doc.Blocks = []UIBlock{{
@@ -614,13 +596,6 @@ func subscriptionInstruments(
 				SystemImage: "key.horizontal",
 				Message:     tr(en, "在主窗口添加服务或扫描本机 API。", "Add a service or scan local APIs in the main window."),
 			}}
-			if popActs := buildPopoverQuickActions(st, opts, hints, en); len(popActs) > 0 {
-				doc.Blocks = append(doc.Blocks, UIBlock{
-					Type:  "actions",
-					ID:    "pop-quick-actions",
-					Items: popActs,
-				})
-			}
 		}
 		return doc, true
 	}
@@ -863,12 +838,6 @@ func subscriptionInstruments(
 			Payload:     map[string]any{"focusKind": "local", "localId": store.FactoryLocalID},
 		})
 	}
-	if hints.NeedsFactory {
-		panelActions = append(panelActions, keychainImportAction(hostKeychainFactoryProfile, "quiet", false, en))
-	}
-	if hints.NeedsZCode {
-		panelActions = append(panelActions, keychainImportAction(hostKeychainZCodeProfile, "quiet", false, en))
-	}
 
 	if len(serviceItems) > 0 {
 		doc.Blocks = append(doc.Blocks, UIBlock{
@@ -894,56 +863,31 @@ func subscriptionInstruments(
 	}
 
 	if len(doc.Blocks) == 0 {
-		emptyAct := &UIAction{ID: "view.directory", Title: tr(en, "管理订阅", "Manage"), Style: "secondary"}
-		emptyMsg := tr(en, "打开「管理订阅」查看已配置服务与异常原因，或扫描本机 API。", "Open Manage to inspect configured services or scan local APIs.")
-		if hints.NeedsFactory {
-			act := keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en)
-			emptyAct = &act
-			emptyMsg = tr(en, "点击由 AI Bro 基座一次性导入 Factory 解密密钥至凭据仓（后续免密码），或打开「管理订阅」。", "Import the Factory decryption key once via AI Bro Host into the vault, or open Manage.")
-		} else if hints.NeedsZCode {
-			act := keychainImportAction(hostKeychainZCodeProfile, "secondary", false, en)
-			emptyAct = &act
-			emptyMsg = tr(en, "点击由 AI Bro 基座一次性导入 zCode 解密密钥至凭据仓（后续免密码），或打开「管理订阅」。", "Import the zCode decryption key once via AI Bro Host into the vault, or open Manage.")
-		}
 		doc.Blocks = []UIBlock{{
 			Type:        "empty",
 			ID:          "quota-unavailable",
 			Title:       tr(en, "暂无可读额度", "No quota readings"),
 			SystemImage: "key.horizontal",
-			Message:     emptyMsg,
-			Action:      emptyAct,
+			Message:     tr(en, "打开「管理订阅」查看已配置服务与异常原因，或扫描本机 API。", "Open Manage to inspect configured services or scan local APIs."),
+			Action:      &UIAction{ID: "view.directory", Title: tr(en, "管理订阅", "Manage"), Style: "secondary"},
 		}}
 	}
 
 	return doc, true
 }
 
-func buildPopoverQuickActions(st store.State, opts Options, hints keychainImportHints, en bool) []UIAction {
-	var actions []UIAction
-	hasSwitch := countSwitchableFocusTargets(st, opts) >= 2
-	importCount := 0
-	if hints.NeedsFactory {
-		importCount++
+// buildPopoverQuickActions keeps the 380pt Popover footer strictly scoped to daily high-frequency
+// glance actions (never placing one-time Keychain import buttons or `...` overflow menus here).
+func buildPopoverQuickActions(st store.State, opts Options, _ keychainImportHints, en bool) []UIAction {
+	if countSwitchableFocusTargets(st, opts) < 2 {
+		return nil
 	}
-	if hints.NeedsZCode {
-		importCount++
-	}
-	compactLabels := (hasSwitch && importCount >= 1) || importCount >= 2
-	if hasSwitch {
-		actions = append(actions, UIAction{
-			ID:          "focus.next",
-			Title:       tr(en, "切换盯盘", "Next Pin"),
-			SystemImage: "menubar.rectangle",
-			Style:       "secondary",
-		})
-	}
-	if hints.NeedsFactory && len(actions) < 3 {
-		actions = append(actions, keychainImportAction(hostKeychainFactoryProfile, "secondary", compactLabels, en))
-	}
-	if hints.NeedsZCode && len(actions) < 3 {
-		actions = append(actions, keychainImportAction(hostKeychainZCodeProfile, "secondary", compactLabels, en))
-	}
-	return actions
+	return []UIAction{{
+		ID:          "focus.next",
+		Title:       tr(en, "切换盯盘", "Next Pin"),
+		SystemImage: "menubar.rectangle",
+		Style:       "secondary",
+	}}
 }
 
 func ptrAction(a UIAction) *UIAction { return &a }
@@ -1063,11 +1007,11 @@ func accountDirectory(rows []UIRowItem, st store.State, opts Options, hints keyc
 	if _, hasFactory := locals["dir-local-"+store.FactoryLocalID]; !hasFactory {
 		manageTools = append(manageTools, factoryAddAction(en, "secondary"))
 	}
-	if hints.NeedsFactory {
-		manageTools = append(manageTools, keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en))
-	}
-	if hints.NeedsZCode {
-		manageTools = append(manageTools, keychainImportAction(hostKeychainZCodeProfile, "secondary", false, en))
+	// On v3.2.1+ (`host.keychain.managedInSettings`), AI Bro Host manages one-time Keychain
+	// migration directly — render ZERO import buttons. On v3.2.0-only hosts, show at most ONE
+	// unified sync button inside Manage Subscriptions (never split per tool).
+	if !hints.ManagedInSettings && hints.HostSupports && (hints.NeedsFactory || hints.NeedsZCode) {
+		manageTools = append(manageTools, keychainImportAction(hostKeychainAllProfile, "secondary", false, en))
 	}
 	doc.Blocks = append(doc.Blocks, UIBlock{
 		ID:    "account-manage-actions",

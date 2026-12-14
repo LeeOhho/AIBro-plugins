@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	hostKeychainAllProfile      = "all"
 	hostKeychainFactoryProfile  = "factory_cli"
 	hostKeychainFactoryVaultKey = "host.keychain-import.factory-cli"
 	hostKeychainZCodeProfile    = "zcode_credential_encryption"
@@ -25,13 +26,15 @@ const (
 	vaultKeyStateMissing int32 = 2
 )
 
-// keychainImportHints summarizes low-noise one-time Host Keychain import prompts
-// for the current render pass. Both flags stay false whenever keys are already in
-// AI Bro's AES-GCM vault or the corresponding local encrypted files are absent.
+// keychainImportHints summarizes Host Keychain import availability for the current render pass.
+// On AI Bro v3.2.1+ (`host.keychain.managedInSettings`), the Host itself manages automatic
+// one-time Keychain migration and Settings → Permissions re-authorization, so plugins render
+// ZERO import buttons anywhere on Popover, Home, Manage, or Detail views.
 type keychainImportHints struct {
-	NeedsFactory bool
-	NeedsZCode   bool
-	HostSupports bool
+	NeedsFactory      bool
+	NeedsZCode        bool
+	HostSupports      bool // hostCapabilities["host.keychain.importOnce"]
+	ManagedInSettings bool // hostCapabilities["host.keychain.managedInSettings"] (host v3.2.1+)
 }
 
 // LocalKeychainProbe inspects local read-only files (zero Keychain access, zero network)
@@ -196,8 +199,9 @@ func (e *Engine) cachedLocalKeychainFiles() (hasFactoryFile, hasZCodeFile bool) 
 
 func (e *Engine) computeKeychainImportHints(st store.State, opts Options) keychainImportHints {
 	hostSupports := e.hasHostCapability("host.keychain.importOnce")
+	managedInSettings := e.hasHostCapability("host.keychain.managedInSettings")
 	if e.host == nil {
-		return keychainImportHints{HostSupports: hostSupports}
+		return keychainImportHints{HostSupports: hostSupports, ManagedInSettings: managedInSettings}
 	}
 
 	e.mu.RLock()
@@ -236,15 +240,74 @@ func (e *Engine) computeKeychainImportHints(st store.State, opts Options) keycha
 	needsZCode := opts.EnableLocalAutoDetect && !zcodePresent && hasZCodeFile
 
 	return keychainImportHints{
-		NeedsFactory: needsFactory,
-		NeedsZCode:   needsZCode,
-		HostSupports: hostSupports,
+		NeedsFactory:      needsFactory,
+		NeedsZCode:        needsZCode,
+		HostSupports:      hostSupports,
+		ManagedInSettings: managedInSettings,
 	}
+}
+
+// HandleVaultUpdated processes Host v3.2.1+ `plugin.vaultUpdated` notifications after AI Bro
+// writes newly imported Keychain keys into this plugin's AES-GCM vault (either on first-run
+// automatic Host prompt or when the user clicks "未授权" in Settings → Permissions).
+// It clears negative caches, reloads vault state, and refreshes Factory / zCode quotas immediately.
+func (e *Engine) HandleVaultUpdated(ctx context.Context, keys, profiles []string) {
+	if e.host == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	touchFactory := false
+	touchZCode := false
+	for _, k := range keys {
+		switch strings.TrimSpace(k) {
+		case hostKeychainFactoryVaultKey:
+			touchFactory = true
+		case hostKeychainZCodeVaultKey:
+			touchZCode = true
+		}
+	}
+	for _, p := range profiles {
+		switch strings.TrimSpace(p) {
+		case hostKeychainFactoryProfile:
+			touchFactory = true
+		case hostKeychainZCodeProfile:
+			touchZCode = true
+		case hostKeychainAllProfile:
+			touchFactory = true
+			touchZCode = true
+		}
+	}
+	if !touchFactory && !touchZCode {
+		touchFactory = true
+		touchZCode = true
+	}
+
+	e.launchBackground(func(bg context.Context) {
+		e.ensureLoaded(bg)
+		e.probeImportedKeyVaultState(bg)
+		e.mu.Lock()
+		if e.banner != nil && e.banner.ShowInPopover {
+			e.banner = nil
+		}
+		e.mu.Unlock()
+		if touchFactory && e.factoryVaultKeyState.Load() == vaultKeyStatePresent {
+			e.onVaultKeyReady(bg, hostKeychainFactoryProfile, true)
+		}
+		if touchZCode && e.zcodeVaultKeyState.Load() == vaultKeyStatePresent {
+			e.onVaultKeyReady(bg, hostKeychainZCodeProfile, true)
+		}
+		e.pushLiveUpdates()
+	})
 }
 
 func keychainImportAction(profile, style string, compact, en bool) UIAction {
 	var title string
 	switch profile {
+	case hostKeychainAllProfile:
+		title = tr(en, "同步本机钥匙串", "Sync local Keychain")
 	case hostKeychainFactoryProfile:
 		if compact {
 			title = tr(en, "Factory 密钥", "Factory key")
@@ -258,7 +321,7 @@ func keychainImportAction(profile, style string, compact, en bool) UIAction {
 			title = tr(en, "导入 zCode 密钥", "Import zCode key")
 		}
 	default:
-		title = tr(en, "导入密钥", "Import key")
+		title = tr(en, "同步本机钥匙串", "Sync local Keychain")
 	}
 	return UIAction{
 		ID:          "keychain.importOnce",
@@ -327,6 +390,14 @@ func (e *Engine) handleKeychainImportOnce(ctx context.Context, p actionPayload) 
 			force = v
 		}
 	}
+	if profile == "" {
+		profile = hostKeychainAllProfile
+	}
+	if profile == hostKeychainAllProfile {
+		e.runHostKeychainImportAll(ctx, force)
+		e.pushAfterSyncPageAction()
+		return
+	}
 	if profile != hostKeychainFactoryProfile && profile != hostKeychainZCodeProfile {
 		e.setBanner(&statusBanner{
 			Title:     "不支持的导入项",
@@ -339,6 +410,56 @@ func (e *Engine) handleKeychainImportOnce(ctx context.Context, p actionPayload) 
 	}
 	_ = e.runHostKeychainImportOnce(ctx, profile, force, true)
 	e.pushAfterSyncPageAction()
+}
+
+func (e *Engine) runHostKeychainImportAll(ctx context.Context, force bool) {
+	e.mu.RLock()
+	st := e.displayStateSummaryLocked()
+	opts := e.options
+	e.mu.RUnlock()
+	hints := e.computeKeychainImportHints(st, opts)
+
+	var targets []string
+	if hints.NeedsFactory {
+		targets = append(targets, hostKeychainFactoryProfile)
+	}
+	if hints.NeedsZCode {
+		targets = append(targets, hostKeychainZCodeProfile)
+	}
+	if len(targets) == 0 {
+		// Vault already holds all locally detected keys -> zero Keychain calls!
+		e.setKeychainImportBanner("success",
+			"密钥已在凭据仓", "Keys already in vault",
+			"本机已检测到的加密工具密钥均已保存在 AI Bro 加密凭据仓中，无需再次读取钥匙串。",
+			"All detected local tool decryption keys are already stored in the AI Bro encrypted vault. No Keychain access needed.",
+		)
+		return
+	}
+	if len(targets) == 1 {
+		_ = e.runHostKeychainImportOnce(ctx, targets[0], force, true)
+		return
+	}
+	if !e.hasHostCapability("host.keychain.importOnce") {
+		e.setKeychainImportBanner("warning",
+			"需要升级 AI Bro 基座", "AI Bro update required",
+			"当前 AI Bro 基座版本低于 3.2.0，暂不支持受控钥匙串一次导入。请更新 AI Bro 后重试，其他订阅与自定义 API 不受影响。",
+			"Your AI Bro host is below v3.2.0 and does not support one-time Keychain import. Update AI Bro to import keys; other subscriptions and APIs continue to work normally.",
+		)
+		return
+	}
+	succeeded := 0
+	for _, prof := range targets {
+		if e.runHostKeychainImportOnce(ctx, prof, force, true) {
+			succeeded++
+		}
+	}
+	if succeeded == len(targets) {
+		e.setKeychainImportBanner("success",
+			"已完成一次导入", "One-time import complete",
+			"已由 AI Bro 基座将本机解密密钥转存至加密凭据仓，后续刷新与插件升级均不再弹密码框，正在刷新额度。",
+			"AI Bro imported local decryption keys into the encrypted vault. Future refreshes and updates will not prompt for Keychain again; refreshing quotas...",
+		)
+	}
 }
 
 func (e *Engine) runHostKeychainImportOnce(ctx context.Context, profile string, force bool, triggerRefresh bool) bool {

@@ -303,21 +303,6 @@ func (e *Engine) RenderPage() PageDocument {
 		)
 	}
 
-	if hints.NeedsFactory || hints.NeedsZCode {
-		var importActs []UIAction
-		if hints.NeedsFactory {
-			importActs = append(importActs, keychainImportAction(hostKeychainFactoryProfile, "secondary", false, en))
-		}
-		if hints.NeedsZCode {
-			importActs = append(importActs, keychainImportAction(hostKeychainZCodeProfile, "secondary", false, en))
-		}
-		blocks = append(blocks, UIBlock{
-			Type:  "actions",
-			ID:    "keychain-import-actions",
-			Items: importActs,
-		})
-	}
-
 	// Header Actions (strictly <= 2 actions, <= 1 primary button)
 	var headerActions []UIAction
 	if !isEmpty {

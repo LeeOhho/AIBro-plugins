@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.12.0",
+  "version": "1.12.1",
   "minHostVersion": "2.2.0",
   "category": "访问服务",
   "categoryEn": "Service access",
@@ -52,8 +52,8 @@
     },
     {
       "kind": "system.keychainImport",
-      "reason": "仅在用户显式点击时请求 AI Bro 基座白名单代读一次 Factory / zCode 解密密钥并转存至基座 AES-GCM 加密凭据仓，后续刷新与升级永久零密码框。",
-      "reasonEn": "Only on explicit user click, ask AI Bro Host to read the allowlisted Factory or zCode decryption key once and migrate it into the Host AES-GCM vault for passwordless future refreshes."
+      "reason": "由 AI Bro 基座统一托管一次读取本机白名单工具（Factory / zCode）解密密钥并转存至基座 AES-GCM 加密凭据仓，插件运行期仅读凭据仓、绝不直连钥匙串。",
+      "reasonEn": "Let AI Bro Host manage one-time read of allowlisted local decryption keys (Factory / zCode) into the Host AES-GCM vault; the plugin only reads the vault and never accesses Keychain directly."
     },
     {
       "kind": "network.userConfiguredOrigins",
