@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T03:08:24Z",
+  "updatedAt": "2026-12-14T03:28:53Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -196,7 +196,7 @@
       "id": "com.aibro.plugin.attendance",
       "name": "工作助手",
       "nameEn": "Work Assistant",
-      "version": "2.2.2",
+      "version": "2.2.3",
       "minHostVersion": "1.2.4",
       "summary": "记录上下班时间，查看出勤节律，管理匿名按键统计和 Wi-Fi 计划。",
       "summaryEn": "Track attendance, review anonymous key counts and manage Wi-Fi schedules.",
@@ -205,9 +205,9 @@
         "com.aibro.plugin.wifi-schedule"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v2.2.2/attendance-2.2.2-darwin-arm64.tar.gz",
-      "sha256": "83cd7815966b229df0901bfdc75294abb2272ba0dc0220a11b10e1801a26355b",
-      "sizeBytes": 661598,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v2.2.3/attendance-2.2.3-darwin-arm64.tar.gz",
+      "sha256": "3f131e2442e21f582735ab7e9c2b57e6ff4787c5088912ad453c9208642e8d53",
+      "sizeBytes": 661701,
       "capabilities": [
         "companion",
         "ui.page",
