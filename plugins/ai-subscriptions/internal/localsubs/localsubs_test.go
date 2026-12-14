@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -187,18 +190,117 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 		}
 	})
 
-	t.Run("ZCode skips enc:v2:os and decrypts enc:v1 non-Keychain", func(t *testing.T) {
+	t.Run("WorkBuddy reads plugin-auth.json with WorkBuddy User-Agent and sums nested data.Packages", func(t *testing.T) {
+		tmp := t.TempDir()
+		magpieDir := filepath.Join(tmp, ".config", "magpie")
+		_ = os.MkdirAll(magpieDir, 0o700)
+		_ = os.WriteFile(filepath.Join(magpieDir, "plugin-auth.json"), []byte(`{
+			"workbuddy": {
+				"type": "oauth",
+				"access": "wb-magpie-tok",
+				"uid": "wb-uid-99",
+				"domain": "www.workbuddy.cn",
+				"expires": 1899000000000
+			}
+		}`), 0o600)
+
+		var gotUA, gotDomain, gotUID, gotAuth string
+		srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotUA = r.Header.Get("User-Agent")
+			gotDomain = r.Header.Get("X-Domain")
+			gotUID = r.Header.Get("X-User-Id")
+			gotAuth = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"Packages":[{"CycleTotalCapacity":"6900","CycleRemainCapacity":"1922.87"},{"CycleTotalCapacity":"500","CycleRemainCapacity":"500"}]}}`))
+		}))
+		defer srv.Close()
+
+		wp := &WorkBuddyProber{EndpointOverride: srv.URL}
+		env := Env{HomeDir: tmp, Client: srv.Client(), Now: func() time.Time { return now }, Getenv: func(string) string { return "" }}
+		snap := wp.Probe(context.Background(), env)
+		if snap.Status != "available" || len(snap.Quotas) != 1 || snap.Quotas[0].Amount != 2422.87 {
+			t.Fatalf("expected 2422.87 WorkBuddy credits from plugin-auth.json, got %+v", snap)
+		}
+		if gotUA != "WorkBuddy/1.0" || gotDomain != "www.workbuddy.cn" || gotUID != "wb-uid-99" || gotAuth != "Bearer wb-magpie-tok" {
+			t.Fatalf("unexpected WorkBuddy headers: ua=%q dom=%q uid=%q auth=%q", gotUA, gotDomain, gotUID, gotAuth)
+		}
+		if got := workBuddyEndpointForDomain("www.workbuddy.cn", "https://fallback"); got != "https://www.workbuddy.cn" {
+			t.Fatalf("expected www.workbuddy.cn endpoint mapping, got %q", got)
+		}
+
+		// Expired plugin-auth token must be skipped with zero HTTP calls.
+		var calls atomic.Int32
+		srv2 := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+		}))
+		defer srv2.Close()
+		expiredEnv := Env{HomeDir: tmp, Client: srv2.Client(), Now: func() time.Time { return time.UnixMilli(1900000000000) }, Getenv: func(string) string { return "" }}
+		if expSnap := (&WorkBuddyProber{EndpointOverride: srv2.URL}).Probe(context.Background(), expiredEnv); expSnap.Status != "absent" || calls.Load() != 0 {
+			t.Fatalf("expired WorkBuddy plugin-auth must skip network, got %+v calls=%d", expSnap, calls.Load())
+		}
+	})
+
+	t.Run("WorkBuddy enterprise fallback and CreditGroups fallback", func(t *testing.T) {
+		tmp := t.TempDir()
+		magpieDir := filepath.Join(tmp, ".config", "magpie")
+		_ = os.MkdirAll(magpieDir, 0o700)
+		_ = os.WriteFile(filepath.Join(magpieDir, "plugin-auth.json"), []byte(`{
+			"workbuddy": {"type":"oauth","access":"wb-ent-tok","uid":"u-ent","domain":"www.workbuddy.cn","enterpriseId":"ent-42","expires":0}
+		}`), 0o600)
+
+		var sawEnterpriseHeader string
+		srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawEnterpriseHeader = r.Header.Get("X-Enterprise-Id")
+			switch r.URL.Path {
+			case "/billing/meter/get-user-resource-summary":
+				_, _ = w.Write([]byte(`{"code":0,"data":{"Packages":[]}}`))
+			case "/billing/meter/get-enterprise-user-usage":
+				_, _ = w.Write([]byte(`{"code":0,"data":{"limitNum":"1000","credit":"250.5"}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		wp := &WorkBuddyProber{EndpointOverride: srv.URL}
+		snap := wp.Probe(context.Background(), Env{HomeDir: tmp, Client: srv.Client(), Now: func() time.Time { return now }, Getenv: func(string) string { return "" }})
+		if snap.Status != "available" || len(snap.Quotas) != 1 || snap.Quotas[0].Amount != 749.5 || sawEnterpriseHeader != "ent-42" {
+			t.Fatalf("unexpected WorkBuddy enterprise snapshot: %+v entHeader=%q", snap, sawEnterpriseHeader)
+		}
+
+		// CreditGroups fallback when Packages is absent.
+		cg := parseWorkBuddySummary([]byte(`{"data":{"CreditGroups":[{"CycleTotalCapacity":"600","CycleUsedCapacity":"125"}]}}`))
+		if len(cg) != 1 || cg[0].Amount != 475 {
+			t.Fatalf("expected 475 from CreditGroups fallback, got %+v", cg)
+		}
+	})
+
+	t.Run("ZCode skips enc:v2:os without provider, decrypts enc:v1, enc:v2:os, enc:v2:env, and plugin-auth balance", func(t *testing.T) {
 		tmp := t.TempDir()
 		zDir := filepath.Join(tmp, ".zcode", "v2")
 		_ = os.MkdirAll(zDir, 0o700)
 		_ = os.WriteFile(filepath.Join(zDir, "credentials.json"), []byte(`{"zcodejwttoken":"enc:v2:os:abcdef:iv.tag.data"}`), 0o600)
 
 		srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":30,"nextResetTime":1796540000000},{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":15}]}`))
+			switch r.URL.Path {
+			case "/api/monitor/usage/quota/limit":
+				if r.Header.Get("Authorization") == "oauth-need-bearer" {
+					_, _ = w.Write([]byte(`{"code":401,"success":false}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":30,"nextResetTime":1796540000000},{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":15}]}`))
+			case "/api/v1/zcode-plan/billing/balance":
+				if r.Header.Get("X-Device-Mid") != "mid-xyz-123" || r.Header.Get("X-ZCode-App-Version") != "4.2.0" || r.URL.Query().Get("app_version") != "4.2.0" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = w.Write([]byte(`{"code":0,"msg":"","data":{"server_time":1796540000,"plans":[],"balances":[{"remaining":"120.5","expires_at":1899000000},{"remaining":"999","expires_at":1700000000},{"remaining":"30","expires_at":1899000000}]}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
 		}))
 		defer srv.Close()
 
-		zp := &ZCodeProber{ZAIAPIOverride: srv.URL}
+		zp := &ZCodeProber{ZAIAPIOverride: srv.URL, ZCodeBaseOverride: srv.URL}
 		env := Env{HomeDir: tmp, Client: srv.Client(), Now: func() time.Time { return now }, Getenv: func(k string) string {
 			if k == "ZCODE_CREDENTIAL_SECRET" {
 				return "test-zcode-v1-seed"
@@ -206,7 +308,7 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 			return ""
 		}}
 		if snap := zp.Probe(context.Background(), env); snap.Status != "absent" {
-			t.Fatalf("enc:v2:os must be skipped without Keychain, got %+v", snap)
+			t.Fatalf("enc:v2:os must be skipped without Keychain provider, got %+v", snap)
 		}
 
 		// Encrypt an enc:v1 key and verify non-Keychain decryption & quota parsing.
@@ -218,7 +320,61 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(zDir, "credentials.json"), rawCreds, 0o600)
 		snap := zp.Probe(context.Background(), env)
 		if snap.Status != "available" || len(snap.Quotas) != 2 || snap.Quotas[0].Amount != 70 || snap.Quotas[1].Amount != 85 {
-			t.Fatalf("unexpected ZCode snapshot: %+v", snap)
+			t.Fatalf("unexpected ZCode enc:v1 snapshot: %+v", snap)
+		}
+
+		// Encrypt enc:v2:os with matching 24-hex fingerprint -> decrypts via ZCodeKeyProvider and queries data.balances with X-Device-Mid.
+		_ = os.WriteFile(filepath.Join(zDir, "telemetry-state.json"), []byte(`{"deviceMid":"mid-xyz-123"}`), 0o600)
+		osKeySum := sha256.Sum256([]byte("mock-os-keychain-key"))
+		osKey := osKeySum[:]
+		fpSum := sha256.Sum256(osKey)
+		fp := hex.EncodeToString(fpSum[:])[:24]
+
+		encJWT := "enc:v2:os:" + fp + ":" + encryptTestZCodeV1("zcode-live-jwt", osKey)
+		rawV2Creds, _ := json.Marshal(map[string]string{
+			"zcodejwttoken": encJWT,
+		})
+		_ = os.WriteFile(filepath.Join(zDir, "credentials.json"), rawV2Creds, 0o600)
+
+		// Wrong key (fingerprint mismatch) must be rejected cleanly.
+		wrongKeySum := sha256.Sum256([]byte("wrong-key"))
+		wrongEnv := env
+		wrongEnv.ZCodeKeyProvider = func(string) ([]byte, error) { return wrongKeySum[:], nil }
+		if wrongSnap := zp.Probe(context.Background(), wrongEnv); wrongSnap.Status != "absent" {
+			t.Fatalf("mismatched enc:v2:os fingerprint must be rejected, got %+v", wrongSnap)
+		}
+
+		// Matching OS key decrypts JWT and parses nested data.balances (120.5 + 30 = 150.5, skipping expired 999).
+		osEnv := env
+		osEnv.ZCodeKeyProvider = func(string) ([]byte, error) { return osKey, nil }
+		v2Snap := zp.Probe(context.Background(), osEnv)
+		if v2Snap.Status != "available" || len(v2Snap.Quotas) != 1 || v2Snap.Quotas[0].Kind != store.QuotaKindPoints || v2Snap.Quotas[0].Amount != 150.5 {
+			t.Fatalf("unexpected ZCode enc:v2:os balance snapshot: %+v", v2Snap)
+		}
+
+		// enc:v2:env with oauth:zai:access_token fallback + Bearer retry.
+		envKeySum := sha256.Sum256([]byte("test-zcode-v1-seed"))
+		envFPSum := sha256.Sum256(envKeySum[:])
+		envFP := hex.EncodeToString(envFPSum[:])[:24]
+		rawEnvCreds, _ := json.Marshal(map[string]string{
+			"oauth:zai:access_token": "enc:v2:env:" + envFP + ":" + encryptTestZCodeV1("oauth-need-bearer", envKeySum[:]),
+		})
+		_ = os.WriteFile(filepath.Join(zDir, "credentials.json"), rawEnvCreds, 0o600)
+		oauthSnap := zp.Probe(context.Background(), env)
+		if oauthSnap.Status != "available" || len(oauthSnap.Quotas) != 2 || oauthSnap.Quotas[0].Amount != 70 {
+			t.Fatalf("unexpected ZCode enc:v2:env oauth fallback snapshot: %+v", oauthSnap)
+		}
+
+		// Fallback to ~/.config/magpie/plugin-auth.json["zcode"] with expires=0 when credentials.json is denied/absent.
+		_ = os.Remove(filepath.Join(zDir, "credentials.json"))
+		_ = os.Remove(filepath.Join(zDir, "telemetry-state.json"))
+		magpieDir := filepath.Join(tmp, ".config", "magpie")
+		_ = os.MkdirAll(magpieDir, 0o700)
+		_ = os.WriteFile(filepath.Join(magpieDir, "plugin-auth.json"), []byte(`{"zcode":{"type":"oauth","access":"magpie-zcode-jwt","expires":0}}`), 0o600)
+		_ = os.WriteFile(filepath.Join(magpieDir, "zcode-device-mid"), []byte("mid-xyz-123\n"), 0o600)
+		magpieSnap := zp.Probe(context.Background(), env)
+		if magpieSnap.Status != "available" || len(magpieSnap.Quotas) != 1 || magpieSnap.Quotas[0].Amount != 150.5 {
+			t.Fatalf("unexpected ZCode plugin-auth fallback snapshot: %+v", magpieSnap)
 		}
 	})
 
@@ -311,4 +467,51 @@ func encryptTestZCodeV1(plaintext string, key []byte) string {
 	return base64.RawURLEncoding.EncodeToString(iv) + "." +
 		base64.RawURLEncoding.EncodeToString(tag) + "." +
 		base64.RawURLEncoding.EncodeToString(ct)
+}
+
+func TestCachedZCodeKeyProviderMemoizesAndCoolsDown(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	shouldFail := true
+	validKey := sha256.Sum256([]byte("cached-zcode-key"))
+
+	cache := NewCachedZCodeKeyProvider(func(credPath string) ([]byte, error) {
+		calls.Add(1)
+		if shouldFail {
+			return nil, errors.New("user denied keychain")
+		}
+		return validKey[:], nil
+	})
+	cache.nowFunc = func() time.Time { return now }
+
+	if _, err := cache.Get("/tmp/a/credentials.json"); err == nil {
+		t.Fatal("expected initial failure")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 fetch call, got %d", calls.Load())
+	}
+
+	// Within 30-minute cooldown -> MUST NOT re-invoke Keychain fetch.
+	now = now.Add(10 * time.Minute)
+	if _, err := cache.Get("/tmp/a/credentials.json"); err == nil {
+		t.Fatal("expected cached cooldown failure")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected cooldown to prevent repeated keychain fetch, got %d calls", calls.Load())
+	}
+
+	// After 30-minute cooldown -> retries and memoizes successful key.
+	now = now.Add(25 * time.Minute)
+	shouldFail = false
+	k1, err := cache.Get("/tmp/a/credentials.json")
+	if err != nil || len(k1) != 32 {
+		t.Fatalf("expected success after cooldown, got len=%d err=%v", len(k1), err)
+	}
+	k2, err := cache.Get("/tmp/a/credentials.json")
+	if err != nil || len(k2) != 32 {
+		t.Fatalf("expected cached key on second read, got len=%d err=%v", len(k2), err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected exactly 2 total fetch calls (1 denied + 1 cached success), got %d", calls.Load())
+	}
 }

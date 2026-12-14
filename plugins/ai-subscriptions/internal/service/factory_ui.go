@@ -191,7 +191,17 @@ func resolveFactoryView(st store.State, opts Options, en bool) factoryResolvedVi
 		}
 	}
 	if view.Selected.ID == "" {
-		view.Selected = list[0]
+		// Prefer the first account that currently holds live readable quota so an expired
+		// account never shadows a healthy account when no explicit selection exists.
+		for _, a := range list {
+			if a.Status == "available" && len(a.Quotas) > 0 {
+				view.Selected = a
+				break
+			}
+		}
+		if view.Selected.ID == "" {
+			view.Selected = list[0]
+		}
 	}
 	if activeID != "" {
 		if view.Selected.ID == activeID {
@@ -210,17 +220,28 @@ func factoryAccountViews(st store.State, opts Options, en bool) ([]store.Factory
 	return v.Accounts, v.Selected
 }
 
-// Retain the Droid pin and its position while projecting just the selected
-// Factory account onto every surface. Configured keys are independent of auto-detection.
+// hasReadableFactoryQuota reports whether a Factory snapshot holds live, readable quota.
+// Accounts with expired sessions, no limits, or empty quotas are NOT shown on Home, Popover,
+// Menu Bar, or Badge; they remain manageable inside Manage Subscriptions.
+func hasReadableFactoryQuota(s store.LocalSubSnapshot) bool {
+	if s.Status != "available" || len(s.Quotas) == 0 {
+		return false
+	}
+	return len(factoryPools(s.Quotas, false)) > 0 || len(extractNumericQuotas(s.Quotas)) > 0
+}
+
+// Retain the Droid pin and its position while projecting just the selected Factory account
+// when it actually holds live readable quota. No-quota/expired accounts stay in Manage Subscriptions.
 func visibleLocalSubscriptions(st store.State, opts Options, en bool) []store.LocalSubSnapshot {
 	_, a := factoryAccountViews(st, opts, en)
 	factory := store.LocalSubSnapshot{ID: store.FactoryLocalID, Name: "Factory · " + a.Label, Symbol: "cpu", Status: a.Status, Quotas: a.Quotas, LastCheckedAt: a.CheckedAt}
+	factoryVisible := a.ID != "" && hasReadableFactoryQuota(factory)
 	var out []store.LocalSubSnapshot
 	added := false
 	if opts.EnableLocalAutoDetect {
 		for _, s := range st.LocalSubs {
 			if s.ID == store.FactoryLocalID {
-				if !added && a.ID != "" {
+				if !added && factoryVisible {
 					out = append(out, factory)
 					added = true
 				}
@@ -229,7 +250,7 @@ func visibleLocalSubscriptions(st store.State, opts Options, en bool) []store.Lo
 			}
 		}
 	}
-	if !added && a.ID != "" {
+	if !added && factoryVisible {
 		out = append(out, factory)
 	}
 	return out

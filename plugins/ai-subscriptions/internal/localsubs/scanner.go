@@ -26,10 +26,10 @@ const (
 // Prober inspects a single local AI tool in strictly read-only mode.
 // Implementations MUST:
 //   - NEVER write, lock, or mutate any external tool file or database
-//   - NEVER access macOS Keychain
+//   - NEVER access macOS Keychain directly except via an injected, memory-cached provider (e.g. Env.ZCodeKeyProvider)
 //   - NEVER call OAuth refresh_token endpoints or model inference / check-in mutations
 //   - NEVER persist or log external credentials
-//   - Return Status="absent" (with zero network calls) when local non-Keychain credentials are missing or expired
+//   - Return Status="absent" (with zero network calls) when local credentials are missing or expired
 type Prober interface {
 	ID() string
 	Name() string
@@ -37,12 +37,13 @@ type Prober interface {
 	Probe(ctx context.Context, env Env) store.LocalSubSnapshot
 }
 
-// Env isolates filesystem, environment, clock, and HTTP dependencies for unit tests.
+// Env isolates filesystem, environment, clock, Keychain, and HTTP dependencies for unit tests.
 type Env struct {
-	HomeDir string
-	Getenv  func(string) string
-	Client  *http.Client
-	Now     func() time.Time
+	HomeDir          string
+	Getenv           func(string) string
+	Client           *http.Client
+	Now              func() time.Time
+	ZCodeKeyProvider func(credPath string) ([]byte, error)
 }
 
 func (e Env) home() string {
@@ -106,9 +107,11 @@ type Scanner struct {
 	probers []Prober
 }
 
-// NewDefaultScanner constructs a scanner with all built-in zero-Keychain read-only local tool probers.
+// NewDefaultScanner constructs a scanner with all built-in read-only local tool probers.
+// ZCodeKeyProvider is cached in memory (with 30-min denial cooldown) so macOS Keychain is queried at most once.
 func NewDefaultScanner() *Scanner {
-	return NewScanner(Env{}, DefaultProbers()...)
+	zcodeKeyCache := NewCachedZCodeKeyProvider(DefaultZCodeKeychainKey)
+	return NewScanner(Env{ZCodeKeyProvider: zcodeKeyCache.Get}, DefaultProbers()...)
 }
 
 // NewScanner constructs a scanner with custom environment and probers (for tests).

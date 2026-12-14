@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -242,7 +243,7 @@ func parseGrokBilling(body []byte) []store.QuotaItem {
 	}}
 }
 
-// MARK: - WorkBuddy (Strictly Non-Sealed .info, Read-Only /billing/meter/get-user-resource-summary)
+// MARK: - WorkBuddy (Read-Only Plain .info / Plugin OAuth -> /billing/meter/get-user-resource-summary)
 
 type WorkBuddyProber struct {
 	EndpointOverride string
@@ -252,14 +253,62 @@ func (p *WorkBuddyProber) ID() string     { return "workbuddy" }
 func (p *WorkBuddyProber) Name() string   { return "WorkBuddy" }
 func (p *WorkBuddyProber) Symbol() string { return "person.crop.circle.badge.checkmark" }
 
+type workBuddyAuthCandidate struct {
+	token        string
+	uid          string
+	domain       string
+	endpoint     string
+	enterpriseID string
+}
+
 func (p *WorkBuddyProber) Probe(ctx context.Context, env Env) store.LocalSubSnapshot {
-	tok, uid, domain, endpoint, ok := loadWorkBuddyPlainAuth(env)
-	if !ok {
+	candidates := loadWorkBuddyAuthCandidates(env)
+	if len(candidates) == 0 {
 		return absentSnapshot(p)
 	}
-	if p.EndpointOverride != "" {
-		endpoint = p.EndpointOverride
+	for _, cand := range candidates {
+		endpoint := cand.endpoint
+		if p.EndpointOverride != "" {
+			endpoint = p.EndpointOverride
+		}
+		quotas := p.fetchSummary(ctx, env, endpoint, cand)
+		if len(quotas) == 0 && cand.enterpriseID != "" {
+			quotas = p.fetchEnterpriseUsage(ctx, env, endpoint, cand)
+		}
+		if len(quotas) > 0 {
+			return store.LocalSubSnapshot{
+				ID:            p.ID(),
+				Name:          p.Name(),
+				Symbol:        p.Symbol(),
+				Status:        "available",
+				Quotas:        sortQuotasCanonical(quotas),
+				LastCheckedAt: env.now().UTC().Format(time.RFC3339),
+			}
+		}
 	}
+	return absentSnapshot(p)
+}
+
+func (p *WorkBuddyProber) applyHeaders(req *http.Request, cand workBuddyAuthCandidate) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "WorkBuddy/1.0")
+	req.Header.Set("Authorization", "Bearer "+cand.token)
+	if cand.uid != "" {
+		req.Header.Set("X-User-Id", cand.uid)
+	}
+	if cand.domain != "" {
+		req.Header.Set("X-Domain", cand.domain)
+	}
+	req.Header.Set("X-Product", "SaaS")
+	req.Header.Set("X-IDE-Type", "WorkBuddy")
+	if cand.enterpriseID != "" {
+		req.Header.Set("X-Enterprise-Id", cand.enterpriseID)
+		req.Header.Set("X-Tenant-Id", cand.enterpriseID)
+	}
+}
+
+func (p *WorkBuddyProber) fetchSummary(ctx context.Context, env Env, endpoint string, cand workBuddyAuthCandidate) []store.QuotaItem {
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
@@ -267,46 +316,123 @@ func (p *WorkBuddyProber) Probe(ctx context.Context, env Env) store.LocalSubSnap
 		bytes.NewReader([]byte("{}")),
 	)
 	if err != nil {
-		return absentSnapshot(p)
+		return nil
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("X-User-Id", uid)
-	req.Header.Set("X-Domain", domain)
-	req.Header.Set("X-Product", "SaaS")
-	req.Header.Set("X-IDE-Type", "WorkBuddy")
-
+	p.applyHeaders(req, cand)
 	status, body, err := doJSONRequest(ctx, env.httpClient(), req)
 	if err != nil || status < 200 || status >= 300 {
-		return absentSnapshot(p)
+		return nil
 	}
-	quotas := parseWorkBuddySummary(body)
-	if len(quotas) == 0 {
-		return absentSnapshot(p)
+	return parseWorkBuddySummary(body)
+}
+
+func (p *WorkBuddyProber) fetchEnterpriseUsage(ctx context.Context, env Env, endpoint string, cand workBuddyAuthCandidate) []store.QuotaItem {
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		strings.TrimRight(endpoint, "/")+"/billing/meter/get-enterprise-user-usage",
+		bytes.NewReader([]byte("{}")),
+	)
+	if err != nil {
+		return nil
 	}
-	return store.LocalSubSnapshot{
-		ID:            p.ID(),
-		Name:          p.Name(),
-		Symbol:        p.Symbol(),
-		Status:        "available",
-		Quotas:        sortQuotasCanonical(quotas),
-		LastCheckedAt: env.now().UTC().Format(time.RFC3339),
+	p.applyHeaders(req, cand)
+	status, body, err := doJSONRequest(ctx, env.httpClient(), req)
+	if err != nil || status < 200 || status >= 300 {
+		return nil
+	}
+	return parseWorkBuddyEnterpriseUsage(body)
+}
+
+func workBuddyEndpointForDomain(dom, fallback string) string {
+	lower := strings.ToLower(strings.TrimSpace(dom))
+	switch {
+	case strings.Contains(lower, "workbuddy.ai"):
+		return "https://www.workbuddy.ai"
+	case strings.Contains(lower, "workbuddy.cn"):
+		return "https://www.workbuddy.cn"
+	case strings.Contains(lower, "tencent.com") || strings.Contains(lower, "codebuddy.cn"):
+		return "https://copilot.tencent.com"
+	default:
+		return fallback
 	}
 }
 
-func loadWorkBuddyPlainAuth(env Env) (token, uid, domain, endpoint string, ok bool) {
+func parseWorkBuddyInfoFile(path, defaultDom, defaultEnd string, nowMs int64) (workBuddyAuthCandidate, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) > 256*1024 {
+		return workBuddyAuthCandidate{}, false
+	}
+	var obj any
+	if json.Unmarshal(raw, &obj) != nil {
+		return workBuddyAuthCandidate{}, false
+	}
+	// Some local_storage entries are JSON-encoded JSON strings.
+	if s, isStr := obj.(string); isStr {
+		if json.Unmarshal([]byte(s), &obj) != nil {
+			return workBuddyAuthCandidate{}, false
+		}
+	}
+	m, isMap := obj.(map[string]any)
+	if !isMap {
+		return workBuddyAuthCandidate{}, false
+	}
+	authMap, hasAuth := m["auth"].(map[string]any)
+	if !hasAuth {
+		return workBuddyAuthCandidate{}, false
+	}
+	// Strictly skip Keychain/safeStorage-sealed tokens ($wbEncrypted).
+	rawTok, isStr := authMap["accessToken"].(string)
+	if !isStr || strings.TrimSpace(rawTok) == "" {
+		return workBuddyAuthCandidate{}, false
+	}
+	if isExpiredTimestamp(authMap["expiresAt"], nowMs) {
+		return workBuddyAuthCandidate{}, false
+	}
+	dom := firstNonEmptyString(authMap, "domain")
+	if dom == "" {
+		dom = defaultDom
+	}
+	end := workBuddyEndpointForDomain(dom, defaultEnd)
+	var acctUID, enterpriseID string
+	if acct, ok := m["account"].(map[string]any); ok {
+		acctUID = firstNonEmptyString(acct, "uid", "userId")
+		enterpriseID = firstNonEmptyString(acct, "enterpriseId", "enterpriseID")
+	}
+	if enterpriseID == "" {
+		enterpriseID = firstNonEmptyString(authMap, "enterpriseId", "enterpriseID")
+	}
+	return workBuddyAuthCandidate{
+		token:        strings.TrimSpace(rawTok),
+		uid:          acctUID,
+		domain:       dom,
+		endpoint:     end,
+		enterpriseID: enterpriseID,
+	}, true
+}
+
+func loadWorkBuddyAuthCandidates(env Env) []workBuddyAuthCandidate {
 	home := env.home()
 	if home == "" {
-		return "", "", "", "", false
+		return nil
 	}
 	nowMs := env.now().UnixMilli()
+	var out []workBuddyAuthCandidate
+	seen := make(map[string]bool)
+	appendCandidate := func(c workBuddyAuthCandidate) {
+		if c.token == "" || seen[c.token] {
+			return
+		}
+		seen[c.token] = true
+		out = append(out, c)
+	}
+
 	dirs := []struct {
 		path       string
 		defaultDom string
 		defaultEnd string
 	}{
-		{filepath.Join(home, ".workbuddy", "local_storage"), "copilot.tencent.com", "https://copilot.tencent.com"},
+		{filepath.Join(home, ".workbuddy", "local_storage"), "www.workbuddy.cn", "https://www.workbuddy.cn"},
 		{filepath.Join(home, ".workbuddy-ai", "local_storage"), "www.workbuddy.ai", "https://www.workbuddy.ai"},
 	}
 
@@ -324,68 +450,97 @@ func loadWorkBuddyPlainAuth(env Env) (token, uid, domain, endpoint string, ok bo
 			if checked > 64 {
 				break
 			}
-			raw, err := os.ReadFile(filepath.Join(dir.path, e.Name()))
-			if err != nil || len(raw) > 256*1024 {
-				continue
+			if cand, ok := parseWorkBuddyInfoFile(filepath.Join(dir.path, e.Name()), dir.defaultDom, dir.defaultEnd, nowMs); ok {
+				appendCandidate(cand)
 			}
-			var obj any
-			if json.Unmarshal(raw, &obj) != nil {
-				continue
-			}
-			// Some local_storage entries are JSON-encoded JSON strings.
-			if s, isStr := obj.(string); isStr {
-				if json.Unmarshal([]byte(s), &obj) != nil {
-					continue
-				}
-			}
-			m, isMap := obj.(map[string]any)
-			if !isMap {
-				continue
-			}
-			authMap, hasAuth := m["auth"].(map[string]any)
-			if !hasAuth {
-				continue
-			}
-			// Strictly skip Keychain/safeStorage-sealed tokens ($wbEncrypted).
-			rawTok, isStr := authMap["accessToken"].(string)
-			if !isStr || strings.TrimSpace(rawTok) == "" {
-				continue
-			}
-			if expMs, ok := parseFlexibleFloat(authMap["expiresAt"]); ok && expMs > 0 && int64(expMs) <= nowMs {
-				continue
-			}
-			dom := firstNonEmptyString(authMap, "domain")
-			if dom == "" {
-				dom = dir.defaultDom
-			}
-			end := dir.defaultEnd
-			if strings.Contains(strings.ToLower(dom), "workbuddy.ai") {
-				end = "https://www.workbuddy.ai"
-			} else if strings.Contains(strings.ToLower(dom), "tencent.com") || strings.Contains(strings.ToLower(dom), "codebuddy.cn") {
-				end = "https://copilot.tencent.com"
-			}
-			var acctUID string
-			if acct, ok := m["account"].(map[string]any); ok {
-				acctUID = firstNonEmptyString(acct, "uid")
-			}
-			return strings.TrimSpace(rawTok), acctUID, dom, end, true
 		}
 	}
-	return "", "", "", "", false
+
+	// Also check WorkBuddy Desktop's auth info file (non-sealed plaintext only; $wbEncrypted is skipped).
+	desktopInfo := filepath.Join(home, "Library", "Application Support", "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
+	if cand, ok := parseWorkBuddyInfoFile(desktopInfo, "www.workbuddy.cn", "https://www.workbuddy.cn", nowMs); ok {
+		appendCandidate(cand)
+	}
+
+	// Read-only fallback: shared OAuth plugin auth files (Magpie / OpenCode).
+	pluginAuthFiles := []string{
+		filepath.Join(home, ".config", "magpie", "plugin-auth.json"),
+		filepath.Join(home, ".local", "share", "opencode", "auth.json"),
+	}
+	pluginKeys := []string{"workbuddy", "workbuddy-cn", "workbuddy-ai"}
+	for _, path := range pluginAuthFiles {
+		raw, err := os.ReadFile(path)
+		if err != nil || len(raw) > 512*1024 {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) != nil {
+			continue
+		}
+		for _, k := range pluginKeys {
+			entry, ok := doc[k].(map[string]any)
+			if !ok {
+				continue
+			}
+			tok := firstNonEmptyString(entry, "access", "accessToken", "key")
+			if tok == "" {
+				continue
+			}
+			if isExpiredTimestamp(entry["expires"], nowMs) || isExpiredTimestamp(entry["expiresAt"], nowMs) {
+				continue
+			}
+			defaultDom := "www.workbuddy.cn"
+			defaultEnd := "https://www.workbuddy.cn"
+			if strings.Contains(k, "-ai") {
+				defaultDom = "www.workbuddy.ai"
+				defaultEnd = "https://www.workbuddy.ai"
+			}
+			dom := firstNonEmptyString(entry, "domain")
+			if dom == "" {
+				dom = defaultDom
+			}
+			uid := firstNonEmptyString(entry, "uid", "userId", "accountId")
+			if uid == "" && strings.EqualFold(firstNonEmptyString(entry, "type"), "api") && len(tok) >= 8 {
+				uid = "anonymous_" + tok[len(tok)-8:]
+			}
+			appendCandidate(workBuddyAuthCandidate{
+				token:        tok,
+				uid:          uid,
+				domain:       dom,
+				endpoint:     workBuddyEndpointForDomain(dom, defaultEnd),
+				enterpriseID: firstNonEmptyString(entry, "enterpriseId", "enterpriseID"),
+			})
+		}
+	}
+	return out
+}
+
+func isExpiredTimestamp(v any, nowMs int64) bool {
+	exp, ok := parseFlexibleFloat(v)
+	if !ok || exp <= 0 {
+		return false
+	}
+	expMs := int64(exp)
+	if exp < 1_000_000_000_000 {
+		expMs = int64(exp * 1000)
+	}
+	return expMs <= nowMs
+}
+
+type workBuddyPackageItem struct {
+	CycleTotalCapacity  any `json:"CycleTotalCapacity"`
+	CycleRemainCapacity any `json:"CycleRemainCapacity"`
+	CycleUsedCapacity   any `json:"CycleUsedCapacity"`
 }
 
 func parseWorkBuddySummary(body []byte) []store.QuotaItem {
 	var raw struct {
 		Data *struct {
-			Packages []struct {
-				CycleTotalCapacity  any `json:"CycleTotalCapacity"`
-				CycleRemainCapacity any `json:"CycleRemainCapacity"`
-			} `json:"Packages"`
+			Packages     []workBuddyPackageItem `json:"Packages"`
+			CreditGroups []workBuddyPackageItem `json:"CreditGroups"`
 		} `json:"data"`
-		Packages []struct {
-			CycleTotalCapacity  any `json:"CycleTotalCapacity"`
-			CycleRemainCapacity any `json:"CycleRemainCapacity"`
-		} `json:"Packages"`
+		Packages     []workBuddyPackageItem `json:"Packages"`
+		CreditGroups []workBuddyPackageItem `json:"CreditGroups"`
 	}
 	if json.Unmarshal(body, &raw) != nil {
 		return nil
@@ -395,20 +550,34 @@ func parseWorkBuddySummary(body []byte) []store.QuotaItem {
 		pkgs = raw.Data.Packages
 	}
 	if len(pkgs) == 0 {
+		pkgs = raw.CreditGroups
+		if len(pkgs) == 0 && raw.Data != nil {
+			pkgs = raw.Data.CreditGroups
+		}
+	}
+	if len(pkgs) == 0 {
 		return nil
 	}
 	var totalRemain float64
 	var anyFound bool
 	for _, pkg := range pkgs {
-		rem, rok := parseFlexibleFloat(pkg.CycleRemainCapacity)
-		if !rok {
+		if rem, rok := parseFlexibleFloat(pkg.CycleRemainCapacity); rok {
+			if rem < 0 {
+				rem = 0
+			}
+			totalRemain += rem
+			anyFound = true
 			continue
 		}
-		if rem < 0 {
-			rem = 0
+		if tot, tok := parseFlexibleFloat(pkg.CycleTotalCapacity); tok && tot > 0 {
+			used, _ := parseFlexibleFloat(pkg.CycleUsedCapacity)
+			rem := tot - used
+			if rem < 0 {
+				rem = 0
+			}
+			totalRemain += rem
+			anyFound = true
 		}
-		totalRemain += rem
-		anyFound = true
 	}
 	if !anyFound {
 		return nil
@@ -419,7 +588,40 @@ func parseWorkBuddySummary(body []byte) []store.QuotaItem {
 	}}
 }
 
-// MARK: - ZCode (Strictly enc:v1 Non-Keychain Credentials, Read-Only Quota Endpoints)
+func parseWorkBuddyEnterpriseUsage(body []byte) []store.QuotaItem {
+	var raw struct {
+		Data *struct {
+			LimitNum any `json:"limitNum"`
+			Credit   any `json:"credit"`
+		} `json:"data"`
+		LimitNum any `json:"limitNum"`
+		Credit   any `json:"credit"`
+	}
+	if json.Unmarshal(body, &raw) != nil {
+		return nil
+	}
+	limitVal := raw.LimitNum
+	creditVal := raw.Credit
+	if raw.Data != nil && raw.Data.LimitNum != nil {
+		limitVal = raw.Data.LimitNum
+		creditVal = raw.Data.Credit
+	}
+	limit, lok := parseFlexibleFloat(limitVal)
+	if !lok || limit <= 0 {
+		return nil
+	}
+	used, _ := parseFlexibleFloat(creditVal)
+	rem := limit - used
+	if rem < 0 {
+		rem = 0
+	}
+	return []store.QuotaItem{{
+		Kind:   store.QuotaKindPoints,
+		Amount: rem,
+	}}
+}
+
+// MARK: - ZCode (Read-Only enc:v1 / enc:v2:env / enc:v2:os Keychain / Plugin OAuth Credentials)
 
 type ZCodeProber struct {
 	ZCodeBaseOverride string
@@ -431,16 +633,23 @@ func (p *ZCodeProber) ID() string     { return "zcode" }
 func (p *ZCodeProber) Name() string   { return "zCode" }
 func (p *ZCodeProber) Symbol() string { return "terminal" }
 
+type zcodeAuth struct {
+	apiKey    string
+	jwtTok    string
+	site      string
+	deviceMid string
+}
+
 func (p *ZCodeProber) Probe(ctx context.Context, env Env) store.LocalSubSnapshot {
-	apiKey, zcodeJWT, site, ok := loadZCodeV1Auth(env)
+	auth, ok := loadZCodeAuth(env)
 	if !ok {
 		return absentSnapshot(p)
 	}
 
 	var quotas []store.QuotaItem
-	if apiKey != "" {
+	if auth.apiKey != "" {
 		root := "https://api.z.ai"
-		if site == "bigmodel" {
+		if auth.site == "bigmodel" {
 			root = "https://bigmodel.cn"
 			if p.BigModelOverride != "" {
 				root = p.BigModelOverride
@@ -448,25 +657,26 @@ func (p *ZCodeProber) Probe(ctx context.Context, env Env) store.LocalSubSnapshot
 		} else if p.ZAIAPIOverride != "" {
 			root = p.ZAIAPIOverride
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(root, "/")+"/api/monitor/usage/quota/limit", nil)
-		if err == nil {
-			req.Header.Set("Authorization", apiKey)
-			req.Header.Set("Accept", "application/json")
-			if status, body, err := doJSONRequest(ctx, env.httpClient(), req); err == nil && status >= 200 && status < 300 {
-				quotas = append(quotas, parseZhipuQuotaLimit(body)...)
-			}
+		quotas = append(quotas, fetchZhipuQuotaLimit(ctx, env, root, auth.apiKey)...)
+		if len(quotas) == 0 && !strings.HasPrefix(strings.ToLower(auth.apiKey), "bearer ") {
+			quotas = append(quotas, fetchZhipuQuotaLimit(ctx, env, root, "Bearer "+auth.apiKey)...)
 		}
 	}
 
-	if len(quotas) == 0 && zcodeJWT != "" {
+	if len(quotas) == 0 && auth.jwtTok != "" {
 		root := "https://zcode.z.ai"
 		if p.ZCodeBaseOverride != "" {
 			root = p.ZCodeBaseOverride
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(root, "/")+"/api/v1/zcode-plan/billing/balance?app_version=4.0.0", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(root, "/")+"/api/v1/zcode-plan/billing/balance?app_version=4.2.0", nil)
 		if err == nil {
-			req.Header.Set("Authorization", "Bearer "+zcodeJWT)
+			req.Header.Set("Authorization", "Bearer "+auth.jwtTok)
 			req.Header.Set("Accept", "application/json")
+			req.Header.Set("User-Agent", "ZCode/4.2.0")
+			req.Header.Set("X-ZCode-App-Version", "4.2.0")
+			if auth.deviceMid != "" {
+				req.Header.Set("X-Device-Mid", auth.deviceMid)
+			}
 			if status, body, err := doJSONRequest(ctx, env.httpClient(), req); err == nil && status >= 200 && status < 300 {
 				quotas = append(quotas, parseZCodeStartPlanBalance(body, env.now())...)
 			}
@@ -486,89 +696,303 @@ func (p *ZCodeProber) Probe(ctx context.Context, env Env) store.LocalSubSnapshot
 	}
 }
 
-func loadZCodeV1Auth(env Env) (apiKey, jwtTok, site string, ok bool) {
+func fetchZhipuQuotaLimit(ctx context.Context, env Env, root, authHeader string) []store.QuotaItem {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(root, "/")+"/api/monitor/usage/quota/limit", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", authHeader)
+	req.Header.Set("Accept", "application/json")
+	status, body, err := doJSONRequest(ctx, env.httpClient(), req)
+	if err != nil || status < 200 || status >= 300 {
+		return nil
+	}
+	return parseZhipuQuotaLimit(body)
+}
+
+func loadZCodeAuth(env Env) (zcodeAuth, bool) {
 	home := env.home()
 	if home == "" {
-		return "", "", "", false
+		return zcodeAuth{}, false
 	}
 	settingDir := filepath.Join(home, ".zcode", "v2")
 	dataRoot := home
+	var site string
 	if rawSetting, err := os.ReadFile(filepath.Join(settingDir, "setting.json")); err == nil {
 		var s struct {
-			DataBaseDir string `json:"dataBaseDir"`
+			DataBaseDir          string `json:"dataBaseDir"`
+			ProviderFamilyDomain string `json:"providerFamilyDomain"`
 		}
-		if json.Unmarshal(rawSetting, &s) == nil && filepath.IsAbs(strings.TrimSpace(s.DataBaseDir)) {
-			dataRoot = strings.TrimSpace(s.DataBaseDir)
-		}
-	}
-
-	credPath := filepath.Join(dataRoot, ".zcode", "v2", "credentials.json")
-	raw, err := os.ReadFile(credPath)
-	if err != nil {
-		return "", "", "", false
-	}
-	var creds map[string]string
-	if json.Unmarshal(raw, &creds) != nil || len(creds) == 0 {
-		return "", "", "", false
-	}
-
-	key := zcodeV1FallbackKey(env, home)
-	decryptValue := func(v string) (string, bool) {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return "", false
-		}
-		// Strictly skip enc:v2:os: (macOS Keychain-locked)!
-		if strings.HasPrefix(v, "enc:v2:") {
-			return "", false
-		}
-		if !strings.HasPrefix(v, "enc:v1:") {
-			return v, true
-		}
-		return decryptZCodeV1(strings.TrimPrefix(v, "enc:v1:"), key)
-	}
-
-	if activeRaw, exists := creds["oauth:active_provider"]; exists {
-		if dec, ok := decryptValue(activeRaw); ok && strings.Contains(strings.ToLower(dec), "bigmodel") {
-			site = "bigmodel"
-		}
-	}
-	if jwtRaw, exists := creds["zcodejwttoken"]; exists {
-		if dec, ok := decryptValue(jwtRaw); ok && dec != "" {
-			jwtTok = dec
-		}
-	}
-	for k, v := range creds {
-		if !strings.HasPrefix(k, "project-key-location:") {
-			continue
-		}
-		if dec, ok := decryptValue(v); ok && dec != "" {
-			var loc struct {
-				APIKey string `json:"apiKey"`
-				Key    string `json:"key"`
+		if json.Unmarshal(rawSetting, &s) == nil {
+			if filepath.IsAbs(strings.TrimSpace(s.DataBaseDir)) {
+				dataRoot = strings.TrimSpace(s.DataBaseDir)
 			}
-			if json.Unmarshal([]byte(dec), &loc) == nil {
-				if loc.APIKey != "" {
-					apiKey = loc.APIKey
-				} else if loc.Key != "" {
-					apiKey = loc.Key
-				}
-			} else if !strings.HasPrefix(dec, "{") {
-				apiKey = dec
-			}
-			if strings.Contains(strings.ToLower(k), "bigmodel") {
+			if strings.Contains(strings.ToLower(s.ProviderFamilyDomain), "bigmodel") {
 				site = "bigmodel"
 			}
-			if apiKey != "" {
+		}
+	}
+
+	var apiKey, jwtTok string
+	credPath := filepath.Join(dataRoot, ".zcode", "v2", "credentials.json")
+	if raw, err := os.ReadFile(credPath); err == nil {
+		var creds map[string]string
+		if json.Unmarshal(raw, &creds) == nil && len(creds) > 0 {
+			v1Key := zcodeV1FallbackKey(env, home)
+			var osKey []byte
+			var osKeyTried bool
+			getOSKey := func() ([]byte, bool) {
+				if osKeyTried {
+					return osKey, len(osKey) == 32
+				}
+				osKeyTried = true
+				if env.ZCodeKeyProvider == nil {
+					return nil, false
+				}
+				k, err := env.ZCodeKeyProvider(credPath)
+				if err != nil || len(k) != 32 {
+					return nil, false
+				}
+				osKey = k
+				return osKey, true
+			}
+
+			decryptValue := func(v string) (string, bool) {
+				v = strings.TrimSpace(v)
+				if v == "" {
+					return "", false
+				}
+				if strings.HasPrefix(v, "enc:v2:") {
+					return decryptZCodeV2(v, env, getOSKey)
+				}
+				if !strings.HasPrefix(v, "enc:v1:") {
+					return v, true
+				}
+				return decryptZCodeV1(strings.TrimPrefix(v, "enc:v1:"), v1Key)
+			}
+
+			if activeRaw, exists := creds["oauth:active_provider"]; exists {
+				if dec, ok := decryptValue(activeRaw); ok {
+					if strings.Contains(strings.ToLower(dec), "bigmodel") {
+						site = "bigmodel"
+					} else if strings.Contains(strings.ToLower(dec), "zai") {
+						site = "zai"
+					}
+				}
+			}
+			if jwtRaw, exists := creds["zcodejwttoken"]; exists {
+				if dec, ok := decryptValue(jwtRaw); ok && dec != "" {
+					jwtTok = dec
+				}
+			}
+
+			// Deterministic key traversal for project-key-location:* entries.
+			locKeys := make([]string, 0)
+			for k := range creds {
+				if strings.HasPrefix(k, "project-key-location:") {
+					locKeys = append(locKeys, k)
+				}
+			}
+			sort.Strings(locKeys)
+			var fallbackAPIKey, fallbackSite string
+			for _, k := range locKeys {
+				dec, ok := decryptValue(creds[k])
+				if !ok || dec == "" {
+					continue
+				}
+				extracted := extractZCodeLocationAPIKey(dec)
+				if extracted == "" {
+					continue
+				}
+				keySite := ""
+				if strings.Contains(strings.ToLower(k), "bigmodel") {
+					keySite = "bigmodel"
+				} else if strings.Contains(strings.ToLower(k), "zai") {
+					keySite = "zai"
+				}
+				if site != "" && keySite == site {
+					apiKey = extracted
+					break
+				}
+				if fallbackAPIKey == "" {
+					fallbackAPIKey = extracted
+					fallbackSite = keySite
+				}
+			}
+			if apiKey == "" && fallbackAPIKey != "" {
+				apiKey = fallbackAPIKey
+				if site == "" && fallbackSite != "" {
+					site = fallbackSite
+				}
+			}
+
+			// Fallback: check oauth:<provider>:access_token when project-key-location yielded no API key.
+			if apiKey == "" {
+				oauthOrder := []struct {
+					key  string
+					site string
+				}{
+					{"oauth:zai:access_token", "zai"},
+					{"oauth:bigmodel:access_token", "bigmodel"},
+				}
+				if site == "bigmodel" {
+					oauthOrder[0], oauthOrder[1] = oauthOrder[1], oauthOrder[0]
+				}
+				for _, item := range oauthOrder {
+					if encTok, exists := creds[item.key]; exists {
+						if dec, ok := decryptValue(encTok); ok && dec != "" {
+							apiKey = dec
+							if site == "" {
+								site = item.site
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Read-only fallback: shared OAuth plugin auth files (Magpie / OpenCode).
+	if jwtTok == "" {
+		nowMs := env.now().UnixMilli()
+		pluginAuthFiles := []string{
+			filepath.Join(home, ".config", "magpie", "plugin-auth.json"),
+			filepath.Join(home, ".local", "share", "opencode", "auth.json"),
+		}
+		for _, path := range pluginAuthFiles {
+			raw, err := os.ReadFile(path)
+			if err != nil || len(raw) > 512*1024 {
+				continue
+			}
+			var doc map[string]any
+			if json.Unmarshal(raw, &doc) != nil {
+				continue
+			}
+			for _, k := range []string{"zcode", "zcode-cn", "zcode-bigmodel"} {
+				entry, ok := doc[k].(map[string]any)
+				if !ok {
+					continue
+				}
+				tok := firstNonEmptyString(entry, "access", "accessToken")
+				if tok == "" {
+					continue
+				}
+				if isExpiredTimestamp(entry["expires"], nowMs) || isExpiredTimestamp(entry["expiresAt"], nowMs) {
+					continue
+				}
+				jwtTok = tok
+				break
+			}
+			if jwtTok != "" {
 				break
 			}
 		}
 	}
 
 	if apiKey == "" && jwtTok == "" {
-		return "", "", "", false
+		return zcodeAuth{}, false
 	}
-	return apiKey, jwtTok, site, true
+	return zcodeAuth{
+		apiKey:    apiKey,
+		jwtTok:    jwtTok,
+		site:      site,
+		deviceMid: loadZCodeDeviceMid(env, dataRoot),
+	}, true
+}
+
+func extractZCodeLocationAPIKey(dec string) string {
+	var loc struct {
+		APIKey string `json:"apiKey"`
+		Key    string `json:"key"`
+	}
+	if json.Unmarshal([]byte(dec), &loc) == nil {
+		if strings.TrimSpace(loc.APIKey) != "" {
+			return strings.TrimSpace(loc.APIKey)
+		}
+		if strings.TrimSpace(loc.Key) != "" {
+			return strings.TrimSpace(loc.Key)
+		}
+		return ""
+	}
+	trimmed := strings.TrimSpace(dec)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return trimmed
+	}
+	return ""
+}
+
+func decryptZCodeV2(v string, env Env, getOSKey func() ([]byte, bool)) (string, bool) {
+	// Format: enc:v2:<source>:<24-hex-fingerprint>:<iv>.<tag>.<ct>
+	rest := strings.TrimPrefix(v, "enc:v2:")
+	parts := strings.SplitN(rest, ":", 3)
+	if len(parts) != 3 {
+		return "", false
+	}
+	source, fp, payload := parts[0], strings.TrimSpace(parts[1]), strings.TrimSpace(parts[2])
+	if payload == "" {
+		return "", false
+	}
+	var key []byte
+	switch source {
+	case "os":
+		var ok bool
+		key, ok = getOSKey()
+		if !ok {
+			return "", false
+		}
+	case "env":
+		seed := strings.TrimSpace(env.getenv("ZCODE_CREDENTIAL_SECRET"))
+		if seed == "" {
+			return "", false
+		}
+		sum := sha256.Sum256([]byte(seed))
+		key = sum[:]
+	default:
+		return "", false
+	}
+	if !zcodeKeyFingerprintMatches(key, fp) {
+		return "", false
+	}
+	return decryptZCodeV1(payload, key)
+}
+
+func zcodeKeyFingerprintMatches(key []byte, expectedFP string) bool {
+	if expectedFP == "" {
+		return true
+	}
+	sum := sha256.Sum256(key)
+	actual := hex.EncodeToString(sum[:])
+	if len(expectedFP) > len(actual) {
+		return false
+	}
+	return strings.EqualFold(actual[:len(expectedFP)], expectedFP)
+}
+
+func loadZCodeDeviceMid(env Env, dataRoot string) string {
+	for _, jsonPath := range []string{
+		filepath.Join(dataRoot, ".zcode", "v2", "telemetry-state.json"),
+		filepath.Join(dataRoot, ".zcode", "v2", "onboarding-record.json"),
+	} {
+		raw, err := os.ReadFile(jsonPath)
+		if err != nil || len(raw) > 64*1024 {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) == nil {
+			if mid := firstNonEmptyString(doc, "deviceMid", "device_mid"); mid != "" {
+				return mid
+			}
+		}
+	}
+	if home := env.home(); home != "" {
+		if raw, err := os.ReadFile(filepath.Join(home, ".config", "magpie", "zcode-device-mid")); err == nil && len(raw) <= 256 {
+			if mid := strings.TrimSpace(string(raw)); mid != "" {
+				return mid
+			}
+		}
+	}
+	return ""
 }
 
 func zcodeV1FallbackKey(env Env, home string) []byte {
@@ -710,20 +1134,34 @@ func zhipuWindowName(unit, number int) string {
 	return windowFromSpanSeconds(spanSec)
 }
 
+type zcodeBalanceItem struct {
+	Remaining any `json:"remaining"`
+	Balance   any `json:"balance"`
+	Amount    any `json:"amount"`
+	ExpiresAt any `json:"expires_at"`
+}
+
 func parseZCodeStartPlanBalance(body []byte, now time.Time) []store.QuotaItem {
 	var raw struct {
-		Balances []struct {
-			Remaining any `json:"remaining"`
-			ExpiresAt any `json:"expires_at"`
-		} `json:"balances"`
+		Data *struct {
+			Balances []zcodeBalanceItem `json:"balances"`
+		} `json:"data"`
+		Balances []zcodeBalanceItem `json:"balances"`
 	}
-	if json.Unmarshal(body, &raw) != nil || len(raw.Balances) == 0 {
+	if json.Unmarshal(body, &raw) != nil {
+		return nil
+	}
+	balances := raw.Balances
+	if len(balances) == 0 && raw.Data != nil {
+		balances = raw.Data.Balances
+	}
+	if len(balances) == 0 {
 		return nil
 	}
 	nowSec := now.Unix()
 	var total float64
 	var anyLive bool
-	for _, b := range raw.Balances {
+	for _, b := range balances {
 		if exp, ok := parseFlexibleFloat(b.ExpiresAt); ok && exp > 0 {
 			expSec := int64(exp)
 			if exp > 1_000_000_000_000 {
@@ -733,7 +1171,15 @@ func parseZCodeStartPlanBalance(body []byte, now time.Time) []store.QuotaItem {
 				continue
 			}
 		}
-		if rem, ok := parseFlexibleFloat(b.Remaining); ok && rem >= 0 {
+		var rem float64
+		var ok bool
+		for _, candidate := range []any{b.Remaining, b.Balance, b.Amount} {
+			if v, vok := parseFlexibleFloat(candidate); vok {
+				rem, ok = v, true
+				break
+			}
+		}
+		if ok && rem >= 0 {
 			total += rem
 			anyLive = true
 		}

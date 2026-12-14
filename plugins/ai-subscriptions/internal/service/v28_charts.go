@@ -118,20 +118,41 @@ func isFocusedMetricCard(item UIMetricItem, focus store.FocusTarget) bool {
 	return false
 }
 
-// applyBentoSpans eliminates awkward half-empty orphan rows on v2.8.0+ hosts while strictly
-// obeying host v2.8.1 Principle 2 (never stretching single-value or single-ring cards to span=2).
+// bentoVisualDensity scores a card's genuine visual weight so denser multi-ring / chart cards
+// naturally absorb spare grid columns without hardcoding positions or stretching compact cards.
+func bentoVisualDensity(item UIMetricItem) int {
+	return len(item.Rings)*10 + len(item.Sparkline) + len(item.MiniBars)
+}
+
+// applyBentoSpans flows Bento cards naturally across any count N without hardcoded index rules
+// or orphan slots, while strictly obeying Principle 2 (never stretching single-value or
+// single-ring cards to span > 1).
 func applyBentoSpans(items []UIMetricItem, columns int, focus store.FocusTarget, caps renderCapabilities) {
-	if !caps.chartStyles || len(items) < 2 {
+	if !caps.chartStyles || len(items) == 0 {
+		return
+	}
+	for i := range items {
+		items[i].Span = nil
+	}
+	if len(items) == 1 {
+		if columns == 2 && canExpandBentoSpan(items[0]) {
+			items[0].Span = intPtr(2)
+		}
 		return
 	}
 	normalizeBentoRowVisuals(items, caps)
+
 	switch columns {
 	case 2:
-		if len(items) == 3 {
-			if idx := pickBentoWideIndex(items, []int{0, 1, 2}, focus); idx >= 0 {
+		// Any odd count on a 2-column grid leaves 1 orphan slot unless the highest-density card
+		// spans a full row (2 cols), letting all remaining cards pair cleanly into [1 | 1] rows.
+		if len(items)%2 == 1 {
+			allIdx := make([]int, len(items))
+			for i := range items {
+				allIdx[i] = i
+			}
+			if idx := pickBentoWideIndex(items, allIdx, focus); idx >= 0 {
 				if idx != 0 {
-					// Move the multi-ring card into the full-width top row so the remaining two
-					// compact cards form a symmetric 2-column row below it.
 					wide := items[idx]
 					copy(items[1:idx+1], items[0:idx])
 					items[0] = wide
@@ -140,25 +161,67 @@ func applyBentoSpans(items []UIMetricItem, columns int, focus store.FocusTarget,
 			}
 		}
 	case 3:
-		switch len(items) {
-		case 2:
-			// Only expand when a genuinely multi-ring/chart card sits beside a companion card;
-			// two pure balance cards stay symmetric at natural equal weight.
-			if idx := pickBentoWideIndex(items, []int{0, 1}, focus); idx >= 0 {
-				items[idx].Span = intPtr(2)
+		if len(items) == 2 {
+			// Two cards on a 3-column grid: expand to [2 + 1] ONLY when one card is genuinely denser
+			// than its companion (e.g. 3 rings beside 1 ring); two equal-density cards stay symmetric.
+			d0, d1 := bentoVisualDensity(items[0]), bentoVisualDensity(items[1])
+			if d0 != d1 {
+				if d0 > d1 && canExpandBentoSpan(items[0]) {
+					items[0].Span = intPtr(2)
+				} else if d1 > d0 && canExpandBentoSpan(items[1]) {
+					items[1].Span = intPtr(2)
+				}
 			}
-		case 4:
-			if canExpandBentoSpan(items[0]) {
-				items[0].Span = intPtr(2)
+			return
+		}
+		// General 3-column fluid packing for ANY N >= 3:
+		//   N % 3 == 0 -> natural [1 | 1 | 1] rows (0 wide needed)
+		//   N % 3 == 1 -> up to 2 dense cards expand to [2 | 1] + [2 | 1] + [1 | 1 | 1]...
+		//   N % 3 == 2 -> up to 1 dense card expands to [2 | 1] + [1 | 1 | 1]...
+		neededWide := (3 - (len(items) % 3)) % 3
+		if neededWide == 0 {
+			return
+		}
+		picked := make(map[int]bool, neededWide)
+		for k := 0; k < neededWide; k++ {
+			var candidates []int
+			for i := range items {
+				if !picked[i] && canExpandBentoSpan(items[i]) {
+					candidates = append(candidates, i)
+				}
 			}
-			if canExpandBentoSpan(items[2]) {
-				items[2].Span = intPtr(2)
+			idx := pickBentoWideIndex(items, candidates, focus)
+			if idx < 0 {
+				break
 			}
-		case 5:
-			if idx := pickBentoWideIndex(items, []int{0, 1}, focus); idx >= 0 {
-				items[idx].Span = intPtr(2)
+			picked[idx] = true
+		}
+		if len(picked) == 0 {
+			return
+		}
+		wideCards := make([]UIMetricItem, 0, len(picked))
+		normalCards := make([]UIMetricItem, 0, len(items)-len(picked))
+		for i, it := range items {
+			if picked[i] {
+				it.Span = intPtr(2)
+				wideCards = append(wideCards, it)
+			} else {
+				normalCards = append(normalCards, it)
 			}
 		}
+		// Pair each wide card (span=2) with 1 companion (span=1) into exact width-3 rows,
+		// then flow all remaining normal cards into natural width-3 rows.
+		packed := make([]UIMetricItem, 0, len(items))
+		nIdx := 0
+		for _, w := range wideCards {
+			packed = append(packed, w)
+			if nIdx < len(normalCards) {
+				packed = append(packed, normalCards[nIdx])
+				nIdx++
+			}
+		}
+		packed = append(packed, normalCards[nIdx:]...)
+		copy(items, packed)
 	}
 }
 

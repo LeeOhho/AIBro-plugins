@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.10.2",
+  "version": "1.11.0",
   "minHostVersion": "2.2.0",
   "category": "访问服务",
   "categoryEn": "Service access",
@@ -48,11 +48,11 @@
   "permissions": [
     {
       "kind": "local.codexRuntime",
-      "reason": "监测本机已登录 AI 工具额度；在用户主动触发时只读扫描自定义 API，并通过 macOS 登录钥匙串中 Droid 密钥在内存中读取 Factory 加密登录快照以并行查询额度，及经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不落盘明文令牌）"
+      "reason": "监测本机已登录 AI 工具额度（含 Codex、Factory、MiniMax、WorkBuddy、zCode 等）；在用户主动触发时只读扫描自定义 API，并通过 macOS 登录钥匙串在内存中读取 Factory 加密登录快照与 zCode 凭据解密密钥（ZCode Credential Encryption）以查询额度，及经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不落盘明文令牌）"
     },
     {
       "kind": "network.userConfiguredOrigins",
-      "reason": "向 Factory 额度与 OAuth 续期接口（api.factory.ai、api.eu.factory.ai、api.workos.com）、支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，不支持本机回环地址。"
+      "reason": "向 Factory（api.factory.ai、api.eu.factory.ai、api.workos.com）、WorkBuddy（www.workbuddy.cn、copilot.tencent.com、www.workbuddy.ai）、zCode（api.z.ai、bigmodel.cn、zcode.z.ai）、支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，不支持本机回环地址。"
     },
     {
       "kind": "secrets.pluginVault",

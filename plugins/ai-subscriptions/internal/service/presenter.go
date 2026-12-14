@@ -224,7 +224,7 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	if caps.instrument {
-		if doc, ok := subscriptionInstruments(st, opts, activity, directory, false, en); ok {
+		if doc, ok := subscriptionInstruments(st, opts, caps, activity, directory, isRefreshing, lastUpdated, false, false, en); ok {
 			doc.Blocks = append(blocks, doc.Blocks...)
 			return doc
 		}
@@ -1390,8 +1390,8 @@ func chunkMetricsBlocks(idPrefix, title string, items []UIMetricItem, chunkSize 
 	if len(items) == 0 {
 		return nil
 	}
-	if chunkSize <= 0 || chunkSize > 8 {
-		chunkSize = 6
+	if chunkSize <= 0 || chunkSize > 12 {
+		chunkSize = 12
 	}
 	var blocks []UIBlock
 	for i := 0; i < len(items); i += chunkSize {
@@ -1431,20 +1431,32 @@ func buildPageSubtitle(st store.State, opts Options, isRefreshing bool, en bool)
 	if localCount > 0 {
 		parts = append(parts, tr(en, fmt.Sprintf("%d 项本机订阅", localCount), fmt.Sprintf("%d local", localCount)))
 	}
-	if len(st.Providers) > 0 {
-		totalKeys := st.TotalCredentialCount()
+	visibleProviders := 0
+	visibleKeys := 0
+	for _, p := range st.Providers {
+		agg := AggregateProvider(p)
+		if agg.EnabledCount == 0 {
+			continue
+		}
+		if agg.ReadableCount == 0 && !agg.HasAttention {
+			continue
+		}
+		visibleProviders++
+		visibleKeys += agg.EnabledCount
+	}
+	if visibleProviders > 0 {
 		if en {
 			svcUnit := "APIs"
-			if len(st.Providers) == 1 {
+			if visibleProviders == 1 {
 				svcUnit = "API"
 			}
 			keyUnit := "keys"
-			if totalKeys == 1 {
+			if visibleKeys == 1 {
 				keyUnit = "key"
 			}
-			parts = append(parts, fmt.Sprintf("%d %s (%d %s)", len(st.Providers), svcUnit, totalKeys, keyUnit))
+			parts = append(parts, fmt.Sprintf("%d %s (%d %s)", visibleProviders, svcUnit, visibleKeys, keyUnit))
 		} else {
-			parts = append(parts, fmt.Sprintf("%d 个 API（%d 把 Key）", len(st.Providers), totalKeys))
+			parts = append(parts, fmt.Sprintf("%d 个 API（%d 把 Key）", visibleProviders, visibleKeys))
 		}
 	}
 	_ = isRefreshing
@@ -1608,6 +1620,22 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, activity rende
 			},
 		})
 	}
+	// In Manage Subscriptions, keep saved Factory accounts accessible even when expired or
+	// currently returning no quota, so users can re-login or remove them cleanly.
+	if !foundFactory && factoryView.Selected.ID != "" {
+		a := factoryView.Selected
+		ls := store.LocalSubSnapshot{
+			ID:            store.FactoryLocalID,
+			Name:          "Factory · " + a.Label,
+			Symbol:        "cpu",
+			Status:        a.Status,
+			Quotas:        a.Quotas,
+			LastCheckedAt: a.CheckedAt,
+		}
+		isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == store.FactoryLocalID
+		rows = append(rows, factoryDirectoryRow(ls, isFocused, factoryView, activity.factoryAccountState(a.ID), en))
+		foundFactory = true
+	}
 
 	for _, p := range st.Providers {
 		agg := AggregateProviderLocalized(p, en)
@@ -1637,10 +1665,6 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, activity rende
 		})
 	}
 
-	if !foundFactory && len(rows) > 0 {
-		add := factoryAddAction(en, "quiet")
-		rows = append(rows, UIRowItem{BadgeTone: "neutral", ID: "dir-add-factory", Title: "Factory", Symbol: "cpu", Action: &add})
-	}
 	return rows
 }
 
@@ -2289,13 +2313,20 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	factoryPinUntil := e.factoryPopoverPinUntil
 	e.mu.RUnlock()
 
-	if caps.instrument {
-		if doc, ok := subscriptionInstruments(st, opts, activity, false, true, en); ok {
-			return PopoverDocument{Title: doc.Title, BadgeTone: "neutral", Blocks: doc.Blocks}
-		}
-	}
 	fView := resolveFactoryView(st, opts, en)
 	promoteFactory := fView.ManualOverride || (!factoryPinUntil.IsZero() && e.now().Before(factoryPinUntil))
+
+	if caps.instrument {
+		if doc, ok := subscriptionInstruments(st, opts, caps, activity, false, false, time.Time{}, promoteFactory, true, en); ok {
+			badgeText := ""
+			badgeTone := "neutral"
+			if badge := e.ComputeBadge(); badge != nil && badge.Count != nil && *badge.Count > 0 {
+				badgeText = tr(en, fmt.Sprintf("%d 项需关注", *badge.Count), fmt.Sprintf("%d attention", *badge.Count))
+				badgeTone = "warning"
+			}
+			return PopoverDocument{Title: doc.Title, Badge: badgeText, BadgeTone: badgeTone, Blocks: doc.Blocks}
+		}
+	}
 
 	blocks := make([]UIBlock, 0, 4)
 
@@ -2728,10 +2759,6 @@ func (e *Engine) ComputeBadge() *BadgePayload {
 		}
 	}
 	for _, ls := range visibleLocalSubscriptions(st, opts, false) {
-		if ls.ID == store.FactoryLocalID && ls.Status != "available" {
-			issues++
-			continue
-		}
 		if frac := fractionFromQuota(ls.Quotas); frac != nil && *frac < threshold {
 			issues++
 		}
