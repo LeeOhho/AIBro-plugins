@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T09:00:20Z",
+  "updatedAt": "2026-12-14T09:01:45Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.12.0",
+      "version": "1.12.1",
       "minHostVersion": "2.2.0",
       "summary": "监测本机 AI 订阅、Factory 多账号切换与自定义 API 额度。",
       "summaryEn": "Track local AI subscriptions, switch Factory Droid accounts, and monitor custom API quotas.",
@@ -16,9 +16,9 @@
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.12.0/ai-subscriptions-1.12.0-darwin-arm64.tar.gz",
-      "sha256": "de3ab173faa0c871765196c13f1590048019832e9dbd4f75d96a3a8841f73da0",
-      "sizeBytes": 7997235,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.12.1/ai-subscriptions-1.12.1-darwin-arm64.tar.gz",
+      "sha256": "74c557d24d8e765d31446036c785f2ed44ea3b6ca997925f1f63d3d7875bc79b",
+      "sizeBytes": 7996813,
       "capabilities": [
         "quota.codex",
         "quota.api",
@@ -50,8 +50,8 @@
         },
         {
           "kind": "system.keychainImport",
-          "reason": "仅在用户显式点击时请求 AI Bro 基座白名单代读一次 Factory / zCode 解密密钥并转存至基座 AES-GCM 加密凭据仓，后续刷新与升级永久零密码框。",
-          "reasonEn": "Only on explicit user click, ask AI Bro Host to read the allowlisted Factory or zCode decryption key once and migrate it into the Host AES-GCM vault for passwordless future refreshes."
+          "reason": "由 AI Bro 基座统一托管一次读取本机白名单工具（Factory / zCode）解密密钥并转存至基座 AES-GCM 加密凭据仓，插件运行期仅读凭据仓、绝不直连钥匙串。",
+          "reasonEn": "Let AI Bro Host manage one-time read of allowlisted local decryption keys (Factory / zCode) into the Host AES-GCM vault; the plugin only reads the vault and never accesses Keychain directly."
         },
         {
           "kind": "network.userConfiguredOrigins",
