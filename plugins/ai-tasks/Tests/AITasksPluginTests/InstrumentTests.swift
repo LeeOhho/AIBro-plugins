@@ -27,7 +27,27 @@ import Testing
         let suffix = english ? "-en" : ""
         let page = TaskPresenter.pageDocument(snapshot: snapshot, options: options, capabilities: caps)
         try capture("tasks"+suffix, page)
-        try capture("tasks-mini"+suffix, TaskPresenter.popoverDocument(snapshot: snapshot, options: options, capabilities: caps))
+        let mini = TaskPresenter.popoverDocument(snapshot: snapshot, options: options, capabilities: caps)
+        try capture("tasks-mini"+suffix, mini)
+        for filter in [TaskFilter.all, .running, .attention, .done, .waiting] {
+            let document = TaskPresenter.popoverDocument(snapshot:snapshot, options:options, capabilities:caps, filter:filter)
+            let blocks = try #require(document["blocks"] as? [[String:Any]])
+            let board = try #require(blocks.first?["panel"] as? [String:Any])
+            let counters = try #require(board["items"] as? [[String:Any]])
+            #expect(counters.count == 3)
+            let rows = try #require(blocks.last?["panel"] as? [String:Any])
+            let sessions = try #require(rows["items"] as? [[String:Any]])
+            let effective = filter == .waiting ? TaskFilter.all : filter
+            #expect(sessions.count == phases.filter { effective.matches($0) }.count)
+            #expect(sessions.allSatisfy { ($0["value"] as? String)?.contains(":") == true })
+            if filter == .all || filter == .running {
+                let firstMilestones = sessions.first { ($0["id"] as? String) == "pid-1" }?["milestones"] as? [String]
+                #expect((firstMilestones?.count ?? 0) > 1)
+            }
+            let action = try #require(counters[0]["action"] as? [String:String])
+            #expect(action["id"] == (filter == .attention ? "menu.filter:all" : "menu.filter:attention"))
+            #expect(!String(describing:document).contains("Hidden"))
+        }
         #expect(!String(decoding: try JSONSerialization.data(withJSONObject: page), as: UTF8.self).contains("Hidden"))
         for filter in [TaskFilter.running, .attention, .done] {
             let doc = TaskPresenter.pageDocument(snapshot: snapshot, options: options, capabilities: caps, filter: filter)

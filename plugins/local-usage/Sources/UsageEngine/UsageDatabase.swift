@@ -126,10 +126,11 @@ final class UsageDatabase {
                 try validateAggregates()
                 try execute("PRAGMA user_version=2")
                 try execute("COMMIT")
-                try maintain(force: true)
             }
             try ensureModelRollups()
             try ensureSpeedSchema()
+            try ensureTokenArchive()
+            if readVersion < 2 { try maintain(force: true) }
         } catch { try? execute("ROLLBACK"); closed = true; sqlite3_close(db); throw error }
     }
 
@@ -329,7 +330,6 @@ final class UsageDatabase {
 
             var neededSources = Set<UsageSource>()
             for item in items {
-                for r in item.records { neededSources.insert(r.source) }
                 for a in item.activities { neededSources.insert(a.source) }
                 for s in item.speed { neededSources.insert(s.source) }
             }
@@ -414,7 +414,9 @@ final class UsageDatabase {
                    let insertAnnotation, let insertMembership {
                     for record in item.records {
                         let ts = record.date.timeIntervalSince1970
-                        guard plausible(record.date), ts >= cutoffs[record.source, default: 0] else { continue }
+                        // Token totals accept every dated event, including newly found old
+                        // files. Previously sealed events are already represented in the rollups.
+                        guard plausible(record.date), ts > 0 else { continue }
                         sqlite3_reset(checkArchivedEvent)
                         sqlite3_clear_bindings(checkArchivedEvent)
                         bindText(checkArchivedEvent, 1, record.source.rawValue)

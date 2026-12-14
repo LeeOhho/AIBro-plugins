@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.attendance",
   "name": "工作助手",
   "nameEn": "Work Assistant",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "minHostVersion": "1.2.4",
   "category": "本机记录",
   "categoryEn": "Local records",

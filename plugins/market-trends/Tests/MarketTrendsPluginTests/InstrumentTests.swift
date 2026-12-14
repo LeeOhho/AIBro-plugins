@@ -28,8 +28,14 @@ import Testing
         let mini = MarketPresenter.popoverDocument(state: state, options: options, locale: loc, instruments: true)
         for (name, doc, limit) in [("market", page, 256), ("market-mini", mini, 96)] {
             let blocks = try #require(doc["blocks"] as? [[String: Any]])
-            let panel = try #require(blocks.first?["panel"] as? [String: Any])
+            if name == "market-mini" {
+                let controls = try #require(blocks.first?["items"] as? [[String:Any]])
+                #expect(controls.compactMap { $0["id"] as? String } == ["set-range-1d","set-range-5d","set-range-30d"])
+                #expect(controls[0]["style"] as? String == "primary")
+            }
+            let panel = try #require(blocks.first { $0["id"] as? String == "market-series" }?["panel"] as? [String: Any])
             let rows = try #require(panel["items"] as? [[String: Any]])
+            #expect(rows.count == state.visibleCharts.count)
             let points = try #require(rows.first?["points"] as? [[String: Any]])
             #expect(points.count == limit)
             #expect(points.first?["label"] as? String == "09:30")
@@ -92,7 +98,8 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
         let mini = MarketPresenter.popoverDocument(state:state,options:MarketOptions(),locale:l,now:now,instruments:true,missed:missed)
         for sample in [page,mini] {
             let blocks = try #require(sample["blocks"] as? [[String:Any]])
-            let panel = try #require(blocks[0]["panel"] as? [String:Any])
+            let panel = try #require(blocks.first { $0["id"] as? String == "market-series" }?["panel"] as? [String:Any])
+            #expect(blocks.contains { $0["id"] as? String == "market-note" })
             let groups = try #require(panel["items"] as? [[String:Any]])
             #expect((groups[0]["detail"] as? String)?.contains(l.t("缓存","Cached")) == true)
             #expect((groups[0]["detail"] as? String)?.contains("-") == true)

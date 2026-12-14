@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.2.1"
+    public static let pluginVersion = "2.2.2"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")
@@ -3257,10 +3257,15 @@ extension AttendancePresenter {
         let t = l.t
         let calendar = store.calendar, today = summary.today
         let schedule = store.wifiSchedule, rules = schedule.rules
+        let effectivePage: WorkPage = (compact && page == .advanced) ? .attendance : page
         let tabs: [(WorkPage,String)] = [(.attendance,t("考勤","Attendance")),(.keyboard,t("键盘","Keystrokes")),(.wifi,"Wi-Fi")]
+        let tabItems: [Wire] = tabs.map { ["id":"work-tab-"+$0.0.rawValue,"title":$0.1,"style":$0.0 == effectivePage ? "primary" : "quiet"] }
         let more: Wire = ["id":"work-tab-advanced","title":t("月报与管理","Reports & settings"),"style":"quiet","systemImage":"ellipsis.circle"]
         let addRule = addWifiRuleAction(workdays:store.workdays,locale:l)
         var blocks = [Wire]()
+        if compact {
+            blocks.append(["type":"actions","id":"work-pop-tabs","items":tabItems])
+        }
         func add(_ layout: String, _ id: String, _ rows: [Wire], title: String? = nil, detail: String? = nil,
                  symbol: String? = nil, actions: [Wire] = []) {
             var panel: Wire = ["layout":layout,"items":rows]
@@ -3270,7 +3275,7 @@ extension AttendancePresenter {
             if !actions.isEmpty { panel["actions"] = actions }
             if !compact && blocks.isEmpty {
                 panel["tabs"] = true
-                panel["choices"] = tabs.map { ["id":"work-tab-"+$0.0.rawValue,"title":$0.1,"style":$0.0 == page ? "primary" : "quiet"] }
+                panel["choices"] = tabItems
             }
             blocks.append(["type":"instrument","id":id,"panel":panel])
         }
@@ -3297,7 +3302,7 @@ extension AttendancePresenter {
             }
             return row
         }
-        if page == .attendance {
+        if effectivePage == .attendance {
             let days = store.workCalendar(now:now,compact:compact)
             let recent = days.filter { $0.0.date <= now }.suffix(30).compactMap { $0.0.completedWorkMinutes }
             let avg = recent.isEmpty ? "—" : String(format:"%.1f",Double(recent.reduce(0,+))/60/Double(recent.count))
@@ -3319,7 +3324,10 @@ extension AttendancePresenter {
                               "tone":active ? "success" : "neutral"]
             if active {
                 live["status"] = t("计时中","Live")
-                live["subtitle"] = detail
+                if compact, let first = record?.clockInMinutes, record?.clockOutMinutes != nil {
+                    let start = AttendanceTime.formatCompactClockMinutes(first)
+                    live["subtitle"] = overnight == nil ? t("首卡 \(start)","First \(start)") : t("昨日 \(start)","Yesterday \(start)")
+                } else { live["subtitle"] = detail }
             } else if record?.clockOutMinutes != nil {
                 live["subtitle"] = t("缺少首卡","Missing clock-in")
             }
@@ -3332,9 +3340,36 @@ extension AttendancePresenter {
             let punch: Wire = ["id":"punch","title":label,"style":"primary","systemImage":"clock"]
             add("readings","time",stats,actions:[punch])
             if compact {
-                let count = summary.chartDays.filter { $0.record?.isEmpty == false }.count
-                let month: Wire = ["id":"month","title":t("本月记录","This month"),"value":t("\(count) 天",count == 1 ? "1 day" : "\(count) days")]
-                add("rows","quick-work",[month,scheduleSwitch(t("Wi-Fi 定时","Wi-Fi schedules"))])
+                var quick = [Wire]()
+                if let last = record?.clockOutMinutes {
+                    let end = AttendanceTime.formatClockMinutes(last,locale:l)
+                    var punch: Wire = ["id":"last-punch","title":t("末卡 \(end)","Last \(end)"),"systemImage":"clock"]
+                    if let minutes = record?.completedWorkMinutes {
+                        punch["subtitle"] = t("首末卡间隔","Time between punches")
+                        punch["value"] = AttendanceTime.formatDuration(minutes:minutes)
+                    }
+                    quick.append(punch)
+                }
+                if let screen = today.screen, screen.totalSeconds > 0 {
+                    let title = summary.isOfficeWifiScoped ? t("今日在司亮屏","Office screen time") : t("今日亮屏","Screen time today")
+                    quick.append(["id":"screen","title":title,"systemImage":"display",
+                                  "value":AttendanceTime.formatDuration(minutes:screen.totalMinutes)])
+                }
+                if store.countsKeys, let count = today.keystrokes {
+                    quick.append(["id":"keys","title":t("今日键盘敲击","Keystrokes today"),"systemImage":"keyboard",
+                                  "value":AttendanceTime.formatCount(count)])
+                }
+                let settled = summary.completedDays
+                let missing = summary.fillableMissingDaysCount
+                if settled > 0 || missing > 0 {
+                    var month: Wire = ["id":"month","title":t("本月已结算","Settled this month"),"systemImage":"calendar"]
+                    if settled > 0 { month["value"] = AttendanceTime.formatDuration(minutes:summary.totalWorkMinutes) }
+                    let days = t("\(settled) 天",settled == 1 ? "1 day" : "\(settled) days")
+                    month["subtitle"] = missing == 0 ? days : days + t(" · 可补卡 \(missing) 天", " · \(missing) to fill")
+                    quick.append(month)
+                }
+                quick.append(scheduleSwitch(t("Wi-Fi 定时","Wi-Fi schedules")))
+                add("rows","quick-work",quick)
             } else {
                 let autoCount = summary.fillableMissingDaysCount
                 var actions = [Wire]()
@@ -3383,7 +3418,7 @@ extension AttendancePresenter {
                     t("今天持续计时，次日按首末打卡结算。","Today stays live. The first and last punches settle tomorrow.")
                 add("note","settlement",[],title:policy,symbol:"clock",actions:[more])
             }
-        } else if page == .keyboard {
+        } else if effectivePage == .keyboard {
             let hours = store.hours(on:today.dateKey)
             let maxCount = max(1,hours.compactMap { $0 }.max() ?? 0)
             let current = calendar.component(.hour,from:now)
@@ -3412,7 +3447,7 @@ extension AttendancePresenter {
             add("rows","key-privacy",[privacy],title:t("隐私","Privacy"))
             let info = store.countsKeys ? t("当天合计保留，分时图仅显示本次运行的记录。","The daily total is saved. The chart covers this session only.") :
                 t("已保留历史次数，恢复后不会补计暂停时的按键。","Previous totals are kept. Paused keystrokes will stay excluded.")
-            add("note","key-info",[],title:info,symbol:"shield",actions:[more])
+            add("note","key-info",[],title:info,symbol:"shield",actions:compact ? [] : [more])
         } else {
             let networks = wifi.companySSIDs
             let work: Wire = ["id":"network","title":t("工作网络","Work network"),
@@ -3455,7 +3490,7 @@ extension AttendancePresenter {
             }
             let info = schedule.globalPaused ? t("总开关已关闭，单条规则保留原设置。","All schedules are paused. Individual settings are preserved.") :
                 t("定时规则与 Wi-Fi 电源分开控制。","Schedules and Wi-Fi power are controlled separately.")
-            add("note","wifi-info",[],title:info,symbol:"clock",actions:[more])
+            add("note","wifi-info",[],title:info,symbol:"clock",actions:compact ? [] : [more])
         }
         if let banner {
             blocks.insert(["type":"callout","id":"notice","title":banner.title,"message":banner.message,"tone":banner.tone,

@@ -13,9 +13,10 @@ extension MacMonitorPresenter {
                                     plan: [OptimizationStepKind], compact: Bool, notices: [[String: Any]], now: Date) -> [String: Any] {
         let t = locale.text
         let title = localizedPluginName(locale)
+        let effectivePage: EnvironmentPage = (compact && page == .advanced) ? .system : page
         let locations: [(EnvironmentPage,String)] = [(.system,t("本机状态","System")), (.tools,t("工具与模型","Tools & models")),
                                                      (.storage,t("空间","Storage"))]
-        let tabs: [Wire] = locations.map { ["id": "environment-"+$0.0.rawValue, "title": $0.1, "style": $0.0 == page ? "primary" : "quiet"] }
+        let tabs: [Wire] = locations.map { ["id": "environment-"+$0.0.rawValue, "title": $0.1, "style": $0.0 == effectivePage ? "primary" : "quiet"] }
         let inspect: String
         switch optimization.phase {
         case .running: inspect = t("查看进度", "View progress")
@@ -52,104 +53,145 @@ extension MacMonitorPresenter {
         if showProgress {
             blocks = progressBlocks(optimization, plan, locale: locale, compact: compact, now: now)
             blocks += notices.filter { ($0["id"] as? String) != "opt-status" }
-        } else if compact || page == .system {
-            add("meters", "system-readings", environmentMeters(snapshot, locale))
-            if compact {
-                blocks += notices
-                let free = snapshot.disks.first.map { t("磁盘可用 \(formatDiskBytes($0.availableBytes))", "\(formatDiskBytes($0.availableBytes)) free") }
-                add("note", "quick-optimize", [], title: free ?? t("磁盘空间未知","Disk space unavailable"), actions: [link])
-            } else {
-                blocks += notices
-                // Mach reports per-core loads by logical index. perflevel counts alone
-                // don't establish which logical ID belongs to a given performance cluster.
-                let cores = snapshot.cpu.perCoreUsage.prefix(128).enumerated().map { i, percent -> Wire in
-                    ["id":"core-\(i)", "title":"C\(i+1)", "value":"\(Int(percent.rounded()))%",
-                     "progress":min(1,max(0,percent/100))]
-                }
-                if snapshot.hasLiveDelta && !cores.isEmpty {
-                    let pressure = snapshot.memory.pressureLevel
-                    add("segments", "cpu-cores", cores, title:t("核心负载","Core load"),
-                        subtitle:t("内存压力 · ","Memory pressure · ")+localizedPressure(pressure, locale),
-                        tone:pressure == 4 ? "critical" : pressure == 2 ? "warning" : "success")
-                }
-                let runtimes = environmentRuntimes(snapshot, locale, models: false)
-                if !runtimes.isEmpty {
-                    add("rows", "local-runtimes", runtimes, title:t("本地运行时","Local runtimes"), actions:[more])
-                }
-                add("note", "space", [], title:t("AI 工具可清理空间 · ","AI tool cleanup · ")+available, actions:[disk])
-                if runtimes.isEmpty {
-                    blocks.append(["type":"actions","id":"management","items":[more]])
-                }
-            }
-        } else if page == .tools {
-            let check: Wire = ["id":"check-updates","title":t("检查更新","Check updates"),"style":"quiet","systemImage":"arrow.clockwise"]
-            let tools = updates.items.prefix(128).enumerated().map { i, item -> Wire in
-                var row: Wire = ["id":"tool-\(i)","title":item.name,"subtitle":item.installedVersion]
-                let (description,tone): (String,String) = switch item.status {
-                case .upToDate: (t("已就绪","Ready"),"success")
-                case .updated: (t("已更新","Updated"),"success")
-                case .updateAvailable: (t("可更新","Available"),"accent")
-                case .updating: (t("更新中","Updating"),"accent")
-                case .deferredRunning: (t("退出后更新","Quit to update"),"warning")
-                case .failed: (t("检查失败","Failed"),"critical")
-                }
-                row["status"] = description
-                row["tone"] = tone
-                if item.status.isPendingUpdate {
-                    row["action"] = more
-                    if let v = item.latestVersion { row["subtitle"] = item.installedVersion + " → " + v }
-                }
-                return row
-            }
-            if tools.isEmpty {
-                add("note","check-tools",[],title:updates.isBusy ? t("正在检查…","Checking…") : t("暂无工具清单","No tools listed"),actions:updates.isBusy ? [] : [check])
-            } else {
-                add("rows","tools",tools,title:t("开发工具","Developer tools"), actions:updates.isBusy ? [] : [check])
-            }
-            let models = environmentRuntimes(snapshot, locale, models: true)
-            if models.isEmpty {
-                add("note","empty-models",[],title:t("暂无正在运行的本地模型","No local models running"),actions:[more])
-            } else {
-                add("rows","models",models,title:t("本地模型","Local models"),actions:[more])
-            }
-            blocks += notices
         } else {
-            let volumes = snapshot.disks.prefix(32).enumerated().map { i, volume -> Wire in
-                ["id":"volume-\(i)","title":volume.name,
-                 "value":formatBytes(volume.usedBytes)+" / "+formatBytes(volume.totalBytes),
-                 "progress":volume.usedFraction,"tone":volume.isCriticalLowSpace ? "critical" : "accent"]
+            if compact {
+                blocks.append(["type": "actions", "id": "env-pop-tabs", "items": tabs])
             }
-            if !volumes.isEmpty { add("storage","volumes",volumes,title:t("储存空间","Storage")) }
-            let rescan: Wire = ["id":"rescan-ai-storage","title":scanned ? t("重新扫描","Rescan") : t("扫描空间","Scan storage"),"style":"quiet"]
-            let clean = storage.items.filter { $0.actionMode != .revealOnly }.prefix(128).enumerated().map { i, item -> Wire in
-                var row: Wire = ["id":"candidate-\(i)","title":item.localizedTitle(locale),
-                                 "subtitle":item.localizedDetail(locale),"value":formatBytes(item.bytes)]
-                if storage.isCleaningItemID == nil && !storage.isScanning {
-                    row["action"] = ["id":"ai-storage-clean::"+item.id,"title":t("清理","Clean"),"form":aiStorageCleanupFormSpec(for:item,locale:locale)] as Wire
+            if effectivePage == .system {
+                add("meters", "system-readings", environmentMeters(snapshot, locale))
+                if compact {
+                    blocks += notices
+                    add("rows", "system-health", quickHealth(snapshot, locale))
+                    let runtimes = environmentRuntimes(snapshot, locale, models: false)
+                    if !runtimes.isEmpty {
+                        add("rows", "local-runtimes", runtimes, title:t("本地运行时","Local runtimes"))
+                    }
+                    let cleanup = scanned || storage.isScanning ? t("可清理 ","Cleanable ") + available : t("本机存储","Local storage")
+                    add("note", "quick-optimize", [], title:cleanup, actions:[link])
+                } else {
+                    blocks += notices
+                    // Mach reports per-core loads by logical index. perflevel counts alone
+                    // don't establish which logical ID belongs to a given performance cluster.
+                    let cores = snapshot.cpu.perCoreUsage.prefix(128).enumerated().map { i, percent -> Wire in
+                        ["id":"core-\(i)", "title":"C\(i+1)", "value":"\(Int(percent.rounded()))%",
+                         "progress":min(1,max(0,percent/100))]
+                    }
+                    if snapshot.hasLiveDelta && !cores.isEmpty {
+                        let pressure = snapshot.memory.pressureLevel
+                        add("segments", "cpu-cores", cores, title:t("核心负载","Core load"),
+                            subtitle:t("内存压力 · ","Memory pressure · ")+localizedPressure(pressure, locale),
+                            tone:pressure == 4 ? "critical" : pressure == 2 ? "warning" : "success")
+                    }
+                    let runtimes = environmentRuntimes(snapshot, locale, models: false)
+                    if !runtimes.isEmpty {
+                        add("rows", "local-runtimes", runtimes, title:t("本地运行时","Local runtimes"), actions:[more])
+                    }
+                    add("note", "space", [], title:t("AI 工具可清理空间 · ","AI tool cleanup · ")+available, actions:[disk])
+                    if runtimes.isEmpty {
+                        blocks.append(["type":"actions","id":"management","items":[more]])
+                    }
                 }
-                return row
-            }
-            let busy = storage.isScanning || storage.isCleaningItemID != nil
-            if !clean.isEmpty {
-                add("rows","candidates",clean,title:t("可清理项目","Cleanup candidates"),actions:busy ? [] : [rescan])
+            } else if effectivePage == .tools {
+                let check: Wire = ["id":"check-updates","title":t("检查更新","Check updates"),"style":"quiet","systemImage":"arrow.clockwise"]
+                let tools = updates.items.prefix(128).enumerated().map { i, item -> Wire in
+                    var row: Wire = ["id":"tool-\(i)","title":item.name,"subtitle":item.installedVersion]
+                    let (description,tone): (String,String) = switch item.status {
+                    case .upToDate: (t("已就绪","Ready"),"success")
+                    case .updated: (t("已更新","Updated"),"success")
+                    case .updateAvailable: (t("可更新","Available"),"accent")
+                    case .updating: (t("更新中","Updating"),"accent")
+                    case .deferredRunning: (t("退出后更新","Quit to update"),"warning")
+                    case .failed: (t("检查失败","Failed"),"critical")
+                    }
+                    row["status"] = description
+                    row["tone"] = tone
+                    if item.status.isPendingUpdate {
+                        if !compact { row["action"] = more }
+                        if let v = item.latestVersion { row["subtitle"] = item.installedVersion + " → " + v }
+                    }
+                    return row
+                }
+                if tools.isEmpty {
+                    add("note","check-tools",[],title:updates.isBusy ? t("正在检查…","Checking…") : t("暂无工具清单","No tools listed"),actions:updates.isBusy ? [] : [check])
+                } else {
+                    add("rows","tools",tools,title:t("开发工具","Developer tools"), actions:updates.isBusy ? [] : [check])
+                }
+                let models = environmentRuntimes(snapshot, locale, models: true)
+                if models.isEmpty {
+                    add("note","empty-models",[],title:t("暂无正在运行的本地模型","No local models running"),actions:compact ? [] : [more])
+                } else {
+                    add("rows","models",models,title:t("本地模型","Local models"),actions:compact ? [] : [more])
+                }
+                blocks += notices
             } else {
-                let empty = scanned ? t("暂无可清理项目","No cleanup candidates") : t("尚未扫描 AI 工具文件","AI tool files have not been scanned")
-                let activity = storage.isScanning ? t("扫描中…","Scanning…") : t("正在清理…","Cleaning…")
-                add("note","empty-candidates",[],title:busy ? activity : empty,actions:busy ? [] : [rescan])
+                let volumes = snapshot.disks.prefix(32).enumerated().map { i, volume -> Wire in
+                    ["id":"volume-\(i)","title":volume.name,
+                     "value":formatBytes(volume.usedBytes)+" / "+formatBytes(volume.totalBytes),
+                     "progress":volume.usedFraction,"tone":volume.isCriticalLowSpace ? "critical" : "accent"]
+                }
+                if !volumes.isEmpty { add("storage","volumes",volumes,title:t("储存空间","Storage")) }
+                let rescan: Wire = ["id":"rescan-ai-storage","title":scanned ? t("重新扫描","Rescan") : t("扫描空间","Scan storage"),"style":"quiet"]
+                let clean = storage.items.filter { $0.actionMode != .revealOnly }.prefix(128).enumerated().map { i, item -> Wire in
+                    var row: Wire = ["id":"candidate-\(i)","title":item.localizedTitle(locale),
+                                     "subtitle":item.localizedDetail(locale),"value":formatBytes(item.bytes)]
+                    if storage.isCleaningItemID == nil && !storage.isScanning {
+                        row["action"] = ["id":"ai-storage-clean::"+item.id,"title":t("清理","Clean"),"form":aiStorageCleanupFormSpec(for:item,locale:locale)] as Wire
+                    }
+                    return row
+                }
+                let busy = storage.isScanning || storage.isCleaningItemID != nil
+                if !clean.isEmpty {
+                    add("rows","candidates",clean,title:t("可清理项目","Cleanup candidates"),actions:busy ? [] : [rescan])
+                } else {
+                    let empty = scanned ? t("暂无可清理项目","No cleanup candidates") : t("尚未扫描 AI 工具文件","AI tool files have not been scanned")
+                    let activity = storage.isScanning ? t("扫描中…","Scanning…") : t("正在清理…","Cleaning…")
+                    add("note","empty-candidates",[],title:busy ? activity : empty,actions:busy ? [] : [rescan])
+                }
+                let manual = storage.items.filter { $0.actionMode == .revealOnly }.prefix(128).enumerated().map { i, item -> Wire in
+                    ["id":"review-\(i)", "title":item.localizedTitle(locale), "subtitle":item.localizedDetail(locale),
+                     "value":formatBytes(item.bytes),"action":["id":"ai-storage-reveal::"+item.id, "title":t("在访达中显示","Show in Finder"),"style":"quiet"]]
+                }
+                if !manual.isEmpty { add("rows","manual",manual,title:t("仅查看文件","Inspect in Finder")) }
+                if let note = storage.activeNotice(now:now) {
+                    add("note","storage-notice",[],title:t(note.messageZh,note.messageEn),tone:note.tone)
+                }
+                if !compact {
+                    add("note","storage-detail",[],title:clean.isEmpty ? nil : t("选择项目可查看清理范围和保留天数。","Review the target and retention before cleaning."),actions:[more])
+                }
+                blocks += notices
             }
-            let manual = storage.items.filter { $0.actionMode == .revealOnly }.prefix(128).enumerated().map { i, item -> Wire in
-                ["id":"review-\(i)", "title":item.localizedTitle(locale), "subtitle":item.localizedDetail(locale),
-                 "value":formatBytes(item.bytes),"action":["id":"ai-storage-reveal::"+item.id, "title":t("在访达中显示","Show in Finder"),"style":"quiet"]]
-            }
-            if !manual.isEmpty { add("rows","manual",manual,title:t("仅查看文件","Inspect in Finder")) }
-            if let note = storage.activeNotice(now:now) {
-                add("note","storage-notice",[],title:t(note.messageZh,note.messageEn),tone:note.tone)
-            }
-            add("note","storage-detail",[],title:clean.isEmpty ? nil : t("选择项目可查看清理范围和保留天数。","Review the target and retention before cleaning."),actions:[more])
-            blocks += notices
         }
         doc["blocks"] = blocks
         return doc
+    }
+
+    private static func quickHealth(_ s: MacSystemSnapshot, _ l: MonitorLocale) -> [Wire] {
+        let t = l.text
+        let pressure = s.memory.pressureLevel
+        var rows: [Wire] = [
+            ["id":"pressure", "title":t("内存压力","Memory pressure"), "systemImage":"memorychip",
+             "status":localizedPressure(pressure,l), "tone":pressure == 4 ? "critical" : pressure == 2 ? "warning" : "neutral"]
+        ]
+        let rate = s.network
+        if s.hasLiveDelta {
+            rows.append(["id":"network", "title":t("网络","Network"), "systemImage":"network",
+                         "subtitle":"↑ " + formatRate(rate.txBytesPerSec), "value":"↓ " + formatRate(rate.rxBytesPerSec)])
+        } else {
+            rows.append(["id":"network", "title":t("网络","Network"), "systemImage":"network",
+                         "status":t("采样中…","Sampling…")])
+        }
+        if let disk = s.disks.first(where: { $0.mountPath == "/" }) ?? s.disks.first(where: { !$0.isExternal }),
+           disk.totalBytes > 0 {
+            rows.append(["id":"disk", "title":t("磁盘可用","Free space"), "systemImage":"internaldrive",
+                         "subtitle":t("共 ","Total ") + formatDiskBytes(disk.totalBytes),
+                         "value":formatDiskBytes(disk.availableBytes)])
+        }
+        if s.power.hasBattery, let percent = s.power.batteryPercent {
+            rows.append(["id":"power", "title":t("电池","Battery"),
+                         "systemImage":batterySymbol(percent:percent, isCharging:s.power.isCharging),
+                         "subtitle":localizedBatteryState(s.power,l), "value":"\(percent)%"])
+        }
+        return rows
     }
 
     private static func environmentMeters(_ s: MacSystemSnapshot, _ l: MonitorLocale) -> [Wire] {
@@ -207,7 +249,6 @@ extension MacMonitorPresenter {
                 "subtitle":"\(index) / \(count) · " + t("已释放 ","Reclaimed ") + formatBytes(reclaimed),
                 "progress":min(1,max(0,progress)),"tone":"accent","selected":true]
             let hero: Wire = ["type":"instrument","id":"optimization","panel":["layout":"motion","items":[item]] as Wire]
-            if compact { return [hero, actions([back])] }
             let rows: [Wire] = plan.enumerated().map { i, step in
                 var row: Wire = ["id":step.rawValue,"title":step.localizedTitle(locale)]
                 if current == step {
@@ -218,7 +259,10 @@ extension MacMonitorPresenter {
                 }
                 return row
             }
-            return rows.isEmpty ? [hero] : [hero, list(t("执行步骤","Steps"), rows)]
+            var result = [hero]
+            if !rows.isEmpty { result.append(list(t("执行步骤","Steps"), rows)) }
+            if compact { result.append(actions([back])) }
+            return result
         case let .finished(result, false):
             let failed = result.totalSteps == 0 || result.succeededSteps < result.totalSteps
             let skipped = result.skippedRunningApps

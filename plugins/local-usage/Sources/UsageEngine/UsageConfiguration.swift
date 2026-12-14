@@ -70,8 +70,8 @@ extension UsageMonitor {
         for index in statuses.indices {
             let source = statuses[index].source
             let cutoff = try database.acceptedStart(source)
-            let archived = try database.scalar("SELECT (SELECT COUNT(*) FROM usage_rollups WHERE source=? AND bucket<?)+(SELECT COUNT(*) FROM usage_activity_rollups WHERE source=? AND bucket<?)",
-                [source.rawValue, String(cutoff), source.rawValue, String(cutoff)]) > 0
+            let archived = try database.scalar("SELECT EXISTS(SELECT 1 FROM usage_rollups WHERE source=? AND bucket<?) OR EXISTS(SELECT 1 FROM usage_activity_rollups WHERE source=? AND bucket<?) OR EXISTS(SELECT 1 FROM usage_token_archive WHERE source=?)",
+                [source.rawValue, String(cutoff), source.rawValue, String(cutoff), source.rawValue]) > 0
             statuses[index].enabled = statuses[index].enabled && archived
             if statuses[index].enabled { rebuildSources.append(source) }
         }

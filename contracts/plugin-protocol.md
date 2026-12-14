@@ -14,7 +14,7 @@
    - 严禁硬编码颜色、严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建原生视觉或假定浅/深色背景；若插件需将外部 HTTPS 工具网页作为菜单栏/侧栏微应用承载，必须通过基座受控的 `manifest.webApp` 或声明式 `type: "webView"` 块并声明 `ui.webView` 权限（见 §3.5）。
 2. **中英文双语实时跟随（默认简体中文）**
    - 启动时读取 `plugin.handshake` 参数中的 `locale`（`"zh-Hans"` 或 `"en"`），并在收到宿主通知 `plugin.localeChanged`（`{"locale": "zh-Hans" | "en"}`）时立即切换内存语言态并刷新菜单栏、弹层与主页面内容。
-   - 3.0.1 起，`manifest.json` 可选填成对的 `category` 与 `categoryEn` 作为产品中心的单行用途说明，每项不超过 64 个 UTF-8 字节。缺失或格式无效时显示运行状态，不参与权限判断。
+   - 3.0.1 起，`manifest.json` 可选填成对的 `category` 与 `categoryEn` 作为插件管理的单行用途说明，每项不超过 64 个 UTF-8 字节。缺失或格式无效时显示运行状态，不参与权限判断。
    - `slots.sidebarPage.compactTitle` 和 `compactTitleEn` 可选，分别用于菜单栏窄标签和主题预览选择器，非空单行、最多 32 个 UTF-8 字节。全名始终用于菜单、辅助功能和主窗口。
    - `manifest.json` 与 `registry.json` 必须补齐 `nameEn`、`summaryEn` 与 `slots.sidebarPage.titleEn`。
 3. **极简克制文案（简化说明文字）**
@@ -285,14 +285,14 @@
 - 同一能力的表单可写 `visibleWhen: {"key":["value"]}`，最多两个条件，全部匹配时才显示、校验、提交该字段。只读取前面可见的 choice 或 toggle（`"true"` 或 `"false"`）选择值，不读取文本和秘密值。每个键至多 128 字节，1 至 36 个匹配值分别不超过 256 字节。插件自行处理未提交的字段，保留原来的值或使用表单约定的默认值。
 - `items` 采用唯一非空 `id` 和 `title`。附加字段为 `subtitle/systemImage/value/unit/badge/detail/status/selected/tone/progress`。进度取 0 到 1，缺失表示未知。可选 `action`、`actions`（最多 8 项）、配对的 `toggle` 动作与 `isOn` 布尔值沿用原有 action 模型。禁止传入凭据。
 - `dials/meters` 最多 12 项，`summary/readings` 最多 4 项。`segments/rows/services/events/commands/storage` 最多 128 项。`histogram` 最多 48 列，title 与 subtitle 分别标注含义和总量。各项 title 为横轴标签，value 为原始读数，progress 为相对高度，缺失即未知。`calendar` 固定 16 周 × 7 日，按周从左到右、周内从上到下排列，周日为首日，缺失日期省略 progress。`note` 不含数据项。
-- `events` 的 `milestones` 可提供 1 至 4 个已观察到的步骤，每个最长 64 个 UTF-8 字节。弹层点选后主窗按同一项的 id 展开，允许携带无表单、无文件选取器的 quiet 动作切换筛选。弹层 `services` 通过同类动作进入详情。
-- `linkedProbe` 可同时声明 `inspector: {title,caption,count,action?}`。摘要在宿主按当前游标对第一维分组求和，title、caption 和 count 分别最多 160、256 和 64 UTF-8 字节，action 沿用页面动作。
+- `events` 的 `milestones` 可提供 1 至 4 个已观察到的步骤，每个最长 64 个 UTF-8 字节。3.0.4 起，带 `detail / badge / milestones` 的条目在 380pt 弹层点击即原地展开并同步主窗选中态，不再强行弹出主窗口；无展开内容的条目仍可携带无表单、无文件选取器的 quiet 动作。弹层 `services` 渲染紧凑 12 格分段微条，`series` 渲染行内迷你折线，`dials` 多周期表盘底部呈现选中项消耗节奏与内联动作。
+- `linkedProbe` 可同时声明 `inspector: {title,caption,count,action?}` 与可选 `summaryMetrics: [{label,value,unit?,subtitle?,tone?}]`（最多 4 项，用于主窗 4 格遥测带与弹层紧凑双列摘要，如请求数、缓存命中率、解码速度与输入/输出构成）。摘要在宿主按当前游标对第一维分组求和，title、caption 和 count 分别最多 160、256 和 64 UTF-8 字节，action 沿用页面动作。
 - `motion` 单项，必须有实测 progress。`selected` 标记正在执行。只有 progress 到 1 且 tone 为 success 才绘制成功。动效由基座按显示空间与系统动态偏好在本地决定。插件无需提供样式选项，面板不接受 choices，最多一个底部动作。
 - `samples` 为最多 256 个有限采样值。`series` 最多 36 项，各项可带至多 512 个 `points`，按时间顺序提供 `label/amount/text` 及可选 `change/tone`。曲线只用 amount 定位，读数使用对应点的 text。采样与坐标绝对值均须低于 1e24。不得根据插值或缺失的时间点伪造实测值。指针移动不触发 RPC。
 
 ### 3.4 `manifest.optionsSchema` 极简配置与宿主渐进呈现规范
 
-- **零配置优先（建议 0 项，硬上限 ≤ 2 项）**：当 `optionsSchema` 为空时，宿主在插件主页面顶栏与产品中心管理菜单中**自动隐藏设置入口**；仅当 `optionsSchema` 非空时，宿主在主页面顶栏展示 1 枚直达偏好图标按钮，并在插件卡片 `⋯` 菜单中保留「偏好设置…」。
+- **零配置优先（建议 0 项，硬上限 ≤ 2 项）**：当 `optionsSchema` 为空时，宿主在插件主页面顶栏与插件管理菜单中**自动隐藏设置入口**；仅当 `optionsSchema` 非空时，宿主在主页面顶栏展示 1 枚直达偏好图标按钮，并在插件卡片 `⋯` 菜单中保留「偏好设置…」。
 - **禁止项**：严禁在 `optionsSchema` 暴露轮询/采样秒数（由插件内部自适应节流）、与页面实时切换重复的默认项（如默认周期/默认排序，应直接通过 `host.storage` 持久化上次选择），或超过 1 个的同类碎片提醒/探测开关（详见 [plugin-visual-spec.md](./plugin-visual-spec.md) 第 4.1 节）。
 - **运维入口由宿主托管**：日志查看、进程重启、权限与 SHA-256 校验、本地目录热重载均由宿主默认收敛至 `⌥ Option` 渐进层或故障横幅就地恢复，插件不得在声明式页面中重复自建。
 

@@ -44,6 +44,15 @@ import Testing
                                                         compact:name == "work-mini",locale:loc,now:now)
             try capture(name+(loc == .en ? "-en" : ""),doc)
             let blocks = try #require(doc["blocks"] as? [[String:Any]])
+            if name == "work-mini" {
+                let panel = try #require(blocks.first { $0["id"] as? String == "quick-work" }?["panel"] as? [String:Any])
+                let rows = try #require(panel["items"] as? [[String:Any]])
+                #expect(rows.last?["isOn"] as? Bool == false)
+                #expect(rows.last?["subtitle"] as? String == loc.t("全部规则已暂停","All rules paused"))
+                #expect(rows.first { $0["id"] as? String == "month" }?["value"] as? String == AttendanceTime.formatDuration(minutes:summary.totalWorkMinutes))
+                #expect(rows.contains { $0["id"] as? String == "keys" } == (store.countsKeys && summary.today.keystrokes != nil))
+                #expect(rows.contains { $0["id"] as? String == "screen" } == ((summary.today.screen?.totalSeconds ?? 0) > 0))
+            }
             if name == "work-wifi" {
                 let panel = try #require(blocks.first?["panel"] as? [String:Any])
                 let rows = try #require(panel["items"] as? [[String:Any]])
@@ -84,10 +93,13 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     for mini in [false,true] {
         let document = doc(now,mini:mini,locale:.zhHans)
         let blocks = try #require(document["blocks"] as? [[String:Any]])
-        let panel = try #require(blocks.first?["panel"] as? [String:Any])
+        let panel = try #require(blocks.first { $0["id"] as? String == "time" }?["panel"] as? [String:Any])
         let readings = try #require(panel["items"] as? [[String:Any]])
         #expect(readings.last?["value"] as? String == "9.0")
         #expect(readings.last?["subtitle"] as? String == "已结算 1 天")
+        if mini {
+            #expect(blocks.first?["id"] as? String == "work-pop-tabs")
+        }
     }
     _ = store.punch(now:now)
     let later = now.addingTimeInterval(60)
@@ -99,6 +111,9 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
         #expect(String(describing:mini).contains(l.t("末卡 10:00","Last 10:00")))
         #expect(String(describing:mini).contains(l.t("首卡 09:00","First 09:00")))
         #expect(String(describing:mini).contains(l.t("更新末卡","Update last punch")))
+        #expect(!String(describing:mini).contains("Keystrokes today"))
+        #expect(!String(describing:mini).contains("今日键盘敲击"))
+        #expect(String(describing:mini).contains("last-punch"))
         #expect(String(describing:latest).contains(l.t("尚未到这一天","Upcoming day")))
         let paused = doc(later,mini:false,locale:l,page:.keyboard)
         #expect(!String(describing:paused).contains("histogram"))

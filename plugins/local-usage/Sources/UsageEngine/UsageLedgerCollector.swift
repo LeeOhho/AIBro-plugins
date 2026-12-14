@@ -243,14 +243,12 @@ extension UsageMonitor {
     func collectLedger(_ file: URL, source: UsageSource, deadline: UInt64 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000) throws -> UsageReadBatch {
         try UsageDatabase.checkPath(file)
         var fingerprint = ""
-        var maxModified: Double = 0
         for suffix in ["", "-wal", "-shm"] {
             let part = URL(fileURLWithPath: file.path + suffix)
             try UsageDatabase.checkPath(part, allowMissing: !suffix.isEmpty)
             if FileManager.default.fileExists(atPath: part.path), suffix != "-shm" {
                 let info = try FileManager.default.attributesOfItem(atPath: part.path)
                 let mod = (info[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                maxModified = max(maxModified, mod)
                 fingerprint += "\(info[.systemFileNumber] ?? 0)|\(info[.size] ?? 0)|\(mod)"
             }
         }
@@ -277,11 +275,6 @@ extension UsageMonitor {
         }
         cursor.ledgerIdentity = identity; cursor.ledgerSize = size
         if cursor.signature == fingerprint, cursor.offset == 0 { return UsageReadBatch(incomplete: cursor.incomplete) }
-        if let horizonCutoff = horizonFastSkipCutoff(), maxModified > 0, maxModified < horizonCutoff, !cursor.incomplete {
-            cursor.offset = 0; cursor.signature = fingerprint; cursor.boundaryHash = ""
-            try database.commit([], cursor: cursor, id: key, replace: true)
-            return UsageReadBatch(incomplete: false, pending: false, didRead: false)
-        }
         if DispatchTime.now().uptimeNanoseconds >= deadline {
             return UsageReadBatch(incomplete: cursor.incomplete, pending: true, didRead: false)
         }

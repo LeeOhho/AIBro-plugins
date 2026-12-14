@@ -102,6 +102,7 @@ func (service *Service) readQuota(
 	}
 
 	attempted := make(map[string]struct{})
+	var hintFailure error
 	if candidate, target, ok := quotaHintTarget(quotaSource.BaseURL, hint); ok {
 		attempted[quotaAttemptIdentity(candidate.backend, target.Path)] = struct{}{}
 		if result, err := service.readQuotaCandidate(ctx, quotaSource, target, candidate); err == nil {
@@ -110,6 +111,17 @@ func (service *Service) readQuota(
 			return quotaReadResult{}, err
 		} else if ctx.Err() != nil {
 			return quotaReadResult{}, probeError{code: "network_unavailable"}
+		} else {
+			// A rate limit or an outage at a known route is not a signal to
+			// fan out across every other endpoint on the same service.
+			switch err {
+			case probeError{code: "rate_limited"}, probeError{code: "network_unavailable"}, probeError{code: "upstream_unavailable"}:
+				return quotaReadResult{}, err
+			case probeError{code: "endpoint_not_found"}:
+				// Endpoint migrations still get normal discovery.
+			default:
+				hintFailure = err
+			}
 		}
 	}
 	for _, candidate := range genericQuotaCandidates {
@@ -121,7 +133,7 @@ func (service *Service) readQuota(
 			attempted[identity] = struct{}{}
 			result, err := service.readQuotaCandidate(ctx, quotaSource, target, candidate)
 			if err != nil {
-				if errors.Is(err, endpoint.Local) {
+				if errors.Is(err, endpoint.Local) || errors.Is(err, probeError{code: "rate_limited"}) {
 					return quotaReadResult{}, err
 				}
 				if ctx.Err() != nil {
@@ -131,6 +143,9 @@ func (service *Service) readQuota(
 			}
 			return result, nil
 		}
+	}
+	if hintFailure != nil {
+		return quotaReadResult{}, hintFailure
 	}
 	return quotaReadResult{}, probeError{code: "quota_unsupported"}
 }

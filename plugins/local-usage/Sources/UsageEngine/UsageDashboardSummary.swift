@@ -8,9 +8,12 @@ public enum UsageDashboardWindow: String, CaseIterable, Codable, Sendable {
     case days7 = "7d"
     case days30 = "30d"
     case days90 = "90d"
+    case allTime = "all"
 
     public func interval(now: Date, calendar: Calendar = .current) -> (start: Date, end: Date) {
         switch self {
+        case .allTime:
+            return (Date(timeIntervalSince1970: 0), now)
         case .hours24:
             return (now.addingTimeInterval(-86_400), now)
         case .days7:
@@ -187,6 +190,7 @@ public struct UsageProjectSummaryRow: Equatable, Sendable {
 
 public struct UsageDashboardSummary: Sendable {
     var probe: UsageProbeData?
+    var trendUnit: Calendar.Component = .day
     public var window: UsageDashboardWindow
     public var sourceFilter: UsageSource?
     public var generatedAt: Date
@@ -293,6 +297,43 @@ extension UsageDatabase {
         return sqlite3_step(stmt) == SQLITE_ROW
     }
 
+    /// Compress the axis, never the accounting interval. The host allows at most
+    /// 120 points. Labels and bucket boundaries follow the same local calendar.
+    private func lifetimeAxis(now: Date, calendar: Calendar, source: UsageSource?) throws
+        -> (Calendar.Component, [UsageTrendBucket]) {
+        let condition = " WHERE source<>?" + (source == nil ? "" : " AND source=?")
+        let args = [UsageSource.cindy.rawValue] + (source.map { [$0.rawValue] } ?? [])
+        let statement = try prepare("""
+            SELECT MIN(oldest) FROM (
+                SELECT MIN(bucket) oldest FROM usage_model_rollups \(condition)
+                UNION ALL SELECT MIN(bucket) FROM usage_token_archive \(condition))
+            """, args + args)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw UsageReadError.storage }
+        let first = sqlite3_column_type(statement, 0) == SQLITE_NULL ? now : min(now, Date(timeIntervalSince1970: sqlite3_column_double(statement, 0)))
+        for unit in [Calendar.Component.day, .month, .year] {
+            guard let start = calendar.dateInterval(of: unit, for: first)?.start,
+                  let end = calendar.dateInterval(of: unit, for: now)?.start,
+                  let distance = calendar.dateComponents([unit], from: start, to: end).value(for: unit),
+                  distance < 120 else { continue }
+            var buckets: [UsageTrendBucket] = []
+            for offset in stride(from: max(1, distance), through: 0, by: -1) {
+                guard let date = calendar.date(byAdding: unit, value: -offset, to: end) else { throw UsageReadError.storage }
+                let parts = calendar.dateComponents([.year, .month, .day], from: date)
+                let y = parts.year ?? 0, m = parts.month ?? 0, d = parts.day ?? 0
+                let label: String, title: String
+                switch unit {
+                case .year: label = String(y); title = label
+                case .month: label = String(format: "%02d/%02d", y % 100, m); title = String(format: "%04d-%02d", y, m)
+                default: label = "\(m)/\(d)"; title = String(format: "%04d-%02d-%02d", y, m, d)
+                }
+                buckets.append(UsageTrendBucket(start: date, label: label, tooltipPrefix: title))
+            }
+            return (unit, buckets)
+        }
+        throw UsageReadError.storage
+    }
+
     /// Fast aggregated query tailored for the declarative UI and grouped menu bar popover.
     /// For `.hours24`, queries exact rolling 24 hours (direct `usage_events` fast-path when no
     /// excluded file copies exist) across 24 equal-width 60-minute slices; for `.days7` / `.days30`
@@ -311,7 +352,7 @@ extension UsageDatabase {
         let historyFloor = Self.historyStart(now)
         // Only the opt-in instrument uses a local civil day. Analysis and old hosts stay rolling.
         let day = window == .hours24 ? probeDay.flatMap { calendar.dateInterval(of: .day, for: $0) } : nil
-        let startTs = max(historyFloor, (day?.start ?? bounds.start).timeIntervalSince1970)
+        let startTs = window == .allTime ? 0 : max(historyFloor, (day?.start ?? bounds.start).timeIntervalSince1970)
         let endTs = min(now.timeIntervalSince1970 + 0.001, (day?.end.timeIntervalSince1970 ?? .infinity) - 0.001)
         let hasExcludedFiles = (window == .hours24 && day == nil) ? (try hasExcludedFileSelections()) : false
 
@@ -363,8 +404,14 @@ extension UsageDatabase {
         var nextDayBoundary: Double = 0
         let rolling24StartTs = (day?.start ?? bounds.start).timeIntervalSince1970
 
+        var trendUnit: Calendar.Component = .day
         switch window {
+        case .allTime:
+            (trendUnit, buckets) = try lifetimeAxis(now: now, calendar: calendar, source: sourceFilter)
+            dayStarts = buckets.map(\.start.timeIntervalSince1970)
+            nextDayBoundary = now.timeIntervalSince1970 + 0.001
         case .hours24:
+            trendUnit = .hour
             let count = day.map { Int(ceil($0.duration / 3_600)) } ?? 24
             buckets.reserveCapacity(count)
             for idx in 0..<count {
@@ -387,7 +434,7 @@ extension UsageDatabase {
             case .days7: 7
             case .days30: 30
             case .days90: 90
-            case .hours24: 1
+            case .hours24, .allTime: 1
             }
             let today = calendar.startOfDay(for: now)
             buckets.reserveCapacity(dayCount)
@@ -421,6 +468,15 @@ extension UsageDatabase {
                 WHERE ts >= ? AND ts <= ? AND source <> ?
                 GROUP BY source, model, bidx
                 """, [String(rolling24StartTs), String(startTs), String(endTs), UsageSource.cindy.rawValue])
+        } else if window == .allTime {
+            // Hot and archived events are disjoint. A late arrival may share a
+            // bucket, so both contributions must go through the same accumulator.
+            let columns = "source,model,bucket,input,output,cache_read,cache_write,reasoning,known,n"
+            statement = try prepare("""
+                SELECT \(columns) FROM usage_model_rollups WHERE bucket<=? AND source<>?
+                UNION ALL
+                SELECT \(columns) FROM usage_token_archive WHERE bucket<=? AND source<>?
+                """, [String(endTs), UsageSource.cindy.rawValue, String(endTs), UsageSource.cindy.rawValue])
         } else {
             let startBucket = floor(startTs / 900.0) * 900.0
             let endBucket = floor((day == nil ? now.timeIntervalSince1970 : endTs) / 900.0) * 900.0
@@ -502,7 +558,7 @@ extension UsageDatabase {
 
         // Single-pass indexed speed telemetry: computes per-tool/model speed AND labeled chronological speedTrend together.
         let hourLabels = (window == .hours24) ? buckets.map(\.tooltipPrefix) : []
-        let speedTelemetry = try dashboardSpeedTelemetry(
+        let speedTelemetry = try window == .allTime ? DashboardSpeedTelemetry() : dashboardSpeedTelemetry(
             window: window,
             sourceFilter: sourceFilter,
             startTs: startTs,
@@ -520,7 +576,7 @@ extension UsageDatabase {
         let speedTrend = speedTrendPoints.map(\.tokensPerSecond)
 
         // Equal-length preceding period total for factual period-over-period delta
-        if probe != nil, window != .days90 {
+        if probe != nil, window != .days90, window != .allTime {
             probe?.previous = try probeComparison(buckets: buckets, calendar: calendar, hourly: day != nil,
                                                   now: now, sourceFilter: sourceFilter, historyFloor: historyFloor)
         }
@@ -535,7 +591,7 @@ extension UsageDatabase {
         // On-demand project breakdown (O(1) EXISTS check in default Tools view; full aggregation only in Projects view)
         let projects: [UsageProjectSummaryRow]
         let hasProjects: Bool
-        if probe != nil {
+        if probe != nil || window == .allTime {
             projects = []
             hasProjects = false
         } else if includeProjects {
@@ -632,6 +688,7 @@ extension UsageDatabase {
             roots: []
         )
         result.probe = probe
+        result.trendUnit = trendUnit
         return result
     }
 
@@ -977,12 +1034,13 @@ extension UsageDatabase {
         hasExcludedFiles: Bool
     ) throws -> Int64? {
         // Retention holds 92 days; there is no full preceding 90-day baseline to compare against.
-        guard window != .days90 else { return nil }
+        guard window != .days90, window != .allTime else { return nil }
         let spanSeconds: Double = switch window {
         case .hours24: 86_400
         case .days7: 7 * 86_400
         case .days30: 30 * 86_400
         case .days90: 90 * 86_400
+        case .allTime: 0
         }
         let prevStart = max(historyFloor, currentStartTs - spanSeconds)
         let prevEnd = currentStartTs

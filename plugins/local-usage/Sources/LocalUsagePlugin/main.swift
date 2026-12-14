@@ -183,6 +183,7 @@ private actor LocalUsageCoordinator {
     /// forbids exposing the period as an optionsSchema default, so the in-page
     /// switcher has to persist the last choice itself.
     private var preferencesURL: URL?
+    private let preferenceWrites = DispatchQueue(label: "local-usage.preferences", qos: .utility)
     private var isRefreshing = false
     private var scanState: UsageScanVisualState = .idle
     private var completedLockTask: Task<Void, Never>?
@@ -261,7 +262,7 @@ private actor LocalUsageCoordinator {
             "distributionMode": distributionMode.rawValue,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
-        Task.detached(priority: .utility) {
+        preferenceWrites.async {
             try? data.write(to: url, options: [.atomic])
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
@@ -332,6 +333,7 @@ private actor LocalUsageCoordinator {
         window: UsageDashboardWindow,
         source: UsageSource?,
         includeProjects: Bool = false,
+        menu: Bool = true,
         bypassCache: Bool = false
     ) async throws -> UsageDashboardSummary {
         let now = Date.now
@@ -340,7 +342,11 @@ private actor LocalUsageCoordinator {
             || (Calendar.current.dateComponents([.day], from: day, to: today).day ?? 90) >= 90 {
             selectedDay = nil
         }
-        let probeDay = usesProbe ? (window == .hours24 ? selectedDay ?? today : today) : nil
+        // The menu means the local civil day even when the main page shows
+        // rolling analysis. Older hosts render those totals with legacy blocks.
+        let timeline = usesProbe || (menu && hostCapabilities.contains("ui.linkedProbe"))
+        let probeDay = timeline ? (window == .hours24 ? selectedDay ?? today : today)
+            : (menu && window == .hours24 ? today : nil)
         let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects, probeDay: probeDay)
         let todayKey = Self.localDayKey(for: now)
         if !bypassCache, let cached = summaryCache[key] {
@@ -425,7 +431,7 @@ private actor LocalUsageCoordinator {
     private func scheduleSiblingWindowPrewarm() {
         guard !usesProbe, !isShuttingDown, let reader = dashboardReader else { return }
         prewarmTask?.cancel()
-        let targets = UsageDashboardWindow.allCases.filter { $0 != activeWindow }
+        let targets = UsageDashboardWindow.allCases.filter { $0 != activeWindow && $0 != .allTime }
         let shouldPrewarmHeatmap = resolvedHostCapabilities().supportsHeatmap
         let readEpoch = cacheEpoch
         prewarmTask = Task(priority: .utility) { [weak self] in
@@ -774,6 +780,7 @@ private actor LocalUsageCoordinator {
 
     func shutdown() async {
         isShuttingDown = true
+        preferenceWrites.sync {}
         prewarmTask?.cancel()
         prewarmTask = nil
         completedLockTask?.cancel()
@@ -909,6 +916,7 @@ private actor LocalUsageCoordinator {
                     supportsRowIndent: caps.supportsRowIndent,
                     scanState: scanState,
                     popoverExpanded: popoverToolsExpanded,
+                    supportsTimeline: hostCapabilities.contains("ui.linkedProbe"),
                     capabilities: caps
                 )
                 writer.writeResponse(id: id, result: doc)
@@ -1059,26 +1067,16 @@ private actor LocalUsageCoordinator {
                 invalidateSummaryCache()
                 windowChanged = true
             }
-        case "probe.day" where usesProbe, "window.24h":
-            activeWindow = .hours24
-            modelsExpanded = false
-            toolsExpanded = false
-            persistPreferences()
-            windowChanged = true
-        case "window.7d":
-            activeWindow = .days7
-            modelsExpanded = false
-            toolsExpanded = false
-            persistPreferences()
-            windowChanged = true
-        case "window.30d":
-            activeWindow = .days30
-            modelsExpanded = false
-            toolsExpanded = false
-            persistPreferences()
-            windowChanged = true
-        case "window.90d":
-            activeWindow = .days90
+        case "probe.day" where usesProbe, "window.24h", "window.7d", "window.30d", "window.90d", "window.all",
+             "menu.today", "menu.7d", "menu.30d", "menu.all":
+            if actionID.hasPrefix("menu.") {
+                showsAnalysis = false
+                sourcesView = nil
+                selectedDay = nil
+                popoverToolsExpanded = false
+            }
+            let period = actionID.split(separator: ".").last.map(String.init) ?? ""
+            activeWindow = UsageDashboardWindow(rawValue: period) ?? .hours24
             modelsExpanded = false
             toolsExpanded = false
             persistPreferences()
@@ -1133,7 +1131,8 @@ private actor LocalUsageCoordinator {
             monitor: monitor,
             window: activeWindow,
             source: timeline ? nil : focusedTool,
-            includeProjects: !timeline && distributionMode == .projects
+            includeProjects: !timeline && distributionMode == .projects && activeWindow != .allTime,
+            menu: false
         )
         if let sourcesView, timeline {
             return UsageDeclarativePresenter.sourcePage(pageSummary, locale: locale, expanded: sourcesView.expanded,

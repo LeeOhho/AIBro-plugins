@@ -115,11 +115,6 @@ extension UsageMonitor {
         let key = usageHash("document-v2|" + source.rawValue + file.path)
         var cursor = try database.readCursor(key) ?? UsageLogCursor()
         if cursor.signature == fingerprint, cursor.offset == 0 { return UsageReadBatch(incomplete: cursor.incomplete) }
-        if let horizonCutoff = horizonFastSkipCutoff(), modified > 0, modified < horizonCutoff, !cursor.incomplete {
-            cursor.offset = 0; cursor.signature = fingerprint; cursor.boundaryHash = ""
-            try database.commit([], cursor: cursor, id: key, replace: true)
-            return UsageReadBatch(incomplete: false, pending: false, didRead: false)
-        }
         if cursor.boundaryHash != fingerprint {
             cursor = UsageLogCursor()
             cursor.session = UsageSourcePaths.sessionIdentity(file, source: source)

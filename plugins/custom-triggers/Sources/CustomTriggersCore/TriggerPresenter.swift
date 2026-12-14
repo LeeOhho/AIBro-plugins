@@ -2,7 +2,7 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.2.1"
+    public static let pluginVersion = "1.2.2"
 
     /// Maximum triggers per declarative `list` block (`33 × 3 = 99 <= 100` protocol row cap).
     public static let maxScriptsPerListBlock = 33
@@ -194,16 +194,16 @@ public enum TriggerPresenter {
 
         let pinnedScripts = config.scripts.filter(\.showInMenuBar)
         let displayPool = pinnedScripts.isEmpty ? config.scripts : pinnedScripts
-        let maxPopoverRows = 8
-        let visibleScripts = Array(displayPool.prefix(maxPopoverRows))
         if instruments {
-            // Keep a stop action reachable even if an automatic run wasn't pinned.
+            // All active runs must stay stoppable, including unpinned automatic triggers.
             let running = config.scripts.filter { activeRuns[$0.id] != nil }
-            let visible = Array((running + displayPool.filter { activeRuns[$0.id] == nil }).prefix(maxPopoverRows))
+            let visible = running + displayPool.filter { activeRuns[$0.id] == nil }
             let block = commandPanel(visible, activeRuns, config.globalPaused, hostSupportsFilePicker,
-                                     homeDirectory, locale, now, calendar, mini: true)
+                                     homeDirectory, locale, now, calendar, mini: true, snapshot:snapshot)
             return ["title": locale.t("自定义触发", "Custom Triggers"), "blocks": [block]]
         }
+        let maxPopoverRows = 8
+        let visibleScripts = Array(displayPool.prefix(maxPopoverRows))
 
         // Module 1: 2-column Bento summary (zero duplicate label/badge wording)
         let runningCount = activeRuns.count
@@ -1669,7 +1669,8 @@ public enum TriggerPresenter {
 extension TriggerPresenter {
     private static func commandPanel(_ scripts: [CustomScriptTrigger], _ active: [String: ActiveScriptRunInfo],
                                      _ paused: Bool, _ picker: Bool, _ home: String, _ loc: TriggerLocale,
-                                     _ now: Date, _ calendar: Calendar, mini: Bool) -> [String: Any] {
+                                     _ now: Date, _ calendar: Calendar, mini: Bool,
+                                     snapshot: TriggerScheduleSnapshot? = nil) -> [String: Any] {
         let rows: [[String: Any]] = scripts.map { s in
             let entry = popoverScriptRow(s, activeRun: active[s.id], globalPaused: paused, hostSupportsFilePicker: picker,
                                          homeDirectory: home, locale: loc, now: now, calendar: calendar)
@@ -1681,12 +1682,35 @@ extension TriggerPresenter {
             }
             if active[s.id] != nil {
                 item["subtitle"] = loc.t("运行中","Running") + " · " + (entry["subtitle"] as? String ?? "")
+            } else if mini {
+                if s.schedule.kind == .manual {
+                    item["subtitle"] = s.targetKind.shortLabel(locale:loc)
+                } else if !s.schedule.enabled {
+                    item["subtitle"] = loc.t("自动触发已停用","Rule disabled")
+                } else if paused {
+                    item["subtitle"] = loc.t("自动触发已暂停","Automation paused")
+                } else if let next = snapshot?.nextByScriptID[s.id] {
+                    let day = TriggerTimeHelper.relativeDayLabel(for: next, now: now, locale: loc, calendar: calendar)
+                    let clock = TriggerTimeHelper.formatClockDate(next, calendar: calendar)
+                    item["subtitle"] = loc.t("下次 \(day) \(clock)", "Next \(day) \(clock)")
+                } else if s.schedule.kind == .fileWatch {
+                    item["subtitle"] = loc.t("文件变更时","On file change")
+                } else {
+                    item["subtitle"] = s.schedule.summary(locale:loc, homeDirectory:home, calendar:calendar)
+                }
+                if let outcome = s.lastOutcome {
+                    let status = outcome.shortStatus(exitCode:s.lastExitCode, durationSeconds:s.lastDurationSeconds, locale:loc)
+                    let stamp = s.lastRunAt.map { time in
+                        calendar.isDate(time, inSameDayAs:now) ? TriggerTimeHelper.formatClockDate(time, calendar:calendar)
+                            : TriggerTimeHelper.formatMonthDayClock(time, calendar:calendar)
+                    }
+                    item["detail"] = [loc.t("上次", "Last"), stamp, status].compactMap { $0 }.joined(separator:" · ")
+                    if outcome.isError { item["tone"] = "warning" }
+                }
             } else if let issue = entry["badge"] as? String, s.lastOutcome?.isError == true {
                 item["subtitle"] = loc.t("上次","Last run · ") + issue
             } else if paused && s.schedule.isArmed {
                 item["subtitle"] = loc.t("自动触发已暂停","Automation paused")
-            } else if mini {
-                item["subtitle"] = s.targetKind.shortLabel(locale:loc)
             } else {
                 item["subtitle"] = s.schedule.summary(locale: loc, homeDirectory: home, calendar: calendar)
             }
@@ -1708,7 +1732,20 @@ extension TriggerPresenter {
             item["actions"] = actions
             return item
         }
-        let panel: [String: Any] = ["layout": "commands", "items": rows]
+        var panel: [String: Any] = ["layout": "commands", "items": rows]
+        if mini, let snapshot {
+            let runs = snapshot.todayRunCount
+            panel["title"] = active.isEmpty
+                ? loc.t("今日记录 \(runs) 次",runs == 1 ? "1 run today" : "\(runs) runs today")
+                : loc.t("\(active.count) 项运行中","\(active.count) running")
+            if snapshot.armedScheduleCount > 0 || paused {
+                let toggle: [String:Any] = ["id":"toggle-pause",
+                    "title":paused ? loc.t("恢复自动触发","Resume automation") : loc.t("暂停自动触发","Pause automation"),
+                    "style":"quiet","systemImage":paused ? "play.circle" : "pause.circle",
+                    "payload":["paused":!paused]]
+                panel["actions"] = [toggle]
+            }
+        }
         return ["type": "instrument", "id": "commands", "panel": panel]
     }
 }

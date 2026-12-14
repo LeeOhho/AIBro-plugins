@@ -331,7 +331,8 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
                 let wifiScope = currentWifiScopeLocked()
                 if hostCapabilities.instruments {
-                    return AttendancePresenter.workDocument(summary, store:store, wifi:wifiScope, page:.attendance,
+                    return AttendancePresenter.workDocument(summary, store:store, wifi:wifiScope,
+                        page:workPage == .advanced ? .attendance : workPage,
                         banner:banner, compact:true, locale:locale, now:now)
                 }
                 let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
@@ -395,6 +396,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 if target != .advanced { selectedMonth = YearMonth(date:now,calendar:store.calendar) }
             }
             sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
+            sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
             return
         }
         switch actionID {

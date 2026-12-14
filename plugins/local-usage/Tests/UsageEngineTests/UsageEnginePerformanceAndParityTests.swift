@@ -27,6 +27,22 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
 
     // MARK: - Local civil time and linked breakdown
 
+    func testOriginalMagnitudeSelectsTheSameUnitForEveryTokenReadout() {
+        let fixtures: [(Int64, String, String?)] = [
+            (0, "0", nil), (999, "999", nil), (1_000, "1k", "k"), (1_005, "1.01k", "k"),
+            (556_320, "556.32k", "k"), (999_999, "999.99k", "k"), (1_000_000, "1M", "M"),
+            (14_264_228, "14.26M", "M"), (13_707_908, "13.71M", "M"),
+            (999_999_999, "999.99M", "M"), (1_000_000_000, "1B", "B"),
+            (.max, "9223372036.85B", "B")
+        ]
+        for (count, label, unit) in fixtures {
+            XCTAssertEqual(UsageDeclarativePresenter.formatCompactTokens(count), label)
+            let split = UsageDeclarativePresenter.formatCompactTokensWithUnit(count)
+            XCTAssertEqual(split.value, label)
+            XCTAssertEqual(split.unit, unit)
+        }
+    }
+
     func testInstrumentProjectionUsesSealedRollupsAndNeverInventsReadings() throws {
         let root = try makeTempRoot("probe")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -280,7 +296,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         await monitor.stopDiscovery()
     }
 
-    // MARK: - Directory Pruning (Hermes tools/node_modules) & Horizon Fast-Skip
+    // MARK: - Directory pruning and historical file coverage
 
     func testHermesPrunesBundledToolsSymlinksAndReadsStateDB() async throws {
         let root = try makeTempRoot("hermes"); defer { try? FileManager.default.removeItem(at: root) }
@@ -312,7 +328,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         await monitor.stopDiscovery()
     }
 
-    func testHorizonFastSkipSkipsAncientFilesAndResumesWhenAppended() async throws {
+    func testOldCorruptLogIsReportedAndCanRecoverWhenRepaired() async throws {
         let root = try makeTempRoot("horizon"); defer { try? FileManager.default.removeItem(at: root) }
         let home = root.appendingPathComponent("home", isDirectory: true)
         let dir = home.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
@@ -321,7 +337,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         let ancientFile = dir.appendingPathComponent("ancient.jsonl")
         let recentFile = dir.appendingPathComponent("recent.jsonl")
         let nowISO = ISO8601DateFormatter().string(from: Date.now)
-        // Put intentionally malformed JSON in ancient file to prove horizon fast-skip didn't even open/parse it!
+        // A malformed old file is relevant to all-time coverage and must not be silently skipped.
         try Data("NOT-JSON-ANCIENT-FILE\n".utf8).write(to: ancientFile)
         try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-120 * 86_400)], ofItemAtPath: ancientFile.path)
 
@@ -335,7 +351,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         for src in UsageSource.allCases where src != .pi { _ = try await monitor.setEnabled(false, source: src) }
         let snap = try await monitor.collect()
         let piStatus = try XCTUnwrap(snap.sources.first { $0.source == .pi })
-        XCTAssertEqual(piStatus.incomplete, false, "Ancient file (>94d mtime) should be fast-skipped without parsing")
+        XCTAssertEqual(piStatus.incomplete, true, "Do not report complete coverage for a malformed historical log")
         XCTAssertEqual(snap.summary(days: 7).tokens.total, 125)
 
         // Now rewrite ancientFile with valid recent usage (which updates its mtime to now) -> must be read!
@@ -346,6 +362,119 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         try Data(revived.utf8).write(to: ancientFile)
         let snap2 = try await monitor.collect()
         XCTAssertEqual(snap2.summary(days: 7).tokens.total, 175)
+        XCTAssertEqual(snap2.sources.first { $0.source == .pi }?.incomplete, false)
+        await monitor.stopDiscovery()
+    }
+
+    func testAllTimeRollsForwardWithoutLosingOrDuplicatingBuckets() throws {
+        let root = try makeTempRoot("lifetime")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 18)))
+        var now = start.addingTimeInterval(12 * 3600)
+        let url = root.appendingPathComponent("usage.sqlite3")
+        let db = try UsageDatabase(url: url, clock: { now })
+        func record(_ key: String, _ age: Int, _ value: Int64, _ source: UsageSource = .pi) -> UsageRecord {
+            UsageRecord(source: source, eventID: key, date: start.addingTimeInterval(-Double(age) * 86400),
+                        model: "model", tokens: UsageTokens(input: value - 1, output: 1), project: "private")
+        }
+        let records = [record("new", 0, 2), record("six", 6, 4), record("seven", 7, 8),
+                       record("twenty-nine", 29, 16), record("thirty", 30, 32), record("old", 400, 64),
+                       record("other", 400, 128, .codex)]
+        try db.commit(records, cursor: UsageLogCursor(), id: "first")
+        for source in [UsageSource.pi, .codex] { try db.sealHistory(source: source) }
+        func read(_ period: UsageDashboardWindow, source: UsageSource? = nil) throws -> UsageDashboardSummary {
+            try db.dashboardSummary(window: period, sourceFilter: source, now: now, calendar: calendar, probeDay: now)
+        }
+        XCTAssertEqual(try read(.hours24).totalTokens.total, 2)
+        XCTAssertEqual(try read(.days7).totalTokens.total, 6)
+        XCTAssertEqual(try read(.days30).totalTokens.total, 30)
+        XCTAssertEqual(try read(.days90).totalTokens.total, 62)
+        XCTAssertEqual(try read(.allTime, source: .pi).totalTokens.total, 126)
+        XCTAssertEqual(try read(.allTime).totalTokens.total, 254)
+        XCTAssertEqual(try read(.allTime).trendUnit, .month)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_token_archive"), 2)
+        // A duplicate, a late record sharing an archived bucket, then another scan.
+        let late = record("late", 400, 256)
+        for _ in 0..<2 {
+            try db.commit([records[5], late], cursor: UsageLogCursor(), id: "copy")
+            try db.sealHistory(source: .pi)
+            try db.maintain(force: true)
+            XCTAssertEqual(try read(.allTime).totalTokens.total, 510)
+        }
+        now = start.addingTimeInterval(12 * 365 * 86400)
+        try db.maintain(force: true)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_events"), 0)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_rollups"), 0)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_model_rollups"), 0)
+        XCTAssertEqual(try read(.days90).totalTokens.total, 0)
+        let all = try read(.allTime)
+        XCTAssertEqual(all.trendUnit, .year)
+        XCTAssertEqual(all.totalTokens.total, 510)
+        XCTAssertEqual(all.totalRequests, 8)
+        XCTAssertEqual(all.trendBuckets.map(\.totalTokens).reduce(0,+), 510)
+        XCTAssertLessThanOrEqual(all.trendBuckets.count, 120)
+        XCTAssertNil(all.previousPeriodTotalTokens)
+        XCTAssertTrue(all.probe?.previous.isEmpty == true)
+        XCTAssertFalse(all.hasProjects)
+        let again = try UsageDatabase(url: url, clock: { now })
+        XCTAssertEqual(try again.dashboardSummary(window: .allTime, now: now).totalTokens.total, 510)
+    }
+
+    func testLegacyEOFBackfillDisabledSourceReindexAndMissingHistory() async throws {
+        let root = try makeTempRoot("upgrade")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home")
+        let dir = home.appendingPathComponent(".pi/agent/sessions")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("old.jsonl")
+        let date = Date.now.addingTimeInterval(-420 * 86400)
+        let log = """
+            {"type":"session","id":"s"}
+            {"type":"message","id":"m","timestamp":"\(ISO8601DateFormatter().string(from: date))","message":{"role":"assistant","model":"test","usage":{"input":130,"output":7}}}
+            """ + "\n"
+        try Data(log.utf8).write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        let url = root.appendingPathComponent("usage.sqlite3")
+        let cursorID = usageCursorID(file, source: .pi)
+        do {
+            let old = try UsageDatabase(url: url)
+            for source in UsageSource.allCases {
+                var status = UsageSourceStatus(source: source)
+                status.enabled = false
+                try old.save(status, table: "usage_config", id: source.rawValue)
+            }
+            var cursor = UsageLogCursor()
+            cursor.offset = UInt64(log.utf8.count)
+            try old.save(cursor, table: "usage_cursors", id: cursorID)
+            try old.execute("DROP TABLE usage_token_archive") // v1.4 database layout
+        }
+        let monitor = try UsageMonitor(storageURL: url, toolHome: home, environment: [:])
+        let state = try await monitor.collect()
+        XCTAssertTrue(state.sources.allSatisfy { !$0.enabled })
+        let upgraded = try UsageDatabase(url: url)
+        XCTAssertNil(try upgraded.readCursor(cursorID))
+        let reader = try UsageDashboardReader(storageURL: url)
+        func check(_ expected: Int64) async throws {
+            let result = try await reader.dashboardSummary(window: .allTime)
+            XCTAssertEqual(result.totalTokens.total, expected)
+            let recent = try await reader.dashboardSummary(window: .days90)
+            XCTAssertEqual(recent.totalTokens.total, 0)
+        }
+        try await check(0)
+        _ = try await monitor.setEnabled(true, source: .pi)
+        _ = try await monitor.collect()
+        try await check(137)
+        XCTAssertNotNil(try upgraded.readCursor(cursorID))
+        _ = try await monitor.reindex()
+        _ = try await monitor.collect()
+        try await check(137)
+        try FileManager.default.removeItem(at: file)
+        _ = try await monitor.reindex()
+        let missing = try await monitor.collect()
+        try await check(137)
+        XCTAssertTrue(missing.sources.first(where: { $0.source == .pi })?.historyNotice?.contains("保留原汇总") == true)
         await monitor.stopDiscovery()
     }
 
@@ -649,7 +778,7 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         // 5. Verify English locale & menu bar payload (halfwidth punctuation, zero CJK leaks)
         let menuBarEn = UsageDeclarativePresenter.menuBarPayload(summary: dash24, options: LocalUsageOptions(), locale: "en")
         XCTAssertEqual(menuBarEn["pluginName"] as? String, "AI Usage")
-        XCTAssertEqual(menuBarEn["standardText"] as? String, "24h 1.7M")
+        XCTAssertEqual(menuBarEn["standardText"] as? String, "24h 1.71M")
         let tipEn = try XCTUnwrap(menuBarEn["tooltip"] as? String)
         XCTAssertTrue(tipEn.contains("AI Usage (Last 24h):"))
         XCTAssertFalse(tipEn.contains("（"))
@@ -1051,7 +1180,8 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             "pop-tool-model-hierarchy",
         ])
         let popActions = try XCTUnwrap(popBlocks[0]["items"] as? [[String: Any]])
-        XCTAssertEqual(popActions.count, 4, "Popover window rail must contain 24h/7d/30d/90d without extra refresh button")
+        XCTAssertEqual(popActions.count, 4)
+        XCTAssertEqual(popActions.compactMap { $0["id"] as? String }, ["menu.today", "menu.7d", "menu.30d", "menu.all"])
         let popHero = popBlocks[1]
         XCTAssertTrue((popHero["title"] as? String)?.contains("+") == true, "Idle hero title must include factual period delta")
         let spark = try XCTUnwrap(popHero["sparkline"] as? [Double])
@@ -1576,6 +1706,8 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertEqual(barVisual["interactiveProbe"] as? Bool, true)
         let barScale = try XCTUnwrap(barsBlock["scale"] as? [String: Any])
         XCTAssertEqual(barScale["mode"] as? String, "raw")
+        XCTAssertEqual(barScale["unit"] as? String, "tok")
+        XCTAssertEqual(barItems.compactMap { $0["value"] as? Double }, summary90Reader.trendBuckets.map { Double($0.totalTokens) })
         XCTAssertEqual((barScale["labels"] as? [String])?.count, 90)
         XCTAssertNotNil(barScale["benchmark"] as? Double)
 
@@ -1652,10 +1784,10 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertTrue((modelRowsV28[0]["id"] as? String)?.hasPrefix("model::") == true)
         XCTAssertEqual((modelRowsV28[0]["visual"] as? [String: Any])?["form"] as? String, "wash")
 
-        // 3e. Verify v1.3.1 helpers: tabular 1-decimal Billion formatting, hostAutoRefreshesPopoverAfterAction,
+        // 3e. Verify v1.3.1 helpers: consistent unit formatting, hostAutoRefreshesPopoverAfterAction,
         // focused empty-state filter.clear recovery, and >5 collapsible tool list
-        XCTAssertEqual(UsageDeclarativePresenter.formatCompactTokens(3_000_000_000), "3.0B")
-        XCTAssertEqual(UsageDeclarativePresenter.formatCompactTokens(5_840_000_000), "5.8B")
+        XCTAssertEqual(UsageDeclarativePresenter.formatCompactTokens(3_000_000_000), "3B")
+        XCTAssertEqual(UsageDeclarativePresenter.formatCompactTokens(5_840_000_000), "5.84B")
         XCTAssertTrue(UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: "2.8.1"))
         XCTAssertTrue(UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: "2.7.3"))
         XCTAssertFalse(UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: "2.7.2"))

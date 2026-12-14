@@ -23,6 +23,7 @@ public final class AITasksServer: @unchecked Sendable {
     private var options = TaskOptions()
     private var hostCapabilities = HostCapabilities.none
     private var activeFilter = TaskFilter.all
+    private var menuFilter = TaskFilter.all
     private var latest = AITaskSnapshot.empty
     private var lifecycleState = TaskLifecycleState()
     private var concurrencyHistory: [Double] = []
@@ -146,10 +147,10 @@ public final class AITasksServer: @unchecked Sendable {
 
         case "popover.render":
             let snapshot = snapshotForUI(now: now)
-            let (current, caps) = stateLock.withLock { (options, hostCapabilities) }
+            let (current, caps, selection) = stateLock.withLock { (options, hostCapabilities, menuFilter) }
             sendResponse(
                 id: requestID,
-                result: TaskPresenter.popoverDocument(snapshot: snapshot, options: current, capabilities: caps)
+                result: TaskPresenter.popoverDocument(snapshot: snapshot, options: current, capabilities: caps, filter: selection)
             )
 
         case "page.render":
@@ -187,9 +188,13 @@ public final class AITasksServer: @unchecked Sendable {
 
         case "page.action":
             let actionID = (params["actionId"] as? String) ?? (params["actionID"] as? String) ?? (params["id"] as? String) ?? ""
-            if actionID.hasPrefix("filter:"),
-               let selected = TaskFilter(rawValue: String(actionID.dropFirst("filter:".count))) {
-                stateLock.withLock { activeFilter = selected }
+            let inMenu = actionID.hasPrefix("menu.filter:")
+            let prefix = inMenu ? "menu.filter:" : "filter:"
+            if actionID.hasPrefix(prefix), let selected = TaskFilter(rawValue: String(actionID.dropFirst(prefix.count))),
+               !inMenu || selected != .analysis {
+                stateLock.withLock {
+                    if inMenu { menuFilter = selected } else { activeFilter = selected }
+                }
                 let snapshot = snapshotForUI(now: now)
                 let (current, caps, filter, history) = stateLock.withLock {
                     (options, hostCapabilities, activeFilter, concurrencyHistory)
@@ -306,6 +311,9 @@ public final class AITasksServer: @unchecked Sendable {
                     }
                     lastConcurrencySampleAt = now
                 }
+            }
+            if menuFilter != .all, !tasks.contains(where: { menuFilter.matches($0.phase) }) {
+                menuFilter = .all
             }
             if activeFilter != .all, !tasks.contains(where: { activeFilter.matches($0.phase) }) {
                 activeFilter = .all
