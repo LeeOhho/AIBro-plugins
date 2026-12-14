@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.2.3"
+    public static let pluginVersion = "2.3.0"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")
@@ -116,9 +116,14 @@ public enum AttendancePresenter {
         if let err = wifiScope.hardware.lastError {
             symbol = "wifi.exclamationmark"
             compact = locale.t("受限", "Err")
-            standard = err == .noInterface
-                ? locale.t("无 Wi-Fi", "No Wi-Fi")
-                : locale.t("Wi-Fi 受限", "Wi-Fi Error")
+            switch err {
+            case .noInterface:
+                standard = locale.t("无 Wi-Fi", "No Wi-Fi")
+            case .privilegedHelperNotInstalled, .privilegedHelperRequiresApproval, .privilegedHelperPermissionRevoked:
+                standard = locale.t("需启用特权助手", "Helper Needed")
+            case .authorizationRequired, .commandFailed:
+                standard = locale.t("Wi-Fi 受限", "Wi-Fi Error")
+            }
             detailed = err.localizedTitle(locale: locale)
             tone = "critical"
             needsAttention = true
@@ -497,13 +502,28 @@ public enum AttendancePresenter {
         } else if let unavailableStatus = popoverUnavailableWifiAuthStatus(wifiScope: wifiScope, scheduleSnapshot: resolvedScheduleSnap) {
             abnormalStripCount += 1
             let authAction: [String: Any]
-            if unavailableStatus == .hostUpgradeRequired {
+            let authTitle: String
+            let authSubtitle: String
+            switch unavailableStatus {
+            case .hostUpgradeRequired:
+                authTitle = locale.t("需升级基座以识别 Wi-Fi", "Upgrade Host for Wi-Fi")
+                authSubtitle = locale.t("请升级 AI Bro 基座以识别 Wi-Fi 名称", "Upgrade AI Bro Host to read Wi-Fi SSID")
                 authAction = [
                     "id": "refresh-wifi",
                     "title": locale.t("刷新", "Refresh"),
                     "style": "quiet",
                 ]
-            } else {
+            case .permissionRevokedByHost:
+                authTitle = locale.t("已关闭 Wi-Fi 名称复用权", "Wi-Fi Access Disabled")
+                authSubtitle = locale.t("请在「AI Bro 设置 → 权限管理」重新开启后刷新", "Re-enable in AI Bro Settings → Permissions, then refresh")
+                authAction = [
+                    "id": "refresh-wifi",
+                    "title": locale.t("刷新", "Refresh"),
+                    "style": "quiet",
+                ]
+            case .notDetermined, .denied, .restricted, .disabled, .authorized:
+                authTitle = locale.t("需授权读取公司 Wi-Fi", "Office Wi-Fi Auth Needed")
+                authSubtitle = locale.t("授予定位权限后同步生效于在司亮屏与定时断网", "Allow Location Services for office tracking & Wi-Fi rules")
                 authAction = [
                     "id": "request-wifi-auth",
                     "title": unavailableStatus == .notDetermined
@@ -521,10 +541,8 @@ public enum AttendancePresenter {
                     [
                         "id": "popover-wifi-auth-row",
                         "symbol": "wifi.exclamationmark",
-                        "title": locale.t("需授权读取公司 Wi-Fi", "Office Wi-Fi Auth Needed"),
-                        "subtitle": unavailableStatus == .hostUpgradeRequired
-                            ? locale.t("请升级 AI Bro 基座以识别 Wi-Fi 名称", "Upgrade AI Bro Host to read Wi-Fi SSID")
-                            : locale.t("授予定位权限后同步生效于在司亮屏与定时断网", "Allow Location Services for office tracking & Wi-Fi rules"),
+                        "title": authTitle,
+                        "subtitle": authSubtitle,
                         "badge": locale.t("需授权", "Auth"),
                         "badgeTone": "warning",
                         "action": authAction,
@@ -705,7 +723,12 @@ public enum AttendancePresenter {
                 "id": "wifi-schedule-hardware-error",
                 "title": hardwareErr.localizedTitle(locale: locale),
                 "message": hardwareErr.localizedMessage(locale: locale),
-                "tone": hardwareErr == .noInterface ? "warning" : "critical",
+                "tone": (hardwareErr == .noInterface || hardwareErr.isPrivilegedHelperError) ? "warning" : "critical",
+                "action": [
+                    "id": "refresh-wifi",
+                    "title": locale.t("重新检测", "Retry"),
+                    "style": "quiet",
+                ],
             ])
         } else if let banner {
             blocks.append([
@@ -1743,6 +1766,16 @@ public enum AttendancePresenter {
                 currentSubtitle = locale.t(
                     "升级 AI Bro 基座（v1.3.5+）以自动识别 Wi-Fi",
                     "Upgrade AI Bro Host (v1.3.5+) to detect SSID"
+                )
+                currentAction = [
+                    "id": "refresh-wifi",
+                    "title": locale.t("重新检测", "Refresh"),
+                    "style": "quiet",
+                ]
+            case .permissionRevokedByHost:
+                currentSubtitle = locale.t(
+                    "请在「AI Bro 设置 → 权限管理」重新开启 Wi-Fi 名称复用权",
+                    "Re-enable Wi-Fi SSID reuse in AI Bro Settings → Permissions"
                 )
                 currentAction = [
                     "id": "refresh-wifi",
@@ -3497,17 +3530,39 @@ extension AttendancePresenter {
             add("rows","network-schedule",rows,title:section,
                 actions:rules.isEmpty ? [] : [addRule, editWorkdaysAction(workdays:store.workdays,locale:l)])
             if let err = wifi.hardware.lastError {
-                blocks.append(["type":"callout","id":"wifi-error","title":err.localizedTitle(locale:l),
-                               "message":err.localizedMessage(locale:l),"tone":"warning"])
+                blocks.append([
+                    "type": "callout",
+                    "id": "wifi-error",
+                    "title": err.localizedTitle(locale: l),
+                    "message": err.localizedMessage(locale: l),
+                    "tone": "warning",
+                    "action": [
+                        "id": "refresh-wifi",
+                        "title": t("重新检测", "Retry"),
+                        "style": "quiet",
+                    ],
+                ])
             } else if wifi.isRestricted, case let .unavailable(status) = wifi.matchStatus {
+                let isRevoked = status == .permissionRevokedByHost
                 let upgrade = status == .hostUpgradeRequired
-                let action: Wire = ["id":upgrade ? "refresh-wifi" : "request-wifi-auth",
-                    "title":upgrade ? t("刷新","Refresh") : status == .notDetermined ? t("授权读取","Allow access") : t("打开设置","Open Settings"),
-                    "style":"secondary"]
-                blocks.append(["type":"callout","id":"wifi-auth","title":t("无法识别工作网络","Work network unavailable"),
-                    "message":upgrade ? t("请更新 AI Bro 后刷新。","Update AI Bro, then refresh.") :
-                        t("读取网络名称需要定位权限。无法匹配时不会自动断开 Wi-Fi。","Location access is needed to identify the network. No scheduled disconnection occurs without a match."),
-                    "tone":"warning","action":action])
+                let action: Wire = [
+                    "id": (upgrade || isRevoked) ? "refresh-wifi" : "request-wifi-auth",
+                    "title": (upgrade || isRevoked)
+                        ? t("刷新", "Refresh")
+                        : status == .notDetermined ? t("授权读取", "Allow access") : t("打开设置", "Open Settings"),
+                    "style": "secondary",
+                ]
+                let authTitle = isRevoked
+                    ? t("已关闭工作网络名称复用权", "Work network access disabled")
+                    : t("无法识别工作网络", "Work network unavailable")
+                let authMessage = upgrade
+                    ? t("请更新 AI Bro 后刷新。", "Update AI Bro, then refresh.")
+                    : isRevoked
+                        ? t("你在「AI Bro 设置 → 权限管理」关闭了本插件的 Wi-Fi 名称读取复用权。重新开启后点击刷新即可。",
+                            "Wi-Fi SSID reuse is turned off in AI Bro Settings → Permissions. Re-enable it there, then refresh.")
+                        : t("读取网络名称需要定位权限。无法匹配时不会自动断开 Wi-Fi。",
+                            "Location access is needed to identify the network. No scheduled disconnection occurs without a match.")
+                blocks.append(["type":"callout","id":"wifi-auth","title":authTitle,"message":authMessage,"tone":"warning","action":action])
             }
             let info = schedule.globalPaused ? t("总开关已关闭，单条规则保留原设置。","All schedules are paused. Individual settings are preserved.") :
                 t("定时规则与 Wi-Fi 电源分开控制。","Schedules and Wi-Fi power are controlled separately.")

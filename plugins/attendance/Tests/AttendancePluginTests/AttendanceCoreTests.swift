@@ -50,6 +50,7 @@ private final class StubWifiProbe: WifiStateProbing, @unchecked Sendable {
     private var savedSSIDsCalls: [Bool] = []
     private var setPowerCalls: [Bool] = []
     private var setPowerError: WifiControlError?
+    private var clearErrorCount = 0
 
     init(_ initial: AttendanceWifiStatus = .unavailable) {
         self.status = initial
@@ -61,6 +62,27 @@ private final class StubWifiProbe: WifiStateProbing, @unchecked Sendable {
 
     func setError(_ error: WifiControlError?) {
         lock.withLock { setPowerError = error }
+    }
+
+    func clearLastError() {
+        lock.withLock {
+            clearErrorCount += 1
+            if status.lastError != nil {
+                status = AttendanceWifiStatus(
+                    interfaceName: status.interfaceName,
+                    isPowerOn: status.isPowerOn,
+                    currentSSID: status.currentSSID,
+                    savedSSIDs: status.savedSSIDs,
+                    locationAuthStatus: status.locationAuthStatus,
+                    hasActiveEthernet: status.hasActiveEthernet,
+                    lastError: nil
+                )
+            }
+        }
+    }
+
+    func recordedClearLastErrorCount() -> Int {
+        lock.withLock { clearErrorCount }
     }
 
     func currentStatus() -> AttendanceWifiStatus {
@@ -591,7 +613,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "2.2.3")
+        #expect(hs["pluginVersion"] as? String == "2.3.0")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -726,7 +748,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.2.3")
+        #expect(manifest["version"] as? String == "2.3.0")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
         #expect(replaces == ["com.aibro.plugin.wifi-schedule"])
@@ -735,6 +757,7 @@ struct AttendanceCoreTests {
         #expect(permKinds.contains("system.telemetry"))
         #expect(permKinds.contains("system.wifiSSID"))
         #expect(permKinds.contains("system.networkControl"))
+        #expect(permKinds.contains("system.privilegedHelper"))
         #expect(permKinds.contains("host.notifications"))
         let options = try #require(manifest["optionsSchema"] as? [[String: Any]])
         #expect(options.count == 1) // <= 2 minimal-config Direction A discipline
@@ -3314,6 +3337,354 @@ struct AttendanceCoreTests {
         let menuNoKeys = try #require(recorder.response(for: 12))
         let tooltipNoKeys = try #require(menuNoKeys["tooltip"] as? String)
         #expect(!tooltipNoKeys.contains("今日敲击"))
+    }
+
+    @Test("v2.3.0 Host v3.2.0: passwordless-first Wi-Fi toggle, host.privileged.run fallback, helperNotInstalled/requiresApproval/-32006 bilingual guidance, and permissions.status recovery")
+    func v230Host320PrivilegedHelperFlowAndBilingualGuidance() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 14, 15, 0, cal: cal)
+
+        final class PrivilegedHostMock: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [(method: String, params: [String: Any])] = []
+            var privilegedReply: [String: Any] = ["ok": true, "reason": "ok", "helperStatus": "authorized"]
+            var helperPermissionEntry: [String: Any] = ["osStatus": "notInstalled", "grantedByUser": true, "reusable": false]
+
+            func setPrivilegedReply(_ reply: [String: Any]) {
+                lock.withLock { privilegedReply = reply }
+            }
+
+            func setHelperPermission(_ entry: [String: Any]) {
+                lock.withLock { helperPermissionEntry = entry }
+            }
+
+            func call(_ method: String, _ params: [String: Any]) -> [String: Any]? {
+                lock.withLock {
+                    calls.append((method, params))
+                    switch method {
+                    case "host.wifi.status":
+                        return [
+                            "authorizationStatus": "authorized",
+                            "interfaceName": "en0",
+                            "powerOn": true,
+                            "ssid": "Corp-5G",
+                            "savedSSIDs": ["Corp-5G"],
+                        ]
+                    case "host.privileged.run":
+                        return privilegedReply
+                    case "host.permissions.status":
+                        return [
+                            "permissions": [
+                                "system.wifiSSID": ["osStatus": "authorized", "grantedByUser": true, "reusable": true],
+                                "system.privilegedHelper": helperPermissionEntry,
+                            ],
+                        ]
+                    default:
+                        return nil
+                    }
+                }
+            }
+
+            func recordedCalls() -> [(method: String, params: [String: Any])] {
+                lock.withLock { calls }
+            }
+        }
+
+        let host = PrivilegedHostMock()
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(
+            interfaceName: "en0",
+            isPowerOn: true,
+            currentSSID: "Corp-5G",
+            savedSSIDs: ["Corp-5G"],
+            locationAuthStatus: .authorized
+        ))
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            hostCaller: { host.call($0, $1) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+
+        let v320Caps = [
+            "host.wifi", "host.schedule", "host.permissions", "host.privilegedHelper",
+            "ui.visual", "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.heatmap",
+        ]
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": v320Caps],
+        ], now: now)
+
+        // 1. Passwordless path succeeds natively -> NEVER invokes `host.privileged.run`!
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
+        #expect(host.recordedCalls().filter { $0.method == "host.privileged.run" }.isEmpty)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "wifi-on"]], now: now)
+        #expect(host.recordedCalls().filter { $0.method == "host.privileged.run" }.isEmpty)
+
+        // 2. macOS locks Wi-Fi power (`authorizationRequired`) -> delegates to `host.privileged.run("wifi.power.set")`
+        //    Case A: `helperNotInstalled` (zh-Hans & en)
+        wifiProbe.set(AttendanceWifiStatus(
+            interfaceName: "en0",
+            isPowerOn: true,
+            currentSSID: "Corp-5G",
+            savedSSIDs: ["Corp-5G"],
+            locationAuthStatus: .authorized,
+            lastError: .authorizationRequired("locked")
+        ))
+        wifiProbe.setError(.authorizationRequired("locked"))
+        host.setPrivilegedReply(["ok": false, "reason": "helperNotInstalled", "helperStatus": "notInstalled"])
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
+        let privCalls = host.recordedCalls().filter { $0.method == "host.privileged.run" }
+        #expect(privCalls.count == 1)
+        #expect(privCalls[0].params["action"] as? String == "wifi.power.set")
+        #expect(privCalls[0].params["interfaceName"] as? String == "en0")
+        #expect(privCalls[0].params["enabled"] as? Bool == false)
+
+        let pageNotInstalledZH = try #require(recorder.response(for: 4))
+        let notInstalledZHJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageNotInstalledZH), as: UTF8.self)
+        #expect(notInstalledZHJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(notInstalledZHJSON.contains("基座特权助手"))
+        #expect(notInstalledZHJSON.contains("wifi-schedule-hardware-error"))
+
+        server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "en"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "page.render", "params": [:]], now: now)
+        let pageNotInstalledEN = try #require(recorder.response(for: 5))
+        let notInstalledENJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageNotInstalledEN), as: UTF8.self)
+        #expect(notInstalledENJSON.contains("AI Bro Settings → Permissions"))
+        #expect(notInstalledENJSON.contains("Host Privileged Helper"))
+
+        //    Case B: `requiresApproval` & `helperRequiresApproval` (both strings supported cleanly in zh & en)
+        server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "zh-Hans"]], now: now)
+        host.setPrivilegedReply(["ok": false, "reason": "requiresApproval", "helperStatus": "requiresApproval"])
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
+        let approvalZHJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 6))), as: UTF8.self)
+        #expect(approvalZHJSON.contains("登录项与扩展"))
+        #expect(approvalZHJSON.contains("AI Bro 设置 → 权限管理"))
+
+        host.setPrivilegedReply(["ok": false, "reason": "helperRequiresApproval", "helperStatus": "requiresApproval"])
+        server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "en"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
+        let approvalENJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 7))), as: UTF8.self)
+        #expect(approvalENJSON.contains("Login Items & Extensions"))
+        #expect(approvalENJSON.contains("AI Bro Settings → Permissions"))
+
+        //    Case C: JSON-RPC `-32006` (user disabled reuse in AI Bro Settings -> Permissions)
+        server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "zh-Hans"]], now: now)
+        host.setPrivilegedReply(["error": ["code": -32006, "message": "Permission disabled by user"]])
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
+        let revokedZHJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 8))), as: UTF8.self)
+        #expect(revokedZHJSON.contains("复用权"))
+        #expect(revokedZHJSON.contains("AI Bro 设置 → 权限管理"))
+
+        server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "en"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "popover.render", "params": [:]], now: now)
+        let revokedPopENJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 9))), as: UTF8.self)
+        #expect(revokedPopENJSON.contains("AI Bro Settings → Permissions"))
+        #expect(revokedPopENJSON.contains("Privileged Helper Reuse Disabled"))
+
+        // 3. Recovery via read-only `host.permissions.status` on `refresh-wifi` (NEVER invokes `host.permissions.request`)
+        host.setHelperPermission(["osStatus": "authorized", "grantedByUser": true, "reusable": true])
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 10, "method": "page.action", "params": ["actionId": "refresh-wifi"]], now: now.addingTimeInterval(30))
+        let clearedPage = try #require(recorder.response(for: 10))
+        let clearedBlocks = try #require(clearedPage["blocks"] as? [[String: Any]])
+        #expect(!clearedBlocks.contains { ($0["id"] as? String) == "wifi-schedule-hardware-error" })
+        #expect(wifiProbe.recordedClearLastErrorCount() >= 1)
+
+        // 4. `host.privileged.run` succeeds -> clears stale probe error and toggles power cleanly with zero error callout
+        host.setPrivilegedReply(["ok": true, "reason": "ok", "helperStatus": "authorized"])
+        let clearsBefore = wifiProbe.recordedClearLastErrorCount()
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 11, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now.addingTimeInterval(40))
+        let okPage = try #require(recorder.response(for: 11))
+        let okBlocks = try #require(okPage["blocks"] as? [[String: Any]])
+        #expect(!okBlocks.contains { ($0["id"] as? String) == "wifi-schedule-hardware-error" })
+        #expect(wifiProbe.recordedClearLastErrorCount() > clearsBefore)
+        #expect(host.recordedCalls().filter { $0.method == "host.permissions.request" || $0.method == "host.wifi.requestAuthorization" }.isEmpty)
+    }
+
+    @Test("v2.3.0 Host v3.2.0: zero background/scheduled auth prompts, -32006 Wi-Fi SSID reuse revoked UI, and explicit page.action authorization only")
+    func v230Host320PermissionsRevokedAndZeroBackgroundAuthPrompts() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 14, 15, 0, cal: cal)
+
+        final class AuthSpyHost: @unchecked Sendable {
+            private let lock = NSLock()
+            var methods: [String] = []
+            var wifiStatusReply: [String: Any] = ["error": ["code": -32006, "message": "User disabled system.wifiSSID"]]
+            var wifiAuthReply: [String: Any] = ["error": ["code": -32006, "message": "User disabled system.wifiSSID"]]
+
+            func call(_ method: String, _ params: [String: Any]) -> [String: Any]? {
+                lock.withLock {
+                    methods.append(method)
+                    switch method {
+                    case "host.wifi.status":
+                        return wifiStatusReply
+                    case "host.wifi.requestAuthorization":
+                        return wifiAuthReply
+                    case "host.permissions.status":
+                        return [
+                            "permissions": [
+                                "system.wifiSSID": ["osStatus": "authorized", "grantedByUser": false, "reusable": false],
+                            ],
+                        ]
+                    case "host.schedule.set":
+                        return ["id": params["id"] as? String ?? ""]
+                    default:
+                        return nil
+                    }
+                }
+            }
+
+            func recordedMethods() -> [String] {
+                lock.withLock { methods }
+            }
+        }
+
+        let host = AuthSpyHost()
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(
+            interfaceName: "en0",
+            isPowerOn: true,
+            currentSSID: nil,
+            savedSSIDs: [],
+            locationAuthStatus: .notDetermined
+        ))
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            hostCaller: { host.call($0, $1) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+
+        let caps = ["host.wifi", "host.schedule", "host.permissions", "host.privilegedHelper", "ui.instrument"]
+        // Cold start + renders + schedule tick + scheduleFired MUST NEVER trigger auth prompts!
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": caps],
+        ], now: now)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 2, "method": "page.action",
+            "params": ["actionId": "edit-company-wifis", "payload": ["values": ["companySSIDs": "Corp-5G"]]],
+        ], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "apply-preset"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.render", "params": [:]], now: now.addingTimeInterval(20))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "popover.render", "params": [:]], now: now.addingTimeInterval(40))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "menubar.render", "params": [:]], now: now.addingTimeInterval(60))
+        server.runScheduleTickSync(now: makeDate(2026, 12, 14, 22, 30, 5, cal: cal))
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "method": "plugin.scheduleFired",
+            "params": ["id": "wifi-next-event", "scheduledFor": "2026-12-14T22:30:00+08:00", "lateBySeconds": 5, "missedSlots": 1, "coalesced": false],
+        ], now: makeDate(2026, 12, 14, 22, 30, 5, cal: cal))
+
+        let backgroundMethods = host.recordedMethods()
+        #expect(!backgroundMethods.contains("host.wifi.requestAuthorization"))
+        #expect(!backgroundMethods.contains("host.permissions.request"))
+        #expect(backgroundMethods.contains("host.wifi.status"))
+
+        // Popover shows `-32006` revoked guidance with `refresh-wifi` (NOT `request-wifi-auth`!)
+        let pop = try #require(recorder.response(for: 5))
+        let popJSON = String(decoding: try JSONSerialization.data(withJSONObject: pop), as: UTF8.self)
+        #expect(popJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(popJSON.contains("refresh-wifi"))
+        #expect(!popJSON.contains("request-wifi-auth"))
+
+        // Main window Wi-Fi instrument tab also renders clear revoked guidance
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.action", "params": ["actionId": "work-tab-wifi"]], now: now.addingTimeInterval(70))
+        let wifiTabJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 7))), as: UTF8.self)
+        #expect(wifiTabJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(!wifiTabJSON.contains("request-wifi-auth"))
+
+        // Explicit user `page.action` `"request-wifi-auth"` IS permitted to call `host.wifi.requestAuthorization`
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "page.action", "params": ["actionId": "request-wifi-auth"]], now: now.addingTimeInterval(80))
+        #expect(host.recordedMethods().contains("host.wifi.requestAuthorization"))
+        let explicitBannerJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 8))), as: UTF8.self)
+        #expect(explicitBannerJSON.contains("AI Bro 设置 → 权限管理"))
+    }
+
+    @Test("v2.3.0 legacy Host (< 3.2.0): graceful degradation without host.privilegedHelper or host.permissions")
+    func v230LegacyHostGracefulDegradation() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 14, 15, 0, cal: cal)
+
+        final class LegacyHostMock: @unchecked Sendable {
+            private let lock = NSLock()
+            var methods: [String] = []
+
+            func call(_ method: String, _ params: [String: Any]) -> [String: Any]? {
+                lock.withLock {
+                    methods.append(method)
+                    if method == "host.wifi.status" {
+                        return [
+                            "authorizationStatus": "authorized",
+                            "interfaceName": "en0",
+                            "powerOn": true,
+                            "ssid": "Corp-5G",
+                            "savedSSIDs": ["Corp-5G"],
+                        ]
+                    }
+                    return nil
+                }
+            }
+
+            func recordedMethods() -> [String] {
+                lock.withLock { methods }
+            }
+        }
+
+        let host = LegacyHostMock()
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(
+            interfaceName: "en0",
+            isPowerOn: true,
+            currentSSID: "Corp-5G",
+            savedSSIDs: ["Corp-5G"],
+            locationAuthStatus: .authorized
+        ))
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) },
+            hostCaller: { host.call($0, $1) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+
+        // Legacy v2.8 / v3.0 host: NO `host.privilegedHelper`, NO `host.permissions`
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": ["host.wifi", "ui.visual"]],
+        ], now: now)
+
+        // Normal passwordless toggle still works seamlessly
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
+        #expect(wifiProbe.recordedSetPowerCalls() == [false])
+
+        // Locked Wi-Fi power gracefully keeps `.authorizationRequired` without calling any v3.2.0 RPCs
+        wifiProbe.setError(.authorizationRequired("System Settings lock"))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "wifi-on"]], now: now)
+        let methods = host.recordedMethods()
+        #expect(!methods.contains("host.privileged.run"))
+        #expect(!methods.contains("host.permissions.status"))
+        #expect(!methods.contains("host.permissions.request"))
+        let errPageJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 3))), as: UTF8.self)
+        #expect(errPageJSON.contains("系统已锁定 Wi-Fi 开关权限"))
+        #expect(errPageJSON.contains("wifi-schedule-hardware-error"))
     }
 }
 

@@ -648,7 +648,7 @@ public final class AttendanceServer: @unchecked Sendable {
         case "refresh-wifi":
             sampleLiveScreen(now: now, shouldPush: false, refreshWifi: true, forceWifiRefresh: true)
             evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
-            pushUpdates(now: now, target: "popover")
+            pushUpdates(now: now, target: "all")
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "edit-workdays":
@@ -1080,6 +1080,15 @@ public final class AttendanceServer: @unchecked Sendable {
                     ),
                     tone: "warning"
                 )
+            case .permissionRevokedByHost:
+                banner = StatusBanner(
+                    title: locale.t("请在 AI Bro 设置开启 Wi-Fi 名称权限", "Enable Wi-Fi Access in AI Bro Settings"),
+                    message: locale.t(
+                        "你在「AI Bro 设置 → 权限管理」关闭了本插件的 Wi-Fi 名称读取复用权。重新开启后返回点击刷新即可。",
+                        "Wi-Fi SSID reuse is disabled for this plugin in AI Bro Settings → Permissions. Re-enable it there, then refresh."
+                    ),
+                    tone: "warning"
+                )
             }
             return locale
         }
@@ -1149,9 +1158,89 @@ public final class AttendanceServer: @unchecked Sendable {
         rearmScheduleAndRespond(now: now, requestID: requestID)
     }
 
+    /// Validates a Wi-Fi BSD interface name against the Host `host.privileged.run` `en0`–`en99` allowlist.
+    private static func sanitizedPrivilegedInterfaceName(_ raw: String?) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.hasPrefix("en") else {
+            return "en0"
+        }
+        let suffix = trimmed.dropFirst(2)
+        guard !suffix.isEmpty, suffix.count <= 2, suffix.allSatisfy(\.isNumber) else {
+            return "en0"
+        }
+        return trimmed
+    }
+
+    /// Attempts passwordless CoreWLAN/networksetup Wi-Fi power toggle first; only when macOS locks
+    /// Wi-Fi power (`authorizationRequired`) and the Host advertises `host.privilegedHelper` does it
+    /// delegate to the single Host-owned privileged helper via `host.privileged.run` (never prompts
+    /// for an administrator password from the plugin process).
+    private func setWifiPowerWithHostFallback(_ enable: Bool) -> Result<AttendanceWifiStatus, WifiControlError> {
+        let primary = wifiProbe.setPower(enable)
+        guard case let .failure(.authorizationRequired(rawDetail)) = primary else {
+            return primary
+        }
+        let (supportsHelper, cachedIface) = stateLock.withLock {
+            (hostCapabilities.hostPrivilegedHelper, wifiHardwareStatus.interfaceName)
+        }
+        guard supportsHelper else {
+            return primary
+        }
+        let rawIface = cachedIface ?? wifiProbe.currentStatus(includeSavedSSIDs: false).interfaceName
+        let ifaceName = Self.sanitizedPrivilegedInterfaceName(rawIface)
+        let reply = callHostReplySync(
+            method: "host.privileged.run",
+            params: [
+                "action": "wifi.power.set",
+                "interfaceName": ifaceName,
+                "enabled": enable,
+            ],
+            timeoutSeconds: 5.0
+        )
+        switch reply {
+        case let .result(hostResult):
+            if (hostResult["ok"] as? Bool) == true {
+                wifiProbe.clearLastError()
+                let refreshed = wifiProbe.currentStatus(includeSavedSSIDs: false)
+                return .success(
+                    AttendanceWifiStatus(
+                        interfaceName: refreshed.interfaceName ?? ifaceName,
+                        isPowerOn: enable,
+                        currentSSID: enable ? refreshed.currentSSID : nil,
+                        savedSSIDs: refreshed.savedSSIDs,
+                        locationAuthStatus: refreshed.locationAuthStatus,
+                        hasActiveEthernet: refreshed.hasActiveEthernet,
+                        lastError: nil
+                    )
+                )
+            }
+            let reason = (hostResult["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let helperStatus = (hostResult["helperStatus"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if reason == "helperNotInstalled" || reason == "notInstalled" || helperStatus == "notInstalled" {
+                return .failure(.privilegedHelperNotInstalled)
+            }
+            if reason == "helperRequiresApproval" || reason == "requiresApproval" || helperStatus == "requiresApproval" {
+                return .failure(.privilegedHelperRequiresApproval)
+            }
+            if reason == "permissionRevoked" || reason == "permissionDeniedByUser" {
+                return .failure(.privilegedHelperPermissionRevoked)
+            }
+            return .failure(.authorizationRequired(reason.isEmpty ? rawDetail : reason))
+
+        case let .rpcError(code, message):
+            if code == -32006 {
+                return .failure(.privilegedHelperPermissionRevoked)
+            }
+            return .failure(.authorizationRequired(message.isEmpty ? rawDetail : message))
+
+        case .unavailable:
+            return primary
+        }
+    }
+
     private func handleManualWifiToggle(enable: Bool, requestID: Any?, now: Date) {
         let action: WifiActionKind = enable ? .turnOn : .turnOff
-        let result = wifiProbe.setPower(enable)
+        let result = setWifiPowerWithHostFallback(enable)
 
         let (loc, errOpt) = stateLock.withLock { () -> (AttendanceLocale, WifiControlError?) in
             syncCalendarRolloverLocked(now: now)
@@ -1182,10 +1271,7 @@ public final class AttendanceServer: @unchecked Sendable {
                     hasActiveEthernet: wifiHardwareStatus.hasActiveEthernet,
                     lastError: err
                 )
-                let outcome: WifiLogOutcome = {
-                    if case .authorizationRequired = err { return .failedPermission }
-                    return .failedError
-                }()
+                let outcome: WifiLogOutcome = err.isPermissionError ? .failedPermission : .failedError
                 store.appendWifiLog(
                     WifiExecutionLogEntry(
                         timestamp: now,
@@ -1572,7 +1658,7 @@ public final class AttendanceServer: @unchecked Sendable {
             return
         }
 
-        let result = wifiProbe.setPower(targetOn)
+        let result = setWifiPowerWithHostFallback(targetOn)
         switch result {
         case let .success(updatedStatus):
             stateLock.withLock {
@@ -1630,10 +1716,7 @@ public final class AttendanceServer: @unchecked Sendable {
             }
 
         case let .failure(err):
-            let outcome: WifiLogOutcome = {
-                if case .authorizationRequired = err { return .failedPermission }
-                return .failedError
-            }()
+            let outcome: WifiLogOutcome = err.isPermissionError ? .failedPermission : .failedError
             stateLock.withLock {
                 wifiHardwareStatus = AttendanceWifiStatus(
                     interfaceName: wifiHardwareStatus.interfaceName,
@@ -1742,11 +1825,18 @@ public final class AttendanceServer: @unchecked Sendable {
         allowAsyncSWR: Bool = false,
         now: Date = .now
     ) {
-        let (supportsHost, isFresh, isScoped, hasScheduleRules, canUseAsyncSWR): (Bool, Bool, Bool, Bool, Bool) = stateLock.withLock {
+        let (supportsHost, supportsHostPermissions, isFresh, isScoped, hasScheduleRules, canUseAsyncSWR): (Bool, Bool, Bool, Bool, Bool, Bool) = stateLock.withLock {
             let elapsed = now.timeIntervalSince(lastWifiRefreshAt)
             let fresh = !requestAuthorization && !force && elapsed >= 0 && elapsed < ttlSeconds
             let swr = allowAsyncSWR && enableTimers && hasCompletedInitialWifiRefresh && !requestAuthorization && !force
-            return (hostCapabilities.hostWifi, fresh, store.isOfficeWifiScoped, !store.wifiSchedule.rules.isEmpty, swr)
+            return (
+                hostCapabilities.hostWifi,
+                hostCapabilities.hostPermissions,
+                fresh,
+                store.isOfficeWifiScoped,
+                !store.wifiSchedule.rules.isEmpty,
+                swr
+            )
         }
         guard !isFresh else { return }
         if skipHostRPCIfUnscoped && !isScoped && !hasScheduleRules && !requestAuthorization && !force {
@@ -1766,6 +1856,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 guard let self else { return }
                 let changed = self.performWifiStatusFetch(
                     supportsHost: supportsHost,
+                    supportsHostPermissions: supportsHostPermissions,
                     requestAuthorization: false,
                     force: false,
                     includeSavedSSIDs: includeSavedSSIDs,
@@ -1786,6 +1877,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
         _ = performWifiStatusFetch(
             supportsHost: supportsHost,
+            supportsHostPermissions: supportsHostPermissions,
             requestAuthorization: requestAuthorization,
             force: force,
             includeSavedSSIDs: includeSavedSSIDs,
@@ -1798,6 +1890,7 @@ public final class AttendanceServer: @unchecked Sendable {
     @discardableResult
     private func performWifiStatusFetch(
         supportsHost: Bool,
+        supportsHostPermissions: Bool,
         requestAuthorization: Bool,
         force: Bool,
         includeSavedSSIDs: Bool,
@@ -1807,29 +1900,107 @@ public final class AttendanceServer: @unchecked Sendable {
     ) -> Bool {
         let base = wifiProbe.currentStatus(includeSavedSSIDs: includeSavedSSIDs)
         let shouldCallHostRPC = supportsHost && (!skipHostRPCIfUnscoped || isScoped || requestAuthorization || force)
-        let merged: AttendanceWifiStatus
-        if shouldCallHostRPC,
-           let hostResult = callHostSync(
-               method: requestAuthorization ? "host.wifi.requestAuthorization" : "host.wifi.status",
-               params: [:]
-           ) {
-            let hostAuth = AttendanceWifiAuthStatus(rawHostValue: hostResult["authorizationStatus"] as? String)
-            let hostSSID = AttendanceWifiSSIDMatcher.normalize(hostResult["ssid"] as? String)
-            let hostSaved = (hostResult["savedSSIDs"] as? [String]) ?? base.savedSSIDs
-            let hostIface = (hostResult["interfaceName"] as? String) ?? base.interfaceName
-            let hostPower = (hostResult["powerOn"] as? Bool) ?? base.isPowerOn
-
-            merged = AttendanceWifiStatus(
-                interfaceName: hostIface,
-                isPowerOn: hostPower,
-                currentSSID: hostSSID ?? base.currentSSID,
-                savedSSIDs: hostSaved.isEmpty ? base.savedSSIDs : hostSaved,
-                locationAuthStatus: (hostSSID != nil || base.currentSSID != nil) ? .authorized : hostAuth,
-                hasActiveEthernet: base.hasActiveEthernet,
-                lastError: base.lastError
+        var merged: AttendanceWifiStatus
+        if shouldCallHostRPC {
+            let reply = callHostReplySync(
+                method: requestAuthorization ? "host.wifi.requestAuthorization" : "host.wifi.status",
+                params: [:]
             )
+            switch reply {
+            case let .result(hostResult):
+                let hostAuth = AttendanceWifiAuthStatus(rawHostValue: hostResult["authorizationStatus"] as? String)
+                let hostSSID = AttendanceWifiSSIDMatcher.normalize(hostResult["ssid"] as? String)
+                let hostSaved = (hostResult["savedSSIDs"] as? [String]) ?? base.savedSSIDs
+                let hostIface = (hostResult["interfaceName"] as? String) ?? base.interfaceName
+                let hostPower = (hostResult["powerOn"] as? Bool) ?? base.isPowerOn
+
+                merged = AttendanceWifiStatus(
+                    interfaceName: hostIface,
+                    isPowerOn: hostPower,
+                    currentSSID: hostSSID ?? base.currentSSID,
+                    savedSSIDs: hostSaved.isEmpty ? base.savedSSIDs : hostSaved,
+                    locationAuthStatus: (hostSSID != nil || base.currentSSID != nil) ? .authorized : hostAuth,
+                    hasActiveEthernet: base.hasActiveEthernet,
+                    lastError: base.lastError
+                )
+            case let .rpcError(code, _) where code == -32006:
+                merged = AttendanceWifiStatus(
+                    interfaceName: base.interfaceName,
+                    isPowerOn: base.isPowerOn,
+                    currentSSID: nil,
+                    savedSSIDs: base.savedSSIDs,
+                    locationAuthStatus: .permissionRevokedByHost,
+                    hasActiveEthernet: base.hasActiveEthernet,
+                    lastError: base.lastError
+                )
+            case .rpcError, .unavailable:
+                merged = applyHostWifiCapabilityFallback(base, supportsHostWifi: supportsHost)
+            }
+        } else if !supportsHost && supportsHostPermissions && requestAuthorization {
+            // Explicit user `page.action` fallback when Host advertises `host.permissions` without `host.wifi`.
+            let reqReply = callHostReplySync(
+                method: "host.permissions.request",
+                params: ["permission": "system.wifiSSID"]
+            )
+            if case let .rpcError(code, _) = reqReply, code == -32006 {
+                merged = AttendanceWifiStatus(
+                    interfaceName: base.interfaceName,
+                    isPowerOn: base.isPowerOn,
+                    currentSSID: nil,
+                    savedSSIDs: base.savedSSIDs,
+                    locationAuthStatus: .permissionRevokedByHost,
+                    hasActiveEthernet: base.hasActiveEthernet,
+                    lastError: base.lastError
+                )
+            } else {
+                merged = applyHostWifiCapabilityFallback(base, supportsHostWifi: supportsHost)
+            }
         } else {
             merged = applyHostWifiCapabilityFallback(base, supportsHostWifi: supportsHost)
+        }
+
+        // Read-only `host.permissions.status` sync (NEVER calls `host.permissions.request` here):
+        // reconciles user-disabled reuse toggles and clears resolved Host Privileged Helper errors on retry/refresh.
+        let existingError = stateLock.withLock { wifiHardwareStatus.lastError }
+        var helperErrorOverride: WifiControlError?? = nil
+        let shouldQueryPermissionStatus = supportsHostPermissions && (
+            existingError?.isPrivilegedHelperError == true
+                || (force && merged.locationAuthStatus != .authorized)
+                || merged.locationAuthStatus == .permissionRevokedByHost
+        )
+        if shouldQueryPermissionStatus,
+           case let .result(permResult) = callHostReplySync(method: "host.permissions.status", params: [:]),
+           let perms = permResult["permissions"] as? [String: Any] {
+            if let wifiPerm = perms["system.wifiSSID"] as? [String: Any] {
+                let granted = (wifiPerm["grantedByUser"] as? Bool) ?? true
+                if !granted {
+                    merged = AttendanceWifiStatus(
+                        interfaceName: merged.interfaceName,
+                        isPowerOn: merged.isPowerOn,
+                        currentSSID: nil,
+                        savedSSIDs: merged.savedSSIDs,
+                        locationAuthStatus: .permissionRevokedByHost,
+                        hasActiveEthernet: merged.hasActiveEthernet,
+                        lastError: merged.lastError
+                    )
+                }
+            }
+            if existingError?.isPrivilegedHelperError == true,
+               let helperPerm = perms["system.privilegedHelper"] as? [String: Any] {
+                let osStatus = (helperPerm["osStatus"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let granted = (helperPerm["grantedByUser"] as? Bool) ?? true
+                let reusable = (helperPerm["reusable"] as? Bool) ?? false
+                if !granted {
+                    helperErrorOverride = .some(.privilegedHelperPermissionRevoked)
+                } else if reusable && osStatus == "authorized" {
+                    wifiProbe.clearLastError()
+                    helperErrorOverride = .some(nil)
+                } else if osStatus == "requiresApproval" || osStatus == "helperRequiresApproval" {
+                    helperErrorOverride = .some(.privilegedHelperRequiresApproval)
+                } else if osStatus == "notInstalled" || osStatus == "notDetermined" || osStatus == "helperNotInstalled" {
+                    helperErrorOverride = .some(.privilegedHelperNotInstalled)
+                }
+            }
         }
 
         return stateLock.withLock {
@@ -1837,19 +2008,23 @@ public final class AttendanceServer: @unchecked Sendable {
             if hasCompletedInitialWifiRefresh && merged.isPowerOn && !wifiHardwareStatus.isPowerOn {
                 store.clearPendingAllowedWifiDisconnect()
             }
-            if merged.lastError == nil, wifiHardwareStatus.lastError != nil, merged.isPowerOn == wifiHardwareStatus.isPowerOn {
-                wifiHardwareStatus = AttendanceWifiStatus(
-                    interfaceName: merged.interfaceName,
-                    isPowerOn: merged.isPowerOn,
-                    currentSSID: merged.currentSSID,
-                    savedSSIDs: merged.savedSSIDs,
-                    locationAuthStatus: merged.locationAuthStatus,
-                    hasActiveEthernet: merged.hasActiveEthernet,
-                    lastError: wifiHardwareStatus.lastError
-                )
+            let resolvedError: WifiControlError?
+            if let override = helperErrorOverride {
+                resolvedError = override
+            } else if merged.lastError == nil, wifiHardwareStatus.lastError != nil, merged.isPowerOn == wifiHardwareStatus.isPowerOn {
+                resolvedError = wifiHardwareStatus.lastError
             } else {
-                wifiHardwareStatus = merged
+                resolvedError = merged.lastError
             }
+            wifiHardwareStatus = AttendanceWifiStatus(
+                interfaceName: merged.interfaceName,
+                isPowerOn: merged.isPowerOn,
+                currentSSID: merged.currentSSID,
+                savedSSIDs: merged.savedSSIDs,
+                locationAuthStatus: merged.locationAuthStatus,
+                hasActiveEthernet: merged.hasActiveEthernet,
+                lastError: resolvedError
+            )
             hasCompletedInitialWifiRefresh = true
             lastWifiRefreshAt = now
             return wifiHardwareStatus != previous
@@ -2199,12 +2374,25 @@ public final class AttendanceServer: @unchecked Sendable {
     // MARK: - Bidirectional Plugin -> Host RPC
 
     private func callHostSync(method: String, params: [String: Any], timeoutSeconds: TimeInterval = 2.5) -> [String: Any]? {
+        if case let .result(res) = callHostReplySync(method: method, params: params, timeoutSeconds: timeoutSeconds) {
+            return res
+        }
+        return nil
+    }
+
+    private func callHostReplySync(method: String, params: [String: Any], timeoutSeconds: TimeInterval = 2.5) -> HostRPCReply {
         if let customHostCaller {
-            return customHostCaller(method, params)
+            guard let raw = customHostCaller(method, params) else {
+                return .unavailable
+            }
+            if let errDict = raw["error"] as? [String: Any], let code = errDict["code"] as? Int {
+                return .rpcError(code: code, message: (errDict["message"] as? String) ?? "")
+            }
+            return .result(raw)
         }
         // In unit tests with customWriter (no stdin loop), do not block on stdio.
         if customWriter != nil {
-            return nil
+            return .unavailable
         }
 
         let reqID: String = hostCallLock.withLock {
@@ -2227,8 +2415,8 @@ public final class AttendanceServer: @unchecked Sendable {
         hostCallLock.withLock {
             _ = pendingHostCalls.removeValue(forKey: reqID)
         }
-        guard waited == .success else { return nil }
-        return pending.result()
+        guard waited == .success else { return .unavailable }
+        return pending.reply()
     }
 
     private func resolvePendingHostCall(id: Any, envelope: [String: Any]) {
@@ -2242,7 +2430,13 @@ public final class AttendanceServer: @unchecked Sendable {
         }
         let pending = hostCallLock.withLock { pendingHostCalls.removeValue(forKey: key) }
         guard let pending else { return }
-        pending.complete(result: envelope["result"] as? [String: Any])
+        if let errDict = envelope["error"] as? [String: Any], let code = errDict["code"] as? Int {
+            pending.complete(reply: .rpcError(code: code, message: (errDict["message"] as? String) ?? ""))
+        } else if let result = envelope["result"] as? [String: Any] {
+            pending.complete(reply: .result(result))
+        } else {
+            pending.complete(reply: .unavailable)
+        }
     }
 
     private func cancelAllPendingHostCalls() {
@@ -2252,7 +2446,7 @@ public final class AttendanceServer: @unchecked Sendable {
             return values
         }
         for item in all {
-            item.complete(result: nil)
+            item.complete(reply: .unavailable)
         }
     }
 
@@ -2310,17 +2504,23 @@ public final class AttendanceServer: @unchecked Sendable {
     }
 }
 
+private enum HostRPCReply: @unchecked Sendable {
+    case result([String: Any])
+    case rpcError(code: Int, message: String)
+    case unavailable
+}
+
 private final class PendingAttendanceHostReply: @unchecked Sendable {
     let semaphore = DispatchSemaphore(value: 0)
     private let lock = NSLock()
-    private var payload: [String: Any]?
+    private var payload: HostRPCReply = .unavailable
 
-    func complete(result: [String: Any]?) {
-        lock.withLock { payload = result }
+    func complete(reply: HostRPCReply) {
+        lock.withLock { payload = reply }
         semaphore.signal()
     }
 
-    func result() -> [String: Any]? {
+    func reply() -> HostRPCReply {
         lock.withLock { payload }
     }
 }

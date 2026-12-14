@@ -24,6 +24,8 @@ public enum AttendanceLocale: String, Sendable, Equatable {
 public struct AttendanceHostCapabilities: Equatable, Sendable {
     public var hostWifi: Bool
     public var hostSchedule: Bool
+    public var hostPrivilegedHelper: Bool
+    public var hostPermissions: Bool
     public var filePicker: Bool
     public var visual: Bool
     public var activityState: Bool
@@ -36,6 +38,8 @@ public struct AttendanceHostCapabilities: Equatable, Sendable {
     public init(
         hostWifi: Bool = false,
         hostSchedule: Bool = false,
+        hostPrivilegedHelper: Bool = false,
+        hostPermissions: Bool = false,
         filePicker: Bool = false,
         visual: Bool = false,
         activityState: Bool = false,
@@ -46,6 +50,8 @@ public struct AttendanceHostCapabilities: Equatable, Sendable {
     ) {
         self.hostWifi = hostWifi
         self.hostSchedule = hostSchedule
+        self.hostPrivilegedHelper = hostPrivilegedHelper
+        self.hostPermissions = hostPermissions
         self.filePicker = filePicker
         self.visual = visual
         self.activityState = activityState
@@ -59,6 +65,8 @@ public struct AttendanceHostCapabilities: Equatable, Sendable {
         let set = Set(capabilityNames)
         self.hostWifi = set.contains("host.wifi")
         self.hostSchedule = set.contains("host.schedule")
+        self.hostPrivilegedHelper = set.contains("host.privilegedHelper")
+        self.hostPermissions = set.contains("host.permissions")
         self.filePicker = set.contains("ui.filePicker")
         self.visual = set.contains("ui.visual")
         self.activityState = set.contains("ui.activityState")
