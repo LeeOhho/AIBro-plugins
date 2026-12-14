@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T03:07:41Z",
+  "updatedAt": "2026-12-14T03:08:09Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -291,15 +291,15 @@
       "id": "com.aibro.plugin.custom-triggers",
       "name": "自定义触发",
       "nameEn": "Custom Triggers",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "minHostVersion": "1.2.4",
       "summary": "把常用动作放在手边，也能按时间触发。",
       "summaryEn": "Keep local actions close at hand. Launch them manually or on a schedule.",
       "icon": "bolt",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/custom-triggers-v1.2.1/custom-triggers-1.2.1-darwin-arm64.tar.gz",
-      "sha256": "82fca28465aa7f5aaf9433edc155e715ebb26dc5abe3d0998e8cad5daf048d0a",
-      "sizeBytes": 409022,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/custom-triggers-v1.2.2/custom-triggers-1.2.2-darwin-arm64.tar.gz",
+      "sha256": "3537120498144e9f69823d6462a6adaf24265e4ce62d16d61ca7d9c34d4f4199",
+      "sizeBytes": 411347,
       "capabilities": [
         "companion",
         "ui.page",
