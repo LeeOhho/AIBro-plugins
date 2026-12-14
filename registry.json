@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T07:26:34Z",
+  "updatedAt": "2026-12-14T07:26:58Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -202,7 +202,7 @@
       "id": "com.aibro.plugin.attendance",
       "name": "工作助手",
       "nameEn": "Work Assistant",
-      "version": "2.2.3",
+      "version": "2.3.0",
       "minHostVersion": "1.2.4",
       "summary": "记录上下班时间，查看出勤节律，管理匿名按键统计和 Wi-Fi 计划。",
       "summaryEn": "Track attendance, review anonymous key counts and manage Wi-Fi schedules.",
@@ -211,9 +211,9 @@
         "com.aibro.plugin.wifi-schedule"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v2.2.3/attendance-2.2.3-darwin-arm64.tar.gz",
-      "sha256": "3f131e2442e21f582735ab7e9c2b57e6ff4787c5088912ad453c9208642e8d53",
-      "sizeBytes": 661701,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v2.3.0/attendance-2.3.0-darwin-arm64.tar.gz",
+      "sha256": "ac6357bcc0b6d7bb48757c86844928e45088eebe91f60b7a6479e0f64a4b7d6a",
+      "sizeBytes": 670441,
       "capabilities": [
         "companion",
         "ui.page",
@@ -241,15 +241,19 @@
         },
         {
           "kind": "system.wifiSSID",
-          "reason": "通过基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表，统一用于在司亮屏/一键补考勤与定时断网范围匹配（需用户主动授予定位服务，绝不记录或上传地理位置）。"
+          "reason": "通过 AI Bro 基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表，用于在司亮屏、一键补卡与定时断网范围匹配（仅在用户主动点击授权时由基座统一申请，绝不记录或上传地理位置）。"
         },
         {
           "kind": "system.networkControl",
-          "reason": "读取本机 Wi-Fi 开关状态，并仅在命中的定时计划或用户手动操作时自动关闭/开启本机 Wi-Fi，不触碰有线网络、不修改代理或密码。"
+          "reason": "优先免密读取与切换本机 Wi-Fi 开关状态（仅在命中的定时计划或用户手动操作时执行），不触碰有线网络、不修改代理或密码。"
+        },
+        {
+          "kind": "system.privilegedHelper",
+          "reason": "仅当 macOS 锁定 Wi-Fi 开关且常规免密路径受限时，按白名单复用 AI Bro 基座特权助手免密切换 Wi-Fi 电源（插件绝不自行弹出管理员密码框）。"
         },
         {
           "kind": "host.notifications",
-          "reason": "在即将自动断网前推送预警，并在自动开关 Wi-Fi 后发送低频桌面提醒。"
+          "reason": "通过 AI Bro 基座统一发送断网前 1 分钟预警与自动开关 Wi-Fi 后的低频桌面提醒。"
         }
       ]
     },
