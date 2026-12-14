@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.2.2"
+    public static let pluginVersion = "2.2.3"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")
@@ -45,6 +45,7 @@ public enum AttendancePresenter {
         workdays: [Int] = ScheduleWeekdays.defaultWorkdays,
         wifiSchedule: WifiScheduleState = WifiScheduleState(),
         scheduleSnapshot: WifiScheduleSnapshot? = nil,
+        countsKeys: Bool = true,
         locale: AttendanceLocale,
         now: Date = .now,
         calendar: Calendar = .current
@@ -55,6 +56,7 @@ public enum AttendancePresenter {
             workdays: workdays,
             wifiSchedule: wifiSchedule,
             scheduleSnapshot: scheduleSnapshot,
+            countsKeys: countsKeys,
             locale: locale,
             now: now,
             calendar: calendar
@@ -67,6 +69,7 @@ public enum AttendancePresenter {
         workdays: [Int] = ScheduleWeekdays.defaultWorkdays,
         wifiSchedule: WifiScheduleState = WifiScheduleState(),
         scheduleSnapshot: WifiScheduleSnapshot? = nil,
+        countsKeys: Bool = true,
         locale: AttendanceLocale,
         now: Date = .now,
         calendar: Calendar = .current
@@ -167,6 +170,7 @@ public enum AttendancePresenter {
             workdays: workdays,
             wifiSchedule: wifiSchedule,
             scheduleSnapshot: scheduleSnapshot,
+            countsKeys: countsKeys,
             locale: locale,
             now: now,
             calendar: calendar
@@ -198,6 +202,7 @@ public enum AttendancePresenter {
         workdays: [Int],
         wifiSchedule: WifiScheduleState,
         scheduleSnapshot: WifiScheduleSnapshot?,
+        countsKeys: Bool,
         locale: AttendanceLocale,
         now: Date,
         calendar: Calendar
@@ -301,7 +306,7 @@ public enum AttendancePresenter {
             lines.append(locale.t("自定义工作日：\(workSummary)", "Workdays: \(workSummary)"))
         }
 
-        if let keys = today.keystrokes {
+        if countsKeys, let keys = today.keystrokes {
             let formatted = AttendanceTime.formatCount(keys)
             lines.append(locale.t("今日敲击：\(formatted) 次", "Keystrokes: \(formatted)"))
         }
@@ -320,6 +325,7 @@ public enum AttendancePresenter {
         banner: StatusBanner? = nil,
         isBackfilling: Bool = false,
         backfillState: AttendanceActivityState? = nil,
+        countsKeys: Bool = true,
         capabilities: AttendanceHostCapabilities = .v28,
         locale: AttendanceLocale,
         now: Date = .now,
@@ -430,10 +436,12 @@ public enum AttendancePresenter {
             calendar: calendar,
             compact: true
         )
-        let todayKeysCard = todayKeystrokesMetricCard(summary: summary, locale: locale, compact: true)
-        let fourthCard: [String: Any] = wifiSchedule.rules.isEmpty
-            ? averageKeystrokesMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: true)
-            : popoverWifiNextMetricCard(
+        let thirdCard: [String: Any] = countsKeys
+            ? todayKeystrokesMetricCard(summary: summary, locale: locale, compact: true)
+            : monthlyTotalMetricCard(summary: summary, locale: locale)
+        let fourthCard: [String: Any]
+        if !wifiSchedule.rules.isEmpty {
+            fourthCard = popoverWifiNextMetricCard(
                 wifiSchedule: wifiSchedule,
                 hardware: wifiScope.hardware,
                 snapshot: resolvedScheduleSnap,
@@ -441,6 +449,16 @@ public enum AttendancePresenter {
                 now: now,
                 calendar: calendar
             )
+        } else if countsKeys {
+            fourthCard = averageKeystrokesMetricCard(summary: summary, capabilities: capabilities, locale: locale, compact: true)
+        } else {
+            fourthCard = workdaysMetricCard(
+                workdays: workdays,
+                wifiSchedule: wifiSchedule,
+                snapshot: resolvedScheduleSnap,
+                locale: locale
+            )
+        }
 
         var blocks: [[String: Any]] = [
             heroBlock,
@@ -448,7 +466,7 @@ public enum AttendancePresenter {
                 "type": "metrics",
                 "id": "attendance-popover-kpis",
                 "style": "bento",
-                "items": [avgCard, screenCard, todayKeysCard, fourthCard],
+                "items": [avgCard, screenCard, thirdCard, fourthCard],
             ],
         ]
 
@@ -572,7 +590,8 @@ public enum AttendancePresenter {
                         calendar: calendar,
                         includeEditAction: false,
                         allowWash: false,
-                        compactPopover: true
+                        compactPopover: true,
+                        showKeystrokes: countsKeys
                     )
                 },
             ])
@@ -590,6 +609,7 @@ public enum AttendancePresenter {
         return [
             "title": pluginDisplayName(locale: locale),
             "blocks": blocks,
+            "refreshedAt": formatISO8601(now),
         ]
     }
 
@@ -2460,7 +2480,8 @@ public enum AttendancePresenter {
         calendar: Calendar,
         includeEditAction: Bool,
         allowWash: Bool,
-        compactPopover: Bool = false
+        compactPopover: Bool = false,
+        showKeystrokes: Bool = true
     ) -> [String: Any] {
         let dayLabel = AttendanceTime.formatDayLabel(day.date, locale: locale, calendar: calendar)
         let title = day.isToday ? locale.t("\(dayLabel) · 今日", "\(dayLabel) · Today") : dayLabel
@@ -2522,7 +2543,7 @@ public enum AttendancePresenter {
                 : locale.t("无亮屏记录", "No screen log")
         }
         let subtitle: String
-        if let keys = day.keystrokes, keys > 0 {
+        if showKeystrokes, let keys = day.keystrokes, keys > 0 {
             let keysFmt = AttendanceTime.formatCount(keys)
             subtitle = compactPopover
                 ? locale.t("\(baseSubtitle) · \(keysFmt) 击", "\(baseSubtitle) · \(keysFmt)")

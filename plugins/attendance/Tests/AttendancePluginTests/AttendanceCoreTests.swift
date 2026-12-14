@@ -591,7 +591,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "2.2.2")
+        #expect(hs["pluginVersion"] as? String == "2.2.3")
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -726,7 +726,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.2.2")
+        #expect(manifest["version"] as? String == "2.2.3")
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
         #expect(replaces == ["com.aibro.plugin.wifi-schedule"])
@@ -3187,6 +3187,133 @@ struct AttendanceCoreTests {
         let barsKEn = try #require((pageKEn["blocks"] as? [[String: Any]])?.first { ($0["id"] as? String) == "attendance-daily-bars" })
         let scaleKEn = try #require(barsKEn["scale"] as? [String: Any])
         #expect(scaleKEn["unit"] as? String == "k")
+    }
+
+    @Test("v2.2.3 Host v3.0.4: Popover restores one-screen dashboard decoupled from main-window ui.instrument tabs while honoring keyboard privacy")
+    func v223PopoverRestoredAndDecoupledOnInstrumentHost() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 11, 15, 30, cal: cal) // Friday
+        let wifiProbe = StubWifiProbe(AttendanceWifiStatus(
+            interfaceName: "en0",
+            isPowerOn: true,
+            currentSSID: "Corp-5G",
+            savedSSIDs: ["Corp-5G"],
+            locationAuthStatus: .authorized
+        ))
+        let intervals = [
+            // Dec 9 (Wed): blank workday with office screen time -> makes Hero show [补卡 (1)]
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 9, 9, 10, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 9, 18, 40, cal: cal).timeIntervalSince1970
+            ),
+            // Dec 10 (Thu): punched workday
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 10, 9, 0, cal: cal).timeIntervalSince1970,
+                end: makeDate(2026, 12, 10, 18, 30, cal: cal).timeIntervalSince1970
+            ),
+            // Dec 11 (Fri, today): active screen time
+            ScreenOnInterval(
+                start: makeDate(2026, 12, 11, 9, 5, cal: cal).timeIntervalSince1970,
+                end: now.timeIntervalSince1970
+            ),
+        ]
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal,
+            screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(KeyboardCounterReading(totalKeyUpCount: 15_000, bootTimeSeconds: 100)),
+            wifiProbe: wifiProbe,
+            logBackfiller: StubBackfiller(intervals: intervals),
+            writer: { recorder.append($0) },
+            enableTimers: false,
+            installedDateKey: "2026-12-01",
+            now: now
+        )
+
+        // Handshake as AI Bro v3.0.4 (broadcasts `ui.instrument` + all v2.8 visual capabilities)
+        let v304Caps = [
+            "design.hostFirst.v1", "ui.sparkline", "ui.bars", "ui.bentoMetrics", "ui.miniBars",
+            "ui.rings", "ui.compactList", "ui.form", "ui.filePicker", "ui.visual",
+            "ui.activityState", "ui.chartStyles", "ui.chartRawScale", "ui.composition",
+            "ui.heatmap", "ui.instrument", "host.wifi", "host.schedule", "host.locale",
+        ]
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "locale": "zh-Hans", "hostCapabilities": v304Caps],
+        ], now: now)
+        server.runBackfillSync(now: now, fullLookback: true)
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 2, "method": "page.action",
+            "params": ["actionId": "edit-day-2026-12-10", "payload": ["date": "2026-12-10", "values": ["clockIn": "09:00", "clockOut": "18:30"]]],
+        ], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 3, "method": "page.action", "params": ["actionId": "punch"]], now: makeDate(2026, 12, 11, 9, 5, cal: cal))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 4, "method": "page.action", "params": ["actionId": "apply-preset"]], now: now)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "page.action", "params": ["actionId": "dismiss-banner"]], now: now)
+
+        // 1. Main page STILL uses Host v3.0.4 `ui.instrument` workspace (tabs + 16-week calendar)
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "page.render", "params": [:]], now: now)
+        let mainPage = try #require(recorder.response(for: 6))
+        let mainBlocks = try #require(mainPage["blocks"] as? [[String: Any]])
+        #expect(mainBlocks.contains { ($0["type"] as? String) == "instrument" && ($0["id"] as? String) == "attendance-grid" })
+
+        // 2. Popover renders one-screen `popoverDocument` (NO `work-pop-tabs`!), with Hero + [打卡]/[补卡 (1)],
+        //    2x2 Bento (monthly avg, screen with first/last times, keystrokes, next Wi-Fi), recent list, and 28pt Wi-Fi bar!
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "popover.render", "params": [:]], now: now)
+        let pop = try #require(recorder.response(for: 7))
+        let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
+        let popIDs = popBlocks.compactMap { $0["id"] as? String }
+        #expect(!popIDs.contains("work-pop-tabs"))
+        #expect(popIDs.contains("attendance-today-hero"))
+        #expect(popIDs.contains("attendance-popover-kpis"))
+        #expect(popIDs.contains("attendance-popover-recent"))
+        #expect(popIDs.contains("attendance-popover-wifi-actions"))
+        #expect(!containsActionForm(in: pop))
+        #expect(countPrimaryActions(in: pop) == 1)
+        #expect(estimatePopoverHeightPt(popBlocks) <= 460)
+
+        let hero = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-today-hero" })
+        let heroActions = try #require(hero["actions"] as? [[String: Any]])
+        #expect(heroActions.map { $0["id"] as? String } == ["punch", "auto-fill-missing"])
+
+        let kpis = try #require((popBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })?["items"] as? [[String: Any]])
+        #expect(kpis.map { $0["id"] as? String } == ["kpi-monthly-avg", "kpi-today-screen", "kpi-today-keystrokes", "kpi-wifi-next"])
+        let screenDetail = try #require(kpis[1]["detail"] as? String)
+        #expect(screenDetail.contains("09:05"))
+
+        // 3. Switching main-window `work-tab-wifi` does NOT mutate Popover and does NOT emit spurious popover invalidation!
+        recorder.clear()
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "page.action", "params": ["actionId": "work-tab-wifi"]], now: now)
+        let tabInvalidations = recorder.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }
+        #expect(tabInvalidations.isEmpty)
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "popover.render", "params": [:]], now: now)
+        let popAfterTab = try #require(recorder.response(for: 9))
+        let popAfterTabIDs = (popAfterTab["blocks"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
+        #expect(popAfterTabIDs.contains("attendance-today-hero"))
+        #expect(!popAfterTabIDs.contains("network-schedule"))
+
+        // 4. Disabling anonymous keyboard counting via `work-count-keys` invalidates Popover,
+        //    replaces `kpi-today-keystrokes` with `kpi-monthly-total` (maintaining 2x2 symmetry), and omits keystrokes from tooltip!
+        recorder.clear()
+        server.handleMessageSync([
+            "jsonrpc": "2.0", "id": 10, "method": "page.action",
+            "params": ["actionId": "work-count-keys", "payload": ["enabled": false]],
+        ], now: now)
+        let keyInvalidations = recorder.all().filter { ($0["method"] as? String) == "host.ui.invalidate" }
+        #expect(keyInvalidations.count == 1)
+        #expect((keyInvalidations.first?["params"] as? [String: Any])?["target"] as? String == "popover")
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 11, "method": "popover.render", "params": [:]], now: now)
+        let popNoKeys = try #require(recorder.response(for: 11))
+        let popNoKeysBlocks = try #require(popNoKeys["blocks"] as? [[String: Any]])
+        let noKeysKpis = try #require((popNoKeysBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })?["items"] as? [[String: Any]])
+        #expect(noKeysKpis.map { $0["id"] as? String } == ["kpi-monthly-avg", "kpi-today-screen", "kpi-monthly-total", "kpi-wifi-next"])
+        #expect(estimatePopoverHeightPt(popNoKeysBlocks) <= 460)
+
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 12, "method": "menubar.render", "params": [:]], now: now)
+        let menuNoKeys = try #require(recorder.response(for: 12))
+        let tooltipNoKeys = try #require(menuNoKeys["tooltip"] as? String)
+        #expect(!tooltipNoKeys.contains("今日敲击"))
     }
 }
 

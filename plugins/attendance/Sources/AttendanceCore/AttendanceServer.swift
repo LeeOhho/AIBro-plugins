@@ -313,6 +313,7 @@ public final class AttendanceServer: @unchecked Sendable {
                     workdays: store.workdays,
                     wifiSchedule: store.wifiSchedule,
                     scheduleSnapshot: snap,
+                    countsKeys: store.countsKeys,
                     locale: locale,
                     now: now,
                     calendar: store.calendar
@@ -330,11 +331,6 @@ public final class AttendanceServer: @unchecked Sendable {
                     includeFallbackScreens: false
                 )
                 let wifiScope = currentWifiScopeLocked()
-                if hostCapabilities.instruments {
-                    return AttendancePresenter.workDocument(summary, store:store, wifi:wifiScope,
-                        page:workPage == .advanced ? .attendance : workPage,
-                        banner:banner, compact:true, locale:locale, now:now)
-                }
                 let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
                 return AttendancePresenter.popoverDocument(
                     summary: summary,
@@ -345,6 +341,7 @@ public final class AttendanceServer: @unchecked Sendable {
                     banner: banner,
                     isBackfilling: backfillInFlight,
                     backfillState: backfillActivityState,
+                    countsKeys: store.countsKeys,
                     capabilities: hostCapabilities,
                     locale: locale,
                     now: now,
@@ -396,7 +393,6 @@ public final class AttendanceServer: @unchecked Sendable {
                 if target != .advanced { selectedMonth = YearMonth(date:now,calendar:store.calendar) }
             }
             sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
-            sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
             return
         }
         switch actionID {
@@ -407,6 +403,7 @@ public final class AttendanceServer: @unchecked Sendable {
                     stateLock.withLock { _ = store.recordKeyboardSample(baseline, at:now) }
                 }
             }
+            pushUpdates(now: now, target: "popover")
             sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
         case "punch":
             let (outcome, loc) = stateLock.withLock { () -> (PunchOutcome, AttendanceLocale) in
@@ -2168,6 +2165,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 workdays: store.workdays,
                 wifiSchedule: store.wifiSchedule,
                 scheduleSnapshot: scheduleSnap,
+                countsKeys: store.countsKeys,
                 locale: locale,
                 now: now,
                 calendar: store.calendar
