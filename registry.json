@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T03:08:09Z",
+  "updatedAt": "2026-12-14T03:08:24Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -335,15 +335,15 @@
       "id": "com.aibro.plugin.google-translate",
       "name": "谷歌翻译",
       "nameEn": "Google Translate",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "minHostVersion": "2.1.0",
       "summary": "先查离线例句，其他文字可选择发送到 Google 翻译。",
       "summaryEn": "Browse offline examples, or choose to send text to Google Translate.",
       "icon": "character.book.closed",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/google-translate-v1.5.1/google-translate-1.5.1-darwin-arm64.tar.gz",
-      "sha256": "f179bd1f64d2b3176361d266e06cc5413738574e1c25fbf304b14ec1b8d51369",
-      "sizeBytes": 6162,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/google-translate-v1.5.2/google-translate-1.5.2-darwin-arm64.tar.gz",
+      "sha256": "eb139c96d4d4a934a91261d35fdad635d8957cb1de9cc9aca843362956894159",
+      "sizeBytes": 6164,
       "capabilities": [
         "ui.webView"
       ],
