@@ -43,16 +43,8 @@ struct UsageProbeData: Sendable {
 
     private func breakdown(_ summary: UsageDashboardSummary, english: Bool) -> ([[String: Any]], [[String: Any]]) {
         let sources = summary.tools.map(\.source).filter { summary.sourceFilter == nil || $0 == summary.sourceFilter }
-        func symbol(_ source: UsageSource) -> String {
-            switch source {
-            case .codex: "chevron.left.forwardslash.chevron.right"
-            case .claudeCode: "sun.max.fill"
-            case .opencode: "rectangle.split.2x1"
-            default: UsageDeclarativePresenter.toolSymbol(for:source)
-            }
-        }
         let members = sources.map { ["id": $0.rawValue, "title": $0.title,
-                                     "symbol": symbol($0)] }
+                                     "symbol": UsageDeclarativePresenter.toolSymbol(for: $0)] }
         let maxModels = min(64, 512 / max(1, sources.count))
         let grouped = summary.models.count > maxModels
         let models = summary.models.prefix(grouped ? maxModels - 1 : maxModels).map(\.model)
@@ -86,13 +78,39 @@ struct UsageProbeData: Sendable {
         return english ? String(format: "%04d-%02d-%02d", y, m, d) : "\(y)年\(m)月\(d)日"
     }
 
+    private func lifetimeRangeTitle(_ summary: UsageDashboardSummary, buckets: [UsageTrendBucket]) -> String {
+        guard let first = buckets.first, let last = buckets.last else { return "" }
+        switch summary.trendUnit {
+        case .year:
+            return first.label == last.label ? first.label : "\(first.label) – \(last.label)"
+        case .month:
+            let f = calendar.dateComponents([.year, .month], from: first.start)
+            let l = calendar.dateComponents([.year, .month], from: last.start)
+            let fy = f.year ?? 0, fm = f.month ?? 0
+            let ly = l.year ?? 0, lm = l.month ?? 0
+            if fy == ly {
+                return fm == lm ? "\(fy)/\(fm)" : "\(fy)/\(fm) – \(lm)"
+            }
+            return String(format: "%02d/%d – %02d/%d", fy % 100, fm, ly % 100, lm)
+        default:
+            let fy = calendar.component(.year, from: first.start)
+            let ly = calendar.component(.year, from: last.start)
+            let startShort = dateToken(first.start, short: true)
+            let endShort = dateToken(last.start, short: true)
+            if fy == ly {
+                return startShort == endShort ? startShort : "\(startShort) – \(endShort)"
+            }
+            return String(format: "%02d/%@ – %02d/%@", fy % 100, startShort, ly % 100, endShort)
+        }
+    }
+
     func payload(_ summary: UsageDashboardSummary, locale: String) -> [String: Any] {
         let english = locale.hasPrefix("en")
         let buckets = summary.trendBuckets
         let now = summary.generatedAt
         let start = buckets.first?.start ?? now
         let lifetime = summary.window == .allTime
-        let title = lifetime ? "\(buckets.first?.tooltipPrefix ?? "") – \(buckets.last?.tooltipPrefix ?? "")"
+        let title = lifetime ? lifetimeRangeTitle(summary, buckets: buckets)
             : hourly ? dateToken(start, english: english)
             : "\(dateToken(start, short: true)) – \(dateToken(now, short: true))"
         let (dimensions, series) = breakdown(summary, english: english)
@@ -103,7 +121,8 @@ struct UsageProbeData: Sendable {
             let id = "t\(Int(bucket.start.timeIntervalSince1970))"
             let label = hourly ? String(bucket.tooltipPrefix.prefix(5)) : bucket.label
             let tick = bucket.label
-            var interval = hourly || lifetime ? bucket.tooltipPrefix : dateToken(bucket.start, english: english)
+            let usesRawPrefix = hourly || (lifetime && summary.trendUnit != .day)
+            var interval = usesRawPrefix ? bucket.tooltipPrefix : dateToken(bucket.start, english: english)
             if hourly, (labels[bucket.label]?.count ?? 0) > 1 {
                 let minutes = calendar.timeZone.secondsFromGMT(for: bucket.start) / 60
                 interval += String(format: " UTC%+03d:%02d", minutes / 60, abs(minutes % 60))
@@ -120,7 +139,12 @@ struct UsageProbeData: Sendable {
         }
         let periods: [[String: Any]] = UsageDashboardWindow.allCases.map { window in
             let days = String(window.rawValue.dropLast())
-            let text = window == .allTime ? (english ? "All" : "全部") : window == .hours24 ? (english ? "24h" : "24 小时") : (english ? "\(days)d" : "\(days) 天")
+            let text: String
+            switch window {
+            case .hours24: text = english ? "Today" : "今天"
+            case .allTime: text = english ? "All" : "全部"
+            default: text = english ? "\(days)d" : "\(days) 天"
+            }
             return ["id": window == .hours24 ? "probe.day" : "window.\(window.rawValue)",
                     "title": text, "selected": window == summary.window]
         }
@@ -130,11 +154,17 @@ struct UsageProbeData: Sendable {
         case .hour: english ? "Hour" : "小时"
         default: english ? "Day" : "日期"
         }
+        let breakdownTitle: String = switch summary.trendUnit {
+        case .year: english ? "Yearly breakdown" : "年度构成"
+        case .month: english ? "Monthly breakdown" : "单月构成"
+        case .hour: english ? "Hourly breakdown" : "分时构成"
+        default: english ? "Daily breakdown" : "单日构成"
+        }
         var data: [String: Any] = [
             "title": title, "groupID": hourly ? "hour" : summary.window.rawValue,
             "dataRevision": String(summary.dataRevision), "unit": "tokens",
             "scaleTitle": scale,
-            "breakdownTitle": english ? "Usage breakdown" : "用量构成",
+            "breakdownTitle": breakdownTitle,
             "points": points, "series": series, "dimensions": dimensions, "periods": periods
         ]
         data["initialPointID"] = initial ?? points.last(where: { $0["available"] == nil })?["id"]
@@ -161,7 +191,7 @@ struct UsageProbeData: Sendable {
         let toolCount = summary.tools.count
         let modelCount = summary.models.count
         let scopeSub = english
-            ? "\(toolCount)T · \(modelCount)M"
+            ? "\(toolCount) \(toolCount == 1 ? "tool" : "tools") · \(modelCount) \(modelCount == 1 ? "model" : "models")"
             : "\(toolCount) 工具 · \(modelCount) 模型"
         out.append([
             "label": english ? "Requests" : "请求数",
@@ -215,18 +245,27 @@ struct UsageProbeData: Sendable {
             ])
         }
 
-        let inStr = UsageDeclarativePresenter.formatCompactTokens(summary.totalTokens.input)
-        let outStr = UsageDeclarativePresenter.formatCompactTokens(summary.totalTokens.output)
+        let inTotal = max(0, summary.totalTokens.input)
+        let outTotal = max(0, summary.totalTokens.output)
+        let inStr = UsageDeclarativePresenter.formatCompactTokens(inTotal)
+        let outStr = UsageDeclarativePresenter.formatCompactTokens(outTotal)
         var ioItem: [String: Any] = [
             "label": english ? "In / Out" : "输入 / 输出",
             "value": "\(inStr) / \(outStr)",
             "tone": "neutral"
         ]
-        if let delta = UsageDeclarativePresenter.formatPeriodDelta(
+        if inTotal > 0, outTotal > 0 {
+            let ratio = Double(inTotal) / Double(outTotal)
+            let ratioStr = ratio >= 10 ? "\(Int(ratio.rounded())):1" : String(format: "%.1f:1", ratio)
+            ioItem["subtitle"] = english ? "Ratio \(ratioStr)" : "比例 \(ratioStr)"
+        } else if let delta = UsageDeclarativePresenter.formatPeriodDelta(
             current: summary.totalTokens.total,
             previous: summary.previousPeriodTotalTokens
         ) {
             ioItem["subtitle"] = english ? "vs prior \(delta)" : "较上期 \(delta)"
+        } else if let reasoning = summary.totalTokens.reasoning, reasoning > 0 {
+            let rStr = UsageDeclarativePresenter.formatCompactTokens(reasoning)
+            ioItem["subtitle"] = english ? "Reasoning \(rStr)" : "推理 \(rStr)"
         }
         out.append(ioItem)
         return out

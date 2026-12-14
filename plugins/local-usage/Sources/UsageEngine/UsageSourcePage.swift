@@ -12,7 +12,7 @@ extension UsageDeclarativePresenter {
         let names = affected.prefix(2).map { $0.source.title }.joined(separator: en ? ", " : "、")
         let other = affected.count - 2
         if en { return "Partial records · " + names + (other > 0 ? " +\(other)" : "") }
-        return names + (other > 0 ? " 等 \(affected.count) 个来源" : "") + " 的部分记录未核实"
+        return names + (other > 0 ? " 等 \(affected.count) 个来源" : "") + "的部分记录未核实"
     }
 
     public static func sourcePage(_ summary: UsageDashboardSummary, locale: String,
@@ -37,13 +37,30 @@ extension UsageDeclarativePresenter {
                     action("sources.reindex", text("重新索引", "Reindex"), "primary")]] as Wire
             ] as [Wire]]
         }
-        let recorded = Set(summary.tools.filter { $0.tokens.total > 0 }.map(\.source))
-        var attention = [Wire](), active = [Wire](), more = [Wire]()
+        let toolsBySource = Dictionary(uniqueKeysWithValues: summary.tools.map { ($0.source, $0) })
+        func telemetryText(for row: UsageToolGroupRow) -> String {
+            let tokStr = formatCompactTokens(row.tokens.total)
+            let reqStr = en
+                ? (row.requests == 1 ? "1 req" : "\(formatInteger(row.requests)) reqs")
+                : "\(formatInteger(row.requests)) 请求"
+            var parts = [tokStr, reqStr]
+            if !row.models.isEmpty {
+                let modelStr = en
+                    ? (row.models.count == 1 ? "1 model" : "\(row.models.count) models")
+                    : "\(row.models.count) 模型"
+                parts.append(modelStr)
+            }
+            return parts.joined(separator: " · ")
+        }
+        var attention = [Wire]()
+        var activeEntries: [(tokens: Int64, pending: Bool, row: Wire)] = []
+        var more = [Wire]()
         for state in summary.sources {
             let source = state.source
             let name = source.title
             let verb = state.enabled ? "off" : "on"
             let toggle = action("sources.\(verb).\(source.rawValue)", text("采集 \(name) 的用量", "Collect usage for \(name)"))
+            let recordedRow = toolsBySource[source].flatMap { $0.tokens.total > 0 ? $0 : nil }
             var row: Wire = ["id": source.rawValue, "title": name, "systemImage": toolSymbol(for: source),
                              "toggle": toggle, "isOn": state.enabled]
             if !state.enabled {
@@ -64,20 +81,31 @@ extension UsageDeclarativePresenter {
                 } else {
                     detail = text("部分记录未能核实，已保留可读用量。可重新索引。", "Some records could not be verified. Try reindexing.")
                 }
-                row["subtitle"] = detail
+                if let recordedRow {
+                    let prefix = "\(formatCompactTokens(recordedRow.tokens.total)) · " + (en
+                        ? (recordedRow.requests == 1 ? "1 req" : "\(formatInteger(recordedRow.requests)) reqs")
+                        : "\(formatInteger(recordedRow.requests)) 请求")
+                    row["subtitle"] = "\(prefix) · \(detail)"
+                } else {
+                    row["subtitle"] = detail
+                }
                 attention.append(row)
             } else if state.pending == true || state.rebuildingHistory == true {
                 row["subtitle"] = text("正在补齐历史记录", "Reading earlier records")
-                active.append(row)
-            } else if recorded.contains(source) {
-                row["subtitle"] = text("所选时段内有记录", "Records in the selected period")
-                active.append(row)
+                activeEntries.append((recordedRow?.tokens.total ?? 0, true, row))
+            } else if let recordedRow {
+                row["subtitle"] = telemetryText(for: recordedRow)
+                activeEntries.append((recordedRow.tokens.total, false, row))
             } else {
                 row["subtitle"] = state.lastCheckedAt == nil ? text("等待首次采集", "Waiting for first scan")
                     : text("所选时段内暂无记录", "No records in the selected period")
                 more.append(row)
             }
         }
+        let active = activeEntries.sorted { lhs, rhs in
+            if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
+            return lhs.pending && !rhs.pending
+        }.map(\.row)
         var blocks = [Wire]()
         if !attention.isEmpty { blocks.append(section("issues", text("需要检查", "Needs attention"), attention)) }
         if !active.isEmpty { blocks.append(section("active", text("正在采集", "Active sources"), active)) }

@@ -30,10 +30,12 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
     func testOriginalMagnitudeSelectsTheSameUnitForEveryTokenReadout() {
         let fixtures: [(Int64, String, String?)] = [
             (0, "0", nil), (999, "999", nil), (1_000, "1k", "k"), (1_005, "1.01k", "k"),
-            (556_320, "556.32k", "k"), (999_999, "999.99k", "k"), (1_000_000, "1M", "M"),
-            (14_264_228, "14.26M", "M"), (13_707_908, "13.71M", "M"),
-            (999_999_999, "999.99M", "M"), (1_000_000_000, "1B", "B"),
-            (.max, "9223372036.85B", "B")
+            (9_999, "10k", "k"), (10_000, "10k", "k"), (155_570, "156k", "k"),
+            (556_320, "556k", "k"), (999_999, "999k", "k"), (1_000_000, "1M", "M"),
+            (14_264_228, "14.3M", "M"), (13_707_908, "13.7M", "M"),
+            (99_990_000, "100M", "M"), (999_999_999, "999M", "M"),
+            (1_000_000_000, "1B", "B"), (12_340_000_000, "12.3B", "B"),
+            (.max, "9223372037B", "B")
         ]
         for (count, label, unit) in fixtures {
             XCTAssertEqual(UsageDeclarativePresenter.formatCompactTokens(count), label)

@@ -342,9 +342,10 @@ private actor LocalUsageCoordinator {
             || (Calendar.current.dateComponents([.day], from: day, to: today).day ?? 90) >= 90 {
             selectedDay = nil
         }
-        // The menu means the local civil day even when the main page shows
-        // rolling analysis. Older hosts render those totals with legacy blocks.
-        let timeline = usesProbe || (menu && hostCapabilities.contains("ui.linkedProbe"))
+        // Menu bar popover always displays full-period overview telemetry (with local civil day for Today)
+        // so 7d/30d/all immediately show every active tool and model across the entire period.
+        // Main window retains the rotary linkedProbe timeline when active.
+        let timeline = !menu && usesProbe
         let probeDay = timeline ? (window == .hours24 ? selectedDay ?? today : today)
             : (menu && window == .hours24 ? today : nil)
         let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects, probeDay: probeDay)
@@ -429,10 +430,12 @@ private actor LocalUsageCoordinator {
     /// Pre-warms sibling time windows (`24h` / `7d` / `30d` / `90d`) and the 91-day heatmap on the WAL
     /// read-only connection so switching periods or opening the main page hits memory immediately (< 0.1ms).
     private func scheduleSiblingWindowPrewarm() {
-        guard !usesProbe, !isShuttingDown, let reader = dashboardReader else { return }
+        guard !isShuttingDown, let reader = dashboardReader else { return }
         prewarmTask?.cancel()
-        let targets = UsageDashboardWindow.allCases.filter { $0 != activeWindow && $0 != .allTime }
-        let shouldPrewarmHeatmap = resolvedHostCapabilities().supportsHeatmap
+        let targets: [UsageDashboardWindow] = usesProbe
+            ? [.hours24, .days7, .days30].filter { $0 != activeWindow }
+            : UsageDashboardWindow.allCases.filter { $0 != activeWindow && $0 != .allTime }
+        let shouldPrewarmHeatmap = !usesProbe && resolvedHostCapabilities().supportsHeatmap
         let readEpoch = cacheEpoch
         prewarmTask = Task(priority: .utility) { [weak self] in
             // Yield briefly so an immediate post-handshake `page.render` / `popover.render`
@@ -453,23 +456,25 @@ private actor LocalUsageCoordinator {
             for window in targets {
                 if Task.isCancelled { return }
                 guard let self else { return }
-                let alreadyWarm = await self.isSummaryCached(window: window)
-                if alreadyWarm { continue }
                 let now = Date.now
+                let prewarmProbeDay: Date? = (window == .hours24) ? Calendar.current.startOfDay(for: now) : nil
+                let alreadyWarm = await self.isSummaryCached(window: window, probeDay: prewarmProbeDay)
+                if alreadyWarm { continue }
                 if let summary = try? await reader.dashboardSummary(
                     window: window,
                     source: nil,
                     includeProjects: false,
-                    now: now
+                    now: now,
+                    probeDay: prewarmProbeDay
                 ) {
-                    await self.storePrewarmedSummary(summary, for: window, todayKey: Self.localDayKey(for: now), epoch: readEpoch)
+                    await self.storePrewarmedSummary(summary, for: window, probeDay: prewarmProbeDay, todayKey: Self.localDayKey(for: now), epoch: readEpoch)
                 }
             }
         }
     }
 
-    private func isSummaryCached(window: UsageDashboardWindow) -> Bool {
-        let key = SummaryCacheKey(window: window, source: nil, includeProjects: false)
+    private func isSummaryCached(window: UsageDashboardWindow, probeDay: Date? = nil) -> Bool {
+        let key = SummaryCacheKey(window: window, source: nil, includeProjects: false, probeDay: probeDay)
         guard let cached = summaryCache[key] else { return false }
         let now = Date.now
         return isCachedSummaryValid(cached, window: window, liveRevision: nil, now: now, todayKey: Self.localDayKey(for: now))
@@ -481,9 +486,9 @@ private actor LocalUsageCoordinator {
         return cached.localDayKey == Self.localDayKey(for: Date.now)
     }
 
-    private func storePrewarmedSummary(_ summary: UsageDashboardSummary, for window: UsageDashboardWindow, todayKey: String, epoch: Int64) {
+    private func storePrewarmedSummary(_ summary: UsageDashboardSummary, for window: UsageDashboardWindow, probeDay: Date? = nil, todayKey: String, epoch: Int64) {
         guard !isShuttingDown, epoch == cacheEpoch else { return }
-        let key = SummaryCacheKey(window: window, source: nil, includeProjects: false)
+        let key = SummaryCacheKey(window: window, source: nil, includeProjects: false, probeDay: probeDay)
         summaryCache[key] = CachedSummaryEntry(summary: summary, cachedAt: Date.now, revision: summary.dataRevision, localDayKey: todayKey)
     }
 
@@ -916,7 +921,7 @@ private actor LocalUsageCoordinator {
                     supportsRowIndent: caps.supportsRowIndent,
                     scanState: scanState,
                     popoverExpanded: popoverToolsExpanded,
-                    supportsTimeline: hostCapabilities.contains("ui.linkedProbe"),
+                    supportsTimeline: false,
                     capabilities: caps
                 )
                 writer.writeResponse(id: id, result: doc)
@@ -1060,19 +1065,20 @@ private actor LocalUsageCoordinator {
             sourcesView = nil
             showsAnalysis = actionID == "view.analysis"
             windowChanged = true
-        case let id where id.hasPrefix("date.") && usesProbe:
+        case let id where id.hasPrefix("date.") && hostCapabilities.contains("ui.linkedProbe"):
             if let day = UsageDashboardSummary.selectedDay(actionID: id) {
                 selectedDay = Calendar.current.isDateInToday(day) ? nil : day
                 activeWindow = .hours24
                 invalidateSummaryCache()
                 windowChanged = true
             }
-        case "probe.day" where usesProbe, "window.24h", "window.7d", "window.30d", "window.90d", "window.all",
+        case "probe.day" where hostCapabilities.contains("ui.linkedProbe"),
+             "window.24h", "window.7d", "window.30d", "window.90d", "window.all",
              "menu.today", "menu.7d", "menu.30d", "menu.all":
-            if actionID.hasPrefix("menu.") {
-                showsAnalysis = false
-                sourcesView = nil
+            if actionID == "probe.day" || actionID == "menu.today" {
                 selectedDay = nil
+            }
+            if actionID.hasPrefix("menu.") {
                 popoverToolsExpanded = false
             }
             let period = actionID.split(separator: ".").last.map(String.init) ?? ""

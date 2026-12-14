@@ -119,7 +119,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.5.0"
+    public static let pluginVersion = "1.5.1"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -156,19 +156,34 @@ public enum UsageDeclarativePresenter {
 
     // MARK: - Formatting & Normalization
 
-    /// Pick the unit from the original count before rounding. The same label is used everywhere.
+    /// Pick the unit from the original count before rounding. Adaptive precision keeps
+    /// every readout crisp and prevents overflow in narrow 380pt popovers and 980pt cards:
+    /// `< 10` up to 2 decimals, `10..<100` up to 1 decimal, `>= 100` integer (trailing zeros stripped).
     public static func formatCompactTokens(_ count: Int64) -> String {
         let magnitude = max(0, count)
         guard magnitude >= 1_000 else { return String(magnitude) }
         let (divisor, unit): (Int64, String) = magnitude >= 1_000_000_000 ? (1_000_000_000, "B")
             : magnitude >= 1_000_000 ? (1_000_000, "M") : (1_000, "k")
-        // Divide first so even Int64.max fits, without loss from floating point conversion.
-        var centi = magnitude / divisor * 100 + ((magnitude % divisor) * 100 + divisor / 2) / divisor
-        if divisor < 1_000_000_000 { centi = min(centi, 99_999) }
-        let fraction = centi % 100
-        let digits = fraction == 0 ? "" : fraction % 10 == 0 ? ".\(fraction / 10)"
-            : fraction < 10 ? ".0\(fraction)" : ".\(fraction)"
-        return "\(centi / 100)\(digits)\(unit)"
+        let whole = magnitude / divisor
+        let rem = magnitude % divisor
+        if whole >= 100 {
+            let rounded = whole + (rem >= divisor / 2 ? 1 : 0)
+            let clamped = divisor < 1_000_000_000 ? min(rounded, 999) : rounded
+            return "\(clamped)\(unit)"
+        } else if whole >= 10 {
+            let tenths = whole * 10 + (rem * 10 + divisor / 2) / divisor
+            if tenths >= 1_000 { return "100\(unit)" }
+            let fraction = tenths % 10
+            return fraction == 0 ? "\(tenths / 10)\(unit)" : "\(tenths / 10).\(fraction)\(unit)"
+        } else {
+            // Divide first so even large values never lose precision to floating-point rounding.
+            let centi = whole * 100 + (rem * 100 + divisor / 2) / divisor
+            if centi >= 1_000 { return "10\(unit)" }
+            let fraction = centi % 100
+            let digits = fraction == 0 ? "" : fraction % 10 == 0 ? ".\(fraction / 10)"
+                : fraction < 10 ? ".0\(fraction)" : ".\(fraction)"
+            return "\(centi / 100)\(digits)\(unit)"
+        }
     }
 
     public static func formatCompactTokensWithUnit(_ count: Int64) -> (value: String, unit: String?) {
@@ -812,7 +827,7 @@ public enum UsageDeclarativePresenter {
 
     private static func menuPeriods(_ summary: UsageDashboardSummary, locale: String) -> [String: Any] {
         let periods: [(UsageDashboardWindow, String, String)] = [
-            (.hours24, "menu.today", t("24 小时", "24h", locale: locale)),
+            (.hours24, "menu.today", t("今天", "Today", locale: locale)),
             (.days7, "menu.7d", t("近 7 天", "7 days", locale: locale)),
             (.days30, "menu.30d", t("近 30 天", "30 days", locale: locale)),
             (.allTime, "menu.all", t("全部", "All time", locale: locale))
@@ -905,7 +920,7 @@ public enum UsageDeclarativePresenter {
             let ratio = summary.totalTokens.output > 0
                 ? min(1.0, max(0.0, Double(reasoning) / Double(summary.totalTokens.output)))
                 : 0.0
-            let rawBadge = compact ? t("占输出 \(share)", "\(share) out", locale: locale) : t("占输出 \(share)", "\(share) of output", locale: locale)
+            let rawBadge = compact ? t("输出 \(share)", "\(share) out", locale: locale) : t("占输出 \(share)", "\(share) of output", locale: locale)
             var card: [String: Any] = [
                 "id": id,
                 "symbol": "brain",
@@ -1351,7 +1366,11 @@ public enum UsageDeclarativePresenter {
                 hero["unit"] = unit
             }
 
-            let totals = summary.trendBuckets.map(\.totalTokens)
+            let visibleBuckets = summary.probe?.hourly == true
+                ? summary.trendBuckets.filter { $0.start <= summary.generatedAt }
+                : summary.trendBuckets
+            let sparkBuckets = visibleBuckets.count >= 2 ? visibleBuckets : summary.trendBuckets
+            let totals = sparkBuckets.map(\.totalTokens)
             if capabilities.supportsChartRawScale, totals.count >= 2, (totals.max() ?? 0) > 0 {
                 let avgTokens = summary.totalTokens.total / Int64(max(1, totals.count))
                 let average = Double(summary.totalTokens.total) / Double(totals.count)
@@ -1361,7 +1380,7 @@ public enum UsageDeclarativePresenter {
                     "min": 0.0,
                     "benchmark": average,
                     "benchmarkLabel": t("均 \(formatCompactTokens(avgTokens))", "Avg \(formatCompactTokens(avgTokens))", locale: locale),
-                    "labels": summary.trendBuckets.map(\.tooltipPrefix),
+                    "labels": sparkBuckets.map(\.tooltipPrefix),
                 ]
                 hero["sparkline"] = totals.map(Double.init)
                 hero["visual"] = [
@@ -1373,7 +1392,7 @@ public enum UsageDeclarativePresenter {
             } else if let primaryTrace = logScaledSeries(totals.map { Double($0) }) {
                 // Legacy host (< v2.8.0) dual-track log1p sparkline fallback.
                 hero["sparkline"] = primaryTrace
-                if let outputTrace = logScaledSeries(summary.trendBuckets.map { Double($0.outputTokens) }) {
+                if let outputTrace = logScaledSeries(sparkBuckets.map { Double($0.outputTokens) }) {
                     hero["sparklineSecondary"] = outputTrace
                 }
             }
@@ -1480,9 +1499,19 @@ public enum UsageDeclarativePresenter {
         blocks.append(["type":"linkedProbe", "id":"usage-timeline", "probe":payload])
         var document: [String: Any] = ["title": t("AI 用量", "AI Usage", locale: locale), "blocks": blocks]
         if !compact {
+            let headerAnalysis: [String: Any] = [
+                "id": "view.analysis",
+                "title": t("更多分析", "Analysis", locale: locale),
+                "style": "quiet",
+            ]
             if inspector {
-                document["headerActions"] = [["id":"view.sources", "title":t("采集来源","Sources",locale:locale), "style":"quiet"]]
-            } else { document["headerActions"] = [analysis] }
+                document["headerActions"] = [
+                    headerAnalysis,
+                    ["id": "view.sources", "title": t("采集来源", "Sources", locale: locale), "style": "quiet"],
+                ]
+            } else {
+                document["headerActions"] = [headerAnalysis]
+            }
             document["refreshedAt"] = formatISO8601UTC(summary.generatedAt)
         }
         return document
@@ -1650,11 +1679,21 @@ public enum UsageDeclarativePresenter {
             let bucketCount = max(1, Int64(summary.trendBuckets.count))
             let avgTokens = total / bucketCount
             let average = Double(total) / Double(bucketCount)
-            let trendSubtitle = t(
-                "峰值 \(peak.tooltipPrefix) · \(formatCompactTokens(peak.totalTokens)) · 均 \(formatCompactTokens(avgTokens))/\(avgUnit)",
-                "Peak \(peak.tooltipPrefix) · \(formatCompactTokens(peak.totalTokens)) · Avg \(formatCompactTokens(avgTokens))/\(avgUnit)",
-                locale: locale
-            )
+            let trendSubtitle: String
+            if capabilities.supportsChartRawScale {
+                // Host v2.8+ renders the exact peak value badge on the right; keep subtitle concise and non-redundant.
+                trendSubtitle = t(
+                    "峰值 \(peak.tooltipPrefix) · 均 \(formatCompactTokens(avgTokens))/\(avgUnit)",
+                    "Peak \(peak.tooltipPrefix) · Avg \(formatCompactTokens(avgTokens))/\(avgUnit)",
+                    locale: locale
+                )
+            } else {
+                trendSubtitle = t(
+                    "峰值 \(peak.tooltipPrefix) · \(formatCompactTokens(peak.totalTokens)) · 均 \(formatCompactTokens(avgTokens))/\(avgUnit)",
+                    "Peak \(peak.tooltipPrefix) · \(formatCompactTokens(peak.totalTokens)) · Avg \(formatCompactTokens(avgTokens))/\(avgUnit)",
+                    locale: locale
+                )
+            }
 
             let barItems: [[String: Any]] = summary.trendBuckets.enumerated().map { idx, bucket in
                 let fraction = bucket.totalTokens > 0 ? max(0.04, Double(bucket.totalTokens) / Double(maxBucket)) : 0
