@@ -82,6 +82,8 @@ type CredentialRecord struct {
 	ConnectionError     string      `json:"connectionError,omitempty"`
 	ConnectionErrorCode string      `json:"connectionErrorCode,omitempty"`
 	Quotas              []QuotaItem `json:"quotas,omitempty"`
+	LastBalance         *QuotaItem  `json:"lastBalance,omitempty"`
+	LastBalanceAt       string      `json:"lastBalanceAt,omitempty"`
 	QuotaScope          string      `json:"quotaScope,omitempty"` // "" | account | key
 	QuotaHintBackend    int32       `json:"quotaHintBackend,omitempty"`
 	QuotaHintPath       string      `json:"quotaHintPath,omitempty"`

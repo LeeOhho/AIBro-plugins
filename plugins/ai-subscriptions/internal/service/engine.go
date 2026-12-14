@@ -90,7 +90,6 @@ type ScheduleFiredEvent struct {
 
 // Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
 type Engine struct {
-	instrumentWindow       string
 	showDirectory          bool
 	host                   hostrpc.HostClient
 	codex                  CodexReader
@@ -725,6 +724,25 @@ func (e *Engine) acquireHostPermit(ctx context.Context, hostKey string) (func(),
 	}
 }
 
+// Only a successful read stores a per-key quota hint. A sibling's hint
+// is passed to the probe but never saved until this key returns a reading.
+func hasQuotaRoute(c *store.CredentialRecord) bool {
+	return c.QuotaHintBackend != 0 && c.QuotaHintPath != ""
+}
+
+func recoverQuotaRoutes(st *store.State) {
+	for _, p := range st.Providers {
+		for j := range p.Credentials {
+			c := &p.Credentials[j]
+			if c.QuotaUnsupported && !c.QuotaNotEntitled && hasQuotaRoute(c) {
+				c.QuotaUnsupported = false
+				c.QuotaError = formatProbeError("quota_unavailable", "")
+				c.ConsecutiveFailures, c.BackoffUntil = 0, ""
+			}
+		}
+	}
+}
+
 func (e *Engine) loadInitialState(ctx context.Context) {
 	if e.host == nil {
 		// No host transport (in-memory engine): state is owned by this process,
@@ -738,6 +756,7 @@ func (e *Engine) loadInitialState(ctx context.Context) {
 
 	st, err := store.LoadState(ctx, e.host)
 	if err == nil {
+		recoverQuotaRoutes(&st)
 		e.mu.Lock()
 		prevLocalActive := e.state.Factory.LocalActive
 		e.state = st
@@ -1672,6 +1691,11 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 		return
 	}
 	target := &e.state.Providers[pIdx].Credentials[cIdx]
+	if !target.Enabled || target.MaskedHint != cred.MaskedHint || e.state.Providers[pIdx].Protocol != provider.Protocol {
+		e.mu.Unlock()
+		return
+	}
+	previousCheck := target.LastCheckedAt
 	target.LastCheckedAt = nowISO
 
 	if resp.GetReachable() {
@@ -1685,7 +1709,7 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 				target.SelectedModel = target.Models[0]
 			}
 		}
-	} else {
+	} else if didFetchModels || !useQuotaOnly || resp.GetErrorCode() == string(endpoint.Local) {
 		target.ConnectionState = "failed"
 		target.ConnectionErrorCode = resp.GetErrorCode()
 		target.ConnectionError = formatProbeError(resp.GetErrorCode(), resp.GetErrorMessage())
@@ -1694,6 +1718,7 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 	if len(resp.GetQuota()) > 0 {
 		items := convertProtoQuotas(resp.GetQuota())
 		target.Quotas = items
+		target.LastBalance, target.LastBalanceAt = nil, ""
 		target.QuotaScope = quotaScopeFromProbe(provider.BaseURL, resp.GetQuotaBackend(), resp.GetQuotaEndpointPath())
 		if resp.GetQuotaEndpointPath() != "" && resp.GetQuotaBackend() != 0 {
 			target.QuotaHintBackend = int32(resp.GetQuotaBackend())
@@ -1710,19 +1735,24 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 			target.BalanceHistory, target.BalanceHistoryAt = store.AppendTimedHistory(target.BalanceHistory, target.BalanceHistoryAt, numeric[0].Amount, nowISO)
 		}
 	} else if code := resp.GetQuotaErrorCode(); code != "" {
+		if (code == "quota_unsupported" || code == "unsupported") && hasQuotaRoute(target) {
+			code = "quota_unavailable"
+		}
+		// A previous absolute balance is useful in detail, never in live totals,
+		// shared-wallet selection, low-quota alerts or a current-period gauge.
+		if len(target.Quotas) == 1 && len(extractNumericQuotas(target.Quotas)) == 1 && previousCheck != "" {
+			balance := target.Quotas[0]
+			target.LastBalance, target.LastBalanceAt = &balance, previousCheck
+		}
 		target.Quotas = nil
 		target.QuotaUnsupported = code == "quota_unsupported" || code == "unsupported"
 		target.QuotaNotEntitled = code == "quota_not_entitled"
-		if target.QuotaUnsupported || target.QuotaNotEntitled {
-			target.QuotaError = ""
-			// Back off routine probes for endpoints that confirmed they do not expose quota.
-			target.ConsecutiveFailures++
-			target.BackoffUntil = computeCredentialBackoff(e.now(), code, target.ConsecutiveFailures)
-		} else {
+		target.QuotaError = ""
+		if !target.QuotaUnsupported && !target.QuotaNotEntitled {
 			target.QuotaError = formatProbeError(code, resp.GetQuotaErrorMessage())
-			target.ConsecutiveFailures++
-			target.BackoffUntil = computeCredentialBackoff(e.now(), code, target.ConsecutiveFailures)
 		}
+		target.ConsecutiveFailures++
+		target.BackoffUntil = computeCredentialBackoff(e.now(), code, target.ConsecutiveFailures)
 	} else if !resp.GetReachable() {
 		target.ConsecutiveFailures++
 		target.BackoffUntil = computeCredentialBackoff(e.now(), resp.GetErrorCode(), target.ConsecutiveFailures)
@@ -1748,6 +1778,8 @@ func computeCredentialBackoff(now time.Time, errCode string, failures int) strin
 			dur = 2 * time.Hour
 		}
 		return now.Add(dur).UTC().Format(time.RFC3339)
+	case "rate_limited":
+		return now.Add(10 * time.Minute).UTC().Format(time.RFC3339)
 	case "quota_unsupported", "unsupported", "quota_not_entitled":
 		dur := time.Hour
 		if failures >= 2 {
@@ -1973,14 +2005,6 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 	case "focus.next":
 		e.handleFocusNext(ctx)
 
-	case "view.window":
-		if validWindow(p.Filter) {
-			e.mu.Lock()
-			e.instrumentWindow = p.Filter
-			e.showDirectory = false
-			e.mu.Unlock()
-			e.invalidateUI("all", false)
-		}
 	case "view.alerts":
 		e.setQuotaAlerts(ctx, p.Values)
 	case "view.quotas":
@@ -2694,6 +2718,8 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 			c.Quotas = nil
 			c.QuotaError = ""
 			c.QuotaHintBackend = 0
+			c.LastBalance, c.LastBalanceAt = nil, ""
+			c.QuotaUnsupported, c.QuotaNotEntitled = false, false
 			c.QuotaHintPath = ""
 			c.ModelsCheckedAt = ""
 			c.ConnectionState = "untested"
@@ -3070,6 +3096,7 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 		target.Quotas = nil
 		target.QuotaError = ""
 		target.QuotaHintBackend = 0
+		target.LastBalance, target.LastBalanceAt = nil, ""
 		target.QuotaHintPath = ""
 		target.ModelsCheckedAt = ""
 		target.QuotaUnsupported = false
@@ -3263,6 +3290,8 @@ func formatProbeError(code, message string) string {
 		return "请求超时"
 	case "network_error", "network_unavailable", "unreachable":
 		return "无法连接到服务地址"
+	case "quota_unavailable":
+		return "额度暂不可用，请刷新重试"
 	case "invalid_quota_response":
 		return "额度接口返回格式无法识别"
 	case "model_not_found":

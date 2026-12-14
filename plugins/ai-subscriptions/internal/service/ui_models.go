@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.10.1"
+	PluginVersion = "1.10.2"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -366,17 +366,30 @@ func emptyWindowID(w string) string {
 }
 
 func formatCompactNumber(v float64) string {
-	abs := math.Abs(v)
-	switch {
-	case abs >= 1_000_000_000:
-		return trimTrailingZeros(fmt.Sprintf("%.2f", v/1_000_000_000)) + "B"
-	case abs >= 1_000_000:
-		return trimTrailingZeros(fmt.Sprintf("%.2f", v/1_000_000)) + "M"
-	case abs >= 1_000:
-		return trimTrailingZeros(fmt.Sprintf("%.2f", v/1_000)) + "K"
-	default:
-		return trimTrailingZeros(fmt.Sprintf("%.2f", v))
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "—"
 	}
+	magnitude := math.Abs(v)
+	divisor, unit := 1.0, ""
+	switch {
+	case magnitude >= 1_000_000_000:
+		divisor, unit = 1_000_000_000, "B"
+	case magnitude >= 1_000_000:
+		divisor, unit = 1_000_000, "M"
+	case magnitude >= 1_000:
+		divisor, unit = 1_000, "k"
+	}
+	rounded := math.Round(magnitude*100/divisor) / 100
+	if unit != "B" && rounded >= 1_000 {
+		rounded = 999.99
+	}
+	if rounded == 0 && v != 0 {
+		if v < 0 {
+			return ">-0.01"
+		}
+		return "<0.01"
+	}
+	return trimTrailingZeros(fmt.Sprintf("%.2f", math.Copysign(rounded, v))) + unit
 }
 
 func trimTrailingZeros(s string) string {
@@ -391,18 +404,6 @@ func trimTrailingZeros(s string) string {
 	return s
 }
 
-func formatMoneyAmount(v float64) string {
-	abs := math.Abs(v)
-	if abs >= 1_000 {
-		return formatCompactNumber(v)
-	}
-	rounded := math.Round(v*100) / 100
-	if math.Abs(rounded-math.Round(rounded)) < 0.005 {
-		return fmt.Sprintf("%.0f", math.Round(rounded))
-	}
-	return fmt.Sprintf("%.2f", rounded)
-}
-
 func formatQuotaCompact(q store.QuotaItem) string {
 	return formatQuotaCompactLocalized(q, false)
 }
@@ -414,15 +415,15 @@ func formatQuotaCompactLocalized(q store.QuotaItem, en bool) string {
 	case store.QuotaKindMoney:
 		cur := strings.ToUpper(strings.TrimSpace(q.Currency))
 		if cur == "USD" {
-			return "$" + formatMoneyAmount(q.Amount)
+			return "$" + formatCompactNumber(q.Amount)
 		}
 		if cur == "CNY" || cur == "RMB" {
-			return "¥" + formatMoneyAmount(q.Amount)
+			return "¥" + formatCompactNumber(q.Amount)
 		}
 		if cur == "" {
-			return formatMoneyAmount(q.Amount)
+			return formatCompactNumber(q.Amount)
 		}
-		return cur + " " + formatMoneyAmount(q.Amount)
+		return cur + " " + formatCompactNumber(q.Amount)
 	case store.QuotaKindPoints:
 		return formatCompactNumber(q.Amount) + tr(en, " 积分", " pts")
 	case store.QuotaKindQuantity:
@@ -596,6 +597,7 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 	}
 
 	var withQuota []store.CredentialRecord
+	quotaFailed := false
 	allUnsupported := true
 	allNotEntitled := true
 	for _, c := range enabled {
@@ -604,6 +606,9 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		}
 		if len(c.Quotas) > 0 {
 			withQuota = append(withQuota, c)
+		}
+		if c.QuotaError != "" && c.ConnectionState == "connected" && hasQuotaRoute(&c) {
+			quotaFailed = true
 		}
 		if !c.QuotaUnsupported {
 			allUnsupported = false
@@ -615,6 +620,8 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 	agg.ReadableCount = len(withQuota)
 	if len(withQuota) == 0 {
 		switch {
+		case quotaFailed:
+			agg.Summary = tr(en, "查额暂不可用", "Quota unavailable")
 		case agg.HasAttention:
 			agg.Summary = "—"
 		case allNotEntitled:

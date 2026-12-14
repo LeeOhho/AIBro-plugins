@@ -146,6 +146,7 @@ func (e *Engine) applyEndpointDisplayMask(st store.State, en bool) store.State {
 			c.ConnectionErrorCode = string(policy)
 			c.ConnectionError = policy.Message(en)
 			c.Quotas, c.Models, c.History, c.BalanceHistory = nil, nil, nil, nil
+			c.LastBalance, c.LastBalanceAt = nil, ""
 			c.QuotaError = c.ConnectionError
 			c.QuotaUnsupported, c.QuotaNotEntitled = false, false
 			c.InvocationState, c.InvocationDetail = "", ""
@@ -192,10 +193,7 @@ func (e *Engine) RenderPage() PageDocument {
 	if en && e.factorySwitchNoteEn != "" {
 		switchNote = e.factorySwitchNoteEn
 	}
-	window := e.instrumentWindow
-	if e.showDirectory {
-		window = "directory"
-	}
+	directory := e.showDirectory
 	scanCopy := cloneScanSessionForRender(e.scanSession)
 	e.mu.RUnlock()
 
@@ -226,7 +224,7 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	if caps.instrument {
-		if doc, ok := subscriptionInstruments(st, opts, activity, window, false, en); ok {
+		if doc, ok := subscriptionInstruments(st, opts, activity, directory, false, en); ok {
 			doc.Blocks = append(blocks, doc.Blocks...)
 			return doc
 		}
@@ -1829,6 +1827,10 @@ func renderSubscriptionEditPage(
 				val := formatQuotaListLocalized(c.Quotas, en)
 				if val == "" {
 					val = "—"
+					if at := parseRFC3339OrZero(c.LastBalanceAt); c.Enabled && c.QuotaError != "" && c.LastBalance != nil && !at.IsZero() {
+						val = tr(en, "上次 ", "Last ") + formatQuotaCompactLocalized(*c.LastBalance, en)
+						subParts = append(subParts, at.Local().Format("01-02 15:04"))
+					}
 				}
 				tone := "neutral"
 				if hasErr {
@@ -2284,12 +2286,11 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	caps := e.snapshotCapabilitiesLocked()
 	activity := e.snapshotActivityLocked()
 	en := isEnglishLocale(e.locale)
-	window := e.instrumentWindow
 	factoryPinUntil := e.factoryPopoverPinUntil
 	e.mu.RUnlock()
 
 	if caps.instrument {
-		if doc, ok := subscriptionInstruments(st, opts, activity, window, true, en); ok {
+		if doc, ok := subscriptionInstruments(st, opts, activity, false, true, en); ok {
 			return PopoverDocument{Title: doc.Title, BadgeTone: "neutral", Blocks: doc.Blocks}
 		}
 	}

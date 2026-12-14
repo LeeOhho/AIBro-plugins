@@ -36,8 +36,15 @@ import Testing
         let condition = try #require(local["visibleWhen"] as? [String:[String]])
         #expect(condition["targetKind"] == ["script", "application", "openItem"])
         try capture("trigger"+suffix, doc)
-        try capture("trigger-mini"+suffix, TriggerPresenter.popoverDocument(config: config, snapshot: snap, activeRuns: [:],
-                    hostSupportsFilePicker: true, homeDirectory: "/example", locale: locale, now: now, instruments: true))
+        let mini = TriggerPresenter.popoverDocument(config: config, snapshot: snap, activeRuns: [:],
+                    hostSupportsFilePicker: true, homeDirectory: "/example", locale: locale, now: now, instruments: true)
+        let miniBlocks = try #require(mini["blocks"] as? [[String:Any]])
+        let commands = try #require(miniBlocks.first?["panel"] as? [String:Any])
+        let rows = try #require(commands["items"] as? [[String:Any]])
+        #expect((rows[0]["subtitle"] as? String)?.hasPrefix(locale.t("下次","Next")) == true)
+        #expect((rows[0]["actions"] as? [[String:Any]])?.first?["form"] != nil)
+        #expect((commands["actions"] as? [[String:Any]])?.first?["id"] as? String == "toggle-pause")
+        try capture("trigger-mini"+suffix, mini)
     }
 }
 
@@ -53,6 +60,9 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     let now = Date(timeIntervalSince1970:1_797_100_000)
     var pinned = CustomScriptTrigger(id:"one",name:"生成周报",scriptPath:"/example/report.sh")
     pinned.showInMenuBar = true
+    pinned.lastOutcome = .failed
+    pinned.lastRunAt = now
+    pinned.lastExitCode = 3
     var other = CustomScriptTrigger(id:"two",name:"整理文件",scriptPath:"/example/tidy.sh",schedule:.init(kind:.workdays,timeMinutes:1110))
     other.showInMenuBar = false
     let log = TriggerExecutionLogEntry(timestamp:now,scriptID:"one",scriptName:"生成周报",source:.manual,outcome:.failed,outputSummary:"Example failed")
@@ -74,6 +84,9 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
         #expect(actions.last?["id"] as? String == "edit-schedule-one")
         #expect(String(describing:actions.last).contains("visibleWhen"))
         #expect(String(describing:mini).contains("stop-two"))
+        #expect(String(describing:mini).contains(locale.t("退出码 3","Exit 3")))
+        #expect(String(describing:mini).contains(locale.t("恢复自动触发","Resume automation")))
+        #expect(!String(describing:mini).contains("Example failed"))
         #expect(String(describing:doc).contains("stop-two"))
         #expect(!String(describing:doc).contains("stop-all"))
         #expect(String(describing:doc).contains("inspect-log-"))

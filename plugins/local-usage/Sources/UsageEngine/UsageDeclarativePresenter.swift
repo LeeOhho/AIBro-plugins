@@ -119,7 +119,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.4.2"
+    public static let pluginVersion = "1.5.0"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -156,50 +156,24 @@ public enum UsageDeclarativePresenter {
 
     // MARK: - Formatting & Normalization
 
-    /// Compact token formatting: `219M`, `25M`, `6.6M`, `812K`, `4.2K`, `950`.
-    public static func formatCompactTokens(_ count: Int64, hero: Bool = false) -> String {
-        let value = Double(max(0, count))
-        if value >= 1_000_000_000 {
-            let b = value / 1_000_000_000.0
-            if b >= 100 { return String(format: "%.0fB", b) }
-            if b >= 10 { return String(format: "%.1fB", b) }
-            if hero { return trimTrailingZero(String(format: "%.2f", b)) + "B" }
-            // Keep 1 decimal place for 1.0B–9.9B in tabular columns so `5.8B`, `2.4B`, `3.0B` align cleanly.
-            return String(format: "%.1fB", b)
-        }
-        if value >= 1_000_000 {
-            let m = value / 1_000_000.0
-            if hero {
-                if m >= 100 { return trimTrailingZero(String(format: "%.1f", m)) + "M" }
-                return trimTrailingZero(String(format: "%.1f", m)) + "M"
-            }
-            if m >= 10 { return String(format: "%.0fM", m) }
-            return trimTrailingZero(String(format: "%.1f", m)) + "M"
-        }
-        if value >= 1_000 {
-            let k = value / 1_000.0
-            if k >= 10 { return String(format: "%.0fK", k) }
-            return trimTrailingZero(String(format: "%.1f", k)) + "K"
-        }
-        return "\(max(0, count))"
+    /// Pick the unit from the original count before rounding. The same label is used everywhere.
+    public static func formatCompactTokens(_ count: Int64) -> String {
+        let magnitude = max(0, count)
+        guard magnitude >= 1_000 else { return String(magnitude) }
+        let (divisor, unit): (Int64, String) = magnitude >= 1_000_000_000 ? (1_000_000_000, "B")
+            : magnitude >= 1_000_000 ? (1_000_000, "M") : (1_000, "k")
+        // Divide first so even Int64.max fits, without loss from floating point conversion.
+        var centi = magnitude / divisor * 100 + ((magnitude % divisor) * 100 + divisor / 2) / divisor
+        if divisor < 1_000_000_000 { centi = min(centi, 99_999) }
+        let fraction = centi % 100
+        let digits = fraction == 0 ? "" : fraction % 10 == 0 ? ".\(fraction / 10)"
+            : fraction < 10 ? ".0\(fraction)" : ".\(fraction)"
+        return "\(centi / 100)\(digits)\(unit)"
     }
 
-    /// Formats compact token counts along with an explicit suffix `unit` (`B` / `M` / `K`) so Host v1.4.0+
-    /// splits digits and unit cleanly on the optical baseline. Always guarantees `value.hasSuffix(unit)`.
-    public static func formatCompactTokensWithUnit(_ count: Int64, hero: Bool = false) -> (value: String, unit: String?) {
-        let formatted = formatCompactTokens(count, hero: hero)
-        if let last = formatted.last, last == "B" || last == "M" || last == "K" {
-            return (formatted, String(last))
-        }
-        return (formatted, nil)
-    }
-
-    private static func trimTrailingZero(_ text: String) -> String {
-        guard text.contains(".") else { return text }
-        var out = text
-        while out.hasSuffix("0") { out.removeLast() }
-        if out.hasSuffix(".") { out.removeLast() }
-        return out
+    public static func formatCompactTokensWithUnit(_ count: Int64) -> (value: String, unit: String?) {
+        let formatted = formatCompactTokens(count)
+        return (formatted, formatted.last.flatMap { "kMB".contains($0) ? String($0) : nil })
     }
 
     /// Zero-allocation decimal thousands grouping (replaces per-call `NumberFormatter` heap allocations).
@@ -237,32 +211,6 @@ public enum UsageDeclarativePresenter {
             Int(utc.tm_min),
             Int(utc.tm_sec)
         )
-    }
-
-    /// Scales a raw token series into a clean human unit (`B` / `M` / `K` / `tok`) so v2.8 `scale.mode: "raw"`
-    /// Y-axis ticks, benchmark lines, and 0-RPC hover probes render crisp numbers without huge raw integers.
-    public static func scaleTokenSeries(_ values: [Int64]) -> (scaled: [Double], unit: String, divisor: Double) {
-        let peak = values.max() ?? 0
-        let divisor: Double
-        let unit: String
-        if peak >= 1_000_000_000 {
-            divisor = 1_000_000_000.0
-            unit = "B"
-        } else if peak >= 1_000_000 {
-            divisor = 1_000_000.0
-            unit = "M"
-        } else if peak >= 1_000 {
-            divisor = 1_000.0
-            unit = "K"
-        } else {
-            divisor = 1.0
-            unit = "tok"
-        }
-        let scaled = values.map { raw -> Double in
-            let v = Double(max(0, raw)) / divisor
-            return (v * 100.0).rounded() / 100.0
-        }
-        return (scaled, unit, divisor)
     }
 
     public static func formatShare(_ part: Int64, of total: Int64) -> String {
@@ -430,12 +378,13 @@ public enum UsageDeclarativePresenter {
         }
     }
 
-    private static func menuBarWindowToken(_ window: UsageDashboardWindow) -> String {
+    private static func menuBarWindowToken(_ window: UsageDashboardWindow, locale: String) -> String {
         switch window {
         case .hours24: return "24h"
         case .days7: return "7d"
         case .days30: return "30d"
         case .days90: return "90d"
+        case .allTime: return t("全部", "All", locale: locale)
         }
     }
 
@@ -445,6 +394,7 @@ public enum UsageDeclarativePresenter {
         case .days7: return t("7 天", "7d", locale: locale)
         case .days30: return t("30 天", "30d", locale: locale)
         case .days90: return t("90 天", "90d", locale: locale)
+        case .allTime: return t("全部", "All", locale: locale)
         }
     }
 
@@ -454,6 +404,7 @@ public enum UsageDeclarativePresenter {
         case .days7: return t("近 7 天", "Last 7d", locale: locale)
         case .days30: return t("近 30 天", "Last 30d", locale: locale)
         case .days90: return t("近 90 天", "Last 90d", locale: locale)
+        case .allTime: return t("全部历史", "All time", locale: locale)
         }
     }
 
@@ -504,7 +455,7 @@ public enum UsageDeclarativePresenter {
             parts.append(t("\(reqStr) 请求", pluralInt64(requests, singular: "req", plural: "reqs"), locale: locale))
         }
         if let speed, let tps = speed.tokensPerSecond {
-            let rounded = max(1, Int(tps.rounded()))
+            let rounded = formatCompactTokens(max(1, Int64(tps.rounded())))
             parts.append("\(rounded) tok/s")
             if !compact, speed.samples > 0 {
                 parts.append(t("\(formatInteger(speed.samples)) 次计时", "\(formatInteger(speed.samples)) timed", locale: locale))
@@ -612,7 +563,7 @@ public enum UsageDeclarativePresenter {
                 let branchPrefix = isLastChild ? "└ " : "├ "
                 let secondaryText: String
                 if let speed = modelRow.speed, let tps = speed.tokensPerSecond {
-                    secondaryText = "\(max(1, Int(tps.rounded()))) tok/s"
+                    secondaryText = "\(formatCompactTokens(max(1, Int64(tps.rounded())))) tok/s"
                 } else if modelRow.requests > 0 {
                     secondaryText = t("\(formatInteger(modelRow.requests)) 次", "\(formatInteger(modelRow.requests))r", locale: locale)
                 } else {
@@ -857,7 +808,21 @@ public enum UsageDeclarativePresenter {
         return rows
     }
 
-    // MARK: - Pure 4-Way Period Switcher Block (24h | 7d | 30d | 90d)
+    // MARK: - Period controls
+
+    private static func menuPeriods(_ summary: UsageDashboardSummary, locale: String) -> [String: Any] {
+        let periods: [(UsageDashboardWindow, String, String)] = [
+            (.hours24, "menu.today", t("24 小时", "24h", locale: locale)),
+            (.days7, "menu.7d", t("近 7 天", "7 days", locale: locale)),
+            (.days30, "menu.30d", t("近 30 天", "30 days", locale: locale)),
+            (.allTime, "menu.all", t("全部", "All time", locale: locale))
+        ]
+        let historical = summary.probe?.hourly == true && summary.trendBuckets.first?.start != summary.probe?.calendar.startOfDay(for: summary.generatedAt)
+        let items = periods.map { window, id, label in
+            ["id": id, "title": label, "style": !historical && summary.window == window ? "primary" : "quiet"]
+        }
+        return ["type": "actions", "id": "pop-window-actions", "items": items]
+    }
 
     private static func periodActionsBlock(
         id: String,
@@ -889,7 +854,7 @@ public enum UsageDeclarativePresenter {
     ) -> [String: Any] {
         // Tier 1: Measured decode speed available
         if let speed = summary.overallSpeed, let tps = speed.tokensPerSecond {
-            let rounded = max(1, Int(tps.rounded()))
+            let rounded = formatCompactTokens(max(1, Int64(tps.rounded())))
             let rawBadge: String
             if let ttft = speed.averageTTFTSeconds, ttft > 0 {
                 // In compact 380pt popover cards, round >=10s TTFT to integer seconds (`首字 11s`) so
@@ -1091,7 +1056,10 @@ public enum UsageDeclarativePresenter {
         let total = summary.totalTokens.total
         let compactTotal = total > 0 ? formatCompactTokens(total) : "0"
         let day = summary.probe?.hourly == true ? summary.trendBuckets.first?.start : nil
-        let winPrefix = day.flatMap { summary.probe?.dateToken($0, short: true) } ?? menuBarWindowToken(summary.window)
+        let winPrefix = day.flatMap { date in
+            summary.probe?.calendar.isDate(date, inSameDayAs: summary.generatedAt) == true
+                ? t("今天", "Today", locale: locale) : summary.probe?.dateToken(date, short: true)
+        } ?? menuBarWindowToken(summary.window, locale: locale)
         let windowName = day.flatMap { summary.probe?.dateToken($0, english: isEnglish(locale)) }
             ?? windowLongLabel(summary.window, locale: locale)
 
@@ -1119,7 +1087,7 @@ public enum UsageDeclarativePresenter {
             }
         case "decode_speed":
             if let tps = summary.overallSpeed?.tokensPerSecond {
-                let rounded = max(1, Int(tps.rounded()))
+                let rounded = formatCompactTokens(max(1, Int64(tps.rounded())))
                 compactText = "\(rounded)t/s"
                 standardText = "\(rounded) tok/s"
                 detailedText = "\(rounded) tok/s · \(winPrefix) \(compactTotal)"
@@ -1146,13 +1114,13 @@ public enum UsageDeclarativePresenter {
         }
         let speedSuffix: String
         if let tps = summary.overallSpeed?.tokensPerSecond {
-            speedSuffix = " · \(max(1, Int(tps.rounded()))) tok/s"
+            speedSuffix = " · \(formatCompactTokens(max(1, Int64(tps.rounded())))) tok/s"
         } else {
             speedSuffix = ""
         }
         let headerLine = isEnglish(locale)
-            ? "\(name) (\(windowName)): \(formatCompactTokens(total, hero: true)) tokens\(deltaSuffix)\(speedSuffix)"
-            : "\(name)（\(windowName)）：\(formatCompactTokens(total, hero: true)) Token\(deltaSuffix)\(speedSuffix)"
+            ? "\(name) (\(windowName)): \(formatCompactTokens(total)) tokens\(deltaSuffix)\(speedSuffix)"
+            : "\(name)（\(windowName)）：\(formatCompactTokens(total)) Token\(deltaSuffix)\(speedSuffix)"
         var tipLines = [headerLine]
         for tool in summary.tools.prefix(4) {
             let toolTitle = localizedSourceTitle(tool.source, locale: locale)
@@ -1182,7 +1150,15 @@ public enum UsageDeclarativePresenter {
         return payload
     }
 
-    // MARK: - Popover Document (`popover.render`, 380pt, One-Screen Strict Budget)
+    private static func popoverWindowLabel(_ summary: UsageDashboardSummary, locale: String) -> String {
+        if let probe = summary.probe, probe.hourly, let start = summary.trendBuckets.first?.start {
+            return probe.calendar.isDate(start, inSameDayAs: summary.generatedAt)
+                ? t("今天", "Today", locale: locale) : probe.dateToken(start, english: isEnglish(locale))
+        }
+        return windowLongLabel(summary.window, locale: locale)
+    }
+
+    // MARK: - Popover Document (`popover.render`, 380pt)
 
     public static func popoverDocument(
         summary: UsageDashboardSummary,
@@ -1191,25 +1167,25 @@ public enum UsageDeclarativePresenter {
         supportsRowIndent: Bool = true,
         scanState: UsageScanVisualState = .idle,
         popoverExpanded: Bool = false,
+        supportsTimeline: Bool = true,
         capabilities: UsageHostCapabilities = .v28Full
     ) -> [String: Any] {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let total = summary.totalTokens.total
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
-        if let probe = summary.probe { return timeline(probe, summary, resolvedScan, locale, compact: true) }
+        if supportsTimeline, let probe = summary.probe { return timeline(probe, summary, resolvedScan, locale, compact: true) }
         let effectiveIndent = supportsRowIndent && capabilities.supportsRowIndent
         var blocks: [[String: Any]] = []
 
-        // Block 1: Pure 4-way sliding period rail (24h | 7d | 30d | 90d; strictly 1 `primary`)
-        blocks.append(periodActionsBlock(id: "pop-window-actions", activeWindow: summary.window, locale: locale))
+        blocks.append(menuPeriods(summary, locale: locale))
 
         if (total == 0 || summary.tools.isEmpty) && !resolvedScan.isScanning {
             blocks.append([
                 "type": "empty",
                 "id": "pop-empty",
                 "systemImage": "chart.bar",
-                "title": t("\(windowLongLabel(summary.window, locale: locale))无本地记录", "No Local Logs in \(windowLongLabel(summary.window, locale: locale))", locale: locale),
-                "message": t("可切换 7 天 / 30 天 / 90 天查看历史，或重新扫描本机日志。", "Switch to 7d / 30d / 90d or scan local logs again.", locale: locale),
+                "title": t("\(popoverWindowLabel(summary, locale: locale))无本地记录", "No Local Logs in \(popoverWindowLabel(summary, locale: locale))", locale: locale),
+                "message": t("切换时间范围或重新扫描本机日志。", "Change the period or rescan local logs.", locale: locale),
                 "action": [
                     "id": "refresh",
                     "title": t("重新扫描", "Rescan", locale: locale),
@@ -1320,7 +1296,7 @@ public enum UsageDeclarativePresenter {
             ]
 
         case let .completed(addedTokens, totalSources):
-            let totalPair = formatCompactTokensWithUnit(summary.totalTokens.total, hero: true)
+            let totalPair = formatCompactTokensWithUnit(summary.totalTokens.total)
             let titleText = addedTokens > 0
                 ? t("同步完成 · +\(formatCompactTokens(addedTokens)) 新增", "Sync Complete · +\(formatCompactTokens(addedTokens)) New", locale: locale)
                 : t("同步完成 · 数据已最新", "Sync Complete · Up to Date", locale: locale)
@@ -1345,8 +1321,8 @@ public enum UsageDeclarativePresenter {
             return hero
 
         case .idle:
-            let totalPair = formatCompactTokensWithUnit(summary.totalTokens.total, hero: true)
-            let winLong = windowLongLabel(summary.window, locale: locale)
+            let totalPair = formatCompactTokensWithUnit(summary.totalTokens.total)
+            let winLong = popoverWindowLabel(summary, locale: locale)
             let titleText: String
             if let delta = formatPeriodDelta(current: summary.totalTokens.total, previous: summary.previousPeriodTotalTokens) {
                 titleText = t("\(winLong)用量 · 较上期 \(delta)", "\(winLong) Usage · \(delta)", locale: locale)
@@ -1377,18 +1353,17 @@ public enum UsageDeclarativePresenter {
 
             let totals = summary.trendBuckets.map(\.totalTokens)
             if capabilities.supportsChartRawScale, totals.count >= 2, (totals.max() ?? 0) > 0 {
-                let scaled = scaleTokenSeries(totals)
                 let avgTokens = summary.totalTokens.total / Int64(max(1, totals.count))
-                let avgScaled = ((Double(summary.totalTokens.total) / Double(max(1, totals.count)) / scaled.divisor) * 100.0).rounded() / 100.0
+                let average = Double(summary.totalTokens.total) / Double(totals.count)
                 let scale: [String: Any] = [
                     "mode": "raw",
-                    "unit": scaled.unit,
+                    "unit": "tok",
                     "min": 0.0,
-                    "benchmark": avgScaled,
+                    "benchmark": average,
                     "benchmarkLabel": t("均 \(formatCompactTokens(avgTokens))", "Avg \(formatCompactTokens(avgTokens))", locale: locale),
                     "labels": summary.trendBuckets.map(\.tooltipPrefix),
                 ]
-                hero["sparkline"] = scaled.scaled
+                hero["sparkline"] = totals.map(Double.init)
                 hero["visual"] = [
                     "curveStyle": "smooth",
                     "showBenchmark": true,
@@ -1481,6 +1456,14 @@ public enum UsageDeclarativePresenter {
         case .idle:
             break
         }
+        if compact {
+            blocks.append(menuPeriods(summary, locale: locale))
+            let label = summary.window == .allTime ? t("累计用量", "All-time total", locale: locale)
+                : t("合计", "Total", locale: locale)
+            let total = formatCompactTokens(summary.totalTokens.total)
+            let row = ["id": "period-total", "title": label, "value": "\(total) tokens"]
+            blocks.append(["type": "list", "layout": "compact", "id": "pop-total", "rows": [row]])
+        }
         if let status { blocks.append(["type": "metrics", "id": "sync-status", "items": [status]]) }
         let analysis = ["id":"view.analysis", "title":t("更多分析","Analysis",locale:locale),
                         "style":"quiet", "systemImage":"chart.xyaxis.line"]
@@ -1518,7 +1501,7 @@ public enum UsageDeclarativePresenter {
         var blocks: [[String: Any]] = []
         let total = summary.totalTokens.total
 
-        // Block 1: Pure 4-way sliding period rail (24h | 7d | 30d | 90d)
+        // Main analysis retains its rolling and 90-day windows.
         blocks.append(periodActionsBlock(id: "usage-window-actions", activeWindow: summary.window, locale: locale))
 
         // Optional focused-tool callout (only visible when user clicked a tool row)
@@ -1640,8 +1623,6 @@ public enum UsageDeclarativePresenter {
            let peak = summary.trendBuckets.max(by: { $0.totalTokens < $1.totalTokens }),
            peak.totalTokens > 0 {
             let maxBucket = peak.totalTokens
-            let totals = summary.trendBuckets.map(\.totalTokens)
-            let scaled = scaleTokenSeries(totals)
             let baseTrendTitle: String
             let avgUnit: String
             switch summary.window {
@@ -1654,6 +1635,13 @@ public enum UsageDeclarativePresenter {
             case .days30:
                 baseTrendTitle = t("近 30 天趋势", "Last 30 Days", locale: locale)
                 avgUnit = t("日", "d", locale: locale)
+            case .allTime:
+                baseTrendTitle = t("历史用量", "Usage history", locale: locale)
+                switch summary.trendUnit {
+                case .year: avgUnit = t("年", "yr", locale: locale)
+                case .month: avgUnit = t("月", "mo", locale: locale)
+                default: avgUnit = t("日", "d", locale: locale)
+                }
             case .days90:
                 baseTrendTitle = t("近 90 天趋势", "Last 90 Days", locale: locale)
                 avgUnit = t("日", "d", locale: locale)
@@ -1661,10 +1649,10 @@ public enum UsageDeclarativePresenter {
             let trendTitle = summary.sourceFilter.map { "\(baseTrendTitle) · \(localizedSourceTitle($0, locale: locale))" } ?? baseTrendTitle
             let bucketCount = max(1, Int64(summary.trendBuckets.count))
             let avgTokens = total / bucketCount
-            let avgScaled = ((Double(total) / Double(bucketCount) / scaled.divisor) * 100.0).rounded() / 100.0
+            let average = Double(total) / Double(bucketCount)
             let trendSubtitle = t(
-                "峰值 \(peak.tooltipPrefix) · \(formatCompactTokens(peak.totalTokens, hero: true)) · 均 \(formatCompactTokens(avgTokens))/\(avgUnit)",
-                "Peak \(peak.tooltipPrefix) · \(formatCompactTokens(peak.totalTokens, hero: true)) · Avg \(formatCompactTokens(avgTokens))/\(avgUnit)",
+                "峰值 \(peak.tooltipPrefix) · \(formatCompactTokens(peak.totalTokens)) · 均 \(formatCompactTokens(avgTokens))/\(avgUnit)",
+                "Peak \(peak.tooltipPrefix) · \(formatCompactTokens(peak.totalTokens)) · Avg \(formatCompactTokens(avgTokens))/\(avgUnit)",
                 locale: locale
             )
 
@@ -1681,7 +1669,7 @@ public enum UsageDeclarativePresenter {
                     "tone": isPeak ? "accent" : "neutral",
                 ]
                 if capabilities.supportsChartRawScale {
-                    item["value"] = scaled.scaled[idx]
+                    item["value"] = Double(bucket.totalTokens)
                     item["highlight"] = isPeak
                 }
                 return item
@@ -1699,9 +1687,9 @@ public enum UsageDeclarativePresenter {
                 let benchLabel = isEnglish(locale) ? "Avg \(compactAvg)" : "均\(compactAvg)"
                 let scaleDict: [String: Any] = [
                     "mode": "raw",
-                    "unit": scaled.unit,
+                    "unit": "tok",
                     "min": 0.0,
-                    "benchmark": avgScaled,
+                    "benchmark": average,
                     "benchmarkLabel": benchLabel,
                     "labels": summary.trendBuckets.map(\.tooltipPrefix),
                 ]
@@ -1920,7 +1908,7 @@ public enum UsageDeclarativePresenter {
 
         let segments: [[String: Any]] = rawSlices.compactMap { slice in
             guard slice.count > 0 else { return nil }
-            let heroCompact = formatCompactTokens(slice.count, hero: true)
+            let heroCompact = formatCompactTokens(slice.count)
             let share = formatShare(slice.count, of: grandTotal)
             let detail = slice.extraDetail.map { "\(heroCompact) (\(share)) · \($0)" } ?? "\(heroCompact) (\(share))"
             // Host v2.8 automatically renders each segment's percentage on the legend card, so `valueText` stays pure volume.
@@ -1978,8 +1966,8 @@ public enum UsageDeclarativePresenter {
         let baseTitle = t("近 \(weeks) 周用量节律", "\(weeks)-Week Activity Rhythm", locale: locale)
         let title = focusedSource.map { "\(baseTitle) · \(localizedSourceTitle($0, locale: locale))" } ?? baseTitle
         let summaryText = t(
-            "活跃 \(activeDays)/\(days.count) 天 · 合计 \(formatCompactTokens(total91d, hero: true))",
-            "\(activeDays)/\(days.count) active days · \(formatCompactTokens(total91d, hero: true)) total",
+            "活跃 \(activeDays)/\(days.count) 天 · 合计 \(formatCompactTokens(total91d))",
+            "\(activeDays)/\(days.count) active days · \(formatCompactTokens(total91d)) total",
             locale: locale
         )
 
@@ -1987,8 +1975,8 @@ public enum UsageDeclarativePresenter {
         var subtitleParts: [String] = []
         if let peakDay, peakDay.totalTokens > 0 {
             subtitleParts.append(t(
-                "单日峰值 \(peakDay.label) · \(formatCompactTokens(peakDay.totalTokens, hero: true))",
-                "Peak \(peakDay.label) · \(formatCompactTokens(peakDay.totalTokens, hero: true))",
+                "单日峰值 \(peakDay.label) · \(formatCompactTokens(peakDay.totalTokens))",
+                "Peak \(peakDay.label) · \(formatCompactTokens(peakDay.totalTokens))",
                 locale: locale
             ))
         }
@@ -2009,7 +1997,7 @@ public enum UsageDeclarativePresenter {
                     pluralInt64(day.requests, singular: "req", plural: "reqs"),
                     locale: locale
                 )
-                valueText = "\(formatCompactTokens(day.totalTokens, hero: true)) · \(reqPart)"
+                valueText = "\(formatCompactTokens(day.totalTokens)) · \(reqPart)"
             } else {
                 valueText = t("无记录", "No logs", locale: locale)
             }
@@ -2065,7 +2053,7 @@ public enum UsageDeclarativePresenter {
             ]
 
         case let .completed(addedTokens, totalSources):
-            let totalPair = formatCompactTokensWithUnit(summary.totalTokens.total, hero: true)
+            let totalPair = formatCompactTokensWithUnit(summary.totalTokens.total)
             let badge = addedTokens > 0 ? "+\(formatCompactTokens(addedTokens))" : t("已最新", "Synced", locale: locale)
             var card: [String: Any] = [
                 "id": "card-total",
@@ -2086,7 +2074,7 @@ public enum UsageDeclarativePresenter {
             return card
 
         case .idle:
-            let totalPair = formatCompactTokensWithUnit(summary.totalTokens.total, hero: true)
+            let totalPair = formatCompactTokensWithUnit(summary.totalTokens.total)
             let reqPart = t(
                 "\(formatInteger(summary.totalRequests)) 请求",
                 pluralInt64(summary.totalRequests, singular: "req", plural: "reqs"),

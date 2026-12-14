@@ -27,7 +27,6 @@ private struct LogFileWorkItem: Sendable {
     var partial: UsagePartialLog?
     var companion: String
     var replaySkip: Int?
-    var isReplayParent: Bool
     var size: UInt64
 }
 
@@ -122,15 +121,6 @@ public actor UsageMonitor {
         return result
     }
 
-    /// Files with filesystem mtime strictly older than BOTH the database clock horizon and real wall-clock
-    /// horizon (minus 2 days margin) cannot contribute events within the 92-day online retention window.
-    func horizonFastSkipCutoff() -> Double? {
-        guard !database.isRebuilding else { return nil }
-        let clockHorizon = UsageDatabase.historyStart(database.clock())
-        let wallHorizon = UsageDatabase.historyStart(Date.now)
-        return min(clockHorizon, wallHorizon) - 2 * 86_400
-    }
-
     /// 窗口速度汇总：token 加权 decode TPS 与 TTFT 均值；合并明细与封存 rollup。
     public func speedSummaries(source: UsageSource?, since start: Date) throws -> [UsageSpeedSummary] {
         try database.speedReport(source: source, start: start)
@@ -153,7 +143,7 @@ public actor UsageMonitor {
         status.pending = nil
         status.incomplete = nil
         status.lastCheckedAt = nil
-        status.message = enabled ? "等待首次采集" : "采集已关闭，历史按 90 天保留"
+        status.message = enabled ? "等待首次采集" : "采集已关闭，保留已统计用量"
         try database.save(status, table: "usage_config", id: source.rawValue)
         return try snapshot()
     }
@@ -274,13 +264,6 @@ public actor UsageMonitor {
 
         // Partition files into non-log files (SQLite ledgers, JSON documents, zstd) and plain JSONL/log files.
         var logQueue: [URL] = []
-        var replayParentSet = Set<URL>()
-        if source == .codex {
-            for dep in replayParents.values {
-                replayParentSet.formUnion(dep.parents)
-            }
-        }
-
         for (position, index) in indices.enumerated() {
             try Task.checkCancellation()
             if DispatchTime.now().uptimeNanoseconds > deadline, position > 0 { break }
@@ -330,7 +313,6 @@ public actor UsageMonitor {
 
         // Process JSONL / plain log files with continuous draining & bounded parallel workers!
         if !logQueue.isEmpty {
-            let horizonCutoff = horizonFastSkipCutoff()
             let dshParentsSnapshot = source == .dsh ? dshParents : [:]
             var readyItems: [LogFileWorkItem] = []
             readyItems.reserveCapacity(logQueue.count)
@@ -383,7 +365,6 @@ public actor UsageMonitor {
                     partial: partial,
                     companion: companion,
                     replaySkip: codexReplay[file]?.skip,
-                    isReplayParent: replayParentSet.contains(file),
                     size: size
                 ))
             }
@@ -406,7 +387,7 @@ public actor UsageMonitor {
                     waveResults = wave.map { item in
                         Self.readLogFile(
                             item, source: source, dshParents: dshParentsSnapshot,
-                            horizonCutoff: horizonCutoff, deadline: deadline
+                            deadline: deadline
                         )
                     }
                 } else {
@@ -419,7 +400,7 @@ public actor UsageMonitor {
                             group.addTask(priority: .utility) {
                                 let res = Self.readLogFile(
                                     item, source: source, dshParents: dshParentsSnapshot,
-                                    horizonCutoff: horizonCutoff, deadline: deadline
+                                    deadline: deadline
                                 )
                                 return (idx, res)
                             }
@@ -433,7 +414,7 @@ public actor UsageMonitor {
                                 group.addTask(priority: .utility) {
                                     let r = Self.readLogFile(
                                         item, source: source, dshParents: dshParentsSnapshot,
-                                        horizonCutoff: horizonCutoff, deadline: deadline
+                                        deadline: deadline
                                     )
                                     return (nextIdx, r)
                                 }
@@ -520,7 +501,6 @@ public actor UsageMonitor {
         _ item: LogFileWorkItem,
         source: UsageSource,
         dshParents: [String: (String, Int)],
-        horizonCutoff: Double?,
         deadline: UInt64
     ) -> LogFileWorkResult {
         let file = item.file
@@ -536,19 +516,6 @@ public actor UsageMonitor {
 
             if cursor.signature == signature, cursor.offset == size, cursor.modified == modified, cursor.layer == companion {
                 return LogFileWorkResult(file: file, key: key, incomplete: cursor.incomplete, pending: false, didRead: false)
-            }
-
-            // Fast-skip untouched files strictly older than the 92-day retention horizon (except Kiro baselines & replay parents).
-            if let horizonCutoff, source != .kiro, !item.isReplayParent, modified > 0, modified < horizonCutoff, !cursor.incomplete {
-                cursor.offset = size
-                cursor.signature = signature
-                cursor.modified = modified
-                cursor.layer = companion
-                return LogFileWorkResult(
-                    file: file, key: key,
-                    commitItem: UsageCommitItem(cursor: cursor, id: key, replace: true),
-                    incomplete: false, pending: false, didRead: false
-                )
             }
 
             let handle = try UsageDatabase.inputHandle(file, pathChecked: true)

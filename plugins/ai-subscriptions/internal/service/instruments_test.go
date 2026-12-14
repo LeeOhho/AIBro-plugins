@@ -25,15 +25,18 @@ func TestInstrumentSubscriptionWindows(t *testing.T) {
 	opts := Options{EnableCodex: true, EnableLocalAutoDetect: true}
 	for _, mini := range []bool{false, true} {
 		for _, english := range []bool{false, true} {
-			doc, ok := subscriptionInstruments(st, opts, renderActivity{}, "fiveHour", mini, english)
+			doc, ok := subscriptionInstruments(st, opts, renderActivity{}, false, mini, english)
 			if !ok || len(doc.Blocks) < 2 || doc.Blocks[0].Panel["layout"] != "dials" || doc.Blocks[1].Panel["layout"] != "services" {
 				t.Fatal("Mismatched instrument layout")
 			}
 			items := doc.Blocks[0].Panel["items"].([]map[string]any)
-			if len(items) != 3 || items[0]["value"] != "72" {
+			if len(items) != 6 || items[0]["value"] != "72" || items[1]["value"] != "39" || doc.Blocks[0].Panel["choices"] != nil {
 				t.Fatal("Bad 5h payload")
 			}
-			if items[2]["title"] != "Factory" || items[2]["badge"] != "Pro" {
+			if samples, ok := items[0]["samples"].([]float64); !ok || len(samples) < 2 {
+				t.Fatalf("Expected Codex burn-rate samples in both page and popover (mini=%v)", mini)
+			}
+			if !strings.HasPrefix(items[4]["title"].(string), "Factory · ") || items[4]["badge"] != "Pro" || items[4]["id"] == items[5]["id"] {
 				t.Fatal("Duplicate plan name")
 			}
 			services := doc.Blocks[1].Panel["items"].([]map[string]any)
@@ -61,25 +64,18 @@ func TestInstrumentSubscriptionWindows(t *testing.T) {
 			}
 		}
 	}
-	doc, _ := subscriptionInstruments(st, opts, renderActivity{}, "sevenDay", false, false)
-	if doc.Blocks[0].Panel["items"].([]map[string]any)[0]["value"] != "39" {
-		t.Fatal("Wrong window")
-	}
 	st.Codex.FiveHourPercent = nil
-	doc, _ = subscriptionInstruments(st, opts, renderActivity{}, "fiveHour", false, false)
+	doc, _ := subscriptionInstruments(st, opts, renderActivity{}, false, false, false)
 	items := doc.Blocks[0].Panel["items"].([]map[string]any)
-	if len(items) != 2 {
-		t.Fatalf("Expected only 2 accounts with 5h data, got %d", len(items))
+	if len(items) != 5 || items[0]["value"] != "39" || items[0]["title"] != "Codex · 每周" {
+		t.Fatalf("Expected only the unavailable 5h dial to disappear, got %v", items)
 	}
 	for _, item := range items {
-		if item["id"] == "dir-codex" || item["progress"] == nil || item["value"] == "—" {
+		if item["id"] == "dir-codex-fiveHour" || item["progress"] == nil || item["value"] == "—" {
 			t.Fatal("A missing period must not produce a dial")
 		}
 	}
-	doc, _ = subscriptionInstruments(st, opts, renderActivity{}, "sevenDay", false, false)
-	if doc.Blocks[0].Panel["items"].([]map[string]any)[0]["value"] != "39" {
-		t.Fatal("Weekly reading lost")
-	}
+
 }
 
 func TestInstrumentAlerts(t *testing.T) {
@@ -107,7 +103,7 @@ func TestInstrumentAlerts(t *testing.T) {
 func TestWeeklyPlanWithExpiredSessionAndMixedAPIs(t *testing.T) {
 	opts := Options{EnableCodex: true, EnableLocalAutoDetect: true}
 	st := store.NewDefaultState()
-	empty, ok := subscriptionInstruments(st, opts, renderActivity{}, "", false, false)
+	empty, ok := subscriptionInstruments(st, opts, renderActivity{}, false, false, false)
 	if !ok || len(empty.Blocks) != 1 || empty.Blocks[0].Type != "empty" || len(empty.HeaderActions) == 0 {
 		t.Fatal("Missing empty account setup")
 	}
@@ -124,7 +120,7 @@ func TestWeeklyPlanWithExpiredSessionAndMixedAPIs(t *testing.T) {
 			{Kind: "percent", Window: "fiveHour", Amount: 100}, {Kind: "percent", Window: "sevenDay", Amount: 99}, {Kind: "percent", Window: "monthly", Amount: 60}}}}},
 	}
 	if root := os.Getenv("AIBRO_REVIEW_DIR"); root != "" {
-		directory, ok := subscriptionInstruments(st, opts, renderActivity{}, "directory", false, false)
+		directory, ok := subscriptionInstruments(st, opts, renderActivity{}, true, false, false)
 		if !ok || len(directory.Blocks) == 0 {
 			t.Fatal("Missing account directory")
 		}
@@ -137,7 +133,7 @@ func TestWeeklyPlanWithExpiredSessionAndMixedAPIs(t *testing.T) {
 		}
 	}
 	for _, mini := range []bool{false, true} {
-		doc, ok := subscriptionInstruments(st, opts, renderActivity{}, "", mini, false)
+		doc, ok := subscriptionInstruments(st, opts, renderActivity{}, false, mini, false)
 		if !ok || len(doc.Blocks) < 2 {
 			t.Fatal("Weekly plan must not fall back to legacy cards")
 		}
@@ -151,11 +147,20 @@ func TestWeeklyPlanWithExpiredSessionAndMixedAPIs(t *testing.T) {
 		if body, _ := json.Marshal(doc.Blocks); strings.Contains(string(body), "登录已过期") {
 			t.Fatal("Expired sign-in in quota readout")
 		}
-		choices := doc.Blocks[0].Panel["choices"].([]UIAction)
-		if len(choices) != 3 || choices[1].Style != "primary" {
-			t.Fatal("Local week should be the default window")
+		if doc.Blocks[0].Panel["choices"] != nil || !strings.Contains(plans[0]["title"].(string), "周") {
+			t.Fatal("A service-specific period must never create a global selector")
 		}
 		services := doc.Blocks[1].Panel["items"].([]map[string]any)
+		periodic := services[len(services)-1]
+		if periodic["value"] != "月 60%" || periodic["subtitle"] != "5H 100% · 周 99%" || *periodic["progress"].(*float64) != 0.6 {
+			t.Fatalf("All actual API periods must coexist with weekly-only Codex, got %v", periodic)
+		}
+		if mini {
+			actions := periodic["actions"].([]UIAction)
+			if len(actions) != 1 || actions[0].ID != "provider.refresh" || actions[0].Payload.(map[string]any)["providerId"] != "quota" {
+				t.Fatal("Refresh must target only the selected provider")
+			}
+		}
 		if mini {
 			if len(services) != 2 || services[0]["value"] != "$29" || services[1]["progress"] == nil {
 				t.Fatal("Compact readings should not be displaced by unsupported services")
@@ -222,7 +227,7 @@ func TestUnavailableAccountRecoveryAndZero(t *testing.T) {
 	st.Factory.Accounts = []store.FactoryAccount{{ID: "login", Label: "Test profile", Status: "session_expired", Quotas: []store.QuotaItem{{Kind: "percent", Window: "fiveHour", Amount: 98}}}}
 	for _, en := range []bool{false, true} {
 		for _, mini := range []bool{false, true} {
-			doc, ok := subscriptionInstruments(st, opts, renderActivity{}, "", mini, en)
+			doc, ok := subscriptionInstruments(st, opts, renderActivity{}, false, mini, en)
 			if !ok || len(doc.Blocks) != 1 || doc.Blocks[0].ID != "quota-unavailable" {
 				t.Fatalf("Expected recovery, not stale quota: %v", doc)
 			}
@@ -230,21 +235,21 @@ func TestUnavailableAccountRecoveryAndZero(t *testing.T) {
 				t.Fatal("No recovery path")
 			}
 		}
-		doc, ok := subscriptionInstruments(st, opts, renderActivity{}, "directory", false, en)
+		doc, ok := subscriptionInstruments(st, opts, renderActivity{}, true, false, en)
 		rows := doc.Blocks[0].Rows
 		if !ok || len(rows) != 1 || rows[0].Action == nil || rows[0].Action.ID != "edit.open" || rows[0].Subtitle != factoryCardStatus("session_expired", en) {
 			t.Fatal("Missing sign-in management")
 		}
 	}
 	st.Codex = store.CodexSnapshot{Status: "available", PlanType: "pro", SevenDayPercent: rawFloatPtr(0)}
-	doc, _ := subscriptionInstruments(st, opts, renderActivity{}, "", false, false)
+	doc, _ := subscriptionInstruments(st, opts, renderActivity{}, false, false, false)
 	d := doc.Blocks[0].Panel
 	if d["items"].([]map[string]any)[0]["value"] != "0" || d["choices"] != nil {
 		t.Fatal("Real zero or period contaminated by expired credential")
 	}
 	st.Factory.Accounts[0].Status = "available"
-	doc, _ = subscriptionInstruments(st, opts, renderActivity{}, "fiveHour", false, false)
-	if doc.Blocks[0].Panel["items"].([]map[string]any)[0]["value"] != "98" {
+	doc, _ = subscriptionInstruments(st, opts, renderActivity{}, false, false, false)
+	if items := doc.Blocks[0].Panel["items"].([]map[string]any); len(items) != 2 || items[0]["value"] != "0" || items[1]["value"] != "98" {
 		t.Fatal("Recovered account should return to its period")
 	}
 }

@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.google-translate",
   "name": "谷歌翻译",
   "nameEn": "Google Translate",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "minHostVersion": "2.1.0",
   "category": "受控网页",
   "categoryEn": "Isolated web app",
@@ -47,7 +47,7 @@
       "https://translate.google.com.hk"
     ],
     "popoverWidth": 380,
-    "popoverHeight": 380,
+    "popoverHeight": 520,
     "examples": [
       {"zh": "请确认你收到了这份文件。", "en": "Please confirm that you received the file."},
       {"zh": "方便把会议改到明天吗？", "en": "Could we move the meeting to tomorrow?"},

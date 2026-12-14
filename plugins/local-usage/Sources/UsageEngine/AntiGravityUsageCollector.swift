@@ -23,7 +23,6 @@ extension UsageMonitor {
         guard inventory.found else { return UsageCollectionState(message: "未找到 AntiGravity App 或 CLI 默认记录目录") }
         guard !files.isEmpty else { return UsageCollectionState(message: incomplete ? "旧版 .pb 或受限记录暂不支持，未计入统计" : "默认目录中尚无用量数据库", incomplete: incomplete) }
         var outstanding = (remainingFiles[.antigravity] ?? Set(files)).intersection(files)
-        let horizonCutoff = horizonFastSkipCutoff()
 
         // Sort pending files largest-first (Magpie strategy) so big DBs start immediately on workers.
         var candidates: [(file: URL, key: String, cursor: UsageLogCursor, size: UInt64, upgraded: Bool)] = []
@@ -61,12 +60,10 @@ extension UsageMonitor {
                 waveResults = slice.map { item in
                     Self.readAntiGravityFile(
                         item.file, key: item.key, initialCursor: item.cursor,
-                        upgraded: item.upgraded, deadline: deadline,
-                        horizonCutoff: horizonCutoff, isRebuilding: database.isRebuilding
+                        upgraded: item.upgraded, deadline: deadline
                     )
                 }
             } else {
-                let isRebuilding = database.isRebuilding
                 waveResults = await withTaskGroup(of: (Int, AntiGravityFileResult).self, returning: [AntiGravityFileResult].self) { group in
                     var launched = 0
                     var results = Array<AntiGravityFileResult?>(repeating: nil, count: slice.count)
@@ -76,8 +73,7 @@ extension UsageMonitor {
                         group.addTask(priority: .utility) {
                             let res = Self.readAntiGravityFile(
                                 item.file, key: item.key, initialCursor: item.cursor,
-                                upgraded: item.upgraded, deadline: deadline,
-                                horizonCutoff: horizonCutoff, isRebuilding: isRebuilding
+                                upgraded: item.upgraded, deadline: deadline
                             )
                             return (idx, res)
                         }
@@ -91,8 +87,7 @@ extension UsageMonitor {
                             group.addTask(priority: .utility) {
                                 let r = Self.readAntiGravityFile(
                                     item.file, key: item.key, initialCursor: item.cursor,
-                                    upgraded: item.upgraded, deadline: deadline,
-                                    horizonCutoff: horizonCutoff, isRebuilding: isRebuilding
+                                    upgraded: item.upgraded, deadline: deadline
                                 )
                                 return (nextIdx, r)
                             }
@@ -148,16 +143,13 @@ extension UsageMonitor {
         key: String,
         initialCursor: UsageLogCursor,
         upgraded: Bool,
-        deadline: UInt64,
-        horizonCutoff: Double?,
-        isRebuilding: Bool
+        deadline: UInt64
     ) -> AntiGravityFileResult {
         do {
             var cursor = initialCursor
             var fingerprint = ""
             var mainIdentity = ""
             var mainSize: UInt64 = 0
-            var maxModified: Double = 0
             for suffix in ["", "-wal", "-shm"] {
                 let part = URL(fileURLWithPath: file.path + suffix)
                 try UsageDatabase.checkPath(part, allowMissing: !suffix.isEmpty)
@@ -172,27 +164,12 @@ extension UsageMonitor {
                         mainIdentity = "\(attributes[.systemNumber] ?? 0)|\(ino)"
                         mainSize = sz
                     }
-                    maxModified = max(maxModified, mod)
                     fingerprint += "\(suffix):\(ino):\(sz):\(mod)|"
                 }
             }
 
             if cursor.offset == 0, cursor.signature == fingerprint {
                 return AntiGravityFileResult(file: file, key: key, incomplete: cursor.incomplete, pending: false, didRead: false)
-            }
-
-            // Fast-skip untouched historical DBs strictly older than the 92-day retention horizon.
-            if !isRebuilding, let horizonCutoff, maxModified > 0, maxModified < horizonCutoff, !cursor.incomplete {
-                cursor.offset = 0
-                cursor.signature = fingerprint
-                cursor.boundaryHash = ""
-                cursor.ledgerIdentity = mainIdentity
-                cursor.ledgerSize = mainSize
-                return AntiGravityFileResult(
-                    file: file, key: key,
-                    commitItem: UsageCommitItem(cursor: cursor, id: key, replace: true),
-                    incomplete: false, pending: false, didRead: false
-                )
             }
 
             if DispatchTime.now().uptimeNanoseconds >= deadline {

@@ -79,13 +79,18 @@ extension UsageDatabase {
         try Self.checkPath(stage)
         try execute("ATTACH DATABASE ? AS rebuilt", [stage.absoluteString + "?mode=ro"])
         defer { try? execute("DETACH DATABASE rebuilt") }
-        let horizon = Self.historyStart(clock()), cutoff = try acceptedStart(source)
+        // Recheck all archived token history, even when the original file is now
+        // missing or has been truncated. Activity rows retain their own shorter horizon.
+        let horizon = 0.0, cutoff = try acceptedStart(source)
         let missing = try scalar("""
             SELECT COUNT(*) FROM usage_provenance p WHERE p.source=? AND p.last_ts>=?
             AND NOT EXISTS(SELECT 1 FROM rebuilt.usage_cursor_status c WHERE c.id=p.cursor AND c.source=p.source AND c.complete=1)
             """, [source.rawValue, String(horizon)])
         let evidence = try scalar("SELECT COUNT(*) FROM usage_provenance WHERE source=? AND last_ts>=?", [source.rawValue, String(horizon)])
-        guard missing == 0, evidence > 0 else { return false }
+        guard missing == 0, evidence > 0, try scalar("""
+            SELECT EXISTS(SELECT 1 FROM main.usage_archived_ids a WHERE a.source=?
+              AND NOT EXISTS(SELECT 1 FROM rebuilt.usage_events e WHERE e.source=a.source AND e.id=a.id))
+            """, [source.rawValue]) == 0 else { return false }
         try execute("BEGIN")
         do {
             let movedBack = """
@@ -130,6 +135,8 @@ extension UsageDatabase {
                 try execute("INSERT INTO main.\(table) SELECT * FROM rebuilt.\(table) WHERE source=? AND bucket>=? AND bucket<?",
                             [source.rawValue, String(horizon), String(cutoff)])
             }
+            try execute("DELETE FROM main.usage_token_archive WHERE source=?", [source.rawValue])
+            try archiveTokens(source: source, before: Self.historyStart(clock()))
             try execute("DELETE FROM main.usage_archived_ids WHERE source=?", [source.rawValue])
             try execute("INSERT INTO main.usage_archived_ids SELECT source,id,ts FROM rebuilt.usage_events WHERE source=? AND ts>=? AND ts<?",
                         [source.rawValue, String(horizon), String(cutoff)])

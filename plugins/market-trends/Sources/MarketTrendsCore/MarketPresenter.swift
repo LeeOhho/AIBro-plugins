@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.1.1"
+    public static let pluginVersion = "1.1.2"
 
     // MARK: - Menu Bar Payload
 
@@ -884,14 +884,8 @@ extension MarketPresenter {
                                       _ selected: String?, compact: Bool, source: String, initial: [[String: Any]],
                                       now: Date, missed: Set<String>) -> [String: Any] {
         let range = state.selectedRange
-        var symbols = state.visibleCharts
+        let symbols = state.visibleCharts
         let selectedID = symbols.first(where: { $0.id == selected })?.id ?? symbols.first?.id
-        if compact {
-            if let active = symbols.first(where: { $0.id == selected }), !symbols.prefix(4).contains(active) {
-                symbols[3] = active
-            }
-            symbols = Array(symbols.prefix(4))
-        }
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.numberStyle = .decimal
@@ -970,7 +964,9 @@ extension MarketPresenter {
         var panel: [String: Any] = ["layout": "series", "items": lines]
         var blocks = initial
         var doc: [String: Any] = ["title": loc.t("投资趋势", "Market Trends")]
-        if !compact {
+        if compact {
+            blocks.append(rangeActionBar(selected: range, locale: loc, id: "market-popover-range"))
+        } else {
             let title = loc.t("选择显示的品种","Choose visible symbols")
             let offered = state.chartOptions
             let choices = offered.map { item -> [String:String] in
@@ -989,12 +985,12 @@ extension MarketPresenter {
             panel["choices"] = rangeActionBar(selected: range, locale: loc, id: "ranges")["items"]
         }
         blocks.append(["id":"market-series", "type":"instrument", "panel":panel])
-        if !compact {
-            let failures = symbols.filter { missed.contains($0.id) }
+        let failures = symbols.filter { missed.contains($0.id) }
+        if !compact || !failures.isEmpty || selectedID.flatMap({ state.cachedQuotes[$0] }) != nil {
             let activeQuote = selectedID.flatMap { state.cachedQuotes[$0] }
             let feed = activeQuote.map { localizedSourceLabel($0.source,locale:loc) } ?? source
-            var note = loc.t("已显示 \(symbols.count) 项", "\(symbols.count) visible")
-            if !feed.isEmpty { note += " · " + feed }
+            var note = compact && !feed.isEmpty ? feed : loc.t("已显示 \(symbols.count) 项", "\(symbols.count) visible")
+            if !compact && !feed.isEmpty { note += " · " + feed }
             if !failures.isEmpty {
                 note += loc.t(" · \(failures.count) 项未更新"," · \(failures.count) not updated")
             } else if let quote = activeQuote {

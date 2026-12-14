@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -139,7 +140,67 @@ func (e *Engine) quickAdd(ctx context.Context, fields map[string]any) {
 	})
 }
 
-func subscriptionInstruments(st store.State, opts Options, activity renderActivity, window string, mini, en bool) (PageDocument, bool) {
+// Only report periods this account actually returned. A missing period is not zero.
+func accountPeriods(quotas []store.QuotaItem) []store.QuotaItem {
+	var readings []store.QuotaItem
+	for _, period := range periods {
+		if q, ok := inWindow(quotas, period); ok {
+			readings = append(readings, q)
+		}
+	}
+	return readings
+}
+
+func periodLabel(q store.QuotaItem, mini, en bool) string {
+	w := windowID(q)
+	if !mini {
+		switch w {
+		case "fiveHour":
+			return tr(en, "5 小时", "5 hours")
+		case "sevenDay":
+			return tr(en, "每周", "Weekly")
+		case "daily":
+			return tr(en, "每日", "Daily")
+		case "monthly":
+			return tr(en, "每月", "Monthly")
+		}
+	}
+	if w == "monthly" {
+		return tr(en, "月", "Mo")
+	}
+	return windowShortLabelLocalized(w, en)
+}
+
+// Keep one service row. Show the binding limit first and the other real periods beside it.
+func apiPeriodReadout(readings []store.QuotaItem, en bool) (string, string, *float64) {
+	lead := 0
+	for i, q := range readings {
+		if !q.Unlimited && (readings[lead].Unlimited || q.Amount < readings[lead].Amount) {
+			lead = i
+		}
+	}
+	var main string
+	var others []string
+	var fraction *float64
+	for i, q := range readings {
+		value := formatPercent(q.Amount)
+		if q.Unlimited {
+			value = "∞"
+		}
+		label := periodLabel(q, true, en) + " " + value
+		if lead == i {
+			main = label
+			if !q.Unlimited {
+				fraction = floatPtr(clampUnitFraction(q.Amount / 100))
+			}
+		} else {
+			others = append(others, label)
+		}
+	}
+	return main, strings.Join(others, " · "), fraction
+}
+
+func subscriptionInstruments(st store.State, opts Options, activity renderActivity, directory, mini, en bool) (PageDocument, bool) {
 	rows := buildSubscriptionDirectoryRows(st, opts, activity, en)
 	if len(rows) == 0 {
 		doc := PageDocument{Title: pluginTitle(en)}
@@ -185,53 +246,9 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 		agg := AggregateProviderLocalized(p, en)
 		qs[id], aggregates[id], providers[id] = agg.CombinedQuotas, agg, p
 	}
-	if !mini && window == "directory" {
+	if !mini && directory {
 		return accountDirectory(rows, qs, locals, aggregates, st, en), true
 	}
-	available := map[string]bool{}
-	localWindows := map[string]bool{}
-	for id, all := range qs {
-		for _, q := range all {
-			if q.Kind == store.QuotaKindPercent {
-				available[windowID(q)] = true
-				if !strings.HasPrefix(id, "dir-provider-") {
-					localWindows[windowID(q)] = true
-				}
-			}
-		}
-	}
-	if !available[window] {
-		window = ""
-		for _, w := range periods {
-			if localWindows[w] || len(localWindows) == 0 && available[w] {
-				window = w
-				break
-			}
-		}
-	}
-	var choices []UIAction
-	for _, w := range periods {
-		if !available[w] {
-			continue
-		}
-		label := windowShortLabelLocalized(w, en)
-		switch w {
-		case "fiveHour":
-			label = tr(en, "5 小时", "5 hours")
-		case "sevenDay":
-			label = tr(en, "每周", "Weekly")
-		case "daily":
-			label = tr(en, "每日", "Daily")
-		case "monthly":
-			label = tr(en, "每月", "Monthly")
-		}
-		style := "quiet"
-		if w == window {
-			style = "primary"
-		}
-		choices = append(choices, UIAction{ID: "view.window", Title: label, Style: style, Payload: map[string]any{"filter": w}})
-	}
-
 	alert := alertsAction(st, en)
 	type row = map[string]any
 	var plans, services, balances []row
@@ -243,7 +260,7 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 		if !mini {
 			entry["action"] = r.Action
 		}
-		q, found := inWindow(qs[r.ID], window)
+		readings := accountPeriods(qs[r.ID])
 		if agg, isAPI := aggregates[r.ID]; isAPI {
 			// Only usable readings compete for space in the tray. Keep the edit
 			// route and the reason for missing quota in the full window.
@@ -252,7 +269,13 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 			}
 			provider := providers[r.ID]
 			entry["subtitle"], entry["systemImage"], entry["action"] = r.Subtitle, "terminal", r.Action
-			if !mini {
+			if mini && r.State != ActivityRunning {
+				entry["actions"] = []UIAction{{
+					ID: "provider.refresh", Title: tr(en, "刷新额度", "Refresh quota"),
+					SystemImage: "arrow.clockwise", Style: "quiet", Payload: map[string]any{"providerId": provider.ID},
+				}}
+			}
+			{
 				models := make(map[string]struct{})
 				for _, c := range provider.Credentials {
 					if !c.Enabled {
@@ -265,7 +288,7 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 					}
 					// A currency balance has no denominator. Only plot history when
 					// it belongs to the exact credential shown in this row.
-					if agg.EnabledCount == 1 && len(c.Quotas) == 1 && c.Quotas[0].Kind == store.QuotaKindMoney && len(c.BalanceHistory) > 1 {
+					if !mini && agg.EnabledCount == 1 && len(c.Quotas) == 1 && c.Quotas[0].Kind == store.QuotaKindMoney && len(c.BalanceHistory) > 1 {
 						entry["samples"] = c.BalanceHistory[max(0, len(c.BalanceHistory)-24):]
 						entry["detail"] = tr(en, "余额历史", "Balance history")
 					}
@@ -284,13 +307,19 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 				status, tone = tr(en, "部分可用", "Partial"), "warning"
 			}
 			entry["value"] = r.Value
-			if found && !q.Unlimited {
-				f := floatPtr(q.Amount / 100)
-				entry["progress"], entry["value"] = f, windowShortLabelLocalized(window, en)+" "+formatPercent(q.Amount)
-				if agg.ReadableCount > 0 && tone == "success" && *f < quotaThreshold(st) {
-					status, tone = tr(en, "额度不足", "Low"), "warning"
+			if len(readings) > 0 {
+				main, others, fraction := apiPeriodReadout(readings, en)
+				entry["value"] = main
+				if others != "" {
+					entry["subtitle"] = others
 				}
-			} else if agg.Fraction != nil && len(extractPeriodicQuotas(qs[r.ID])) == 0 {
+				if fraction != nil {
+					entry["progress"] = fraction
+					if tone == "success" && *fraction < quotaThreshold(st) {
+						status, tone = tr(en, "额度不足", "Low"), "warning"
+					}
+				}
+			} else if agg.Fraction != nil {
 				entry["progress"] = agg.Fraction
 			}
 			if r.State == ActivityRunning {
@@ -302,17 +331,10 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 			services = append(services, entry)
 			continue
 		}
-		var history []float64
 		if r.ID == "dir-codex" {
 			entry["title"], entry["systemImage"] = "Codex", "chevron.left.chevron.right"
 			if plan := strings.TrimSpace(strings.TrimPrefix(codexDisplayName(cx.PlanType), "Codex")); plan != "" {
 				entry["badge"] = plan
-			}
-			switch window {
-			case "fiveHour":
-				history = cx.HistoryFiveHour
-			case "sevenDay":
-				history = cx.HistorySevenDay
 			}
 		} else if s, ok := locals[r.ID]; ok {
 			if plan := strings.TrimSpace(s.Plan); plan != "" {
@@ -328,24 +350,38 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 				continue
 			}
 		}
-		if found {
+		if len(readings) == 0 && len(qs[r.ID]) > 0 && r.Value != "" && r.Value != "—" {
+			entry["value"], entry["subtitle"] = r.Value, r.Subtitle
+			balances = append(balances, entry)
+		}
+		for _, q := range readings {
+			window := windowID(q)
+			plan := maps.Clone(entry)
+			plan["id"] = r.ID + "-" + window
+			plan["title"] = entry["title"].(string) + " · " + periodLabel(q, mini, en)
 			if q.Unlimited {
-				entry["value"], entry["status"] = "∞", tr(en, "不限量", "Unlimited")
+				plan["value"], plan["status"] = "∞", tr(en, "不限量", "Unlimited")
 			} else {
-				f := floatPtr(q.Amount / 100)
-				entry["value"], entry["unit"] = strings.TrimSuffix(formatPercent(q.Amount), "%"), "%"
-				entry["progress"], entry["tone"] = f, uiToneForFraction(f)
-				entry["status"] = tr(en, "剩余", "left")
-				entry["detail"] = tr(en, "本周期已用 ", "Used this cycle ") + formatPercent(100-*f*100)
+				f := floatPtr(clampUnitFraction(q.Amount / 100))
+				plan["value"], plan["unit"] = strings.TrimSuffix(formatPercent(q.Amount), "%"), "%"
+				plan["progress"], plan["tone"] = f, uiToneForFraction(f)
+				plan["status"] = tr(en, "剩余", "left")
+				plan["detail"] = tr(en, "本周期已用 ", "Used this cycle ") + formatPercent(100-*f*100)
 				if q.Pool != "" {
-					entry["badge"] = q.Pool
+					plan["badge"] = q.Pool
 				}
-				if len(history) >= 2 && !mini {
-					var used []float64
-					for _, level := range history[max(0, len(history)-48):] {
-						used = append(used, 1-clampUnitFraction(level))
+				if r.ID == "dir-codex" {
+					history := cx.HistorySevenDay
+					if window == "fiveHour" {
+						history = cx.HistoryFiveHour
 					}
-					entry["samples"] = used
+					if len(history) >= 2 {
+						var used []float64
+						for _, level := range history[max(0, len(history)-48):] {
+							used = append(used, 1-clampUnitFraction(level))
+						}
+						plan["samples"] = used
+					}
 				}
 			}
 			if t, err := time.Parse(time.RFC3339, q.ResetAt); err == nil {
@@ -353,18 +389,10 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 				if window == "fiveHour" {
 					stamp = "15:04"
 				}
-				entry["subtitle"] = t.Local().Format(stamp)
+				plan["subtitle"] = t.Local().Format(stamp)
 			}
-		} else {
-			// A missing window is neither zero nor a quota. Keep monetary
-			// balances in their own rows; other periods remain selectable.
-			if len(extractPeriodicQuotas(qs[r.ID])) == 0 && len(qs[r.ID]) > 0 && r.Value != "" && r.Value != "—" {
-				entry["value"] = r.Value
-				balances = append(balances, entry)
-			}
-			continue
+			plans = append(plans, plan)
 		}
-		plans = append(plans, entry)
 	}
 	manage := UIAction{ID: "view.directory", Title: tr(en, "管理订阅", "Manage subscriptions"), Style: "quiet"}
 	doc := PageDocument{Title: pluginTitle(en)}
@@ -372,29 +400,9 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 		doc.HeaderActions = []UIAction{alert, manage}
 	}
 	add := func(id string, p row) {
-		if len(doc.Blocks) == 0 && len(choices) > 1 {
-			p["choices"] = choices
-			if mini {
-				p["title"] = tr(en, "可用额度", "Remaining")
-			}
-		}
 		doc.Blocks = append(doc.Blocks, UIBlock{ID: id, Type: "instrument", Panel: p})
 	}
-	if mini {
-		if len(plans) > 3 {
-			for i := 3; i < len(plans); i++ {
-				if plans[i]["selected"] == true {
-					plans[2] = plans[i]
-					break
-				}
-			}
-			plans = plans[:3]
-		}
-		if len(services) > 4 {
-			services = services[:4]
-		}
-	}
-	if len(plans) > 12 || len(services) > 128 || len(balances) > 128 {
+	if len(plans) > 128 || len(services) > 128 || len(balances) > 128 {
 		return PageDocument{}, false
 	}
 	if len(plans) > 0 {
@@ -402,15 +410,15 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 		if mini {
 			deck["title"] = tr(en, "可用额度", "Remaining")
 		}
-		if len(choices) == 1 {
-			if mini {
-				deck["title"] = choices[0].Title + " · " + tr(en, "剩余额度", "Remaining")
-			}
-			if !mini {
-				for _, plan := range plans {
-					if status, ok := plan["status"].(string); ok {
-						plan["status"] = choices[0].Title + " · " + status
-					}
+		if len(plans) > 12 || mini && len(plans) > 6 {
+			deck["layout"] = "rows"
+			for _, plan := range plans {
+				if plan["unit"] == "%" {
+					plan["value"] = plan["value"].(string) + "%"
+					delete(plan, "unit")
+				}
+				if stamp, ok := plan["subtitle"].(string); ok {
+					plan["subtitle"] = stamp + tr(en, " 重置", " reset")
 				}
 			}
 		}
@@ -421,9 +429,9 @@ func subscriptionInstruments(st store.State, opts Options, activity renderActivi
 	}
 	actions := []UIAction{quickAddAction("secondary", en), *scanLocalAPIsAction(tr(en, "扫描本机 API", "Scan local APIs"), "quiet", en), factoryAddAction(en, "quiet"), *addProviderAction(tr(en, "命名与批量添加", "Name & add multiple keys"), "quiet", en)}
 	if len(services) > 0 {
-		p := row{"layout": "services", "items": services}
+		p := row{"layout": "services", "items": services, "title": tr(en, "自定义 API", "API accounts")}
 		if !mini {
-			p["title"], p["actions"] = tr(en, "自定义 API", "API accounts"), actions
+			p["actions"] = actions
 		}
 		add("quota-services", p)
 	} else if !mini && len(doc.Blocks) > 0 {

@@ -83,3 +83,44 @@ func TestProbeQuotaOnlySkipsModelsAndFallsBackWhenUnsupported(t *testing.T) {
 		t.Fatalf("expected exactly 1 fallback /v1/models call, got %d", modelsCalls.Load())
 	}
 }
+
+func TestBalanceHintFailureClassificationAndRediscovery(t *testing.T) {
+	base, _ := url.Parse("https://relay.example/v1")
+	src := config.Source{BaseURL: base, Protocol: config.ProtocolOpenAI}
+	hint := &gatewayv1.QuotaProbeHint{Backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_DEEPSEEK_OFFICIAL, EndpointPath: "/user/balance"}
+	for _, tt := range []struct {
+		status              int
+		code                string
+		alternative, single bool
+	}{
+		{429, "rate_limited", false, true},
+		{503, "upstream_unavailable", false, true},
+		{401, "authentication_failed", false, false},
+		{200, "invalid_quota_response", false, false},
+		{404, "", true, false},
+		{200, "", true, false},
+	} {
+		calls := 0
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if req.Method != http.MethodGet || req.URL.Host != base.Host || req.URL.RawQuery != "" {
+				t.Fatal("Unexpected probe")
+			}
+			if req.URL.Path == "/user/balance" {
+				if calls != 1 {
+					t.Fatal("Known balance endpoint must be first and unique")
+				}
+				return statusJSONResponse(tt.status, `{"error":"unavailable"}`), nil
+			}
+			if tt.alternative && req.URL.Path == "/api/user/self" {
+				return jsonResponse(`{"data":{"quota":5000000},"success":true}`), nil
+			}
+			return statusJSONResponse(404, "{}"), nil
+		})}
+		result := NewServiceWithClient(client, time.Now).ProbeQuotaOnly(context.Background(), src, hint)
+		if result.GetQuotaErrorCode() != tt.code || tt.single != (calls == 1) || tt.alternative != (len(result.GetQuota()) > 0) ||
+			(tt.alternative && result.GetQuotaEndpointPath() != "/api/user/self") {
+			t.Fatalf("status %d, alternative %v, calls %d, result %v", tt.status, tt.alternative, calls, result)
+		}
+	}
+}

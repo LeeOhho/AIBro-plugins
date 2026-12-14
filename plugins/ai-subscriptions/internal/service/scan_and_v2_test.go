@@ -236,7 +236,7 @@ func TestLocalAPIScanDedupLiveQuotaAndStrictPerURLNaming(t *testing.T) {
 				relayCandidateID, _ = payloadMap["candidateId"].(string)
 			}
 		}
-		if r.Title == store.MaskAPIKey("sk-relay-new-key-2222") && r.Value == "$45.50" {
+		if r.Title == store.MaskAPIKey("sk-relay-new-key-2222") && r.Value == "$45.5" {
 			sawRelayKey2AndQuota = true
 		}
 	}
@@ -289,9 +289,9 @@ func TestLocalAPIScanDedupLiveQuotaAndStrictPerURLNaming(t *testing.T) {
 	if len(relayProv.Credentials) != 2 {
 		t.Fatalf("expected 2 deduplicated keys under existing relay (KeyA + KeyB), got %d (%+v)", len(relayProv.Credentials), relayProv.Credentials)
 	}
-	// Combined balance should immediately be $100 + $45.50 = $145.50!
-	if agg := AggregateProvider(relayProv); agg.Summary != "$145.50" {
-		t.Fatalf("expected merged seeded balance '$145.50', got %q", agg.Summary)
+	// Combined balance should immediately be $100 + $45.5 = $145.5!
+	if agg := AggregateProvider(relayProv); agg.Summary != "$145.5" {
+		t.Fatalf("expected merged seeded balance '$145.5', got %q", agg.Summary)
 	}
 
 	// 5. Closing scan session wipes all ephemeral state and returns to main page.
@@ -497,7 +497,7 @@ func TestSharedAccountQuotaNeverDoublesAndEditPageCanOverride(t *testing.T) {
 		},
 	}
 
-	// Auto mode detects api.deepseek.com as account-scoped -> NEVER sums to ¥31.50!
+	// Auto mode detects api.deepseek.com as account-scoped -> NEVER sums to ¥31.5!
 	agg := AggregateProvider(ds)
 	if !agg.IsSharedQuota || agg.Summary != "¥15.74" {
 		t.Fatalf("expected DeepSeek shared single balance '¥15.74', got shared=%v summary=%q", agg.IsSharedQuota, agg.Summary)
@@ -570,8 +570,8 @@ func TestSharedAccountQuotaNeverDoublesAndEditPageCanOverride(t *testing.T) {
 
 	setSum, _ := json.Marshal(map[string]any{"providerId": "p-ds", "values": map[string]any{"mode": "sum"}})
 	_ = eng.HandleAction(ctx, "provider.setAggregation", setSum)
-	if a := AggregateProvider(eng.state.Providers[0]); a.IsSharedQuota || a.Summary != "¥31.50" {
-		t.Fatalf("expected explicit sum mode '¥31.50', got shared=%v summary=%q", a.IsSharedQuota, a.Summary)
+	if a := AggregateProvider(eng.state.Providers[0]); a.IsSharedQuota || a.Summary != "¥31.5" {
+		t.Fatalf("expected explicit sum mode '¥31.5', got shared=%v summary=%q", a.IsSharedQuota, a.Summary)
 	}
 }
 

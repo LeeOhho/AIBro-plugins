@@ -3,6 +3,50 @@ import Foundation
 import SQLite3
 
 extension UsageDatabase {
+    /// Keep only the source, model and time buckets needed for accurate local-calendar
+    /// totals. The hot and archived tables are disjoint after each transaction.
+    func ensureTokenArchive() throws {
+        guard try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_token_archive'") == 0 else { return }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try execute("""
+                CREATE TABLE usage_token_archive(
+                    source TEXT NOT NULL, bucket REAL NOT NULL, model TEXT NOT NULL,
+                    input INTEGER NOT NULL, output INTEGER NOT NULL, cache_read INTEGER NOT NULL,
+                    cache_write INTEGER NOT NULL, reasoning INTEGER NOT NULL, known INTEGER NOT NULL, n INTEGER NOT NULL,
+                    PRIMARY KEY(source,bucket,model)) WITHOUT ROWID
+                """)
+            try execute("CREATE INDEX usage_token_archive_time ON usage_token_archive(bucket)")
+            // A v1.4 cursor at EOF can represent a skipped file or a log with only
+            // its last 92 days imported. Revisit it once, using normal scan budgets.
+            try execute("DELETE FROM usage_cursors")
+            try execute("DELETE FROM usage_settings WHERE id='replay-headers-v1'")
+            for source in UsageSource.allCases {
+                guard var status = try read(UsageSourceStatus.self, table: "usage_config", id: source.rawValue),
+                      status.enabled else { continue }
+                status.pending = true
+                status.lastCheckedAt = nil
+                try save(status, table: "usage_config", id: source.rawValue)
+            }
+            try execute("COMMIT")
+        } catch { try? execute("ROLLBACK"); throw error }
+    }
+
+    /// Run only after compactDetails (or a verified rebuild) and inside its transaction.
+    func archiveTokens(source: UsageSource, before start: Double) throws {
+        let args = [source.rawValue, String(start)]
+        try execute("""
+            INSERT INTO usage_token_archive
+            SELECT * FROM usage_model_rollups WHERE source=? AND bucket<?
+            ON CONFLICT(source,bucket,model) DO UPDATE SET
+                input=input+excluded.input, output=output+excluded.output,
+                cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write,
+                reasoning=reasoning+excluded.reasoning, known=known+excluded.known, n=n+excluded.n
+            """, args)
+        // Removing project attribution also subtracts the matching hot model rolls via trigger.
+        try execute("DELETE FROM usage_rollups WHERE source=? AND bucket<?", args)
+    }
+
     static func historyStart(_ now: Date) -> Double {
         floor(now.timeIntervalSince1970 / 86_400) * 86_400 - 92 * 86_400
     }
@@ -74,15 +118,20 @@ extension UsageDatabase {
 
     func sealHistory(source: UsageSource) throws {
         guard !isRebuilding else { return }
-        guard try scalar("SELECT (SELECT COUNT(*) FROM usage_rollups WHERE source=?)+(SELECT COUNT(*) FROM usage_activity_rollups WHERE source=?)", [source.rawValue, source.rawValue]) > 0 else { return }
         let cutoff = Self.detailStart(clock())
-        guard try acceptedStart(source) < cutoff else { return }
+        let sourceID = source.rawValue
+        guard try scalar("""
+            SELECT EXISTS(SELECT 1 FROM usage_events WHERE source=? AND ts<?)
+                OR EXISTS(SELECT 1 FROM usage_activity WHERE source=? AND ts<?)
+                OR EXISTS(SELECT 1 FROM usage_speed WHERE source=? AND ts<?)
+            """, [sourceID, String(cutoff), sourceID, String(cutoff), sourceID, String(cutoff)]) != 0 else { return }
         try execute("BEGIN IMMEDIATE")
         do {
             try flushAggregates()
             try execute("INSERT INTO usage_retention VALUES(?,?) ON CONFLICT(source) DO UPDATE SET sealed_before=excluded.sealed_before",
                         [source.rawValue, String(cutoff)])
             try compactDetails(source: source, before: cutoff)
+            try archiveTokens(source: source, before: Self.historyStart(clock()))
             try execute("COMMIT")
         } catch { try? execute("ROLLBACK"); throw error }
     }
@@ -119,6 +168,7 @@ extension UsageDatabase {
     }
 
     func maintain(force: Bool = false) throws {
+        guard !isRebuilding else { return }
         let today = floor(clock().timeIntervalSince1970 / 86_400) * 86_400
         let previous = try read(Double.self, table: "usage_settings", id: "maintenance-day")
         guard force || previous != today else { return }
@@ -126,12 +176,14 @@ extension UsageDatabase {
         try execute("BEGIN IMMEDIATE")
         do {
             try flushAggregates()
-            for source in UsageSource.allCases { try compactDetails(source: source, before: start) }
-            for table in ["usage_rollups", "usage_activity_rollups"] {
-                try execute("DELETE FROM \(table) WHERE bucket<?", [String(start)])
+            for source in UsageSource.allCases {
+                let status = try read(UsageSourceStatus.self, table: "usage_config", id: source.rawValue)
+                guard status?.pending != true else { continue }
+                try compactDetails(source: source, before: start)
+                try archiveTokens(source: source, before: start)
             }
-            try execute("DELETE FROM usage_provenance WHERE last_ts<?", [String(start)])
-            try execute("DELETE FROM usage_archived_ids WHERE ts<?", [String(start)])
+            try execute("DELETE FROM usage_activity_rollups WHERE bucket<?", [String(start)])
+            // Retain token event IDs and cursor provenance for replay and rebuild verification.
             try execute("DELETE FROM usage_archived_activity_ids WHERE ts<?", [String(start)])
             try retireExpiredCursors()
             try execute("""

@@ -105,7 +105,7 @@ struct TaskRenderFingerprint: Equatable, Sendable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.3.1"
+    static let pluginVersion = "1.3.2"
 
     private static let shortToolCodes: [String: String] = [
         "AntiGravity": "AG",
@@ -279,10 +279,12 @@ enum TaskPresenter {
     static func popoverDocument(
         snapshot: AITaskSnapshot,
         options: TaskOptions,
-        capabilities: HostCapabilities = .none
+        capabilities: HostCapabilities = .none,
+        filter: TaskFilter = .all
     ) -> [String: Any] {
         if capabilities.instrument {
-            return instruments(snapshot, options: options, filter: .all, mini: true)
+            let selection = filter != .analysis && snapshot.tasks.contains { filter.matches($0.phase) } ? filter : .all
+            return instruments(snapshot, options: options, filter: selection, mini: true)
         }
         let english = options.english
         return [
@@ -1007,12 +1009,18 @@ extension TaskPresenter {
             let count = tasks.filter { group.0.matches($0.phase) }.count
             return count > 0 ? (group.0,group.1,group.2,count) : nil
         }
-        if !mini && populated.count > 1 {
+        if populated.count > 1 {
             let board: [[String: Any]] = populated.map { group in
                 let target = filter == group.0 ? TaskFilter.all : group.0
-                return ["id": group.0.rawValue, "title": group.1, "systemImage": group.2, "value": String(group.3),
+                let caption: String = switch group.0 {
+                case .attention where mini: t(group.1, "Review")
+                case .done where mini: t("已完成", "Done")
+                default: group.1
+                }
+                return ["id": group.0.rawValue, "title": caption, "systemImage": group.2, "value": String(group.3),
                         "tone": group.0 == .attention ? "warning" : "neutral",
-                        "selected": filter == group.0, "action": ["id": "filter:" + target.rawValue, "title": group.1, "style": "quiet"]]
+                        "selected": filter == group.0, "action": ["id": (mini ? "menu.filter:" : "filter:") + target.rawValue,
+                            "title": target == .all ? t("显示全部","Show all") : group.1, "style": "quiet"]]
             }
             add("counts", ["layout": "summary", "items": board])
         }
@@ -1020,7 +1028,7 @@ extension TaskPresenter {
             tasks.filter { group.0.matches($0.phase) }
         }
         var rows = [[String: Any]]()
-        for (i, task) in filtered.prefix(mini ? 3 : 128).enumerated() {
+        for (i, task) in filtered.prefix(128).enumerated() {
             let title = resolvedRowTitle(for: task, options: options, indent: 0)
             let status = task.phase == .attention ? t("等待确认", "Needs input") : phaseLabel(task.phase, english: en)
             let tool = task.facts.currentTool.map { localizedToolToken($0, english: en) }
@@ -1045,18 +1053,14 @@ extension TaskPresenter {
                 item["detail"] = detail
             }
             if mini {
-                if (item["subtitle"] as? String)?.isEmpty != false, task.elapsedSeconds != nil {
-                    item["subtitle"] = duration(task.elapsedSeconds)
-                }
                 item["action"] = ["id": "filter:all", "title": t("显示会话", "Show session"), "style": "quiet"]
-            } else {
-                item["samples"] = snapshot.activity[task.id]
-                if let stages = snapshot.stages[task.id], stages.count > 1 {
-                    item["milestones"] = stages.map { stage in
-                        switch stage {
-                        case .phase(let value): return phaseLabel(value, english: en)
-                        case .tool(let name): return localizedToolToken(name, english: en)
-                        }
+            }
+            item["samples"] = snapshot.activity[task.id]
+            if let stages = snapshot.stages[task.id], stages.count > 1 {
+                item["milestones"] = stages.map { stage in
+                    switch stage {
+                    case .phase(let value): return phaseLabel(value, english: en)
+                    case .tool(let name): return localizedToolToken(name, english: en)
                     }
                 }
             }
@@ -1071,13 +1075,13 @@ extension TaskPresenter {
         } else {
             let heading = filter != .all || populated.count == 1 ? populated.first { $0.0 == filter || filter == .all }?.1 : nil
             var panel: [String: Any] = ["layout": "events", "title": heading ?? t("本机会话", "Local sessions"), "items": rows]
-            if mini, let urgent = populated.first, urgent.0 == .attention {
+            if mini, filter == .all, populated.count == 1, let urgent = populated.first, urgent.0 == .attention {
                 panel["title"] = t("本机会话", "Local sessions")
                 panel["subtitle"] = t("\(urgent.3) 个\(urgent.1)", urgent.3 == 1 ? "1 needs attention" : "\(urgent.3) need attention")
                 panel["tone"] = "warning"
             } else if mini && filtered.count > rows.count {
-                panel["subtitle"] = t("共 \(filtered.count) 个", "\(filtered.count) total")
-            } else if !mini { panel["subtitle"] = t("耗时", "Elapsed") }
+                panel["subtitle"] = "\(rows.count) / \(filtered.count)"
+            } else { panel["subtitle"] = t("耗时", "Elapsed") }
             add("sessions", panel)
         }
         var doc: [String: Any] = ["title": t("AI 任务", "AI Tasks")]

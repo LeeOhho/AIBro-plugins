@@ -303,10 +303,10 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 		t.Fatalf("expected encrypted secrets in host vault, got ok=%v", ok)
 	}
 
-	// Verify aggregated quota across 3 keys ($12.50 * 3 = $37.50).
+	// Verify aggregated quota across 3 keys ($12.5 * 3 = $37.5).
 	agg := AggregateProvider(eng.state.Providers[0])
-	if agg.Summary != "$37.50" {
-		t.Fatalf("expected aggregated USD sum '$37.50', got %q", agg.Summary)
+	if agg.Summary != "$37.5" {
+		t.Fatalf("expected aggregated USD sum '$37.5', got %q", agg.Summary)
 	}
 
 	// 3. Append 1 more key to the SAME URL via provider.addKeys (skipping duplicate).
@@ -338,7 +338,7 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 		t.Fatalf("expected verified invocation state, got %q", eng.state.Providers[0].Credentials[0].InvocationState)
 	}
 
-	// Switch focus to provider (even via legacy focusKind="credential") and verify MenuBar displays the summed multi-key balance ($37.50).
+	// Switch focus to provider (even via legacy focusKind="credential") and verify MenuBar displays the summed multi-key balance ($37.5).
 	focusPayload, _ := json.Marshal(map[string]any{
 		"focusKind":    "credential",
 		"providerId":   p.ID,
@@ -601,7 +601,7 @@ func TestBentoSmallCardsZeroHeroMultiRingAndMoneyCards(t *testing.T) {
 			if item.Progress != nil {
 				t.Fatalf("monetary small metric card must not have progress bar: %+v", item)
 			}
-			if item.Value != "$12.50" {
+			if item.Value != "$12.5" {
 				t.Fatalf("unexpected monetary card value: %q", item.Value)
 			}
 		}
@@ -947,20 +947,20 @@ func TestMenuBarAggregatesMultiKeyProviderAndCyclesByProvider(t *testing.T) {
 		t.Fatalf("expected 3 provider-level focus targets, got %d", got)
 	}
 
-	// Cycle 1: Codex -> WOYAO.PRO (must show summed $810.70, NOT Key 1's $31.97!)
+	// Cycle 1: Codex -> WOYAO.PRO (must show summed $810.7, NOT Key 1's $31.97!)
 	_ = eng.HandleAction(context.Background(), "focus.next", nil)
 	if eng.state.Focus.Kind != "provider" || eng.state.Focus.ProviderID != "p-woyao" {
 		t.Fatalf("expected focus on p-woyao provider, got %+v", eng.state.Focus)
 	}
 	mb := eng.RenderMenuBar()
-	if mb.CompactText != "$810.70" {
-		t.Fatalf("expected compact menu bar sum '$810.70', got %q", mb.CompactText)
+	if mb.CompactText != "$810.7" {
+		t.Fatalf("expected compact menu bar sum '$810.7', got %q", mb.CompactText)
 	}
-	if mb.StandardText != "WOYAO.PRO $810.70" {
-		t.Fatalf("expected standard menu bar 'WOYAO.PRO $810.70', got %q", mb.StandardText)
+	if mb.StandardText != "WOYAO.PRO $810.7" {
+		t.Fatalf("expected standard menu bar 'WOYAO.PRO $810.7', got %q", mb.StandardText)
 	}
-	if mb.DetailedText != "WOYAO.PRO $810.70 · 3 Key" {
-		t.Fatalf("expected detailed menu bar 'WOYAO.PRO $810.70 · 3 Key', got %q", mb.DetailedText)
+	if mb.DetailedText != "WOYAO.PRO $810.7 · 3 Key" {
+		t.Fatalf("expected detailed menu bar 'WOYAO.PRO $810.7 · 3 Key', got %q", mb.DetailedText)
 	}
 	if !strings.Contains(mb.Tooltip, "Key 1: $31.97") || !strings.Contains(mb.Tooltip, "Key 3: $500") {
 		t.Fatalf("expected per-key breakdown inside menu bar tooltip, got %q", mb.Tooltip)
@@ -1097,8 +1097,8 @@ func TestAutoDetectLocalSubscriptionsAndHideUnavailable(t *testing.T) {
 
 	// Menu bar auto-falls-back from hidden Codex to first available local subscription (MiniMax Code).
 	mbFallback := eng.RenderMenuBar()
-	if mbFallback.CompactText != "4.6K 积分" || !strings.Contains(mbFallback.StandardText, "MiniMax Code") {
-		t.Fatalf("expected menu bar fallback to MiniMax Code 4.6K 积分, got %+v", mbFallback)
+	if mbFallback.CompactText != "4.6k 积分" || !strings.Contains(mbFallback.StandardText, "MiniMax Code") {
+		t.Fatalf("expected menu bar fallback to MiniMax Code 4.6k 积分, got %+v", mbFallback)
 	}
 
 	// Page & popover render ONLY available local subs (MiniMax Code + Droid), NEVER signedOut Codex or absent WorkBuddy!
@@ -1108,7 +1108,7 @@ func TestAutoDetectLocalSubscriptionsAndHideUnavailable(t *testing.T) {
 	if strings.Contains(pageStr, "Codex") || strings.Contains(pageStr, "WorkBuddy") {
 		t.Fatalf("unavailable tools (Codex/WorkBuddy) must stay completely hidden, got %s", pageStr)
 	}
-	if !strings.Contains(pageStr, "MiniMax Code") || !strings.Contains(pageStr, "4.6K 积分") || !strings.Contains(pageStr, "Droid") {
+	if !strings.Contains(pageStr, "MiniMax Code") || !strings.Contains(pageStr, "4.6k 积分") || !strings.Contains(pageStr, "Droid") {
 		t.Fatalf("expected available MiniMax Code and Droid cards on page, got %s", pageStr)
 	}
 
@@ -1360,4 +1360,26 @@ func TestSubscriptionEditPageFullAPILifecycle(t *testing.T) {
 	eng.mu.RUnlock()
 
 	eng.Stop()
+}
+
+func TestCompactQuotaReadingsShareRawThresholds(t *testing.T) {
+	for value, want := range map[float64]string{
+		0: "0", 0.001: "<0.01", -0.001: ">-0.01", 5.20: "5.2", 999: "999", 999.999: "999.99",
+		1_000: "1k", 1_005: "1.01k", -1_005: "-1.01k", 556_320: "556.32k", 999_999: "999.99k",
+		1_000_000: "1M", 14_264_228: "14.26M", 13_707_908: "13.71M", 999_999_999: "999.99M",
+		1_000_000_000: "1B", 5_840_000_000: "5.84B", 1_000_000_000_000: "1000B",
+	} {
+		for _, fixture := range []struct {
+			quota store.QuotaItem
+			label string
+		}{
+			{store.QuotaItem{Kind: store.QuotaKindMoney, Currency: "USD", Amount: value}, "$" + want},
+			{store.QuotaItem{Kind: store.QuotaKindPoints, Amount: value}, want + " 积分"},
+			{store.QuotaItem{Kind: store.QuotaKindQuantity, Unit: "tokens", Amount: value}, want + " tokens"},
+		} {
+			if got := formatQuotaCompact(fixture.quota); got != fixture.label {
+				t.Errorf("value %v: got %q, want %q", value, got, fixture.label)
+			}
+		}
+	}
 }

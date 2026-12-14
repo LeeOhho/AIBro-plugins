@@ -24,6 +24,27 @@ import Testing
         let suffix = locale == .en ? "-en" : ""
         let mini = MacMonitorPresenter.popoverDocument(snapshot:snap, options:MonitorOptions(), locale:locale, hostCapabilities:caps)
         try capture("env-mini"+suffix,mini)
+        let blocks = try #require(mini["blocks"] as? [[String:Any]])
+        let health = try #require(blocks.first { $0["id"] as? String == "system-health" }?["panel"] as? [String:Any])
+        let rows = try #require(health["items"] as? [[String:Any]])
+        #expect(rows.contains { $0["id"] as? String == "pressure" })
+        #expect(rows.contains { $0["id"] as? String == "disk" })
+        let network = try #require(rows.first { $0["id"] as? String == "network" })
+        if snap.hasLiveDelta {
+            #expect(network["value"] as? String == "↓ " + MacMonitorPresenter.formatRate(snap.network.rxBytesPerSec))
+            #expect(network["subtitle"] as? String == "↑ " + MacMonitorPresenter.formatRate(snap.network.txBytesPerSec))
+        }
+        #expect(blocks.contains { $0["id"] as? String == "local-runtimes" })
+        #expect(blocks.first?["id"] as? String == "env-pop-tabs")
+        #expect(!String(describing:mini).contains("optimize-now"))
+        let miniTools = MacMonitorPresenter.popoverDocument(snapshot:snap, options:MonitorOptions(), locale:locale,
+            updates:updates, hostCapabilities:caps, environmentPage:.tools)
+        let miniToolsBlocks = try #require(miniTools["blocks"] as? [[String:Any]])
+        #expect(miniToolsBlocks.contains { $0["id"] as? String == "tools" })
+        let miniStorage = MacMonitorPresenter.popoverDocument(snapshot:snap, options:MonitorOptions(), locale:locale,
+            hostCapabilities:caps, environmentPage:.storage, aiStorage:storage)
+        let miniStorageBlocks = try #require(miniStorage["blocks"] as? [[String:Any]])
+        #expect(miniStorageBlocks.contains { $0["id"] as? String == "candidates" })
         for (name, section, running) in [("env", EnvironmentPage.system, false),("env-tools",.tools,false),
                                       ("env-storage",.storage,false),("env-start",.progress,false),("env-progress",.progress,true)] {
             let doc = MacMonitorPresenter.pageDocument(snapshot:snap, options:MonitorOptions(), hostCapabilities:caps, locale:locale,
