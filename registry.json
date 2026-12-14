@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T03:28:53Z",
+  "updatedAt": "2026-12-14T05:49:55Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.10.2",
+      "version": "1.11.0",
       "minHostVersion": "2.2.0",
       "summary": "监测本机 AI 订阅、Factory 多账号切换与自定义 API 额度。",
       "summaryEn": "Track local AI subscriptions, switch Factory Droid accounts, and monitor custom API quotas.",
@@ -16,9 +16,9 @@
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.10.2/ai-subscriptions-1.10.2-darwin-arm64.tar.gz",
-      "sha256": "5ecd48b753499ce8f3ece448851ee4a4c546a04239441887ba3904edb30858ee",
-      "sizeBytes": 7924796,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.11.0/ai-subscriptions-1.11.0-darwin-arm64.tar.gz",
+      "sha256": "5e27c954c74b06e056bcb944fa11c2d1b705a9c9b968f5a3178c601af619ab58",
+      "sizeBytes": 7959454,
       "capabilities": [
         "quota.codex",
         "quota.api",
@@ -46,11 +46,11 @@
       "permissions": [
         {
           "kind": "local.codexRuntime",
-          "reason": "监测本机已登录 AI 工具额度；在用户主动触发时只读扫描自定义 API，并通过 macOS 登录钥匙串中 Droid 密钥在内存中读取 Factory 加密登录快照以并行查询额度，及经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不落盘明文令牌）"
+          "reason": "监测本机已登录 AI 工具额度（含 Codex、Factory、MiniMax、WorkBuddy、zCode 等）；在用户主动触发时只读扫描自定义 API，并通过 macOS 登录钥匙串在内存中读取 Factory 加密登录快照与 zCode 凭据解密密钥（ZCode Credential Encryption）以查询额度，及经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不落盘明文令牌）"
         },
         {
           "kind": "network.userConfiguredOrigins",
-          "reason": "向 Factory 额度与 OAuth 续期接口（api.factory.ai、api.eu.factory.ai、api.workos.com）、支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，不支持本机回环地址。"
+          "reason": "向 Factory（api.factory.ai、api.eu.factory.ai、api.workos.com）、WorkBuddy（www.workbuddy.cn、copilot.tencent.com、www.workbuddy.ai）、zCode（api.z.ai、bigmodel.cn、zcode.z.ai）、支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，不支持本机回环地址。"
         },
         {
           "kind": "secrets.pluginVault",
