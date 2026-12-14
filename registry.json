@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T02:55:43Z",
+  "updatedAt": "2026-12-14T02:57:34Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.10.1",
+      "version": "1.10.2",
       "minHostVersion": "2.2.0",
       "summary": "监测本机 AI 订阅、Factory 多账号切换与自定义 API 额度。",
       "summaryEn": "Track local AI subscriptions, switch Factory Droid accounts, and monitor custom API quotas.",
@@ -16,9 +16,9 @@
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.10.1/ai-subscriptions-1.10.1-darwin-arm64.tar.gz",
-      "sha256": "226df0ebcbfe173798e473558b927621986ff12e270a4b749ca130524f74cb0d",
-      "sizeBytes": 7920638,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.10.2/ai-subscriptions-1.10.2-darwin-arm64.tar.gz",
+      "sha256": "5ecd48b753499ce8f3ece448851ee4a4c546a04239441887ba3904edb30858ee",
+      "sizeBytes": 7924796,
       "capabilities": [
         "quota.codex",
         "quota.api",
