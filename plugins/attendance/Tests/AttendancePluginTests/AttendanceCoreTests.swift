@@ -178,6 +178,125 @@ private func makeDate(_ y: Int, _ m: Int, _ d: Int, _ hh: Int, _ mm: Int, _ ss: 
 
 @Suite("AttendanceCore")
 struct AttendanceCoreTests {
+    @Test("SQL is opt-in, shared between surfaces, cancellable, private and scoped to Beijing today")
+    func todaySQL() throws {
+        typealias Wire = [String: Any]
+        let fixture = try SQLFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let recorder = MessageRecorder()
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = makeDate(2026, 2, 3, 4, 0, cal: cal)
+        let keyboard = StubKeyboardProbe(.init(totalKeyUpCount: 100, bootTimeSeconds: 1))
+        let server = AttendanceServer(calendar: cal, screenProbe: StubScreenProbe(false), keyboardProbe: keyboard,
+            wifiProbe: StubWifiProbe(), logBackfiller: StubBackfiller(intervals: []), sqlReader: fixture.reader,
+            writer: { recorder.append($0) }, enableTimers: false, now: now)
+        var sequence = 0
+        func rpc(_ method: String, _ params: Wire = [:], at instant: Date? = nil) throws -> Wire {
+            sequence += 1
+            server.handleMessageSync(["id": sequence, "method": method, "params": params], now: instant ?? now)
+            return try #require(recorder.response(for: sequence))
+        }
+        func row(_ doc: Wire) -> Wire? {
+            let blocks = doc["blocks"] as? [Wire] ?? []
+            for block in blocks {
+                let panel = block["panel"] as? Wire
+                let items = panel?["items"] as? [Wire] ?? block["rows"] as? [Wire] ?? []
+                if let sql = items.first(where: { $0["id"] as? String == "today-sql" }) { return sql }
+            }
+            return nil
+        }
+        func waitUntil(_ predicate: () -> Bool) throws {
+            let limit = DispatchTime.now() + .seconds(4)
+            while !predicate() && DispatchTime.now() < limit { Thread.sleep(forTimeInterval: 0.005) }
+            try #require(predicate())
+        }
+        func completed() -> Bool {
+            recorder.all().contains {
+                $0["method"] as? String == "host.ui.invalidate" && ($0["params"] as? Wire)?["target"] as? String == "all"
+            }
+        }
+        _ = try rpc("plugin.handshake", ["hostCapabilities": ["ui.instrument", "ui.activityState"]])
+        let writes = server.diskWriteCountForTesting
+        #expect(try row(rpc("page.render")) == nil)
+        #expect(try row(rpc("popover.render")) == nil)
+        try fixture.install()
+        keyboard.set(.init(totalKeyUpCount: 354, bootTimeSeconds: 1))
+        let before = try rpc("page.render", ["forceRefresh": true])
+        try capture("sql-idle", before)
+        #expect(try #require(row(before))["value"] as? String == "读取")
+        let idlePopover = try rpc("popover.render")
+        try capture("sql-idle-mini", idlePopover)
+        #expect(try #require(row(idlePopover))["value"] == nil)
+        #expect(fixture.calls.isEmpty)
+
+        try Data().write(to: fixture.hold)
+        let action: Wire = ["actionId": "sql-read", "payload": ["month": "2000-01", "ticket": "999", "sql": "IGNORED"]]
+        let loading = try rpc("page.action", action)
+        try capture("sql-loading", loading)
+        #expect(row(loading)?["value"] as? String == "读取中")
+        #expect((row(loading)?["action"] as? Wire)?["id"] as? String == "sql-cancel")
+        _ = try rpc("page.action", action)
+        let mini = try rpc("popover.render")
+        try capture("sql-loading-mini", mini)
+        #expect(row(mini)?["state"] as? String == "running")
+        #expect((row(mini)?["action"] as? Wire)?["id"] as? String == "sql-cancel")
+        try waitUntil { !fixture.calls.isEmpty }
+        let cancelled = try rpc("page.action", ["actionId": "sql-cancel"])
+        #expect(row(cancelled)?["value"] as? String == "读取")
+        try FileManager.default.removeItem(at: fixture.hold)
+        recorder.clear()
+        _ = try rpc("page.action", action)
+        try waitUntil(completed)
+        let page = try rpc("page.render")
+        let popover = try rpc("popover.render")
+        try capture("sql", page)
+        try capture("sql-mini", popover)
+        let readings = try #require(((page["blocks"] as? [Wire])?.first?["panel"] as? Wire)?["items"] as? [Wire])
+        #expect(readings.suffix(2).compactMap { $0["id"] as? String } == ["today-keys", "today-sql"])
+        #expect(row(page)?["value"] as? String == "1")
+        #expect(row(page)?["unit"] as? String == "次")
+        #expect(row(popover)?["value"] as? String == "1 次")
+        for document in [page, popover] {
+            #expect(row(document)?["title"] as? String == "今日 SQL 查询")
+            #expect((row(document)?["subtitle"] as? String)?.contains("12:00") == true)
+        }
+        #expect(fixture.calls == "history:2026-02:1\nhistory:2026-02:2\n")
+        let wire = String(decoding: try JSONSerialization.data(withJSONObject: recorder.all()), as: UTF8.self)
+        for hidden in ["PRIVATE-SENTINEL", "spark", "presto", "work-tab-sql", "sql-details", "sql-chart", "history:"] {
+            #expect(!wire.contains(hidden))
+        }
+        #expect(wire.contains("254 次"))
+        #expect(server.diskWriteCountForTesting == writes)
+        server.handleMessageSync(["method": "plugin.localeChanged", "params": ["locale": "en"]], now: now)
+        for method in ["page.render", "popover.render"] {
+            let doc = try rpc(method)
+            #expect(row(doc)?["value"] as? String == "1")
+            #expect(row(doc)?["title"] as? String == "SQL queries today")
+            try capture(method == "page.render" ? "sql-en" : "sql-mini-en", doc)
+        }
+        let error = #"{"kind":"history","ticket":"TEST_TICKET","status":"failed","error_code":"needs_login"}"#
+        try Data((error + "\n").utf8).write(to: fixture.adapter)
+        recorder.clear()
+        _ = try rpc("page.render", ["forceRefresh": true])
+        try waitUntil(completed)
+        let failed = try rpc("popover.render")
+        try capture("sql-login-mini-en", failed)
+        try capture("sql-login-en", rpc("page.render"))
+        #expect(row(failed)?["value"] == nil)
+        #expect((row(failed)?["subtitle"] as? String)?.contains("Sign in") == true)
+        try fixture.install()
+        recorder.clear()
+        _ = try rpc("page.action", action)
+        try waitUntil(completed)
+        #expect(try row(rpc("page.render"))?["value"] as? String == "1")
+        let midnight = makeDate(2026, 2, 3, 16, 0, cal: cal)
+        let nextDay = try #require(row(rpc("popover.render", at: midnight)))
+        #expect(nextDay["value"] == nil)
+        #expect((nextDay["action"] as? Wire)?["title"] as? String == "Load")
+        #expect(fixture.calls.split(separator: "\n").count == 4)
+    }
+
     @Test("Flexible time parser accepts standard, full-width, 4-digit, and overnight formats")
     func timeParsing() {
         #expect(AttendanceTime.parseTimeMinutes("09:05", allowOvernight: false) == 545)
@@ -613,7 +732,7 @@ struct AttendanceCoreTests {
         let hs = try #require(recorder.response(for: 1))
         #expect(hs["protocolVersion"] as? Int == 1)
         #expect(hs["pluginID"] as? String == "com.aibro.plugin.attendance")
-        #expect(hs["pluginVersion"] as? String == "2.3.0")
+        #expect(hs["pluginVersion"] as? String == AttendancePresenter.pluginVersion)
 
         // Backfill screen-on interval
         server.runBackfillSync(now: now, fullLookback: true)
@@ -748,13 +867,15 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.3.0")
+        #expect(manifest["version"] as? String == "2.4.0")
+        #expect(manifest["version"] as? String == AttendancePresenter.pluginVersion)
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
         #expect(replaces == ["com.aibro.plugin.wifi-schedule"])
         let permissions = try #require(manifest["permissions"] as? [[String: Any]])
         let permKinds = permissions.compactMap { $0["kind"] as? String }
         #expect(permKinds.contains("system.telemetry"))
+        #expect(permKinds.contains("process.userScripts"))
         #expect(permKinds.contains("system.wifiSSID"))
         #expect(permKinds.contains("system.networkControl"))
         #expect(permKinds.contains("system.privilegedHelper"))

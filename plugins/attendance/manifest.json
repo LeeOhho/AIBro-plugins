@@ -3,12 +3,12 @@
   "id": "com.aibro.plugin.attendance",
   "name": "工作助手",
   "nameEn": "Work Assistant",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "minHostVersion": "1.2.4",
   "category": "本机记录",
   "categoryEn": "Local records",
-  "summary": "记录上下班时间，查看出勤节律，管理匿名按键统计和 Wi-Fi 计划。",
-  "summaryEn": "Track attendance, review anonymous key counts and manage Wi-Fi schedules.",
+  "summary": "记录考勤和匿名按键次数，管理 Wi-Fi 计划，按需查看今日 SQL 查询次数。",
+  "summaryEn": "Track attendance and anonymous keystrokes, manage Wi-Fi schedules and check today’s SQL query count.",
   "icon": "briefcase",
   "replaces": [
     "com.aibro.plugin.wifi-schedule"
@@ -40,6 +40,10 @@
     }
   },
   "permissions": [
+    {
+      "kind": "process.userScripts",
+      "reason": "仅在主动读取或刷新时调用本机已安装的磐龙组件，核对本人今日成功查询次数。不执行 SQL，不接收登录凭据或 SQL 原文。"
+    },
     {
       "kind": "system.telemetry",
       "reason": "只读读取本机显示器开关、锁屏与屏保状态、系统电源日志及 WindowServer 匿名全局按键计数，用于统计有效亮屏时长与今日敲击次数，绝不读取屏幕或按键内容。"
