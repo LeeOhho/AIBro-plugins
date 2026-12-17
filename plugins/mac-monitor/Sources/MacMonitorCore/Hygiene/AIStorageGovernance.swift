@@ -1495,7 +1495,7 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
     ) {
         let shouldStart: Bool = lock.withLock {
             if isCancelled || isScanning || isCleaningItemID != nil { return false }
-            if !force, let last = lastScannedAt, now.timeIntervalSince(last) < scanTTL {
+            if !force, let last = lastScannedAt, now >= last, now.timeIntervalSince(last) < scanTTL {
                 return false
             }
             isScanning = true

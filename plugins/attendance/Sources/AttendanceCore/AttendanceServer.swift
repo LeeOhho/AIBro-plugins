@@ -61,6 +61,7 @@ public final class AttendanceServer: @unchecked Sendable {
     private var lastAutoFillUndo: [String: DailyAttendanceRecord?]?
     private var recentlyAutoFilledDates: Set<String> = []
     private var lastQuickAddedCompanySSID: String?
+    private var useHostClock = false
     private var sampleTimer: DispatchSourceTimer?
     private var currentTimerIntervalSeconds: TimeInterval = 0
     private var nextScheduleWakeupSeconds: TimeInterval = 30.0
@@ -205,6 +206,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 locale = incomingLocale
                 alertMode = incomingAlert
                 hostCapabilities = parsedCaps
+                useHostClock = hostCaps.contains("host.schedule.live")
                 sqlRequest = nil
                 sqlReading = nil
                 sqlDay = ""
@@ -305,6 +307,11 @@ public final class AttendanceServer: @unchecked Sendable {
             let incomingAlert = DisconnectAlertMode(rawOption: rawOptions["disconnectAlert"])
             stateLock.withLock { alertMode = incomingAlert }
             pushUpdates(now: now, target: "all", forceMenuBar: true)
+
+        case "plugin.scheduleTick":
+            guard stateLock.withLock({ useHostClock }) else { return }
+            sampleBackground(now: now)
+            sendResponse(id: requestID, result: ["status": "ok"])
 
         case "plugin.scheduleFired":
             // Host v2.0+/v2.7.1 sleep-aware midnight rollover trigger (coalesced after overnight sleep).
@@ -1776,6 +1783,15 @@ public final class AttendanceServer: @unchecked Sendable {
     // MARK: - Background Sampling, Wi-Fi Refresh, Host Schedule & Backfill
 
     private func registerMidnightSchedule() {
+        // Re-registering an identical daily plan would erase its last delivered date.
+        if useHostClock,
+           let result = callHostSync(method: "host.schedule.list", params: [:]),
+           let items = result["items"] as? [[String: Any]],
+           items.contains(where: {
+               $0["id"] as? String == Self.midnightScheduleID && $0["kind"] as? String == "daily"
+                   && $0["hour"] as? Int == 0 && $0["minute"] as? Int == 1
+                   && ($0["weekdays"] as? [Int])?.isEmpty == true
+           }) { return }
         _ = callHostSync(
             method: "host.schedule.set",
             params: [
@@ -2253,42 +2269,49 @@ public final class AttendanceServer: @unchecked Sendable {
             : (active ? .seconds(2) : .seconds(5))
         let shouldRebuild = stateLock.withLock { () -> Bool in
             guard !isShuttingDown else { return false }
-            if sampleTimer != nil && abs(currentTimerIntervalSeconds - interval) < 0.5 {
+            if (useHostClock || sampleTimer != nil) && abs(currentTimerIntervalSeconds - interval) < 0.5 {
                 return false
             }
             return true
         }
         guard shouldRebuild else { return }
+        if stateLock.withLock({ useHostClock }) {
+            stateLock.withLock { currentTimerIntervalSeconds = interval }
+            sendNotification(method: "host.schedule.live", params: ["seconds": interval])
+            return
+        }
 
         stopTimer()
         let source = DispatchSource.makeTimerSource(queue: workQueue)
         source.schedule(wallDeadline: .now() + interval, repeating: interval, leeway: leeway)
         source.setEventHandler { [weak self] in
-            guard let self else { return }
-            let now = Date()
-            self.sampleLiveScreen(
-                now: now,
-                shouldPush: true,
-                refreshWifi: true,
-                forceWifiRefresh: false,
-                includeSavedSSIDs: false,
-                isBackgroundTick: true
-            )
-            self.evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
-            let shouldPeriodicBackfill = self.stateLock.withLock {
-                !self.isShuttingDown
-                    && !self.store.isOfficeWifiScoped
-                    && now.timeIntervalSince(self.lastBackfillAttemptAt) >= 15 * 60
-            }
-            if shouldPeriodicBackfill {
-                self.triggerAsyncBackfill(now: now, fullLookback: false)
-            }
+            self?.sampleBackground(now: Date())
         }
         stateLock.withLock {
             sampleTimer = source
             currentTimerIntervalSeconds = interval
         }
         source.resume()
+    }
+
+    private func sampleBackground(now: Date) {
+        sampleLiveScreen(
+            now: now,
+            shouldPush: true,
+            refreshWifi: true,
+            forceWifiRefresh: false,
+            includeSavedSSIDs: false,
+            isBackgroundTick: true
+        )
+        evaluateWifiSchedule(now: now, refreshHardware: false, pushIfUnchanged: false)
+        let shouldPeriodicBackfill = stateLock.withLock {
+            !isShuttingDown
+                && !store.isOfficeWifiScoped
+                && now.timeIntervalSince(lastBackfillAttemptAt) >= 15 * 60
+        }
+        if shouldPeriodicBackfill {
+            triggerAsyncBackfill(now: now, fullLookback: false)
+        }
     }
 
     private func stopTimer() {

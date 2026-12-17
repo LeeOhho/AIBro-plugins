@@ -2,7 +2,7 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.2.2"
+    public static let pluginVersion = "1.3.0"
 
     /// Maximum triggers per declarative `list` block (`33 × 3 = 99 <= 100` protocol row cap).
     public static let maxScriptsPerListBlock = 33

@@ -27,6 +27,52 @@ public struct TelemetryCollectionContext: Sendable, Equatable {
     }
 }
 
+/// Built outside the collector lock exactly once per process snapshot.
+struct ProcessSummary: Sendable {
+    private let byMemory: [ProcessSnapshot]
+    private let cpuLeaders: [ProcessSnapshot]
+    let footprint: AIProcessFootprint
+    let runtimes: [LocalAIRuntimeSnapshot]
+    let hasOllamaRunning: Bool
+    let ollamaCPU: Double
+    let endpoints: [(id: String, port: Int)]
+
+    init(_ allProcs: [ProcessSnapshot]) {
+        byMemory = TelemetryAlgorithms.aggregateProcessesByApp(allProcs, sortBy: "memory", limit: allProcs.count)
+        cpuLeaders = TelemetryAlgorithms.rankApplications(byMemory, sortBy: "cpu", limit: 8)
+        footprint = TelemetryAlgorithms.footprintOfApplications(byMemory)
+        runtimes = TelemetryAlgorithms.detectLocalAIRuntimes(from: allProcs)
+        let ollamaProcs = allProcs.filter { proc in
+            let lowerName = proc.name.lowercased()
+            let lowerCmd = proc.command.lowercased()
+            return lowerName == "ollama" || lowerCmd.contains("/ollama.app/") || lowerCmd.hasSuffix("/ollama")
+        }
+        hasOllamaRunning = !ollamaProcs.isEmpty
+        ollamaCPU = ollamaProcs.reduce(0.0) { $0 + $1.cpuPercent }
+        var activeOpenAIEndpoints: [(id: String, port: Int)] = []
+        for proc in allProcs {
+            let ln = proc.name.lowercased()
+            let lc = proc.command.lowercased()
+            if (ln == "lm studio" || ln == "lms" || lc.contains("lm studio.app")), !activeOpenAIEndpoints.contains(where: { $0.id == "lm-studio" }) {
+                activeOpenAIEndpoints.append(("lm-studio", 1234))
+            } else if (ln == "llama-server" || ln == "llama-cli"), !activeOpenAIEndpoints.contains(where: { $0.id == "llama-cpp" }) {
+                activeOpenAIEndpoints.append(("llama-cpp", 8080))
+            } else if (ln.contains("mlx_lm") || ln.contains("mlx-lm") || lc.contains("mlx_lm")), !activeOpenAIEndpoints.contains(where: { $0.id == "mlx-server" }) {
+                activeOpenAIEndpoints.append(("mlx-server", 8080))
+            } else if (ln == "jan" || lc.contains("/jan.app/")), !activeOpenAIEndpoints.contains(where: { $0.id == "jan" }) {
+                activeOpenAIEndpoints.append(("jan", 1337))
+            }
+        }
+        endpoints = activeOpenAIEndpoints
+    }
+
+    func top(sortBy: String, limit: Int = 8) -> [ProcessSnapshot] {
+        if sortBy == "memory" { return Array(byMemory.prefix(max(0, limit))) }
+        if limit <= 8 { return Array(cpuLeaders.prefix(max(0, limit))) }
+        return TelemetryAlgorithms.rankApplications(byMemory, sortBy: sortBy, limit: limit)
+    }
+}
+
 public final class MacTelemetryCollector: @unchecked Sendable {
     private let lock = NSLock()
     private let scStore: SCDynamicStore?
@@ -74,7 +120,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
 
     // Cached process enrichment & sustained runaway process watcher (with async stale-while-revalidate guard)
     private let processWatcher = ProcessWatcher(cpuThreshold: 100.0, windowSeconds: 30.0)
-    private var cachedAllProcesses: [ProcessSnapshot] = []
+    private var processSummary = ProcessSummary([])
     private var cachedProcessCollectedAt: Date?
     private var cachedProcessAlerts: [ProcessAlertSnapshot] = []
     private var cachedZombieCount: Int = 0
@@ -342,10 +388,10 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             systemPowerWatts: power.systemPowerWatts
         )
 
-        let (allProcs, topProcs, procTime, alerts, zombieCount, zombieParents, ollamaModels, extraModels, mcpTopology, cachedDoc, ollamaLastActive) = lock.withLock {
+        let (summary, topProcs, procTime, alerts, zombieCount, zombieParents, ollamaModels, extraModels, mcpTopology, cachedDoc, ollamaLastActive) = lock.withLock {
             (
-                cachedAllProcesses,
-                Self.sortTopProcesses(cachedAllProcesses, sortBy: processSort, limit: 8),
+                processSummary,
+                processSummary.top(sortBy: processSort),
                 cachedProcessCollectedAt,
                 cachedProcessAlerts,
                 cachedZombieCount,
@@ -358,13 +404,8 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             )
         }
 
-        let ollamaProcs = allProcs.filter { proc in
-            let lowerName = proc.name.lowercased()
-            let lowerCmd = proc.command.lowercased()
-            return lowerName == "ollama" || lowerCmd.contains("/ollama.app/") || lowerCmd.hasSuffix("/ollama")
-        }
-        let hasOllamaRunning = !ollamaProcs.isEmpty
-        let ollamaCPU = ollamaProcs.reduce(0.0) { $0 + $1.cpuPercent }
+        let hasOllamaRunning = summary.hasOllamaRunning
+        let ollamaCPU = summary.ollamaCPU
         var effectiveOllamaIdleSeconds: TimeInterval = 0
         if hasOllamaRunning {
             if ollamaCPU >= 3.0 || ollamaModels.isEmpty {
@@ -380,33 +421,20 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         let effectiveOllamaModels = hasOllamaRunning ? ollamaModels : []
 
         // Probe OpenAI-compatible loaded models when LM Studio / llama.cpp / MLX / Jan are running
-        var activeOpenAIEndpoints: [(id: String, port: Int)] = []
-        for proc in allProcs {
-            let ln = proc.name.lowercased()
-            let lc = proc.command.lowercased()
-            if (ln == "lm studio" || ln == "lms" || lc.contains("lm studio.app")), !activeOpenAIEndpoints.contains(where: { $0.id == "lm-studio" }) {
-                activeOpenAIEndpoints.append(("lm-studio", 1234))
-            } else if (ln == "llama-server" || ln == "llama-cli"), !activeOpenAIEndpoints.contains(where: { $0.id == "llama-cpp" }) {
-                activeOpenAIEndpoints.append(("llama-cpp", 8080))
-            } else if (ln.contains("mlx_lm") || ln.contains("mlx-lm") || lc.contains("mlx_lm")), !activeOpenAIEndpoints.contains(where: { $0.id == "mlx-server" }) {
-                activeOpenAIEndpoints.append(("mlx-server", 8080))
-            } else if (ln == "jan" || lc.contains("/jan.app/")), !activeOpenAIEndpoints.contains(where: { $0.id == "jan" }) {
-                activeOpenAIEndpoints.append(("jan", 1337))
-            }
-        }
+        let activeOpenAIEndpoints = summary.endpoints
         if !activeOpenAIEndpoints.isEmpty {
             triggerExtraRuntimeModelsRefreshIfNeeded(endpoints: activeOpenAIEndpoints, force: false)
         } else if !extraModels.isEmpty {
             lock.withLock { cachedExtraRuntimeModels = [:] }
         }
 
-        let localAIRuntimes = TelemetryAlgorithms.detectLocalAIRuntimes(
-            from: allProcs,
+        let localAIRuntimes = TelemetryAlgorithms.runtimeDetails(
+            summary.runtimes,
             ollamaModels: effectiveOllamaModels,
             extraModelsByRuntimeID: extraModels,
             ollamaIdleSeconds: effectiveOllamaIdleSeconds
         )
-        let aiProcessFootprint = TelemetryAlgorithms.computeAIProcessFootprint(from: allProcs)
+        let aiProcessFootprint = summary.footprint
 
         // Instant (<0.2ms) live loopback check for active system proxy port + background 20s config/MCP Doctor refresh
         var effectiveDoctor = cachedDoc
@@ -539,7 +567,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     /// Re-sorts cached processes immediately (e.g. when toggling CPU/memory sort) without unnecessary I/O.
     public func sortCachedProcesses(sortBy: String, limit: Int = 8) -> [ProcessSnapshot] {
         lock.withLock {
-            Self.sortTopProcesses(cachedAllProcesses, sortBy: sortBy, limit: limit)
+            processSummary.top(sortBy: sortBy, limit: limit)
         }
     }
 
@@ -1582,6 +1610,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             )
         }
 
+        let summary = ProcessSummary(parsed)
         lock.withLock {
             let alerts = processWatcher.update(now: now, processes: parsed)
             let mcp = ProcessAndMCPAnalyzer.analyzeMCPTopology(
@@ -1589,17 +1618,13 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 orphanFirstSeenByPID: &orphanMCPFirstSeenByPID,
                 now: now
             )
-            cachedAllProcesses = parsed
+            processSummary = summary
             cachedProcessCollectedAt = now
             cachedProcessAlerts = alerts
             cachedZombieCount = zombieCount
             cachedZombieParents = zombieParents
             cachedMCPTopology = mcp
         }
-    }
-
-    private static func sortTopProcesses(_ list: [ProcessSnapshot], sortBy: String, limit: Int) -> [ProcessSnapshot] {
-        TelemetryAlgorithms.aggregateProcessesByApp(list, sortBy: sortBy, limit: limit)
     }
 
     private func triggerOllamaPSRefreshIfNeeded(force: Bool) {

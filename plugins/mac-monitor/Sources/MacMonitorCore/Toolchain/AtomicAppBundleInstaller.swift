@@ -412,6 +412,9 @@ public enum AtomicAppBundleInstaller {
             try fm.copyItem(at: stagedAppURL, to: stagedInParentURL)
         } catch {
             try? fm.removeItem(at: stagedInParentURL)
+            if isAppManagementPermissionDenied(error, targetAppURL: targetAppURL) {
+                return .failed("缺少 macOS「App 管理」权限：请在「系统设置 → 隐私与安全性 → App 管理」中开启 AI Bro 后重试")
+            }
             return .failed("无法准备临时应用副本，已取消替换")
         }
 
@@ -419,6 +422,9 @@ public enum AtomicAppBundleInstaller {
             try fm.moveItem(at: targetAppURL, to: backupURL)
         } catch {
             try? fm.removeItem(at: stagedInParentURL)
+            if isAppManagementPermissionDenied(error, targetAppURL: targetAppURL) {
+                return .failed("缺少 macOS「App 管理」权限：请在「系统设置 → 隐私与安全性 → App 管理」中开启 AI Bro 后重试")
+            }
             return .failed("无法备份现有应用，已取消替换")
         }
 
@@ -429,6 +435,9 @@ public enum AtomicAppBundleInstaller {
             try? fm.removeItem(at: stagedInParentURL)
             try? fm.removeItem(at: targetAppURL)
             try? fm.moveItem(at: backupURL, to: targetAppURL)
+            if isAppManagementPermissionDenied(error, targetAppURL: targetAppURL) {
+                return .failed("缺少 macOS「App 管理」权限：请在「系统设置 → 隐私与安全性 → App 管理」中开启 AI Bro 后重试")
+            }
             return .failed("写入新版本失败，已自动回滚")
         }
 
@@ -445,6 +454,29 @@ public enum AtomicAppBundleInstaller {
         }
         try? fm.removeItem(at: backupURL)
         return .installed
+    }
+
+    /// Detects macOS 13+ App Management TCC rejection (`EPERM` / `NSFileWriteNoPermissionError`)
+    /// when modifying another signed `.app` bundle under `/Applications` or `~/Applications`.
+    public static func isAppManagementPermissionDenied(_ error: Error, targetAppURL: URL) -> Bool {
+        let normalizedPath = targetAppURL.standardizedFileURL.path
+        let isApplicationsBundle = normalizedPath.hasPrefix("/Applications/")
+            || normalizedPath.contains("/Applications/")
+        guard isApplicationsBundle else { return false }
+        return hasPermissionDeniedCode(error as NSError)
+    }
+
+    private static func hasPermissionDeniedCode(_ nsError: NSError) -> Bool {
+        if nsError.domain == NSPOSIXErrorDomain && (nsError.code == Int(EPERM) || nsError.code == Int(EACCES)) {
+            return true
+        }
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteNoPermissionError {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return hasPermissionDeniedCode(underlying)
+        }
+        return false
     }
 
     /// Asks Gatekeeper whether the bundle would actually be allowed to run

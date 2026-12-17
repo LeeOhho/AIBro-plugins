@@ -105,7 +105,7 @@ struct TaskRenderFingerprint: Equatable, Sendable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.3.2"
+    static let pluginVersion = "1.4.0"
 
     private static let shortToolCodes: [String: String] = [
         "AntiGravity": "AG",

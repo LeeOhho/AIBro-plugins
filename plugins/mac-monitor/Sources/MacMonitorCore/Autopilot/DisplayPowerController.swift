@@ -782,6 +782,7 @@ public struct LiveDisplayHardwareBackend: DisplayHardwareBackend {
 public protocol DisplayPowerControlling: AnyObject, Sendable {
     func configureDataDirectory(_ path: String?)
     func currentState(now: Date) -> DisplayPowerState
+    func backgroundState(now: Date) -> DisplayPowerState
     func toggleKeepAwake(now: Date) -> DisplayPowerActionResult
     func setAutoWorkloadKeepAwake(_ active: Bool, power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date)
     func evaluateSafetyGuards(power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date)
@@ -791,6 +792,7 @@ public protocol DisplayPowerControlling: AnyObject, Sendable {
 }
 
 public extension DisplayPowerControlling {
+    func backgroundState(now: Date) -> DisplayPowerState { currentState(now: now) }
     func configureDataDirectory(_ path: String?) {}
     func setAutoWorkloadKeepAwake(_ active: Bool, power: PowerSnapshot, thermal: ThermalPressureLevel, now: Date) {}
     func invalidateTopologyCache() {}
@@ -858,6 +860,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     private var cachedTopology: DisplayTopologySnapshot?
     private var cachedTopologyAt: Date = .distantPast
     private var cachedTopologyTrackedIDs: Set<CGDirectDisplayID> = []
+    private var topologyRevision: UInt64 = 0
     private var reconfigCallbackRegistered = false
 
     public init(
@@ -884,11 +887,14 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func invalidateTopologyCache() {
-        lock.withLock {
-            cachedTopology = nil
-            cachedTopologyAt = .distantPast
-            cachedTopologyTrackedIDs = []
-        }
+        lock.withLock { clearTopologyLocked() }
+    }
+
+    private func clearTopologyLocked() {
+        topologyRevision &+= 1
+        cachedTopology = nil
+        cachedTopologyAt = .distantPast
+        cachedTopologyTrackedIDs = []
     }
 
     public func configureDataDirectory(_ path: String?) {
@@ -920,9 +926,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 sessionDisabledNames = rec.displayNames
                 expectedTotalExternalCount = rec.expectedTotalExternalCount ?? rec.displayIDs.count
                 lastDisabledAt = rec.disabledAt
-                cachedTopology = nil
-                cachedTopologyAt = .distantPast
-                cachedTopologyTrackedIDs = []
+                clearTopologyLocked()
             }
             return false
         }
@@ -933,7 +937,15 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func currentState(now: Date = .now) -> DisplayPowerState {
-        let (trackedSnapshot, withinAnyGrace, reusableTopology): (Set<CGDirectDisplayID>, Bool, DisplayTopologySnapshot?) = lock.withLock {
+        state(now: now, background: false)
+    }
+
+    public func backgroundState(now: Date) -> DisplayPowerState {
+        state(now: now, background: true)
+    }
+
+    private func state(now: Date, background: Bool) -> DisplayPowerState {
+        let (trackedSnapshot, withinAnyGrace, reusableTopology, revision) = lock.withLock { () -> (Set<CGDirectDisplayID>, Bool, DisplayTopologySnapshot?, UInt64) in
             let tracked = Set(sessionDisabledExternalIDs)
             let disableGrace: Bool = {
                 guard let disabledAt = lastDisabledAt else { return false }
@@ -951,11 +963,13 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                let cached = cachedTopology,
                cachedTopologyTrackedIDs == tracked {
                 let age = now.timeIntervalSince(cachedTopologyAt)
-                if age >= -0.5 && age < topologyCacheTTL {
-                    return (tracked, inGrace, cached)
+                // Extend only when the hardware callback is installed. UI reads keep the short TTL.
+                let ttl = background && reconfigCallbackRegistered ? 60 : topologyCacheTTL
+                if age >= -0.5 && age < ttl {
+                    return (tracked, inGrace, cached, topologyRevision)
                 }
             }
-            return (tracked, inGrace, nil)
+            return (tracked, inGrace, nil, topologyRevision)
         }
 
         let topology: DisplayTopologySnapshot
@@ -965,6 +979,9 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             let fresh = backend.inspectTopology(trackedDisabledIDs: trackedSnapshot)
             if topologyCacheTTL > 0 && !withinAnyGrace {
                 lock.withLock {
+                    // An in-flight hardware read must not undo a change callback or a newer read.
+                    guard topologyRevision == revision else { return }
+                    topologyRevision &+= 1
                     cachedTopology = fresh
                     cachedTopologyAt = now
                     cachedTopologyTrackedIDs = trackedSnapshot
@@ -1288,9 +1305,7 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         let shouldUnregister: Bool = lock.withLock {
             let wasRegistered = reconfigCallbackRegistered
             reconfigCallbackRegistered = false
-            cachedTopology = nil
-            cachedTopologyAt = .distantPast
-            cachedTopologyTrackedIDs = []
+            clearTopologyLocked()
             return wasRegistered
         }
         if shouldUnregister {

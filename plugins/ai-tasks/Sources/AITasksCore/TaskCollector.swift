@@ -35,6 +35,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
     private struct CachedProcessMeta {
         let command: String
         let executablePath: String?
+        let identity: AgentIdentity?
         let flags: ProcessMatchFlags
     }
 
@@ -127,7 +128,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
 
         let tasks = TaskSession.assemble(
             processes: listed.candidateProcesses,
-            executablePaths: listed.executablePaths,
+            identities: listed.identities,
             projectNames: [:],
             showProject: false,
             selfPID: selfPID
@@ -229,7 +230,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
 
     private func collectDarwinProcesses(
         now: Date
-    ) -> (candidateProcesses: [ListedProcess], executablePaths: [Int32: String], livePIDs: Set<Int32>, hostStarts: HostStarts)? {
+    ) -> (candidateProcesses: [ListedProcess], identities: [Int32: AgentIdentity], livePIDs: Set<Int32>, hostStarts: HostStarts)? {
         let nowEpoch = now.timeIntervalSince1970
         let wallNanos = Self.machTicksToNanos(mach_continuous_time())
 
@@ -255,19 +256,15 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
             childrenOf.reserveCapacity(count / 2)
             var quickByPID: [Int32: ProcessQuickInfo] = [:]
             quickByPID.reserveCapacity(count)
-            var executablePaths: [Int32: String] = [:]
+            var identities: [Int32: AgentIdentity] = [:]
             var livePIDs = Set<Int32>(minimumCapacity: count)
-            var seenPIDs = Set<Int32>(minimumCapacity: count)
             var hostStarts = HostStarts()
-            var elapsedByPID: [Int32: Int] = [:]
-            elapsedByPID.reserveCapacity(count)
 
             for index in 0..<count {
                 let kp = kinfoScratch[index]
                 let pid = kp.kp_proc.p_pid
                 guard pid > 0 else { continue }
                 guard kp.kp_proc.p_stat != Int8(SZOMB) else { continue }
-                seenPIDs.insert(pid)
                 livePIDs.insert(pid)
 
                 let ppid = kp.kp_eproc.e_ppid
@@ -295,7 +292,12 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                         rawCommand = Self.extractComm(kp.kp_proc.p_comm)
                     }
                     let flags = Self.classifyCommand(rawCommand)
-                    meta = CachedProcessMeta(command: rawCommand, executablePath: path, flags: flags)
+                    // Identity depends only on the cached process key, command and executable.
+                    // CPU, I/O, elapsed time, active descendants and task phases remain live.
+                    let identity = flags.contains(.mightMatch) ? path.flatMap {
+                        TaskSession.identify(command: rawCommand, executablePath: $0)
+                    } : nil
+                    meta = CachedProcessMeta(command: rawCommand, executablePath: path, identity: identity, flags: flags)
                     metaCache[pid] = (key, meta)
                 }
 
@@ -303,7 +305,6 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
 
                 let elapsedDouble = nowEpoch - (Double(startSec) + Double(startUsec) / 1_000_000.0)
                 let elapsedSeconds = max(0, Int(elapsedDouble))
-                elapsedByPID[pid] = elapsedSeconds
                 quickByPID[pid] = ProcessQuickInfo(
                     pid: pid,
                     elapsedSeconds: elapsedSeconds,
@@ -320,10 +321,12 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                 if pid != selfPID, meta.flags.contains(.mightMatch) {
                     var state = kp.kp_proc.p_stat == Int8(SRUN) ? "R" : "S"
                     var cpuPercent = Double(kp.kp_proc.p_pctcpu) * 100.0 / 2048.0
-                    if let path = meta.executablePath {
-                        executablePaths[pid] = path
-                    } else if let path = Self.executablePath(pid: pid) {
-                        executablePaths[pid] = path
+                    if meta.executablePath != nil {
+                        identities[pid] = meta.identity
+                    } else {
+                        // A temporarily unavailable path must not turn into a permanent negative.
+                        let path = Self.executablePath(pid: pid) ?? ""
+                        identities[pid] = TaskSession.identify(command: meta.command, executablePath: path)
                     }
                     if let taskInfo = Self.readTaskInfo(pid: pid) {
                         if taskInfo.pti_numrunning > 0 {
@@ -399,7 +402,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                 candidateProcesses.append(ListedProcess(
                     pid: ancestorPID,
                     ppid: ppid,
-                    elapsedSeconds: elapsedByPID[ancestorPID] ?? 0,
+                    elapsedSeconds: quickByPID[ancestorPID]?.elapsedSeconds ?? 0,
                     state: "S",
                     cpuPercent: 0,
                     command: cached.meta.command
@@ -407,19 +410,19 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
             }
 
             // In-place prune of exited PIDs to avoid full-dictionary reallocations every poll.
-            if metaCache.count != seenPIDs.count {
-                for pid in Array(metaCache.keys) where !seenPIDs.contains(pid) {
+            if metaCache.count != livePIDs.count {
+                for pid in Array(metaCache.keys) where !livePIDs.contains(pid) {
                     metaCache.removeValue(forKey: pid)
                 }
             }
-            for pid in Array(cpuSamples.keys) where !seenPIDs.contains(pid) {
+            for pid in Array(cpuSamples.keys) where !livePIDs.contains(pid) {
                 cpuSamples.removeValue(forKey: pid)
             }
-            for pid in Array(rusageSamples.keys) where !seenPIDs.contains(pid) {
+            for pid in Array(rusageSamples.keys) where !livePIDs.contains(pid) {
                 rusageSamples.removeValue(forKey: pid)
             }
 
-            return (candidateProcesses, executablePaths, livePIDs, hostStarts)
+            return (candidateProcesses, identities, livePIDs, hostStarts)
         }
     }
 

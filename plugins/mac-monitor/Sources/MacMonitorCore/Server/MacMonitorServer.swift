@@ -435,6 +435,11 @@ public final class MacMonitorServer: @unchecked Sendable {
         case "page.action":
             handlePageAction(reqID: reqID, params: params, now: now)
 
+        case "plugin.scheduleTick":
+            guard stateLock.withLock({ hostCapabilities.contains("host.schedule.live") }) else { return }
+            sampleBackground(now: now)
+            sendResponse(id: reqID, result: ["status": "ok"])
+
         case "plugin.scheduleFired":
             handleScheduleFired(params: params, now: now)
 
@@ -508,10 +513,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "rescan-ai-storage":
-            aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
-                guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.requestUIInvalidate(target: "all")
-            }
+            refreshStorage(now: now, manual: true)
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
         case "ai-storage-dismiss":
@@ -1143,26 +1145,31 @@ public final class MacMonitorServer: @unchecked Sendable {
     private func ensureTimerCadence(interval: TimeInterval) {
         let normalized = max(1.5, interval)
         let alreadyScheduled = stateLock.withLock {
-            timer != nil && abs(currentTimerInterval - normalized) < 0.05
+            (timer != nil || hostCapabilities.contains("host.schedule.live")) && abs(currentTimerInterval - normalized) < 0.05
         }
         guard !alreadyScheduled else { return }
+        if stateLock.withLock({ hostCapabilities.contains("host.schedule.live") }) {
+            stateLock.withLock { currentTimerInterval = normalized }
+            sendNotification(method: "host.schedule.live", params: ["seconds": normalized])
+            return
+        }
 
         stopTimer()
         let source = DispatchSource.makeTimerSource(queue: workQueue)
         source.schedule(deadline: .now() + normalized, repeating: normalized, leeway: .milliseconds(250))
         source.setEventHandler { [weak self] in
-            guard let self else { return }
-            let now = Date.now
-            self.refreshAndPush(now: now, forceProcesses: false)
-            if !self.currentSupportsHostSchedule() {
-                self.runScheduledUpdateCheckIfDue(now: now)
-            }
+            self?.sampleBackground(now: .now)
         }
         stateLock.withLock {
             timer = source
             currentTimerInterval = normalized
         }
         source.resume()
+    }
+
+    private func sampleBackground(now: Date) {
+        refreshAndPush(now: now, forceProcesses: false)
+        if !currentSupportsHostSchedule() { runScheduledUpdateCheckIfDue(now: now) }
     }
 
     private func stopTimer() {
@@ -1322,7 +1329,8 @@ public final class MacMonitorServer: @unchecked Sendable {
             }
         }
 
-        let dispState = displayPower.currentState(now: now)
+        let dispState = uiRecentlyViewed || busy || forceInvalidate
+            ? displayPower.currentState(now: now) : displayPower.backgroundState(now: now)
         let primaryAlert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts, locale: loc)
 
         // Adaptive background throttling: display-asleep -> 45s low-power backoff; idle -> 9s; active -> refreshSeconds.
@@ -1635,41 +1643,25 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         let opts = currentOptions()
         let items = result["items"] as? [[String: Any]] ?? []
-        var byID: [String: [String: Any]] = [:]
-        for item in items {
-            if let itemID = item["id"] as? String {
-                byID[itemID] = item
+        // Missing cadence means an older host. Keep its anchor unless drift is known.
+        func reconcile(_ id: String, every seconds: Int, catchUp: () -> Void) {
+            guard let plan = items.first(where: { ($0["id"] as? String) == id }),
+                  (plan["kind"] as? String ?? "interval") == "interval",
+                  (plan["everySeconds"] as? Int ?? seconds) == seconds else {
+                _ = sendRequest(method: "host.schedule.set", params: [
+                    "id": id, "kind": "interval", "everySeconds": seconds,
+                ])
+                return
+            }
+            if (plan["missedSlots"] as? Int ?? 0) > 0, plan["pendingDelivery"] as? Bool != true {
+                catchUp()
             }
         }
-
-        let updateSecs = updateCheckIntervalSeconds(for: opts)
-        if let existingUpdate = byID[Self.updateCheckScheduleID] {
-            let missed = (existingUpdate["missedSlots"] as? NSNumber)?.intValue ?? 0
-            if missed > 0 {
-                runScheduledUpdateCheckIfDue(now: now, forceInitialCheck: true)
-            }
-        } else {
-            _ = sendRequest(method: "host.schedule.set", params: [
-                "id": Self.updateCheckScheduleID,
-                "kind": "interval",
-                "everySeconds": updateSecs,
-            ])
+        reconcile(Self.updateCheckScheduleID, every: updateCheckIntervalSeconds(for: opts)) {
+            runScheduledUpdateCheckIfDue(now: now, forceInitialCheck: true)
         }
-
-        if let existingStorage = byID[Self.aiStorageRescanScheduleID] {
-            let missed = (existingStorage["missedSlots"] as? NSNumber)?.intValue ?? 0
-            if missed > 0 {
-                aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
-                    guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                    self.requestUIInvalidate(target: "all")
-                }
-            }
-        } else {
-            _ = sendRequest(method: "host.schedule.set", params: [
-                "id": Self.aiStorageRescanScheduleID,
-                "kind": "interval",
-                "everySeconds": 1_800,
-            ])
+        reconcile(Self.aiStorageRescanScheduleID, every: 1_800) {
+            refreshStorage(now: now, manual: false)
         }
     }
 
@@ -1703,16 +1695,23 @@ public final class MacMonitorServer: @unchecked Sendable {
         ])
     }
 
+    private func refreshStorage(now: Date, manual: Bool) {
+        // A startup scan may finish just before the half-hour reminder. Use the
+        // coordinator's normal freshness window after the first completed scan.
+        let force = manual || aiStorage.currentState(now: now).lastScannedAt == nil
+        aiStorage.refreshIfNeeded(now: now, force: force) { [weak self] state in
+            guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+            self.requestUIInvalidate(target: "all")
+        }
+    }
+
     private func handleScheduleFired(params: [String: Any], now: Date) {
         let scheduleID = params["id"] as? String ?? ""
         switch scheduleID {
         case Self.updateCheckScheduleID:
             runScheduledUpdateCheckIfDue(now: now, forceInitialCheck: false)
         case Self.aiStorageRescanScheduleID:
-            aiStorage.refreshIfNeeded(now: now, force: true) { [weak self] state in
-                guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                self.requestUIInvalidate(target: "all")
-            }
+            refreshStorage(now: now, manual: false)
             let snap = currentSnapshot()
             let opts = currentOptions()
             autopilot.runIdleAutoHygieneIfEligible(

@@ -115,34 +115,35 @@ type Engine struct {
 	factorySwitchNoteEn    string
 	now                    func() time.Time
 
-	mu                    sync.RWMutex
-	usingHostFactoryVault bool
-	factoryVaultKeyState  atomic.Int32
-	zcodeVaultKeyState    atomic.Int32
-	localKeychainProbe    LocalKeychainProbe
-	localKeychainProbeAt  time.Time
-	cachedHasFactoryFile  bool
-	cachedHasZCodeOSFile  bool
-	onZCodeKeyImported    func()
-	state                 store.State
-	options              Options
-	locale               string
-	hostCapabilities     map[string]bool
-	hostScheduleActive   bool
-	lastScheduledSeconds int
-	banner               *statusBanner
-	editingTarget        *editTarget
-	scanSession          *scanSession
-	loadOnce             sync.Once
-	loadedCh             chan struct{}
-	loadedClose          sync.Once
-	loadedFlag           atomic.Bool
-	loadingFlag          atomic.Bool
-	refreshing           bool
-	codexBusy            bool
-	localBusy            bool
-	busyCredIDs          map[string]bool
-	lastUpdated          time.Time
+	mu                       sync.RWMutex
+	usingHostFactoryVault    bool
+	factoryVaultKeyState     atomic.Int32
+	zcodeVaultKeyState       atomic.Int32
+	localKeychainProbe       LocalKeychainProbe
+	localKeychainProbeAt     time.Time
+	cachedHasFactoryFile     bool
+	cachedHasZCodeOSFile     bool
+	onZCodeKeyImported       func()
+	state                    store.State
+	options                  Options
+	locale                   string
+	hostCapabilities         map[string]bool
+	hostScheduleActive       bool
+	lastScheduledSeconds     int
+	banner                   *statusBanner
+	editingTarget            *editTarget
+	scanSession              *scanSession
+	popoverExpandedProviders map[string]bool
+	loadOnce                 sync.Once
+	loadedCh                 chan struct{}
+	loadedClose              sync.Once
+	loadedFlag               atomic.Bool
+	loadingFlag              atomic.Bool
+	refreshing               bool
+	codexBusy                bool
+	localBusy                bool
+	busyCredIDs              map[string]bool
+	lastUpdated              time.Time
 
 	sem        chan struct{}
 	hostSemMu  sync.Mutex
@@ -171,23 +172,24 @@ type Engine struct {
 // NewEngine creates a new AI Subscriptions plugin engine.
 func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProber) *Engine {
 	return &Engine{
-		host:                 host,
-		codex:                codexReader,
-		prober:               prober,
-		factoryLoginLauncher: localsubs.LaunchIsolatedDroidLogin,
-		factoryBindPollEvery: 400 * time.Millisecond,
-		factoryBindTimeout:   5 * time.Minute,
-		now:                  time.Now,
-		state:                store.NewDefaultState(),
-		options:              DefaultOptions(),
-		locale:               "zh-Hans",
-		hostCapabilities:     make(map[string]bool),
-		loadedCh:             make(chan struct{}),
-		busyCredIDs:          make(map[string]bool),
-		busyFactory:          make(map[string]bool),
-		sem:                  make(chan struct{}, maxConcurrentProbes),
-		hostSems:             make(map[string]chan struct{}),
-		optionsCh:            make(chan struct{}, 1),
+		host:                     host,
+		codex:                    codexReader,
+		prober:                   prober,
+		factoryLoginLauncher:     localsubs.LaunchIsolatedDroidLogin,
+		factoryBindPollEvery:     400 * time.Millisecond,
+		factoryBindTimeout:       5 * time.Minute,
+		now:                      time.Now,
+		state:                    store.NewDefaultState(),
+		options:                  DefaultOptions(),
+		locale:                   "zh-Hans",
+		hostCapabilities:         make(map[string]bool),
+		loadedCh:                 make(chan struct{}),
+		busyCredIDs:              make(map[string]bool),
+		busyFactory:              make(map[string]bool),
+		popoverExpandedProviders: make(map[string]bool),
+		sem:                      make(chan struct{}, maxConcurrentProbes),
+		hostSems:                 make(map[string]chan struct{}),
+		optionsCh:                make(chan struct{}, 1),
 	}
 }
 
@@ -490,10 +492,18 @@ func (e *Engine) syncHostScheduleOnStartup(ctx context.Context) (bool, bool) {
 	if err == nil {
 		for _, item := range items {
 			if item.ID == hostScheduleRefreshID && item.Kind == "interval" {
+				// Older hosts omit the interval. Replace only confirmed drift.
+				if item.EverySeconds > 0 && item.EverySeconds != sec {
+					break
+				}
 				e.mu.Lock()
 				e.hostScheduleActive = true
 				e.lastScheduledSeconds = sec
 				e.mu.Unlock()
+				// A queued interval already covers this startup. Older hosts omit the flag.
+				if item.MissedSlots > 0 && item.PendingDelivery {
+					return true, false
+				}
 				shouldRefresh := item.MissedSlots > 0 || !e.hasFreshCachedReadings(interval)
 				return true, shouldRefresh
 			}
@@ -2059,6 +2069,9 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 	case "provider.toggleExpand":
 		e.handleToggleExpand(ctx, p.ProviderID)
 
+	case "popover.provider.toggleExpand":
+		e.handlePopoverToggleExpand(p.ProviderID)
+
 	case "provider.refresh":
 		pid := p.ProviderID
 		e.launchBackground(func(bgCtx context.Context) {
@@ -2784,6 +2797,9 @@ func (e *Engine) handleSetProviderAggregation(ctx context.Context, providerID st
 		return
 	}
 	e.state.Providers[pIdx].QuotaAggregation = mode
+	if mode == store.QuotaAggShared {
+		delete(e.popoverExpandedProviders, providerID)
+	}
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 
@@ -2801,6 +2817,40 @@ func (e *Engine) handleToggleExpand(ctx context.Context, providerID string) {
 	e.mu.Unlock()
 	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
+}
+
+func (e *Engine) handlePopoverToggleExpand(providerID string) {
+	if strings.TrimSpace(providerID) == "" {
+		return
+	}
+	e.mu.Lock()
+	if e.state.FindProviderByID(providerID) < 0 {
+		e.mu.Unlock()
+		return
+	}
+	if e.popoverExpandedProviders == nil {
+		e.popoverExpandedProviders = make(map[string]bool)
+	}
+	if e.popoverExpandedProviders[providerID] {
+		delete(e.popoverExpandedProviders, providerID)
+	} else {
+		e.popoverExpandedProviders[providerID] = true
+	}
+	e.mu.Unlock()
+	e.invalidateUI("popover", false)
+}
+
+func (e *Engine) snapshotPopoverExpandedLocked() map[string]bool {
+	if len(e.popoverExpandedProviders) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(e.popoverExpandedProviders))
+	for id, expanded := range e.popoverExpandedProviders {
+		if expanded {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, values map[string]any) {
@@ -2829,6 +2879,7 @@ func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, va
 	if e.editingTarget != nil && e.editingTarget.Kind == "provider" && e.editingTarget.ProviderID == providerID {
 		e.editingTarget = nil
 	}
+	delete(e.popoverExpandedProviders, providerID)
 	snapshot := cloneState(e.state)
 	e.mu.Unlock()
 

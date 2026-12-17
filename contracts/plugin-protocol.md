@@ -60,6 +60,7 @@
     "ui.heatmap",
     "ui.mirrorTrace",
     "ui.linkedProbe",
+    "ui.instrument",
     "ui.webView",
     "ui.webView.surfaceContext",
     "host.secrets",
@@ -67,11 +68,17 @@
     "host.legacyProviders",
     "host.wifi",
     "host.schedule",
+    "host.schedule.live",
     "host.locale",
+    "host.surface.promote",
+    "host.notify.route",
+    "host.menubar.hideWhenIdle",
+    "host.app.activate",
     "manifest.replaces",
     "manifest.webApp",
     "manifest.webApp.textQuery",
-    "manifest.webApp.locale"
+    "manifest.webApp.locale",
+    "manifest.webApp.examples"
   ]
 }
 ```
@@ -87,14 +94,34 @@
 | `popover.render` | Request | 返回菜单栏弹层 `PluginPopoverDocument` |
 | `page.action` | Request | 响应按钮点击或表单提交（`PluginUIAction.form`） |
 | `menubar.render` | Request | 返回顶部状态栏 `PluginMenuBarPayload` |
+| `plugin.scheduleTick` | Request | 进程内登记的采样到期，返回本轮处理状态（需 `host.schedule.live`，见下文） |
 | `plugin.scheduleFired` | Notification | 宿主定时原语到点推送 `{"id", "scheduledFor", "lateBySeconds", "missedSlots", "coalesced"}`（需宿主广播 `host.schedule`；`missedSlots` 与 `coalesced` 自 `v2.7.1` 引入） |
+| `plugin.vaultUpdated` | Notification | 基座完成凭据仓更新（如在「设置 → 权限管理」一键同步本机钥匙串凭据入仓）后主动向运行中插件推送 `{"keys": [String], "profiles": [String]}`（自 `v3.2.1` 引入，可选监听；宿主同时触发页面与弹层失效刷新） |
 
-> **时间槽语义（`host.schedule`）**：宿主拥有时钟与幂等簿记，插件只声明「什么时候想被叫醒」。每个时间槽最多触发一次；休眠唤醒或宿主重启后错过的多个槽**合并为一次** `plugin.scheduleFired`，并通过 `lateBySeconds`（迟延秒数）、`missedSlots`（本次合并覆盖的未触发槽数，至少为 `1`）与 `coalesced`（`missedSlots > 1` 时为 `true`）告知插件，插件自行决定补做还是跳过（例如定时断网可设宽限、行情轮询可直接跳过）。宿主不会积压补发，也不会在插件未运行时排队。`on-demand` 插件被用户唤醒后，可在握手完成时调用 `host.schedule.list` 读取 `lastFiredAt` 与 `missedSlots`，据此判定离线/休眠期间是否错过了时间槽。
+> **时间槽语义（`host.schedule`）**：宿主拥有时钟与幂等簿记，插件只声明「什么时候想被叫醒」。每个时间槽最多触发一次；休眠唤醒或宿主重启后错过的多个槽**合并为一次** `plugin.scheduleFired`，并通过 `lateBySeconds`（迟延秒数）、`missedSlots`（本次合并覆盖的未触发槽数，至少为 `1`）与 `coalesced`（`missedSlots > 1` 时为 `true`）告知插件，插件自行决定补做还是跳过（例如定时断网可设宽限、行情轮询可直接跳过）。宿主不积压补发。新计划取登记后的第一个时间槽。休眠中的按需插件只由墙钟计划（`daily`、`once`）启动，周期检查保持休眠。`on-demand` 插件被用户唤醒后，可在握手完成时调用 `host.schedule.list` 读取 `lastFiredAt` 与 `missedSlots`，据此判定离线/休眠期间是否错过了时间槽。
 
 ### 2.3 插件 → 宿主原语
 
 - `host.menubar.push` / `host.ui.invalidate` / `host.badge` / `host.notify` / `host.log`
   - **`host.ui.invalidate` 宿主合并语义（`v2.7.1+`）**：宿主对同一插件短时间内连续推送的 `host.ui.invalidate` 执行约 `180ms` 尾沿合并（自动并集合并 `page` 与 `popover` 目标），并对异步 `page.render` / `popover.render` / `menubar.render` 实行“最新请求胜出”与取消安全保护，确保进度型插件高频刷新时既不打断在途渲染、也不会将取消态显示为页面错误。
+  - **`host.notify` 权限强门控与通知点击直达路由（`v3.1.0+` / `v3.2.0+`，能力标识 `host.notify.route`）**：必须声明 `host.notifications` 权限且未被用户在「设置 → 权限管理」关闭复用权；参数支持可选 `target?: "popover" | "page"`（缺省由宿主决定，优先打开 380pt 弹层）。用户点击系统通知后，宿主自动激活并直达发起该通知的插件频道（即使该插件当前折叠在「更多插件」内；若该插件隐藏了弹层入口，则平滑回退至主窗口页面）。
+- `host.permissions.status` / `host.permissions.request`（`v3.2.0+`，能力标识 `host.permissions`）：
+  - **基座唯一权限所有权原则**：所有 macOS 系统授权与敏感能力归基座统一持有与一次性申请；插件严禁直接调用 `/usr/bin/security`、`SecItem*`、`sudo`、`osascript ... with administrator privileges`、`CLLocationManager`、`UNUserNotificationCenter` 等系统授权或密码接口。
+  - `host.permissions.status`（空参数 `{}`）：返回本插件已声明权限在基座侧的实时状态 `{"permissions": { "<kind>": {"osStatus": "...", "grantedByUser": Bool, "reusable": Bool} }}`。自 `v3.2.1` 起，当插件声明 `system.keychainImport` 时，其条目额外携带 `"managedInSettings": true` 与 `"profiles": { "<profile>": {"vaultKey": "...", "inVault": Bool, "status": "imported" | "pendingSync" | "notInstalled"} }`，便于插件零弹窗判断入仓状态。
+  - `host.permissions.request`（参数 `{"permission": "host.notifications" | "system.wifiSSID" | "system.privilegedHelper"}`）：仅限在用户显式点击 `page.action` 交互窗口内调用（后台调用一律返回 `-32004`）；对 `host.notifications` 与 `system.wifiSSID` 由基座统一拉起一次系统授权，对 `system.privilegedHelper` 返回 `requiresHostSettings: true` 引导用户在「设置 → 权限管理」中显式安装，绝不由插件直接弹管理员密码框。
+  - 全部敏感宿主 RPC 实施双层强门控：未在 `manifest.json` 声明返回 `-32003`；用户已在基座关闭该插件复用权返回 `-32006`。
+- `host.keychain.importOnce`（`v3.2.0+`，受 `system.keychainImport` + `secrets.pluginVault` + 用户显式 `page.action` 交互窗口三重门控，能力标识 `host.keychain.importOnce`；`v3.2.1+` 新增 `host.keychain.managedInSettings`）：
+  - **推荐模式（`host.keychain.managedInSettings`，零插件导入按钮）**：当宿主广播 `host.keychain.managedInSettings` 时，第三方钥匙串一次同步与系统权限申请已彻底收归基座统一编排——当启用了声明 `system.keychainImport` 的插件且本机检测到待入仓白名单工具时，基座直接自动发起一次只读入仓并向运行中插件推送 `plugin.vaultUpdated` 与页面/弹层失效刷新（持久化记录已申请态，用户取消后绝不自动重弹；「设置 → 权限管理」只展示「已授权 / 未授权」状态，点击「未授权」可重新发起授权，无冗余显式操作按钮）。插件只需声明 `system.keychainImport` + `secrets.pluginVault`，运行期纯读 `host.secrets.get` 并监听 `plugin.vaultUpdated` 清除负缓存即可，**不在弹层或主窗首页挂接任何导入按钮**。
+  - **兜底与兼容 RPC 参数**：
+    - 单项模式：`{"profile": "factory_cli" | "zcode_credential_encryption", "accountHint"?: String, "vaultKey"?: String, "force"?: Bool}`（仅接受基座硬编码白名单 `profile`，绝不接受插件传入任意钥匙串 `service` 名；`accountHint` 仅支持 64 位小写 hex 路径摘要）。若目标 `vaultKey` 已存在于插件 AES-GCM 加密凭据仓且 `force != true`，直接返回 `{"imported": true, "vaultKey": "...", "reason": "alreadyInVault"}` 且绝不触碰 macOS 钥匙串；否则由基座以固定签名身份只读一次并转存，返回 `{"imported": true, "vaultKey": "...", "reason": "imported"}`（失败返回 `notFound` / `userCancelled` / `invalidFormat` / `unavailable`）。
+    - 批量模式（`v3.2.1+`）：`{"profile": "all", "force"?: Bool}` 或 `{"profiles": ["factory_cli", ...], "force"?: Bool}`，基座按序一次性处理所有本机存在且未入仓的白名单项（单项取消或缺失跳过不中断），返回 `{"imported": Bool, "importedCount": Int, "newlyImportedCount": Int, "results": [{"profile", "imported", "vaultKey", "reason"}]}` 并对新入仓项推送 `plugin.vaultUpdated`。
+- `host.privileged.run`（`v3.2.0+`，受 `system.privilegedHelper` 权限与单一基座 `SMAppService.daemon` 特权助手门控，能力标识 `host.privilegedHelper`）：
+  - 参数：`{"action": "wifi.power.set", "interfaceName": "en0", "enabled": Bool}`（严格枚举白名单，禁止任意命令或 Shell 参数；`interfaceName` 仅允许 `en0`–`en99`）。
+  - 行为：若用户尚未在「设置 → 权限管理」安装并批准基座特权助手，绝不弹密码框，立即返回 `{"ok": false, "reason": "helperNotInstalled" | "helperRequiresApproval", "helperStatus": "..."}`；已安装则通过内核级同签名校验 XPC 免密执行并返回 `{"ok": Bool, "reason": String, "helperStatus": "authorized"}`。
+- `host.app.activate`（`v3.1.0+`，受独立权限 `system.appFocus` 与显式用户交互窗口双重门控，能力标识 `host.app.activate`）：
+  - 参数：`{"pid"?: Int, "bundleId"?: String}`（至少提供一项有效标识；`pid` 须为 `> 1` 的正整数，`bundleId` 须为非空无空白字符且 ≤ 160 字节的标识符）。
+  - 返回：`{"activated": Bool, "reason": "activated" | "notRunning" | "activationFailed" | "rateLimited" | "unavailable"}`。
+  - **安全边界**：未在 `manifest.json` 声明 `system.appFocus` 时返回 `-32003`；仅允许在用户显式点击声明式动作触发的 `page.action` 执行期间及完成后的短暂宽限窗（`1.5s`）内调用，后台自发调用一律返回 `-32004`，并实行单插件冷却节流。宿主仅通过 `NSRunningApplication.activate` 激活已运行的常规桌面应用（传入 CLI 子进程 PID 时自动沿只读父进程链查找所属终端或 IDE 窗口），绝不启动新进程、执行命令、模拟键鼠输入或读取窗口内容。
 - `host.secrets.get` / `set` / `delete` / `list`（受 `secrets.pluginVault` 权限门控）
 - `host.storage.get` / `set` / `delete` / `list`（隔离键值存储）
 - `host.legacyProviders.export`（空参数 `{}`；双门控只读一次性继承旧版 `aibro.sqlite3` + `credentials.v1.aibro` API 服务与加密 Key，仅当已启用插件同时声明权限 `"migration.legacyApiProviders"` 且 `replaces` 包含 `"com.aibro.plugin.api-quota"` 时放行，绝不删除宿主旧库数据）
@@ -108,7 +135,13 @@
     - `lastFiredAt`（`v2.7.1+`）：最近一次实际触发的时间槽（ISO8601 字符串，尚未触发过则为 `null`）；
     - `missedSlots`（`v2.7.1+`）：严格晚于 `lastFiredAt ?? createdAt` 且不晚于当前时间、尚未触发的时间槽数量（整数 `>= 0`；含超过 6 小时宽限未补发的 `once` 槽）。
   - 每个插件最多 `16` 个定时，落盘于 `plugins/data/<id>/schedules.json`（`0600`）。同一 `id` 再次 `set` 会重置该定时（含已触发簿记，重置后 `lastFiredAt` 为 `null`、`missedSlots` 为 `0`）。
-  - 到点由宿主推送 `plugin.scheduleFired`（含 `id` / `scheduledFor` / `lateBySeconds` / `missedSlots` / `coalesced`）；插件未运行、已停用或熔断时不触发也不排队（`on-demand` 插件的 `interval` 定时在休眠期不唤醒进程，醒来后可通过 `host.schedule.list` 的 `missedSlots` 判定是否需要补查）。
+  - 到点由宿主推送 `plugin.scheduleFired`（含 `id` / `scheduledFor` / `lateBySeconds` / `missedSlots` / `coalesced`）；插件已停用或熔断时不触发也不排队（`on-demand` 插件的 `interval` 定时在休眠期不唤醒进程，醒来后可通过 `host.schedule.list` 的 `missedSlots` 判定是否需要补查）。
+
+#### 2.3.1 进程存活期间的动态定时（协议 v1，基座 v3.3.1 起可选）
+
+- 仅当握手有 `host.schedule.live` 时使用。插件向基座发 JSON-RPC 通知 `host.schedule.live`，例如 `{"seconds":9}`。每个运行中的进程共享一个活动计划，新通知替换旧计划。秒数允许小数，范围 1 至 604800，0 表示取消。可选 `once:true` 表示单次，`retryable:true` 仅限可重试的只读周期查询。退出即撤销，不写磁盘，不响应唤醒已退出的插件。旧基座沿用插件原有计时器，两路互斥。
+- 到期由基座发送 `plugin.scheduleTick` 请求，参数 `{"attempt":0}`。插件返回 `{"status":"ok"}` 表示已处理本轮采样，`failed` 表示失败，`retry` 表示只读查询明确要求重试。它不代表异步启动的其他业务已经成功。每插件同时只允许一轮，错过多轮合并。只读周期查询明确返回 `retry` 时最多延后重试两次，超时、未知结果、单次动作和有副作用的操作都不会盲目补发。改期或取消优先于旧轮次的响应。
+- 持久计划的 `host.schedule.list` 另返回实际配置（按类型给出 `everySeconds`、`hour`、`minute`、`weekdays` 或 `at`）。新进程握手后为过期的 `interval` 留一秒核对时间，墙钟计划不等待。基座已安排合并投递时，周期计划额外返回 `pendingDelivery: true`，插件应等待 `plugin.scheduleFired`，避免同时自主补查。字段缺省时兼容旧行为。尚未成功启动的插件不会把本轮记作已送达。通知保留每槽至多一次语义，插件仍需自行校验业务状态。
 
 ### 2.4 网络边界（插件自理，无宿主 HTTP 原语）
 
@@ -139,7 +172,9 @@
 | `secondaryGaugeFraction` | `Double?` | 否 | 次级微表盘比例（自动 clamp 至 `0...1`，双环微表盘时生效） |
 | `tone` | `PluginMenuBarTone` | 否 | 状态栏语义色，缺省 `"neutral"`（合法枚举见下表） |
 | `tooltip` | `String?` | 否 | 顶栏悬浮提示文本（多插件串联时自动合并展示），缺省 `""` |
-| `needsAttention` | `Bool?` | 否 | 是否在状态栏图标右上角叠加信号橙提醒点，缺省 `false` |
+| `needsAttention` | `Bool?` | 否 | 是否在状态栏图标右上角叠加信号橙提醒点，缺省 `false`；`v3.1.0+` 中 `needsAttention: true` 自动等价触发 `activityLevel == "urgent"` |
+| `activityLevel` | `"idle" \| "active" \| "urgent"` | 否 | `v3.1.0+` 事件型活跃度（能力 `host.surface.promote`）：`"urgent"` 需人工介入、优先浮起并附提醒点；`"active"` 进行中、按需临时浮起；`"idle"`（或缺省）空闲，回归用户原位置 / 折叠回「更多插件」。宿主统一做防抖、滞后回落与最多同时浮起 2 个限制，绝不改写用户 Top 3 常用设置 |
+| `hideWhenIdle` | `Bool?` | 否 | `v3.1.0+` 顶栏空闲隐身建议（能力 `host.menubar.hideWhenIdle`）：为 `true` 时建议宿主在 `activityLevel == "idle"` 期间于系统顶栏 0 像素隐身、一旦进入 `active`/`urgent` 立即显现；用户可在菜单栏工作台对任意插件显式覆盖该开关 |
 
 **`PluginMenuBarTone` 词表与兼容策略**：
 
@@ -267,6 +302,7 @@
 | `title`、`unit`、`scaleTitle`、`breakdownTitle`、`comparisonTitle?` | 已本地化的区间标题、单位、表盘中心说明、构成区标题和对照说明 |
 | `points` | 2 至 120 个按时间排序的点。各含唯一 `id`、表盘短值 `label`、轴刻度 `tick`、完整读数说明 `title`、整数 `value`。可选 `available: false` 标记尚未发生的点，值须为零且不可声明对照，界面显示破折号。可选 `previous` 表示同口径对照，缺测留空。可选 `samples` 包含 1 至 12 个按顺序排列的子区间值，须精确加总到 `value` |
 | `initialPointID?` | 只能引用本组已有点，缺省为最后一点 |
+| `initialSelectionMode?` | 可选 `"range" \| "point"`（`v3.2.0+`，缺省 `"point"`）。设为 `"range"` 时默认进入「区间总览态」：主读数展示区间合计、构成表按区间加总与占比展示、全部柱体常亮；用户点击柱体、转动表盘或点击「定位峰值」即切入单点下钻态，再次点击已选柱体或点「返回区间合计」切回总览态。无论总览态或单点态，构成表与展开子行均按当前展示值实时降序排列，当前为 0 的项自动折叠收起 |
 | `dimensions` | 两个维度，各含 `title` 和 0 至 64 个 `members`。成员含维度内唯一 `id`、`title`、可选 SF Symbol 名 `symbol` |
 | `series` | 最多 512 条。每条含从零开始的 `row`、`column` 成员索引及与时间点等长的 `values` 数组。每个组合只可出现一次。每列之和必须与对应时间点的值一致 |
 | `periods?`、`dates?` | 最多 6 个周期和 92 个按从早到晚排列的日期选项，每项含唯一 `id`、`title`、可选 `selected`。非空集合恰好一项选中。用户选择时走原有 `page.action`，只传该项 ID，不支持表单和文件选择器 |

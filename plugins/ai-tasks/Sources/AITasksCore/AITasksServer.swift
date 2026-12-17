@@ -25,6 +25,10 @@ public final class AITasksServer: @unchecked Sendable {
     private var activeFilter = TaskFilter.all
     private var menuFilter = TaskFilter.all
     private var latest = AITaskSnapshot.empty
+    private var lastCompleted: ContinuousClock.Instant?
+    private var pendingChanges = 0
+    private var refreshQueued = false
+    private static let freshness: TimeInterval = 1.5
     private var lifecycleState = TaskLifecycleState()
     private var concurrencyHistory: [Double] = []
     private var lastConcurrencySampleAt: Date = .distantPast
@@ -32,6 +36,7 @@ public final class AITasksServer: @unchecked Sendable {
     private var lastBadge: String?
     private var lastActiveAt: Date?
     private var currentPollInterval: TimeInterval = 0
+    private var useHostClock = false
     private var timer: DispatchSourceTimer?
     private var isShuttingDown = false
 
@@ -64,21 +69,59 @@ public final class AITasksServer: @unchecked Sendable {
                 beginShutdown()
                 break
             }
-            // Fast-path cached read-only renders directly off the stdin reader once initial
-            // handshake collection has populated `latest`, so startup pipelining stays ordered.
-            if method == "menubar.render", let requestID = object["id"] {
-                let (snapshot, current) = stateLock.withLock { (latest, options) }
-                if snapshot.collectedAt != .distantPast {
-                    sendResponse(id: requestID, result: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
-                    continue
-                }
-            }
-            let box = UncheckedJSONBox(object)
-            workQueue.async { [weak self] in
-                self?.handleMessage(box.value)
-            }
+            enqueue(object)
         }
         beginShutdown()
+    }
+
+    // Sampling is serialized, but a menu read can use the last complete snapshot while
+    // the next one is in progress. Never overtake a filter, locale or privacy change.
+    func enqueue(_ message: [String: Any]) {
+        let method = message["method"] as? String
+        if (method == "menubar.render" || method == "popover.render"), let id = message["id"] {
+            let (snapshot, current, caps, selection, completed, changes) = stateLock.withLock {
+                (latest, options, hostCapabilities, menuFilter, lastCompleted, pendingChanges)
+            }
+            if let completed, changes == 0 {
+                if method == "menubar.render" {
+                    sendResponse(id: id, result: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
+                } else {
+                    sendResponse(id: id, result: TaskPresenter.popoverDocument(
+                        snapshot: snapshot, options: current, capabilities: caps, filter: selection
+                    ))
+                    if completed.duration(to: .now) > .seconds(Self.freshness) {
+                        refreshIfStillNeeded(completed)
+                    }
+                }
+                return
+            }
+        }
+        let changes = method == "plugin.handshake" || method == "plugin.optionsChanged"
+            || method == "plugin.localeChanged" || method == "page.action"
+        if changes { stateLock.withLock { pendingChanges += 1 } }
+        let box = UncheckedJSONBox(message)
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            defer { if changes { stateLock.withLock { pendingChanges -= 1 } } }
+            handleMessage(box.value)
+        }
+    }
+
+    private func refreshIfStillNeeded(_ completed: ContinuousClock.Instant) {
+        let enqueue = stateLock.withLock {
+            guard !refreshQueued, lastCompleted == completed, !isShuttingDown else { return false }
+            refreshQueued = true
+            return true
+        }
+        guard enqueue else { return }
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let stale = stateLock.withLock {
+                refreshQueued = false
+                return lastCompleted == completed
+            }
+            if stale { refreshAndPush(now: .now, forcePush: false) }
+        }
     }
 
     public func handleMessageSync(_ message: [String: Any], now: Date = .now) {
@@ -120,6 +163,7 @@ public final class AITasksServer: @unchecked Sendable {
                 }
                 if let rawCaps = params["hostCapabilities"] as? [String] {
                     hostCapabilities = HostCapabilities(rawList: rawCaps)
+                    useHostClock = rawCaps.contains("host.schedule.live")
                 }
             }
             sendResponse(id: requestID, result: [
@@ -130,6 +174,11 @@ public final class AITasksServer: @unchecked Sendable {
             ])
             sendLog(level: "info", message: "AI 任务 v\(TaskPresenter.pluginVersion) 已就绪")
             refreshAndPush(now: now, forcePush: true)
+
+        case "plugin.scheduleTick":
+            guard stateLock.withLock({ useHostClock }) else { return }
+            refreshAndPush(now: now, forcePush: false)
+            sendResponse(id: requestID, result: ["status": "ok"])
 
         case "plugin.localeChanged":
             if let locale = params["locale"] as? String {
@@ -238,7 +287,7 @@ public final class AITasksServer: @unchecked Sendable {
 
     private func snapshotForUI(now: Date, forceRefresh: Bool = false) -> AITaskSnapshot {
         let cached = stateLock.withLock { latest }
-        if !forceRefresh, cached.collectedAt != .distantPast, now.timeIntervalSince(cached.collectedAt) <= 1.5 {
+        if !forceRefresh, cached.collectedAt != .distantPast, now.timeIntervalSince(cached.collectedAt) <= Self.freshness {
             return cached
         }
         return collect(now: now) ?? cached
@@ -298,6 +347,7 @@ public final class AITasksServer: @unchecked Sendable {
             lifecycleState = state
             if hostCapabilities.instrument { stamped.observe(after: latest) }
             latest = stamped
+            lastCompleted = .now
             if !tasks.isEmpty {
                 lastActiveAt = now
             }
@@ -337,14 +387,18 @@ public final class AITasksServer: @unchecked Sendable {
         let target = desiredPollInterval(now: now)
         let shouldReschedule = stateLock.withLock { () -> Bool in
             guard !isShuttingDown else { return false }
-            if currentPollInterval == target, (timer != nil || !enableTimer) {
+            if currentPollInterval == target, (useHostClock || timer != nil || !enableTimer) {
                 return false
             }
             currentPollInterval = target
             return enableTimer
         }
         guard shouldReschedule else { return }
-        startTimer(interval: target)
+        if stateLock.withLock({ useHostClock }) {
+            sendNotification(method: "host.schedule.live", params: ["seconds": target])
+        } else {
+            startTimer(interval: target)
+        }
     }
 
     private func startTimer(interval: TimeInterval) {

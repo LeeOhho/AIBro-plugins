@@ -227,6 +227,84 @@ func mainPageStreamlinedV2VisualVocabularyAndTreeLists() throws {
     #expect(fanBlocks.contains { ($0["id"] as? String) == "page-peripherals" } == false)
 }
 
+@Test("A recent storage scan covers the automatic reminder, never a manual refresh or a clock rollback")
+func recentStorageScanCoversOnlyAutomaticReminders() async throws {
+    let dir = try makeIsolatedTempDir("storage-schedule")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let storage = AIStorageGovernanceCoordinator(
+        homeDirectory: dir,
+        runningAppsProvider: MockRunningAppsProvider(ids: []),
+        scanTTL: 600
+    )
+    let now = Date.now
+    let server = MacMonitorServer(
+        collector: MockCollector(snapshot: makeFixtureSnapshot(now: now)),
+        updater: SpyScheduleUpdater(),
+        displayPower: MockDisplayPowerController(state: .initial),
+        aiStorage: storage, writer: { _ in }, enableTimer: false
+    )
+    let reminder: [String: Any] = ["method": "plugin.scheduleFired", "params": ["id": "ai-storage-rescan"]]
+    func completed() async throws -> Date {
+        for _ in 0..<200 {
+            let state = storage.currentState(now: .now)
+            if !state.isScanning, let done = state.lastScannedAt { return done }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw CancellationError()
+    }
+
+    storage.refreshIfNeeded(now: now, force: false) { _ in }
+    let first = try await completed()
+    server.handleMessageSync(reminder, now: first.addingTimeInterval(105))
+    let reused = storage.currentState(now: .now)
+    #expect(!reused.isScanning && reused.lastScannedAt == first)
+
+    server.handleMessageSync([
+        "id": "manual", "method": "page.action", "params": ["actionId": "rescan-ai-storage"]
+    ], now: first.addingTimeInterval(106))
+    let manual = try await completed()
+    #expect(manual > first)
+
+    server.handleMessageSync(reminder, now: manual.addingTimeInterval(600))
+    let expired = try await completed()
+    #expect(expired > manual)
+    server.handleMessageSync(reminder, now: expired.addingTimeInterval(-1))
+    let afterCorrection = try await completed()
+    #expect(afterCorrection > expired)
+}
+
+@Test("Startup reconciles only known interval drift and preserves pending deliveries")
+func reconcileHostIntervals() throws {
+    let now = Date(timeIntervalSince1970: 9_200_000)
+    for (check, storage, expected) in [(21600, 1800, "ai-env-update-check"), (43200, 3600, "ai-storage-rescan")] {
+        let captured = CapturedMessages()
+        let updater = SpyScheduleUpdater()
+        let server = MacMonitorServer(
+            collector: MockCollector(snapshot: makeFixtureSnapshot(now: now)),
+            updater: updater, aiStorage: SpyAIStorageGovernor(), writer: { captured.append($0) },
+            enableTimer: false
+        )
+        server.handleMessageSync([
+            "id": "hs", "method": "plugin.handshake",
+            "params": ["hostVersion": "3.3.0", "hostCapabilities": ["ui.activityState", "host.schedule"],
+                       "options": ["updateCheckHours": 12]],
+        ], now: now)
+        let req = try #require(captured.all().first { ($0["method"] as? String) == "host.schedule.list" })
+        let plans: [[String: Any]] = [
+            ["id": "ai-env-update-check", "kind": "interval", "everySeconds": check, "missedSlots": 1, "pendingDelivery": true],
+            ["id": "ai-storage-rescan", "kind": "interval", "everySeconds": storage],
+        ]
+        server.handleMessageSync(["id": req["id"] as Any, "result": ["items": plans]], now: now)
+        let writes = captured.all().filter { ($0["method"] as? String) == "host.schedule.set" }
+        #expect(writes.count == 1)
+        let params = try #require(writes.first?["params"] as? [String: Any])
+        #expect(params["id"] as? String == expected)
+        #expect(params["everySeconds"] as? Int == (expected == "ai-env-update-check" ? 43200 : 1800))
+        #expect(updater.checkCount == 0)
+        server.handleMessageSync(["method": "plugin.shutdown"], now: now)
+    }
+}
+
 @Test("Server registers host.schedule tasks on v2.0.0+ hosts, dispatches plugin.scheduleFired, and skips on legacy hosts")
 func hostScheduleRegistrationAndDispatchWithLegacyFallback() throws {
     let t0 = Date(timeIntervalSince1970: 9_200_000)
@@ -1110,6 +1188,7 @@ func v281AuditPolishTopologyCacheColdStartParityAndPolarity() throws {
     final class CountingDisplayBackend: DisplayHardwareBackend, @unchecked Sendable {
         private let lock = NSLock()
         var inspectCalls = 0
+        var duringRead: (@Sendable () -> Void)?
         var topology = DisplayTopologySnapshot(
             allOnlineIDs: [1, 42],
             hasBuiltinActive: true,
@@ -1121,6 +1200,7 @@ func v281AuditPolishTopologyCacheColdStartParityAndPolarity() throws {
         func inspectTopology(trackedDisabledIDs: Set<CGDirectDisplayID>) -> DisplayTopologySnapshot {
             lock.withLock {
                 inspectCalls += 1
+                duringRead?()
                 return topology
             }
         }
@@ -1128,6 +1208,17 @@ func v281AuditPolishTopologyCacheColdStartParityAndPolarity() throws {
         func sleepDisplaysNow() -> Bool { true }
         func currentBootTimeSeconds() -> Int64 { 1_700_000_000 }
     }
+    let changing = CountingDisplayBackend()
+    let race = LiveDisplayPowerController(backend: changing, topologyCacheTTL: 3)
+    changing.duringRead = { [weak race] in race?.invalidateTopologyCache() }
+    _ = race.backgroundState(now: t0)
+    changing.duringRead = nil
+    _ = race.backgroundState(now: t0.addingTimeInterval(0.1))
+    #expect(changing.inspectCalls == 2, "a display change during inspection must invalidate the in-flight result")
+    _ = race.backgroundState(now: t0.addingTimeInterval(3.2))
+    #expect(changing.inspectCalls == 3, "without a live hardware callback even background readings retain the short TTL")
+    race.shutdown()
+
     let countingBackend = CountingDisplayBackend()
     let cachedCtrl = LiveDisplayPowerController(backend: countingBackend, topologyCacheTTL: 3.0)
     _ = cachedCtrl.currentState(now: t0)

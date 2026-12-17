@@ -74,11 +74,13 @@ type ScheduleSetRequest struct {
 // ScheduleListItem mirrors one item returned by host.schedule.list (host v2.0.0+;
 // lastFiredAt and missedSlots added in host v2.7.1).
 type ScheduleListItem struct {
-	ID          string `json:"id"`
-	Kind        string `json:"kind"`
-	NextFireAt  string `json:"nextFireAt,omitempty"`
-	LastFiredAt string `json:"lastFiredAt,omitempty"`
-	MissedSlots int    `json:"missedSlots"`
+	ID              string `json:"id"`
+	Kind            string `json:"kind"`
+	NextFireAt      string `json:"nextFireAt,omitempty"`
+	LastFiredAt     string `json:"lastFiredAt,omitempty"`
+	MissedSlots     int    `json:"missedSlots"`
+	EverySeconds    int    `json:"everySeconds,omitempty"`
+	PendingDelivery bool   `json:"pendingDelivery,omitempty"`
 }
 
 // KeychainImportResult mirrors the response of host.keychain.importOnce (host v3.2.0+).

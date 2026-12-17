@@ -91,6 +91,22 @@ public enum MarketSchedule {
         return isUIActive ? 5 : 15
     }
 
+    /// Preserve the first open quote when a five-minute closed window crosses a market opening.
+    static func nextPollInterval(
+        for instruments: [MarketInstrument], isUIActive: Bool, at date: Date
+    ) -> TimeInterval {
+        let base = recommendedSnapshotInterval(for: instruments, isUIActive: isUIActive, at: date)
+        guard base == 300 else { return base }
+        let minute = (date.timeIntervalSince1970 / 60).rounded(.down) * 60
+        for offset in 1...5 {
+            let next = Date(timeIntervalSince1970: minute + 60 * Double(offset))
+            if instruments.contains(where: { sessionState(for: $0.market, at: next) == .open }) {
+                return max(1, next.timeIntervalSince(date))
+            }
+        }
+        return base
+    }
+
     /// Adaptive trend polling cadence: 60s for intraday when open, 5–10 minutes for multi-day or closed markets.
     public static func recommendedTrendInterval(
         for instruments: [MarketInstrument],

@@ -226,7 +226,7 @@ func (e *Engine) RenderPage() PageDocument {
 	}
 
 	if caps.instrument {
-		if doc, ok := subscriptionInstruments(st, opts, caps, activity, hints, directory, isRefreshing, lastUpdated, false, false, en); ok {
+		if doc, ok := subscriptionInstruments(st, opts, caps, activity, hints, nil, directory, isRefreshing, lastUpdated, false, false, en); ok {
 			doc.Blocks = append(blocks, doc.Blocks...)
 			return doc
 		}
@@ -2312,6 +2312,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	opts := e.options
 	caps := e.snapshotCapabilitiesLocked()
 	activity := e.snapshotActivityLocked()
+	popoverExpanded := e.snapshotPopoverExpandedLocked()
 	en := isEnglishLocale(e.locale)
 	factoryPinUntil := e.factoryPopoverPinUntil
 	var popBanner *statusBanner
@@ -2361,7 +2362,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	}
 
 	if caps.instrument {
-		if doc, ok := subscriptionInstruments(st, opts, caps, activity, hints, false, false, time.Time{}, promoteFactory, true, en); ok {
+		if doc, ok := subscriptionInstruments(st, opts, caps, activity, hints, popoverExpanded, false, false, time.Time{}, promoteFactory, true, en); ok {
 			badgeText := ""
 			badgeTone := "neutral"
 			if badge := e.ComputeBadge(); badge != nil && badge.Count != nil && *badge.Count > 0 {

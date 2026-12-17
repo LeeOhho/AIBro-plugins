@@ -1228,3 +1228,96 @@ private final class ResponseBox: @unchecked Sendable {
     #expect(poll(.attention,10).isEmpty)
     #expect(poll(.running,15).first?.isEmpty == true)
 }
+
+@Test("Cached identities preserve parent selection while child activity and elapsed time change")
+func cachedIdentitiesKeepActivityLive() {
+    let identities = [Int32(20): AgentIdentity(name: "Claude Code", resident: true),
+                      Int32(23): AgentIdentity(name: "Codex", resident: true)]
+    for cpu in [0.0, 90.0, 0.0] {
+        let processes = [
+            process(pid: 20, elapsed: 91, command: "claude"),
+            process(pid: 22, ppid: 20, command: "sh"),
+            process(pid: 23, ppid: 22, cpu: cpu, command: "codex")
+        ]
+        let rows = TaskSession.assemble(processes: processes, identities: identities, projectNames: [:],
+                                        showProject: false, selfPID: 999)
+        #expect(rows.count == 1)
+        #expect(rows.first?.pid == 20)
+        #expect(rows.first?.elapsedSeconds == 91)
+        #expect(rows.first?.phase == (cpu == 0 ? .waiting : .running))
+    }
+}
+
+@Test("Host live scheduling registers only cadence changes and leaves old hosts on local time")
+func liveSchedulingNegotiation() {
+    for useHost in [false, true] {
+        let collector = StubCollector()
+        let box = ResponseBox()
+        let server = AITasksServer(collector: collector, writer: { box.append($0) }, enableTimer: true)
+        let t = Date.now
+        collector.snapshot = AITaskSnapshot(collectedAt: t, tasks: [])
+        server.handleMessageSync(["method": "plugin.handshake", "id": 1,
+            "params": ["hostCapabilities": useHost ? ["host.schedule.live"] : []]], now: t)
+        defer { server.handleMessageSync(["method": "plugin.shutdown"]) }
+        func plans() -> [Double] {
+            box.messages.filter { $0["method"] as? String == "host.schedule.live" }.compactMap {
+                ($0["params"] as? [String: Any])?["seconds"] as? Double
+            }
+        }
+        #expect(plans() == (useHost ? [15] : []))
+        guard useHost else { continue }
+        collector.snapshot = AITaskSnapshot(collectedAt: t, tasks: [
+            AITask(pid: 72, toolName: "Codex", elapsedSeconds: 1, phase: .running, project: nil)
+        ])
+        for id in [2, 3] {
+            server.handleMessageSync(["method": "plugin.scheduleTick", "id": id], now: t.addingTimeInterval(Double(id)))
+            let response = box.messages.first { $0["id"] as? Int == id }?["result"] as? [String: String]
+            #expect(response?["status"] == "ok")
+        }
+        #expect(plans() == [15, 3])
+    }
+}
+
+@Test("An in-flight poll cannot block the popover or overtake the next locale change")
+func popoverDuringCollection() throws {
+    final class Paused: AgentProcessCollecting, @unchecked Sendable {
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        private var calls = 0 // Accessed only by the serial collector.
+        func collect(showProject: Bool) -> AITaskSnapshot? {
+            calls += 1
+            if calls == 2 {
+                started.signal()
+                guard resume.wait(timeout: .now() + 5) == .success else { return nil }
+            }
+            return AITaskSnapshot(collectedAt: .now, tasks: [
+                AITask(pid: 72, toolName: "Codex", elapsedSeconds: calls, phase: calls == 1 ? .running : .attention, project: nil)
+            ])
+        }
+    }
+    let collector = Paused(), box = ResponseBox()
+    let changed = DispatchSemaphore(value: 0)
+    let server = AITasksServer(collector: collector, writer: { message in
+        box.append(message)
+        if message["id"] as? Int == 4 { changed.signal() }
+    }, enableTimer: false)
+    defer { collector.resume.signal() }
+    server.handleMessageSync(["method": "plugin.handshake", "id": 1,
+                              "params": ["hostCapabilities": ["host.schedule.live", "ui.instrument"]]])
+    box.clear()
+    server.enqueue(["method": "plugin.scheduleTick", "id": 2])
+    try #require(collector.started.wait(timeout: .now() + 3) == .success)
+    server.enqueue(["method": "popover.render", "id": 3])
+    let cached = try #require(box.messages.first { $0["id"] as? Int == 3 }?["result"] as? [String: Any])
+    #expect(cached["title"] as? String == "AI 任务")
+    #expect(box.messages.allSatisfy { $0["id"] as? Int != 2 })
+    server.enqueue(["method": "plugin.localeChanged", "params": ["locale": "en"]])
+    server.enqueue(["method": "popover.render", "id": 4])
+    #expect(box.messages.allSatisfy { $0["id"] as? Int != 4 })
+    collector.resume.signal()
+    try #require(changed.wait(timeout: .now() + 3) == .success)
+    let updated = try #require(box.messages.first { $0["id"] as? Int == 4 }?["result"] as? [String: Any])
+    #expect(updated["title"] as? String == "AI Tasks")
+    #expect(box.messages.filter { $0["id"] as? Int == 2 }.count == 1)
+    #expect(box.messages.contains { $0["method"] as? String == "host.ui.invalidate" })
+}

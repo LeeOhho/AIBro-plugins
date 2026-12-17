@@ -131,6 +131,44 @@ func TestOnDemandStartupUsesScheduleListAndSkipsRedundantRefreshWhenFresh(t *tes
 	}
 }
 
+func TestScheduleStartupOnlyReplacesConfirmedIntervalDrift(t *testing.T) {
+	for _, previous := range []int{0, 300, 600} {
+		host := newFakeHost()
+		host.scheduleList = []hostrpc.ScheduleListItem{{
+			ID: hostScheduleRefreshID, Kind: "interval", EverySeconds: previous,
+		}}
+		eng := NewEngine(host, nil, nil)
+		eng.ApplyHostCapabilities([]string{"host.schedule"})
+		eng.ApplyOptions(map[string]any{"refreshIntervalSeconds": 600})
+		active, _ := eng.syncHostScheduleOnStartup(context.Background())
+		if !active {
+			t.Fatalf("interval %d unavailable", previous)
+		}
+		if previous == 300 {
+			if len(host.scheduleSets) != 1 || host.scheduleSets[0].EverySeconds != 600 {
+				t.Fatalf("expected a single registration for 600s: %+v", host.scheduleSets)
+			}
+		} else if len(host.scheduleSets) != 0 {
+			t.Fatalf("unexpected reset for interval %d", previous)
+		}
+	}
+}
+
+func TestScheduledCatchUpDoesNotAlsoStartAnIndependentRefresh(t *testing.T) {
+	host := newFakeHost()
+	host.scheduleList = []hostrpc.ScheduleListItem{{
+		ID: hostScheduleRefreshID, Kind: "interval", MissedSlots: 3, PendingDelivery: true,
+	}}
+	eng := NewEngine(host, nil, &fakeAPIProber{})
+	eng.ApplyHostCapabilities([]string{"host.schedule"})
+	if active, refresh := eng.syncHostScheduleOnStartup(context.Background()); !active || refresh {
+		t.Fatalf("queued periodic catch-up should be the sole refresh, active=%t refresh=%t", active, refresh)
+	}
+	if len(host.scheduleSets) != 0 {
+		t.Fatal("pending delivery must keep the original registration and slot")
+	}
+}
+
 func TestPushDeduplicationAndScanPageOnlyCoalescing(t *testing.T) {
 	ctx := context.Background()
 	host := newFakeHost()

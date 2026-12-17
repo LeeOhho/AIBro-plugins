@@ -627,6 +627,10 @@ public enum TelemetryAlgorithms {
             ))
         }
 
+        return rankApplications(combined, sortBy: sortBy, limit: limit)
+    }
+
+    static func rankApplications(_ combined: [ProcessSnapshot], sortBy: String, limit: Int) -> [ProcessSnapshot] {
         let sorted: [ProcessSnapshot]
         if sortBy == "memory" {
             sorted = combined.sorted { lhs, rhs in
@@ -940,24 +944,29 @@ public enum TelemetryAlgorithms {
             buckets[meta.id] = acc
         }
 
-        return buckets.values.map { acc in
-            let models: [LocalAIModelSnapshot]
-            if acc.meta.id == "ollama" {
-                models = ollamaModels
-            } else {
-                models = extraModelsByRuntimeID[acc.meta.id] ?? []
-            }
+        let runtimes = buckets.values.map { acc in
+            LocalAIRuntimeSnapshot(id: acc.meta.id, name: acc.meta.name, symbol: acc.meta.symbol,
+                port: acc.meta.port, rssBytes: acc.rssBytes, cpuPercent: acc.cpuPercent,
+                processCount: acc.processCount, loadedModels: [], idleSeconds: 0, supportsModelUnload: false)
+        }
+        return runtimeDetails(runtimes, ollamaModels: ollamaModels,
+                              extraModelsByRuntimeID: extraModelsByRuntimeID, ollamaIdleSeconds: ollamaIdleSeconds)
+    }
+
+    /// Model residency and idle duration are live even when the process sample is unchanged.
+    static func runtimeDetails(
+        _ runtimes: [LocalAIRuntimeSnapshot],
+        ollamaModels: [LocalAIModelSnapshot],
+        extraModelsByRuntimeID: [String: [LocalAIModelSnapshot]],
+        ollamaIdleSeconds: TimeInterval
+    ) -> [LocalAIRuntimeSnapshot] {
+        runtimes.map { app in
+            let models = app.id == "ollama" ? ollamaModels : (extraModelsByRuntimeID[app.id] ?? [])
+            guard !models.isEmpty else { return app }
             return LocalAIRuntimeSnapshot(
-                id: acc.meta.id,
-                name: acc.meta.name,
-                symbol: acc.meta.symbol,
-                port: acc.meta.port,
-                rssBytes: acc.rssBytes,
-                cpuPercent: acc.cpuPercent,
-                processCount: acc.processCount,
-                loadedModels: models,
-                idleSeconds: acc.meta.id == "ollama" && !models.isEmpty ? ollamaIdleSeconds : 0,
-                supportsModelUnload: acc.meta.id == "ollama" && !models.isEmpty
+                id: app.id, name: app.name, symbol: app.symbol, port: app.port, rssBytes: app.rssBytes,
+                cpuPercent: app.cpuPercent, processCount: app.processCount, loadedModels: models,
+                idleSeconds: app.id == "ollama" ? ollamaIdleSeconds : 0, supportsModelUnload: app.id == "ollama"
             )
         }
         .sorted { lhs, rhs in
@@ -1003,7 +1012,10 @@ public enum TelemetryAlgorithms {
     /// Computes total memory and CPU footprint of all running AI desktop apps, CLIs, and local LLM servers.
     public static func computeAIProcessFootprint(from processes: [ProcessSnapshot]) -> AIProcessFootprint {
         guard !processes.isEmpty else { return .empty }
-        let aggregated = aggregateProcessesByApp(processes, sortBy: "memory", limit: processes.count)
+        return footprintOfApplications(aggregateProcessesByApp(processes, sortBy: "memory", limit: processes.count))
+    }
+
+    static func footprintOfApplications(_ aggregated: [ProcessSnapshot]) -> AIProcessFootprint {
         var appCount = 0
         var totalRSS: UInt64 = 0
         var totalCPU: Double = 0
