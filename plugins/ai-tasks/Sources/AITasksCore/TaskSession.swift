@@ -532,6 +532,21 @@ enum TaskSession {
         showProject: Bool,
         selfPID: Int32
     ) -> [AITask] {
+        var identities: [Int32: AgentIdentity] = [:]
+        for process in processes where process.pid != selfPID && mightMatch(command: process.command) {
+            identities[process.pid] = identify(command: process.command, executablePath: executablePaths[process.pid] ?? "")
+        }
+        return assemble(processes: processes, identities: identities, projectNames: projectNames,
+                        showProject: showProject, selfPID: selfPID)
+    }
+
+    static func assemble(
+        processes: [ListedProcess],
+        identities: [Int32: AgentIdentity],
+        projectNames: [Int32: String],
+        showProject: Bool,
+        selfPID: Int32
+    ) -> [AITask] {
         var parentOf: [Int32: Int32] = [:]
         parentOf.reserveCapacity(processes.count)
         for process in processes {
@@ -542,9 +557,7 @@ enum TaskSession {
         var matchedPIDs = Set<Int32>()
         var ownPhase: [Int32: AITaskPhase] = [:]
         for process in processes where process.pid != selfPID {
-            guard mightMatch(command: process.command) else { continue }
-            let executable = executablePaths[process.pid] ?? ""
-            guard let identity = identify(command: process.command, executablePath: executable) else { continue }
+            guard let identity = identities[process.pid] else { continue }
             matched.append((process, identity))
             matchedPIDs.insert(process.pid)
             ownPhase[process.pid] = phase(
@@ -555,9 +568,11 @@ enum TaskSession {
             )
         }
         var runningRoots = Set<Int32>()
+        var collapsed = Set<Int32>()
         var childToolForRoot: [Int32: String] = [:]
         for (process, _) in matched {
             let root = rootPID(process.pid, parents: parentOf, matched: matchedPIDs)
+            if root != process.pid { collapsed.insert(process.pid) }
             if ownPhase[process.pid] == .running {
                 runningRoots.insert(root)
             }
@@ -567,7 +582,7 @@ enum TaskSession {
         }
 
         let tasks = matched.compactMap { process, identity -> AITask? in
-            if hasMatchedAncestor(pid: process.pid, parents: parentOf, matched: matchedPIDs) {
+            if collapsed.contains(process.pid) {
                 return nil
             }
             let project = showProject ? projectNames[process.pid] : nil
@@ -1271,23 +1286,15 @@ enum TaskSession {
     private static func rootPID(_ pid: Int32, parents: [Int32: Int32], matched: Set<Int32>) -> Int32 {
         var current = pid
         var root = pid
-        var seen = Set<Int32>()
-        while let parent = parents[current], parent > 1, matched.contains(parent), seen.insert(parent).inserted {
-            root = parent
+        var seen: Set<Int32> = [pid]
+        // Traverse the same intervening shells retained by the collector. An active child
+        // must contribute its phase to the row that remains after collapsing the tree.
+        for _ in 0..<8 {
+            guard let parent = parents[current], parent > 1, seen.insert(parent).inserted else { break }
+            if matched.contains(parent) { root = parent }
             current = parent
         }
         return root
-    }
-
-    private static func hasMatchedAncestor(pid: Int32, parents: [Int32: Int32], matched: Set<Int32>) -> Bool {
-        var current = parents[pid]
-        var seen = Set<Int32>()
-        for _ in 0..<8 {
-            guard let parent = current, parent > 1, seen.insert(parent).inserted else { return false }
-            if matched.contains(parent) { return true }
-            current = parents[parent]
-        }
-        return false
     }
 
     static func parseFlexibleTimestamp(_ raw: String) -> Date? {

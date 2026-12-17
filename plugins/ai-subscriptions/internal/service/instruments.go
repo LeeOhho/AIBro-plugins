@@ -336,7 +336,6 @@ func localBalanceServiceItem(
 	numeric []store.QuotaItem,
 	isFocused bool,
 	activity renderActivity,
-	mini bool,
 	en bool,
 ) map[string]any {
 	sym := ls.Symbol
@@ -360,24 +359,12 @@ func localBalanceServiceItem(
 	} else if isFocused {
 		item["status"], item["tone"] = tr(en, "盯盘", "Pinned"), "accent"
 	}
-	if mini {
-		if !isFocused {
-			item["actions"] = []UIAction{{
-				ID:          "focus.set",
-				Title:       tr(en, "盯盘", "Pin"),
-				SystemImage: "menubar.rectangle",
-				Style:       "quiet",
-				Payload:     map[string]any{"focusKind": "local", "localId": ls.ID},
-			}}
-		}
-	} else {
-		item["action"] = &UIAction{
-			ID:          "edit.open",
-			Title:       tr(en, "详情", "Details"),
-			SystemImage: "chevron.right",
-			Style:       "quiet",
-			Payload:     map[string]any{"focusKind": "local", "localId": ls.ID},
-		}
+	item["action"] = &UIAction{
+		ID:          "edit.open",
+		Title:       tr(en, "详情", "Details"),
+		SystemImage: "chevron.right",
+		Style:       "quiet",
+		Payload:     map[string]any{"focusKind": "local", "localId": ls.ID},
 	}
 	return item
 }
@@ -387,7 +374,6 @@ func providerBalanceServiceItem(
 	agg ProviderAggregation,
 	st store.State,
 	activity renderActivity,
-	mini bool,
 	en bool,
 ) (map[string]any, bool, bool) {
 	if agg.EnabledCount == 0 {
@@ -432,7 +418,7 @@ func providerBalanceServiceItem(
 				models[m] = struct{}{}
 			}
 		}
-		if !mini && agg.EnabledCount == 1 && len(c.Quotas) == 1 &&
+		if agg.EnabledCount == 1 && len(c.Quotas) == 1 &&
 			(c.Quotas[0].Kind == store.QuotaKindMoney || c.Quotas[0].Kind == store.QuotaKindPoints) &&
 			len(c.BalanceHistory) > 1 {
 			samples = c.BalanceHistory[max(0, len(c.BalanceHistory)-24):]
@@ -440,7 +426,7 @@ func providerBalanceServiceItem(
 	}
 	if firstErr != "" {
 		subParts = append(subParts, firstErr)
-	} else if !mini && len(models) > 0 {
+	} else if len(models) > 0 {
 		subParts = append(subParts, tr(en, fmt.Sprintf("%d 个模型", len(models)), fmt.Sprintf("%d models", len(models))))
 	} else if agg.IsSharedQuota && agg.EnabledCount >= 2 {
 		subParts = append(subParts, tr(en, "共享额度", "Shared"))
@@ -481,63 +467,315 @@ func providerBalanceServiceItem(
 		item["status"], item["tone"] = tr(en, "盯盘", "Pinned"), "accent"
 	}
 
-	if mini {
-		var rowActs []UIAction
-		if state != ActivityRunning {
-			rowActs = append(rowActs, UIAction{
-				ID:          "provider.refresh",
-				Title:       tr(en, "刷新", "Refresh"),
-				SystemImage: "arrow.clockwise",
-				Style:       "quiet",
-				Payload:     map[string]any{"providerId": p.ID},
-			})
-		}
-		if !isFocused && providerHasEnabledCredential(p) {
-			rowActs = append(rowActs, UIAction{
-				ID:          "focus.set",
-				Title:       tr(en, "盯盘", "Pin"),
-				SystemImage: "menubar.rectangle",
-				Style:       "quiet",
-				Payload:     map[string]any{"focusKind": "provider", "providerId": p.ID},
-			})
-		}
-		if len(rowActs) > 0 {
-			item["actions"] = rowActs
-		}
-	} else {
-		item["action"] = &UIAction{
-			ID:          "edit.open",
-			Title:       tr(en, "编辑", "Edit"),
-			SystemImage: "chevron.right",
-			Style:       "quiet",
-			Payload:     map[string]any{"focusKind": "provider", "providerId": p.ID},
-		}
+	item["action"] = &UIAction{
+		ID:          "edit.open",
+		Title:       tr(en, "编辑", "Edit"),
+		SystemImage: "chevron.right",
+		Style:       "quiet",
+		Payload:     map[string]any{"focusKind": "provider", "providerId": p.ID},
 	}
 	return item, hasAlert, true
 }
 
-func overflowPeriodicServiceItem(item UIMetricItem, en bool) map[string]any {
+const maxPopoverListRows = 100
+
+func providerExpandableInPopover(agg ProviderAggregation) bool {
+	return agg.EnabledCount >= 2 && !agg.IsSharedQuota
+}
+
+func localBalancePopoverRow(
+	ls store.LocalSubSnapshot,
+	numeric []store.QuotaItem,
+	isFocused bool,
+	activity renderActivity,
+	en bool,
+) UIRowItem {
+	sym := ls.Symbol
+	if sym == "" {
+		sym = "sparkles"
+	}
+	sub := tr(en, "本机只读", "Local read-only")
+	if plan := strings.TrimSpace(ls.Plan); plan != "" {
+		sub = plan + " · " + sub
+	}
+	state := activity.localState()
+	row := UIRowItem{
+		ID:          "pop-local-" + ls.ID,
+		IndentLevel: intPtr(0),
+		Symbol:      sym,
+		Title:       ls.Name,
+		Subtitle:    sub,
+		Value:       formatQuotaListLocalized(numeric, en),
+		BadgeTone:   "neutral",
+		State:       state,
+	}
+	if isFocused && state != ActivityRunning {
+		row.Badge, row.BadgeTone = tr(en, "盯盘", "Pinned"), "accent"
+	}
+	return row
+}
+
+func providerBalancePopoverRows(
+	p store.ProviderRecord,
+	agg ProviderAggregation,
+	st store.State,
+	activity renderActivity,
+	expanded bool,
+	en bool,
+) ([]UIRowItem, bool, bool) {
+	if agg.EnabledCount == 0 {
+		return nil, false, false
+	}
+	state := activity.providerState(p)
+	isActivelyProbing := state == ActivityRunning
+	// Never display placeholder rows for providers with zero readable quota (e.g. "不支持查额"
+	// or idle untested entries) — they stay cleanly in Manage Subscriptions.
+	if agg.ReadableCount == 0 && !agg.HasAttention && !isActivelyProbing {
+		return nil, false, false
+	}
+
+	isFocused := isProviderFocused(st.Focus, p.ID)
+	numeric := extractNumericQuotas(agg.CombinedQuotas)
+	var sym string
+	if len(numeric) > 0 {
+		sym = providerNumericSymbol(numeric)
+	} else {
+		for _, c := range p.Credentials {
+			if !c.Enabled {
+				continue
+			}
+			if cNum := extractNumericQuotas(c.Quotas); len(cNum) > 0 {
+				sym = providerNumericSymbol(cNum)
+				break
+			}
+		}
+		if sym == "" {
+			sym = "terminal"
+		}
+	}
+
+	expandable := providerExpandableInPopover(agg)
+	isExpanded := expandable && expanded
+
+	keyLabel := tr(en, fmt.Sprintf("%d 把 Key", agg.EnabledCount), fmt.Sprintf("%d keys", agg.EnabledCount))
+	if agg.EnabledCount == 1 {
+		keyLabel = tr(en, "1 把 Key", "1 key")
+	}
+	subParts := []string{keyLabel}
+	var firstErr string
+	for _, c := range p.Credentials {
+		if !c.Enabled {
+			continue
+		}
+		if c.ConnectionError != "" {
+			firstErr = c.ConnectionError
+			break
+		}
+		if c.QuotaError != "" {
+			firstErr = c.QuotaError
+			break
+		}
+	}
+	if firstErr != "" && !isExpanded {
+		subParts = append(subParts, firstErr)
+	} else if agg.IsSharedQuota && agg.EnabledCount >= 2 {
+		subParts = append(subParts, tr(en, "共享额度", "Shared"))
+	}
+
+	val := emptyFallback(agg.Summary, "—")
+	if agg.ReadableCount == 0 && agg.HasAttention {
+		val = "—"
+	}
+
+	parent := UIRowItem{
+		ID:          "pop-provider-" + p.ID,
+		IndentLevel: intPtr(0),
+		Symbol:      sym,
+		Title:       p.Name,
+		Subtitle:    strings.Join(subParts, " · "),
+		Value:       val,
+		BadgeTone:   "neutral",
+		State:       state,
+	}
+
+	hasAlert := false
+	limit := quotaThreshold(st)
+	switch {
+	case state == ActivityRunning:
+		// Native activity spinner in icon slot; keep row quiet without redundant badge.
+	case providerAlert(p, agg, limit):
+		parent.Badge, parent.BadgeTone = tr(en, "需处理", "Check"), "warning"
+		hasAlert = true
+	case agg.ReadableCount > 0 && agg.ReadableCount < agg.EnabledCount && !agg.IsSharedQuota:
+		parent.Badge, parent.BadgeTone = tr(en, "部分可用", "Partial"), "warning"
+		hasAlert = true
+	case isFocused:
+		parent.Badge, parent.BadgeTone = tr(en, "盯盘", "Pinned"), "accent"
+	}
+
+	if expandable {
+		actionTitle := tr(en, "展开", "Expand")
+		actionIcon := "chevron.down"
+		if isExpanded {
+			actionTitle = tr(en, "收起", "Collapse")
+			actionIcon = "chevron.up"
+		}
+		parent.Action = &UIAction{
+			ID:          "popover.provider.toggleExpand",
+			Title:       actionTitle,
+			SystemImage: actionIcon,
+			Style:       "quiet",
+			Payload:     map[string]any{"providerId": p.ID},
+		}
+	}
+
+	rows := []UIRowItem{parent}
+	if !isExpanded {
+		return rows, hasAlert, true
+	}
+
+	enabledIdx := 0
+	for _, c := range p.Credentials {
+		if !c.Enabled {
+			continue
+		}
+		enabledIdx++
+		rows = append(rows, credentialPopoverChildRow(p.ID, c, enabledIdx, limit, activity, en))
+	}
+	return rows, hasAlert, true
+}
+
+func credentialPopoverChildRow(
+	providerID string,
+	c store.CredentialRecord,
+	enabledIdx int,
+	limit float64,
+	activity renderActivity,
+	en bool,
+) UIRowItem {
+	title := strings.TrimSpace(c.Label)
+	hint := strings.TrimSpace(c.MaskedHint)
+	if title == "" {
+		title = hint
+	}
+	if title == "" {
+		title = fmt.Sprintf("Key %d", enabledIdx)
+	}
+
+	var subParts []string
+	if hint != "" && hint != title {
+		subParts = append(subParts, hint)
+	}
+	if c.ConnectionError != "" {
+		subParts = append(subParts, c.ConnectionError)
+	} else if c.QuotaError != "" {
+		subParts = append(subParts, c.QuotaError)
+	}
+
+	val := formatQuotaListLocalized(c.Quotas, en)
+	if val == "" {
+		switch {
+		case c.QuotaError != "" && c.LastBalance != nil && !parseRFC3339OrZero(c.LastBalanceAt).IsZero():
+			val = tr(en, "上次 ", "Last ") + formatQuotaCompactLocalized(*c.LastBalance, en)
+		case c.QuotaUnsupported:
+			val = tr(en, "不支持查额", "No quota")
+		case c.QuotaNotEntitled:
+			val = tr(en, "未开通", "Not entitled")
+		default:
+			val = "—"
+		}
+	}
+
+	badge := ""
+	badgeTone := "neutral"
+	switch {
+	case c.ConnectionState == "failed":
+		badge, badgeTone = tr(en, "连接失败", "Failed"), "critical"
+	case c.QuotaError != "":
+		badge, badgeTone = tr(en, "查额异常", "Quota err"), "warning"
+	case c.InvocationState == "failed":
+		badge, badgeTone = tr(en, "调用异常", "Call err"), "warning"
+	default:
+		if frac := fractionFromQuota(c.Quotas); frac != nil && limit > 0 && *frac < limit {
+			if *frac < 0.05 {
+				badge, badgeTone = tr(en, "告急", "Critical"), "critical"
+			} else {
+				badge, badgeTone = tr(en, "偏低", "Low"), "warning"
+			}
+		}
+	}
+
+	// Keep the native subtle 6pt tree dot on settled child rows; only animate while actively probing.
+	childState := ""
+	if activity.enabled && activity.busyCredIDs[c.ID] {
+		childState = ActivityRunning
+	}
+
+	return UIRowItem{
+		ID:          "pop-cred-" + providerID + "-" + c.ID,
+		IndentLevel: intPtr(1),
+		Title:       title,
+		Subtitle:    strings.Join(subParts, " · "),
+		Value:       val,
+		Badge:       badge,
+		BadgeTone:   badgeTone,
+		State:       childState,
+	}
+}
+
+func overflowPeriodicPopoverRow(item UIMetricItem, en bool) UIRowItem {
 	sym := item.Symbol
 	if sym == "" {
 		sym = "gauge.with.dots.needle.67percent"
 	}
-	entry := map[string]any{
-		"id":          "pop-more-" + item.ID,
-		"title":       truncateDisplayWidth(item.Label, 16),
-		"systemImage": sym,
-		"value":       emptyFallback(item.Value, "—"),
-	}
-	if item.Detail != "" {
-		entry["subtitle"] = item.Detail
+	row := UIRowItem{
+		ID:          "pop-more-" + item.ID,
+		IndentLevel: intPtr(0),
+		Symbol:      sym,
+		Title:       truncateDisplayWidth(item.Label, 16),
+		Subtitle:    item.Detail,
+		Value:       emptyFallback(item.Value, "—"),
+		BadgeTone:   "neutral",
+		State:       item.State,
 	}
 	if item.Badge != "" && (item.BadgeTone == "critical" || item.BadgeTone == "warning" || item.BadgeTone == "accent") {
-		entry["status"], entry["tone"] = item.Badge, item.BadgeTone
+		row.Badge, row.BadgeTone = item.Badge, item.BadgeTone
 	}
-	if act := popoverOverflowPinAction(item, en); act != nil {
-		act.SystemImage = "menubar.rectangle"
-		entry["actions"] = []UIAction{*act}
+	return row
+}
+
+// flattenPopoverRowGroups packs alert + balance + overflow groups into <= maxPopoverListRows rows.
+// Parent rows are always preserved first; expanded child rows are included only when the full
+// child set fits in the remaining protocol budget, otherwise the parent cleanly reverts to collapsed.
+func flattenPopoverRowGroups(groups [][]UIRowItem, en bool) []UIRowItem {
+	parentCount := len(groups)
+	if parentCount > maxPopoverListRows {
+		parentCount = maxPopoverListRows
 	}
-	return entry
+	extraBudget := maxPopoverListRows - parentCount
+	out := make([]UIRowItem, 0, parentCount)
+	for i := 0; i < parentCount; i++ {
+		g := groups[i]
+		if len(g) == 0 {
+			continue
+		}
+		parent := g[0]
+		children := g[1:]
+		if len(children) > 0 && len(children) <= extraBudget {
+			out = append(out, parent)
+			out = append(out, children...)
+			extraBudget -= len(children)
+			continue
+		}
+		if len(children) > 0 && parent.Action != nil && parent.Action.ID == "popover.provider.toggleExpand" {
+			act := *parent.Action
+			act.Title = tr(en, "展开", "Expand")
+			act.SystemImage = "chevron.down"
+			parent.Action = &act
+		}
+		out = append(out, parent)
+	}
+	return out
 }
 
 func servicesSectionTitle(hasAlerts, hasBalances, en bool) string {
@@ -551,18 +789,20 @@ func servicesSectionTitle(hasAlerts, hasBalances, en bool) string {
 	}
 }
 
-// subscriptionInstruments builds the AI Bro v3.0.1–v3.0.4 declarative layout (Option A):
+// subscriptionInstruments builds the AI Bro v3.0.1–v3.2.1 declarative layout (Option A):
 //   - Top: unified 1-subscription-1-card multi-ring Bento (`metrics` + `rings`) for ALL periodic
 //     subscriptions (Codex, Factory, multi-period APIs) — never exploding 1 subscription into 3 dials.
-//   - Bottom: unified `instrument(layout: "services")` panel combining expired/failed alerts,
-//     local balance subscriptions (e.g. MiniMax Code), and custom API balances with quiet baseline,
-//     inline popover actions (Refresh / Pin), and direct 1-click Factory account access.
+//   - Bottom (Main Window): unified `instrument(layout: "services")` panel combining alerts,
+//     local balance subscriptions, and custom API balances with 24-pt sparklines & anchored tools.
+//   - Bottom (380pt Popover): clean `list(layout: "compact")` tree supporting 1-click in-place
+//     expand/collapse (`indentLevel: 0/1`) on multi-key independent URLs with pure quota child rows.
 func subscriptionInstruments(
 	st store.State,
 	opts Options,
 	caps renderCapabilities,
 	activity renderActivity,
 	hints keychainImportHints,
+	popoverExpanded map[string]bool,
 	directory bool,
 	isRefreshing bool,
 	lastUpdated time.Time,
@@ -615,6 +855,8 @@ func subscriptionInstruments(
 	var periodicCards []UIMetricItem
 	var alertItems []map[string]any
 	var balanceItems []map[string]any
+	var popAlertGroups [][]UIRowItem
+	var popBalanceGroups [][]UIRowItem
 
 	// 1. Codex (periodic multi-ring card)
 	if opts.EnableCodex {
@@ -669,7 +911,11 @@ func subscriptionInstruments(
 			}
 			if numeric := extractNumericQuotas(ls.Quotas); len(numeric) > 0 {
 				isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
-				balanceItems = append(balanceItems, localBalanceServiceItem(ls, numeric, isFocused, activity, mini, en))
+				if mini {
+					popBalanceGroups = append(popBalanceGroups, []UIRowItem{localBalancePopoverRow(ls, numeric, isFocused, activity, en)})
+				} else {
+					balanceItems = append(balanceItems, localBalanceServiceItem(ls, numeric, isFocused, activity, en))
+				}
 			}
 			continue
 		}
@@ -689,12 +935,17 @@ func subscriptionInstruments(
 			}
 		} else if len(numeric) > 0 {
 			isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
-			balanceItems = append(balanceItems, localBalanceServiceItem(ls, numeric, isFocused, activity, mini, en))
+			if mini {
+				popBalanceGroups = append(popBalanceGroups, []UIRowItem{localBalancePopoverRow(ls, numeric, isFocused, activity, en)})
+			} else {
+				balanceItems = append(balanceItems, localBalanceServiceItem(ls, numeric, isFocused, activity, en))
+			}
 		}
 	}
 
 	// 3. Custom API providers: periodic APIs (e.g. openkodo) join top multi-ring Bento;
-	// balance/points/failed APIs join unified `services` panel alongside local balances!
+	// balance/points/failed APIs join unified `services` panel (Main Window) or expandable compact
+	// tree list (Popover) alongside local balances.
 	for _, p := range st.Providers {
 		agg := AggregateProviderLocalized(p, en)
 		periodic := extractPeriodicQuotas(agg.CombinedQuotas)
@@ -710,7 +961,17 @@ func subscriptionInstruments(
 			}
 			continue
 		}
-		if item, hasAlert, ok := providerBalanceServiceItem(p, agg, st, activity, mini, en); ok {
+		if mini {
+			if group, hasAlert, ok := providerBalancePopoverRows(p, agg, st, activity, popoverExpanded[p.ID], en); ok {
+				if hasAlert {
+					popAlertGroups = append(popAlertGroups, group)
+				} else {
+					popBalanceGroups = append(popBalanceGroups, group)
+				}
+			}
+			continue
+		}
+		if item, hasAlert, ok := providerBalanceServiceItem(p, agg, st, activity, en); ok {
 			if hasAlert {
 				alertItems = append(alertItems, item)
 			} else {
@@ -719,14 +980,14 @@ func subscriptionInstruments(
 		}
 	}
 
-	// Combine alerts first, then quiet balances, into one unified `services` list.
+	// Combine alerts first, then quiet balances.
 	serviceItems := make([]map[string]any, 0, len(alertItems)+len(balanceItems))
 	serviceItems = append(serviceItems, alertItems...)
 	serviceItems = append(serviceItems, balanceItems...)
-	hasAlerts := len(alertItems) > 0
-	hasBalances := len(balanceItems) > 0
+	hasAlerts := len(alertItems) > 0 || len(popAlertGroups) > 0
+	hasBalances := len(balanceItems) > 0 || len(popBalanceGroups) > 0
 
-	if len(serviceItems) > 128 {
+	if !mini && len(serviceItems) > 128 {
 		return PageDocument{}, false
 	}
 
@@ -743,8 +1004,12 @@ func subscriptionInstruments(
 	if mini {
 		// 380pt Popover:
 		//   1. Top multi-ring Bento (up to 4 periodic cards, balanced rows, zero truncation)
-		//   2. Unified `services` panel (alerts + balances + any overflow periodic cards, in-place Refresh/Pin)
+		//   2. Compact tree list (`list(layout: "compact")`): aggregated totals by default,
+		//      1-click Expand/Collapse for multi-key independent URLs with pure-quota child rows
 		//   3. Bottom "切换盯盘" quick action bar when >= 2 switchable targets exist
+		popGroups := make([][]UIRowItem, 0, len(popAlertGroups)+len(popBalanceGroups))
+		popGroups = append(popGroups, popAlertGroups...)
+		popGroups = append(popGroups, popBalanceGroups...)
 		if len(periodicCards) > 0 {
 			selected, overflow := partitionPopoverMetricCardsWithPromote(periodicCards, st, 4, promoteFactory)
 			if len(selected) > 1 {
@@ -761,23 +1026,21 @@ func subscriptionInstruments(
 				})
 			}
 			for _, ov := range overflow {
-				serviceItems = append(serviceItems, overflowPeriodicServiceItem(ov, en))
+				popGroups = append(popGroups, []UIRowItem{overflowPeriodicPopoverRow(ov, en)})
 				hasBalances = true
 			}
 		}
-		if len(serviceItems) > 0 {
+		if len(popGroups) > 0 {
 			title := servicesSectionTitle(hasAlerts, hasBalances, en)
 			if len(periodicCards) == 0 && !hasAlerts {
 				title = tr(en, "可用额度", "Balances")
 			}
 			doc.Blocks = append(doc.Blocks, UIBlock{
-				Type: "instrument",
-				ID:   "pop-services",
-				Panel: map[string]any{
-					"layout": "services",
-					"title":  title,
-					"items":  serviceItems,
-				},
+				Type:   "list",
+				ID:     "pop-services",
+				Title:  title,
+				Layout: "compact",
+				Rows:   flattenPopoverRowGroups(popGroups, en),
 			})
 		}
 		if len(doc.Blocks) == 0 {

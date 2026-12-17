@@ -113,3 +113,16 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
         try capture("market-offline-mini"+suffix,mini)
     }
 }
+
+@Test("A closed-market timer reaches the next opening minute without waiting five more minutes")
+func closedMarketsDoNotOversleepOpening() throws {
+    let sh = try #require(CoreInstruments.all.first { $0.market == .cnIndex })
+    let now = try #require(ISO8601DateFormatter().date(from: "2026-12-07T09:24:25+08:00"))
+    func next(_ offset: Double, active: Bool) -> Double {
+        MarketSchedule.nextPollInterval(for: [sh], isUIActive: active, at: now.addingTimeInterval(offset))
+    }
+    #expect(next(-3600, active: true) == 300)
+    #expect(next(0, active: true) == 35)
+    #expect(next(35, active: true) == 5)
+    #expect(next(35, active: false) == 15)
+}

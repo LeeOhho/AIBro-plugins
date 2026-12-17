@@ -190,6 +190,7 @@ private actor LocalUsageCoordinator {
     private var prewarmTask: Task<Void, Never>?
     private var usesHostSchedule = false
     private var lastCollectedAt: Date = .distantPast
+    private var collectingInBackground = false
     private var lastUserInteractionAt: Date = .distantPast
     private var lastPushedRevision: Int64 = -1
     private var lastMenuBarSignature: String?
@@ -626,6 +627,7 @@ private actor LocalUsageCoordinator {
     private func reconcileHostScheduleAndWarmCollect() async {
         guard !isShuttingDown else { return }
         let scheduleID = "usage-periodic-collect"
+        let interval = 180
         var existingFound = false
         var missedSlots = 0
 
@@ -633,9 +635,13 @@ private actor LocalUsageCoordinator {
         // already-registered schedule preserves its `lastFiredAt` and `missedSlots` bookkeeping.
         if let listResult = await sendHostRequest(method: "host.schedule.list", params: [:]),
            let items = listResult["items"] as? [[String: Any]],
-           let existing = items.first(where: { ($0["id"] as? String) == scheduleID }) {
+           let existing = items.first(where: { ($0["id"] as? String) == scheduleID }),
+           (existing["kind"] as? String ?? "interval") == "interval",
+           (existing["everySeconds"] as? Int ?? interval) == interval {
             existingFound = true
             missedSlots = (existing["missedSlots"] as? Int) ?? 0
+            // The scheduled callback owns this catch-up, including any coalesced rounds.
+            if missedSlots > 0, existing["pendingDelivery"] as? Bool == true { return }
         }
 
         if !existingFound {
@@ -645,7 +651,7 @@ private actor LocalUsageCoordinator {
                 params: [
                     "id": scheduleID,
                     "kind": "interval",
-                    "everySeconds": 180,
+                    "everySeconds": interval,
                 ]
             )
         }
@@ -750,7 +756,9 @@ private actor LocalUsageCoordinator {
     }
 
     private func runBackgroundCollection(force: Bool, maxRounds overrideRounds: Int? = nil) async {
-        guard !isShuttingDown, !isRefreshing else { return }
+        guard !isShuttingDown, !isRefreshing, !collectingInBackground else { return }
+        collectingInBackground = true
+        defer { collectingInBackground = false }
         if !force, Date.now.timeIntervalSince(lastCollectedAt) < 120 {
             return
         }
@@ -840,6 +848,7 @@ private actor LocalUsageCoordinator {
             return
 
         case "plugin.scheduleFired":
+            guard params["id"] as? String == "usage-periodic-collect" else { return }
             let reportedMissed = (params["missedSlots"] as? Int) ?? 1
             let coalesced = (params["coalesced"] as? Bool) == true
             let effectiveMissed = max(reportedMissed, coalesced ? 2 : 1)

@@ -34,6 +34,8 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private var lastTrendSyncAtByRange: [MarketRange: Date] = [:]
     private var snapshotInFlight = false
     private var trendsInFlight: Set<MarketRange> = []
+    private var useHostClock = false
+    private var hostInterval: TimeInterval?
     private var pollTimer: DispatchSourceTimer?
     private var lastMenuBarSignature: String?
     private var isShuttingDown = false
@@ -159,7 +161,9 @@ public final class MarketTrendsServer: @unchecked Sendable {
             let incomingOptions = params["options"] as? [String: Any] ?? [:]
 
             let loadWarning: String? = stateLock.withLock {
-                instrumentsEnabled = (params["hostCapabilities"] as? [String])?.contains("ui.instrument") == true
+                let capabilities = params["hostCapabilities"] as? [String] ?? []
+                instrumentsEnabled = capabilities.contains("ui.instrument")
+                useHostClock = capabilities.contains("host.schedule.live")
                 locale = incomingLocale
                 applyOptionsLocked(incomingOptions, clearPinOverride: false)
                 return store.configure(dataDirectory: dataDirectory)
@@ -186,8 +190,12 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
             if enableTimers {
                 triggerAsyncRefresh(includeTrends: true, forceTrends: true)
-                startTimer()
+                if useHostClock { updateHostInterval(now: now) } else { startTimer() }
             }
+
+        case "plugin.scheduleTick":
+            guard useHostClock, let id = requestID as? String else { return }
+            poll(now: now, tickID: id, retry: (params["attempt"] as? Int ?? 0) > 0)
 
         case "plugin.localeChanged":
             let incomingLocale = MarketLocale(raw: params["locale"] as? String)
@@ -208,6 +216,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             sendResponse(id: requestID, result: payload)
 
         case "popover.render":
+            defer { updateHostInterval(now: now) }
             let (doc, shouldRefresh) = stateLock.withLock { () -> ([String: Any], Bool) in
                 lastUIRequestAt = now
                 let rendered = MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now, instruments: instrumentsEnabled, selected: selectedMarketID, missed: missedQuotes)
@@ -220,6 +229,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             }
 
         case "page.render":
+            defer { updateHostInterval(now: now) }
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
             stateLock.withLock { lastUIRequestAt = now }
             if forceRefresh {
@@ -243,6 +253,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "page.action":
+            defer { updateHostInterval(now: now) }
             handlePageAction(requestID: requestID, params: params, now: now)
 
         case "plugin.shutdown":
@@ -411,35 +422,44 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
     // MARK: - Adaptive Background Polling
 
+    // Called on workQueue. Only send a notification when the cadence actually changes.
+    private func updateHostInterval(now: Date) {
+        guard useHostClock, enableTimers else { return }
+        let interval = stateLock.withLock {
+            MarketSchedule.nextPollInterval(for: store.allTrackedInstruments,
+                isUIActive: now.timeIntervalSince(lastUIRequestAt) <= 90, at: now)
+        }
+        guard interval != hostInterval else { return }
+        hostInterval = interval
+        sendNotification(method: "host.schedule.live", params: ["seconds": interval, "retryable": true])
+    }
+
+    private func poll(now: Date, tickID: String? = nil, retry: Bool = false) {
+        let (snap, trend) = stateLock.withLock { () -> (Bool, Bool) in
+            guard !isShuttingDown else { return (false, false) }
+            let instruments = store.allTrackedInstruments
+            let range = store.state.selectedRange
+            let active = now.timeIntervalSince(lastUIRequestAt) <= 90
+            let cadence = MarketSchedule.recommendedSnapshotInterval(for: instruments, isUIActive: active, at: now)
+            let trendCadence = MarketSchedule.recommendedTrendInterval(for: instruments, range: range, at: now)
+            let snapDue = lastSnapshotAttemptAt.map { now.timeIntervalSince($0) >= cadence - 0.5 } ?? true
+            let trendDue = lastTrendSyncAtByRange[range].map { now.timeIntervalSince($0) >= trendCadence - 0.5 } ?? true
+            return (snapDue || (retry && !missedQuotes.isEmpty), trendDue)
+        }
+        updateHostInterval(now: now)
+        if snap || trend {
+            triggerAsyncRefresh(includeTrends: trend, forceTrends: trend, tickID: tickID)
+        } else if let tickID {
+            sendResponse(id: tickID, result: ["status": "ok"])
+        }
+    }
+
     private func startTimer() {
         stopTimer()
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
         // 5s heartbeat aligns cleanly with active 5s live refresh & idle 15s cadence without skipped ticks.
         timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(500))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            let now = Date()
-            let (shouldSnap, shouldTrend) = self.stateLock.withLock { () -> (Bool, Bool) in
-                guard !self.isShuttingDown else { return (false, false) }
-                let instruments = self.store.allTrackedInstruments
-                let activeRange = self.store.state.selectedRange
-                let isUIActive = now.timeIntervalSince(self.lastUIRequestAt) <= 90
-                let snapInterval = MarketSchedule.recommendedSnapshotInterval(
-                    for: instruments,
-                    isUIActive: isUIActive,
-                    at: now
-                )
-                let trendInterval = MarketSchedule.recommendedTrendInterval(for: instruments, range: activeRange, at: now)
-
-                // Small 0.5s tolerance prevents 4.9s elapsed intervals from skipping an entire timer tick.
-                let snapDue = self.lastSnapshotAttemptAt.map { now.timeIntervalSince($0) >= (snapInterval - 0.5) } ?? true
-                let trendDue = self.lastTrendSyncAtByRange[activeRange].map { now.timeIntervalSince($0) >= (trendInterval - 0.5) } ?? true
-                return (snapDue, trendDue)
-            }
-            if shouldSnap || shouldTrend {
-                self.triggerAsyncRefresh(includeTrends: shouldTrend, forceTrends: shouldTrend)
-            }
-        }
+        timer.setEventHandler { [weak self] in self?.poll(now: Date()) }
         stateLock.withLock { pollTimer = timer }
         timer.resume()
     }
@@ -453,7 +473,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
         existing?.cancel()
     }
 
-    private func triggerAsyncRefresh(includeTrends: Bool, forceTrends: Bool) {
+    private func triggerAsyncRefresh(includeTrends: Bool, forceTrends: Bool, tickID: String? = nil) {
         let (runSnap, runTrend, instruments, activeRange) = stateLock.withLock { () -> (Bool, Bool, [MarketInstrument], MarketRange) in
             guard !isShuttingDown else { return (false, false, [], .intraday) }
             let range = store.state.selectedRange
@@ -466,15 +486,20 @@ public final class MarketTrendsServer: @unchecked Sendable {
             return (canSnap, canTrend, store.allTrackedInstruments, range)
         }
 
-        guard runSnap || runTrend else { return }
+        guard runSnap || runTrend else {
+            if let tickID { sendResponse(id: tickID, result: ["status": "ok"]) }
+            return
+        }
 
         fetchQueue.async { [weak self] in
             guard let self else { return }
             let now = Date()
             var changed = false
+            var status = "ok"
 
             if runSnap {
                 let snap = self.fetcher.fetchBatchQuotes(instruments: instruments, now: now)
+                if !instruments.isEmpty && snap.quotes.isEmpty { status = "retry" }
                 var snapUpdated = false
                 self.stateLock.withLock {
                     self.snapshotInFlight = false
@@ -506,6 +531,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                     // Gentle 100ms stagger between background trend calls to remain polite to public endpoints.
                     Thread.sleep(forTimeInterval: 0.10)
                 }
+                if !fetchedAny && !instruments.isEmpty { status = "retry" }
                 self.stateLock.withLock {
                     self.trendsInFlight.remove(activeRange)
                     if fetchedAny {
@@ -515,6 +541,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 }
             }
 
+            if let tickID { self.sendResponse(id: tickID, result: ["status": status]) }
             if changed && !self.stateLock.withLock({ self.isShuttingDown }) {
                 self.pushUpdates(now: .now, target: "all")
             }

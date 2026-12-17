@@ -213,6 +213,15 @@ package_plugin() {
     cp "${bin_src}" "${stage}/bin/${bin_name}"
     chmod 0755 "${stage}/bin/${bin_name}"
 
+    # SwiftPM embeds absolute build paths in the debug map. Keep the original
+    # symbols locally and strip only the distribution copy before signing.
+    if [[ -f "${source_dir}/Package.swift" ]]; then
+      /usr/bin/strip -S "${stage}/bin/${bin_name}"
+    fi
+    if LC_ALL=C /usr/bin/grep -aFq -- "${ROOT}/" "${stage}/bin/${bin_name}"; then
+      echo "error: ${slug} contains a local build path" >&2
+      exit 1
+    fi
     /usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --options runtime "${stage}/bin/${bin_name}"
     /usr/bin/codesign --verify --strict "${stage}/bin/${bin_name}"
 

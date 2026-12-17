@@ -867,7 +867,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.4.0")
+        #expect(manifest["version"] as? String == "2.5.0")
         #expect(manifest["version"] as? String == AttendancePresenter.pluginVersion)
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
@@ -3917,4 +3917,37 @@ private func countPrimaryActions(in document: [String: Any]) -> Int {
         }
     }
     return count
+}
+
+@Test("Screen sampling changes cadence on the host clock without adding a SQL timer")
+func hostSampleCadenceFollowsScreen() {
+    let t = Date.now
+    let recorder = MessageRecorder()
+    let screen = StubScreenProbe(true)
+    let server = AttendanceServer(
+        screenProbe: screen, keyboardProbe: StubKeyboardProbe(nil), wifiProbe: StubWifiProbe(),
+        logBackfiller: StubBackfiller(intervals: []), writer: { recorder.append($0) },
+        hostCaller: { method, _ in
+            if method == "host.schedule.list" {
+                return ["items": [["id": "midnight-rollover", "kind": "daily", "hour": 0, "minute": 1, "weekdays": [Int]()]]]
+            }
+            if method == "host.schedule.set" { Issue.record("Do not reset an identical midnight schedule") }
+            return nil
+        }, enableTimers: true, now: t
+    )
+    defer { server.handleMessageSync(["method": "plugin.shutdown"]) }
+    server.handleMessageSync([
+        "method": "plugin.handshake", "id": 1,
+        "params": ["protocolVersion": 1, "hostCapabilities": ["host.schedule", "host.schedule.live"]]
+    ], now: t)
+    screen.set(false)
+    for id in [2, 3] {
+        server.handleMessageSync(["method": "plugin.scheduleTick", "id": id],
+                                 now: t.addingTimeInterval(Double(30 * id)))
+        #expect(recorder.response(for: id)?["status"] as? String == "ok")
+    }
+    let delays = recorder.all().filter { $0["method"] as? String == "host.schedule.live" }.compactMap {
+        ($0["params"] as? [String: Any])?["seconds"] as? Double
+    }
+    #expect(delays == [15, 30])
 }

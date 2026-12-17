@@ -392,6 +392,7 @@ final class CustomTriggersPluginTests: XCTestCase {
             calendar: fixedCalendar
         )
         XCTAssertTrue(eval2.eventsToRun.isEmpty)
+        XCTAssertEqual(eval2.nextWakeupSeconds, 24 * 3600 - 40)
 
         config.lastTickAt = makeDate(year: 2026, month: 12, day: 8, hour: 8, minute: 50)
         let lateWake = makeDate(year: 2026, month: 12, day: 8, hour: 9, minute: 15)

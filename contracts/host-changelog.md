@@ -32,8 +32,71 @@
 | 双语例句 | `manifest.webApp.examples` | `v3.0.1` | 可选本地例句，旧版直接进入网页 |
 | 分组仪表与可选读数 | `ui.instrument` | `v3.0.1` | 无该能力时沿用原有块 |
 | 可加总时间轴、两维构成与跨窗口选点 | `ui.linkedProbe` | `v3.0.0` | 未广播时使用现有图表与列表 |
+| 事件型插件动态浮起、通知/顶栏直达、空闲隐身与受控聚焦 | `host.surface.promote` / `host.notify.route` / `host.menubar.hideWhenIdle` / `host.app.activate`（权限 `system.appFocus`）+ `PluginMenuBarPayload.activityLevel` / `hideWhenIdle` + `host.notify.target` | `v3.1.0` | 协议仍为 v1；旧宿主忽略新增可选字段，未广播 `host.app.activate` 时不得调用聚焦 RPC |
+| 权限全量收归基座、`ui.linkedProbe` 区间总览态与声明式图表渲染精修 | `host.permissions`（`host.permissions.status` / `request`）、`host.keychain.importOnce`（`system.keychainImport`）、`host.privilegedHelper`（`system.privilegedHelper`）、`PluginUILinkedProbe.initialSelectionMode`（`"range" \| "point"`） | `v3.2.0` | 协议仍为 v1；插件禁止直连 macOS 钥匙串/管理员提权；旧宿主忽略 `initialSelectionMode` 按单点态展示 |
+| 权限中心统一托管钥匙串一键同步、`plugin.vaultUpdated`、Wi-Fi 实时同步与 App 管理引导 | `host.keychain.managedInSettings`、`plugin.vaultUpdated`、`host.permissions.status`（`managedInSettings` / `profiles`）、`host.keychain.importOnce`（`profile: "all"` / `profiles`） | `v3.2.1` | 协议仍为 v1，零破坏性变更；旧插件可继续使用原有单项 RPC，新插件可直接移除导入按钮并监听 `plugin.vaultUpdated` |
+| 进程内动态定时、到期唤醒与独立预热 | `host.schedule.live`、`plugin.scheduleTick` | `v3.3.1` | 协议 v1，按能力协商，缺省保留原计时器 |
+| 非阻塞通知权限申请与插件管理详情页去噪 | 基座通知横幅非阻塞调度与插件详情页移除底层工程字段 | `v3.2.2` | 协议仍为 v1，零破坏性变更，所有插件零改动受益 |
 
 ---
+
+## v3.3.1（2026-12-17）
+
+- 首次对外提供下述 3.3.0 开发版的 `host.schedule.live` 和 `plugin.scheduleTick`。请以握手返回的能力判断支持情况，旧版基座保留插件原有计时路径。
+
+- 基座可以合并后台 `host.schedule.live` 的整倍数周期采样。首次到期不变。后续仅在普通采样成功后使用已耗时微调下一次到期，每次最多 150 毫秒。可见页面、单次任务、持久计划和重试沿用原有规则。插件无需新增字段。
+- 插件页面和菜单弹窗都隐藏时，基座合并保存页面和弹窗的失效范围，重新显示时一次消费。可见界面仍合并连续推送，菜单栏读数和通知照常更新。插件无需改动或重设查询周期，协议维持 v1。
+
+## v3.3.0（2026-12-16，内部开发版）
+
+- 新增可选的 `host.schedule.live` 和 `plugin.scheduleTick`。秒级采样随进程存活，支持动态改期、取消、单次触发、响应状态与只读查询的有界重试。
+- 旧协议维持持久计划和通知方式，首次执行从登记之后算起，`host.schedule.list` 增加可选配置字段及周期计划待投递标记 `pendingDelivery`，便于避免启动补查与定时任务重复。按需插件不因后台推送而续期。主窗口与菜单栏预热结果可独立使用。
+
+## v3.2.2（2026-12-14）
+
+- **修复首次通知授权横幅阻塞后续权限编排的问题**：`AppModel.ensureNeededHostPermissionsIfUntried()` 与 `requestHostPermission(.notifications)` 改为非阻塞调度，避免 macOS 右上角通知横幅未点掉时锁死权限控件或延迟数分钟后才突然触发后续钥匙串同步；同时修复插件状态变更误取消在途权限编排任务的问题。
+- **插件管理详情页去工程噪音**：移除插件详情卡片中的 `运行模式（stdio） / 协议与兼容（v1） / 完整性校验（SHA-256）` 三格技术参数卡及「权限说明」弹窗里的裸 SHA-256 哈希串，底层 SHA-256 与协议兼容校验继续由基座静默强门控，界面仅保留用户可理解的「权限说明」与运行状态。
+- 协议版本仍为 `v1`，能力、方法、权限常量完全兼容 `v3.2.1` 及更早插件。
+
+## v3.2.1（2026-12-14）
+
+- **基座按需直接自动申请权限 + 设置页「已授权 / 可点击未授权」极简状态（`host.keychain.managedInSettings` + `plugin.vaultUpdated`）**：
+  - 基座在首次存在已启用插件需要某项系统权限且从未询问过时，**直接由基座统一发起那一次申请**（涵盖桌面通知、Wi-Fi 定位、本机检测到的白名单钥匙串 `Factory CLI` / `zCode` 一次性转存加密仓，以及 `host.privileged.run` 首次实际需要特权时的特权助手安装），并通过 `autoPromptedHostPermissions` 持久化记账确保用户拒绝/取消后**绝不二次自动弹窗**。
+  - 「设置 → 权限管理」移除所有常驻的显式「授予一次 / 同步本机钥匙串凭据 / 安装助手」操作按钮：已授权项只显示安静绿标「已授权」，未授权项直接以可点击的「未授权」状态展示（点击即可立即发起授权、重新同步或直达系统设置），让插件与设置页都零按钮噪声。
+  - 新增宿主 → 插件通知 **`plugin.vaultUpdated`**（`{"keys": [...], "profiles": [...]}`），基座入仓后即时推送给运行中插件并触发页面/弹层失效刷新，插件无需重启即可清除负缓存并展示额度。
+  - `host.permissions.status` 为声明 `system.keychainImport` 的插件增补 `managedInSettings: true` 与 `profiles` 状态映射；`host.keychain.importOnce` 保留原有单项兼容并新增 `profile: "all"` / `profiles: [...]` 批量兜底模式。
+- **Wi-Fi 定位授权异步回刷设置页**：`PluginHostSupervisor` 暴露 `setPermissionStateChangeHandler` 并在 `currentHostPermissionStates()` / `requestHostPermission(.wifiSSID)` / `host.wifi.*` 路径统一注册 `CLLocationManagerDelegate.locationManagerDidChangeAuthorization` 观察器；用户在系统弹窗点击「允许」后，`SettingsPage` 权限中心立即变更为「已授权」，无需手动刷新或切换窗口。
+- **macOS「App 管理」权限纳入设置页引导**：当已启用插件声明 `network.aiSoftwareUpdates`（如 `AI 环境 / mac-monitor`）时，「设置 → 权限管理」自动呈现「应用更新管理（App 管理）」条目、关联插件与直达 `隐私与安全性 → App 管理` 的点击入口，零冷启动探针、零未强制开关。
+- 协议版本仍为 `v1`，能力、方法、权限常量完全兼容 `v3.2.0` 及更早插件。
+
+## v3.2.0（2026-12-14）
+
+- **权限全量收归基座（`host.permissions`）**：所有系统权限（桌面通知、当前 Wi-Fi 名称、应用聚焦、加密凭据仓、网页微应用沙箱、第三方钥匙串一次性导入、基座特权助手）由固定证书签名的 `AI Bro.app` 基座统一持有、解释与申请一次，在「设置 → 权限管理」中集中展示实时授权态与逐插件复用开关。
+  - 新增 `host.permissions.status`（只读返回本插件声明权限的 `{ osStatus, grantedByUser, reusable }`）与 `host.permissions.request`（仅限用户显式点击 `page.action` 交互窗口内向基座申请 `host.notifications` / `system.wifiSSID`，后台静默调用一律返回 `-32004`）。
+  - `PluginHostSupervisor` 对全部敏感宿主原语实施双层门控（`manifest.permissions` 声明 ∧ 用户未在设置中关闭该插件复用权；被用户撤回时返回 `-32006`），`host.notify` 同步强校验 `host.notifications` 权限，`host.wifi.requestAuthorization` 同步纳入显式用户交互窗口门控。
+- **第三方钥匙串白名单一次性导入（`host.keychain.importOnce`，权限 `system.keychainImport`）**：
+  - **严格禁止插件直接调用 `/usr/bin/security` 或 `SecItem*` 访问 macOS 钥匙串**。仅在用户显式点击 `page.action` 时，插件可调用 `host.keychain.importOnce({ profile, accountHint?, vaultKey?, force? })`（仅限基座白名单 `factory_cli` / `zcode_credential_encryption`）；基座以自身固定签名身份只读一次并立即转存至该插件的 AES-GCM 凭据仓，后续刷新与插件升级永久只读 `host.secrets.get`，零密码框复弹。
+- **单一基座特权助手（`host.privilegedHelper`，权限 `system.privilegedHelper`）**：
+  - **严格禁止插件自行调用 `sudo` 或 `osascript ... with administrator privileges`**。基座内置单一按需 `SMAppService.daemon`（复签 `Contents/MacOS/AIBro --privileged-helper`，内核级 XPC 同签名校验），仅由用户在「设置 → 权限管理」显式安装一次（一次管理员批准），通过 `host.privileged.run` 仅开放严格枚举白名单操作（首批 `wifi.power.set`）；未安装时绝不弹密码框，直接返回 `helperNotInstalled`。
+- **`ui.linkedProbe` 区间总览态、实时降序排序与 380pt 弹层排版修复**：
+  - `PluginUILinkedProbe` 新增可选字段 `initialSelectionMode?: "range" | "point"`（缺省兼容旧插件语义：非 `hourly` 且未指定 `selectedId` 时进入 `"range"` 区间总览态，指定 `selectedId` 时进入 `"point"` 单点态）。区间总览态展示整段区间合计读数、全柱常亮与区间加总构成表；点击任意柱、拨动表盘或点「定位峰值」进入单点下钻态，再次点击已选中柱、按 `Esc` 或点击「返回区间合计」切回区间总览态并跨窗口同步。
+  - 构成表父行及展开子行按当前选点（或区间态）的实时值降序排列（同值按原序稳定兜底），当前值为 `0` 的行自动折叠至底部「其余 N 项当日/区间无记录」可展开行，避免零值行挤占首屏。
+  - 修复 380pt 弹层内 `linkedProbe` 高度变化未回传面板尺寸导致 ~488pt 处裁切的问题（随展开/切换动态延展至 820pt / 屏幕上限并闪烁悬浮滚动条）；修复无 `< / >` 步进按钮时标题左侧 24pt 多余缩进；扩大弹层表盘与柱图间距并做横轴边沿避让，消除表盘末标与柱图首标碰撞。
+- **原始量纲图表右轴自适应精度与 `composition` 极小占比 `<1%`**：
+  - `AIBroBarChartView`、`AIBroTraceChartView`（含镜像模式）与 `AIBroInstrument` 右轴刻度按量级自适应精度（`<10` 最多 2 位、`10–99` 最多 1 位、`≥100` 取整），在窄容器/弹层省略冗余 `tok` / `tokens` 后缀并按真实字宽动态计算右轴槽宽，消除 `...` 截断。
+  - `composition` 组件对 `value > 0` 且占比 `< 0.5%` 的极小非零分段统一展示 `<1%`（不再四舍五入为误导性的 `0%`），构成表子行对 `0 < ratio < 0.05%` 展示 `<0.1%`。
+- 协议版本仍为 `v1`，通过 `hostCapabilities`（`host.permissions`、`host.keychain.importOnce`、`host.privilegedHelper`）增量协商，向后兼容旧插件与旧基座。
+
+## v3.1.0（2026-12-14）
+
+- **事件驱动型插件动态浮起（`host.surface.promote`）**：`PluginMenuBarPayload` 新增可选字段 `activityLevel?: "idle" | "active" | "urgent"`（兼容旧插件：`needsAttention: true` 自动视为 `"urgent"`）。当折叠在「更多插件」中的已启用插件进入 `"active"` 或 `"urgent"` 状态时，宿主在 380pt 弹层顶层频道轨与主窗侧栏（「活跃中」临时分区）自动将其浮起展示（不改动用户保存的 Top 3 常用顺序，最多同时浮起 2 个，`urgent` 优先；宿主统一执行防抖与回落滞后防闪烁，恢复空闲后自动沉回）。
+- **系统通知与顶栏分段点击直达（`host.notify.route`）**：
+  - `host.notify` 新增可选 `target?: "popover" | "page"`（缺省优先打开 380pt 弹层）；用户点击系统通知后，宿主自动激活并直接切换至对应插件频道（即使折叠在「更多插件」中，若弹层已隐藏则平滑回退至主窗页面）。
+  - 顶栏多插件串联分段与单插件活跃/紧急段点击均按命中区域精准直达被点击插件频道。
+- **菜单栏空闲自动隐藏（`host.menubar.hideWhenIdle`）**：`PluginMenuBarPayload` 新增可选建议字段 `hideWhenIdle?: Bool`，菜单栏工作台（`MenuBarStudio`）同步提供插件级「空闲时自动隐藏」开关（用户显式开关优先于插件建议）。空闲时在系统顶栏 0 像素隐身（全隐身时优雅回退紧凑 AI Bro 图标），进入 `active` / `urgent` 立即显现。
+- **受控应用前置聚焦原语（`host.app.activate`）**：新增 RPC 方法 `host.app.activate`（参数 `{ pid?: Int, bundleId?: String }`，返回 `{ activated: Bool, reason: String }`），受独立权限 `system.appFocus` 与「用户显式点击 `page.action` 交互窗口（含 1.5s 尾窗 + 0.8s 冷却）」双重门控；宿主仅通过 `NSRunningApplication.activate` 激活已运行常规桌面应用（CLI 子进程自动沿父进程链解析至所属终端/IDE 窗口），绝不启动新进程、执行命令、模拟输入或读取窗口内容。
+- **跨插件紧急轻提示条**：380pt 弹层内浏览其他插件时，若后台存在 `urgent` 插件，顶部自动展示 `24pt` 轻提示条，单击即可直达处理。
+- 协议版本仍为 `v1`，所有新增字段均可选，向后 100% 兼容旧插件与旧基座。
 
 ## v3.0.4（2026-12-13）
 

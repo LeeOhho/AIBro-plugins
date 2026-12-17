@@ -41,6 +41,8 @@ public final class TriggerServer: @unchecked Sendable {
     private var activeRuns: [String: ActiveScriptRunInfo] = [:]
     private var activeHandles: [String: any ScriptRunHandle] = [:]
     private var lastEventFireByScriptID: [String: Date] = [:]
+    private var useHostClock = false
+    private var scheduledByHost = false
     private var scheduleTimer: (any DispatchSourceTimer)?
     private var runningPulseTimer: (any DispatchSourceTimer)?
     private var failureClearTimer: (any DispatchSourceTimer)?
@@ -49,7 +51,7 @@ public final class TriggerServer: @unchecked Sendable {
     private var isShuttingDown = false
 
     public init(
-        calendar: Calendar = .current,
+        calendar: Calendar = .autoupdatingCurrent,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         runner: (any ScriptRunning)? = nil,
         initialConfig: CustomTriggersConfig = CustomTriggersConfig(),
@@ -67,6 +69,20 @@ public final class TriggerServer: @unchecked Sendable {
 
     public func run() {
         installSignalHandlers()
+        // A daily or cron trigger can now sleep until its next slot. Recompute in the
+        // new local calendar on travel without running any action from the observer.
+        let zoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.workQueue.async { [weak self] in
+                guard let self, self.scheduledByHost else { return }
+                let delay = self.stateLock.withLock {
+                    TriggerScheduleEngine.nextWakeupSeconds(config: self.store.config, now: .now, calendar: self.store.calendar)
+                }
+                self.armScheduleTimer(delaySeconds: delay)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(zoneObserver) }
         while let line = readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty,
@@ -194,6 +210,7 @@ public final class TriggerServer: @unchecked Sendable {
                 notifyMode = incomingNotify
                 hostSupportsFilePicker = supportsPicker
                 instruments = hostCaps.contains("ui.instrument")
+                useHostClock = hostCaps.contains("host.schedule.live")
                 let warning = store.configure(dataDirectory: dataDirectory, now: now, locale: incomingLocale)
                 return (warning, store.config.scripts.count)
             }
@@ -219,6 +236,12 @@ public final class TriggerServer: @unchecked Sendable {
             evaluateSchedule(now: now, pushIfUnchanged: true)
             syncEventMonitors()
             scheduleLaunchTriggersIfNeeded()
+
+        case "plugin.scheduleTick":
+            guard useHostClock else { return }
+            scheduledByHost = false
+            evaluateSchedule(now: now, pushIfUnchanged: false)
+            sendResponse(id: requestID, result: ["status": "ok"])
 
         case "plugin.localeChanged":
             let incomingLocale = TriggerLocale(raw: params["locale"] as? String)
@@ -990,7 +1013,15 @@ public final class TriggerServer: @unchecked Sendable {
         guard enableTimers else { return }
         scheduleTimer?.cancel()
         scheduleTimer = nil
-        guard !stateLock.withLock({ isShuttingDown }), let delaySeconds else { return }
+        guard !stateLock.withLock({ isShuttingDown }) else { return }
+        if useHostClock {
+            guard scheduledByHost || delaySeconds != nil else { return }
+            scheduledByHost = delaySeconds != nil
+            let seconds = delaySeconds.map { min(604_800, max(1, ceil($0))) } ?? 0
+            sendNotification(method: "host.schedule.live", params: ["seconds": seconds, "once": true])
+            return
+        }
+        guard let delaySeconds else { return }
 
         let clamped = max(1, min(60, Int(ceil(delaySeconds))))
         let timer = DispatchSource.makeTimerSource(queue: workQueue)

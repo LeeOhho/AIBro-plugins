@@ -538,7 +538,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.5.0")
+    #expect(obj["version"] as? String == "2.6.2")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -934,3 +934,18 @@ func networkPortDisplayNames() {
     #expect(TelemetryAlgorithms.localizeNetworkPortName(nil, bsdName: "utun4", isTunnel: true) == "VPN")
 }
 
+@Test("App Management TCC denial detection recognizes EPERM and Cocoa write permission errors under /Applications")
+func appManagementPermissionDeniedDetection() {
+    let appURL = URL(fileURLWithPath: "/Applications/Cursor.app", isDirectory: true)
+    let tempURL = URL(fileURLWithPath: "/tmp/Cursor.app", isDirectory: true)
+    let posixEperm = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+    let cocoaNoPerm = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+    let wrapped = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError, userInfo: [NSUnderlyingErrorKey: posixEperm])
+    let enoent = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))
+
+    #expect(AtomicAppBundleInstaller.isAppManagementPermissionDenied(posixEperm, targetAppURL: appURL))
+    #expect(AtomicAppBundleInstaller.isAppManagementPermissionDenied(cocoaNoPerm, targetAppURL: appURL))
+    #expect(AtomicAppBundleInstaller.isAppManagementPermissionDenied(wrapped, targetAppURL: appURL))
+    #expect(!AtomicAppBundleInstaller.isAppManagementPermissionDenied(enoent, targetAppURL: appURL))
+    #expect(!AtomicAppBundleInstaller.isAppManagementPermissionDenied(posixEperm, targetAppURL: tempURL))
+}

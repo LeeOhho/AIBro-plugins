@@ -306,7 +306,7 @@ public enum TriggerScheduleEngine {
         let wakeup: TimeInterval? = {
             guard let earliestFuture else { return nil }
             let delta = earliestFuture.timeIntervalSince(now)
-            return min(60, max(1, ceil(delta)))
+            return max(1, ceil(delta))
         }()
 
         return TriggerTickOutcome(

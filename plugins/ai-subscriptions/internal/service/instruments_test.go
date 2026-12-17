@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -93,7 +94,7 @@ func TestOptionAOneCardPerPeriodicAndUnifiedServices(t *testing.T) {
 
 	for _, mini := range []bool{false, true} {
 		for _, english := range []bool{false, true} {
-			doc, ok := subscriptionInstruments(st, opts, caps, renderActivity{}, keychainImportHints{}, false, false, time.Now(), false, mini, english)
+			doc, ok := subscriptionInstruments(st, opts, caps, renderActivity{}, keychainImportHints{}, nil, false, false, time.Now(), false, mini, english)
 			if !ok {
 				t.Fatalf("expected Option A layout (mini=%v, en=%v)", mini, english)
 			}
@@ -123,22 +124,22 @@ func TestOptionAOneCardPerPeriodicAndUnifiedServices(t *testing.T) {
 				t.Fatalf("expected popover Factory card to keep clean title + footer handle, got label=%q detail=%q", facCard.Label, facCard.Detail)
 			}
 
-			// 2. Unified `services` block merges MiniMax Code (local balance) + OpenAI API (custom balance) — NO 1-row orphan!
+			// 2. Unified balance block merges MiniMax Code (local balance) + OpenAI API (custom balance) — NO 1-row orphan!
 			svcBlock := doc.Blocks[1]
-			if svcBlock.Type != "instrument" || svcBlock.Panel["layout"] != "services" {
-				t.Fatalf("expected unified services block, got %+v", svcBlock)
-			}
-			items := svcBlock.Panel["items"].([]map[string]any)
-			if len(items) != 2 {
-				t.Fatalf("expected MiniMax Code + OpenAI API merged in one services panel, got %d: %+v", len(items), items)
-			}
-			// Quiet baseline: healthy balance rows must NOT carry green "正常" / "Active" status!
-			for _, it := range items {
-				if stVal, _ := it["status"].(string); stVal == "正常" || stVal == "Active" {
-					t.Fatalf("healthy balance row must stay quiet without green normal badge: %+v", it)
-				}
-			}
 			if !mini {
+				if svcBlock.Type != "instrument" || svcBlock.Panel["layout"] != "services" {
+					t.Fatalf("expected main-window unified services block, got %+v", svcBlock)
+				}
+				items := svcBlock.Panel["items"].([]map[string]any)
+				if len(items) != 2 {
+					t.Fatalf("expected MiniMax Code + OpenAI API merged in one services panel, got %d: %+v", len(items), items)
+				}
+				// Quiet baseline: healthy balance rows must NOT carry green "正常" / "Active" status!
+				for _, it := range items {
+					if stVal, _ := it["status"].(string); stVal == "正常" || stVal == "Active" {
+						t.Fatalf("healthy balance row must stay quiet without green normal badge: %+v", it)
+					}
+				}
 				// Strictly <= 2 header actions on main page + non-empty quiet subtitle + 1-click Factory switch action!
 				if len(doc.HeaderActions) != 2 || doc.Subtitle == "" {
 					t.Fatalf("expected 2 header actions + summary subtitle on main page, got actions=%d sub=%q", len(doc.HeaderActions), doc.Subtitle)
@@ -154,10 +155,25 @@ func TestOptionAOneCardPerPeriodicAndUnifiedServices(t *testing.T) {
 					t.Fatalf("expected 1-click Factory account shortcut and alerts action in panel, got %s", rawPanel)
 				}
 			} else {
-				// Popover: NO edit.open inside popover rows; in-place refresh/pin ONLY + bottom Next Pin action!
-				rawSvc, _ := json.Marshal(items)
+				// Popover: clean compact tree list (`list(layout: "compact")`) with zero edit.open
+				// and zero noisy per-row Refresh/More buttons on single-key / local rows.
+				if svcBlock.Type != "list" || svcBlock.Layout != "compact" || svcBlock.ID != "pop-services" {
+					t.Fatalf("expected popover pop-services compact list block, got %+v", svcBlock)
+				}
+				if len(svcBlock.Rows) != 2 {
+					t.Fatalf("expected MiniMax Code + OpenAI API merged in pop-services, got %d: %+v", len(svcBlock.Rows), svcBlock.Rows)
+				}
+				for _, r := range svcBlock.Rows {
+					if r.Badge == "正常" || r.Badge == "Active" {
+						t.Fatalf("healthy popover balance row must stay quiet: %+v", r)
+					}
+					if r.Action != nil {
+						t.Fatalf("local/single-key popover rows should have nil Action (no per-row refresh/more clutter): %+v", r)
+					}
+				}
+				rawSvc, _ := json.Marshal(svcBlock.Rows)
 				if strings.Contains(string(rawSvc), "edit.open") {
-					t.Fatalf("popover rows must use in-place refresh/pin actions, never main-window edit.open: %s", rawSvc)
+					t.Fatalf("popover rows must never include main-window edit.open: %s", rawSvc)
 				}
 				if len(doc.Blocks) < 3 || doc.Blocks[2].ID != "pop-quick-actions" {
 					t.Fatalf("expected pop-quick-actions (Next Pin) in popover, got %+v", doc.Blocks)
@@ -402,5 +418,234 @@ func TestUnifiedQuickAddForm(t *testing.T) {
 	if strings.Contains(string(host.storage[store.StateStorageKey]), "fixture-private-1234") ||
 		strings.Contains(string(body), "fixture-private-1234") {
 		t.Fatal("private key surfaced in KV or UI doc")
+	}
+}
+
+func findPopoverServicesBlock(t *testing.T, pop PopoverDocument) UIBlock {
+	t.Helper()
+	for _, b := range pop.Blocks {
+		if b.ID == "pop-services" {
+			return b
+		}
+	}
+	t.Fatalf("expected pop-services block in popover, got %+v", pop.Blocks)
+	return UIBlock{}
+}
+
+func TestPopoverMultiKeyExpandCollapsePureQuota(t *testing.T) {
+	host := newFakeHost()
+	eng := NewEngine(host, nil, nil)
+	eng.loadedFlag.Store(true)
+	eng.ApplyHostCapabilities([]string{"ui.instrument", "ui.rings", "ui.visual", "ui.chartStyles", "ui.activityState"})
+	eng.options = Options{EnableCodex: false, EnableLocalAutoDetect: true}
+
+	// 1. Multi-key independent USD URL (WOYAOPRO): 3 enabled keys + 1 disabled key; even if persisted
+	//    p.Expanded is true, Popover MUST start collapsed showing aggregated total $807.16!
+	// 2. Multi-key SHARED-quota URL (DeepSeek): must NOT show an expand button.
+	// 3. Single-key URL (SingleAPI): must NOT show an expand button.
+	// 4. Multi-key partial-failure URL (PartialAPI): expandable; expanded view reveals healthy key + error key.
+	// 5. Multi-key mixed-units URL (MixedAPI): expandable; expanded view reveals USD key + CNY key.
+	eng.state.Providers = []store.ProviderRecord{
+		{
+			ID:       "p-woyaopro",
+			Name:     "WOYAOPRO",
+			BaseURL:  "https://woyaopro.example.com/v1",
+			Expanded: true, // persisted legacy flag must NOT force popover expanded by default
+			Credentials: []store.CredentialRecord{
+				{ID: "c1", Label: "主号", MaskedHint: "sk-•••1111", Enabled: true, ConnectionState: "connected", InvocationState: "verified", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 500.00}}},
+				{ID: "c2", Label: "sk-•••2222", MaskedHint: "sk-•••2222", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 275.19}}},
+				{ID: "c3", Label: "", MaskedHint: "sk-•••3333", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 31.97}}},
+				{ID: "c4", Label: "停用 Key", MaskedHint: "sk-•••4444", Enabled: false, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 999.00}}},
+			},
+		},
+		{
+			ID:               "p-deepseek",
+			Name:             "DeepSeek",
+			BaseURL:          "https://api.deepseek.com/v1",
+			QuotaAggregation: store.QuotaAggShared,
+			Credentials: []store.CredentialRecord{
+				{ID: "d1", Label: "Key 1", MaskedHint: "sk-•••aaaa", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "CNY", Amount: 14.71}}},
+				{ID: "d2", Label: "Key 2", MaskedHint: "sk-•••bbbb", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "CNY", Amount: 14.71}}},
+			},
+		},
+		{
+			ID:      "p-single",
+			Name:    "SingleAPI",
+			BaseURL: "https://single.example.com/v1",
+			Credentials: []store.CredentialRecord{
+				{ID: "s1", Label: "Key 1", MaskedHint: "sk-•••9999", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindPoints, Amount: 4200}}},
+			},
+		},
+		{
+			ID:      "p-partial",
+			Name:    "PartialAPI",
+			BaseURL: "https://partial.example.com/v1",
+			Credentials: []store.CredentialRecord{
+				{ID: "pa1", Label: "可用 Key", MaskedHint: "sk-•••p001", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 50.00}}},
+				{ID: "pa2", Label: "失效 Key", MaskedHint: "sk-•••p002", Enabled: true, ConnectionState: "failed", ConnectionError: "HTTP 401"},
+			},
+		},
+		{
+			ID:      "p-mixed",
+			Name:    "MixedAPI",
+			BaseURL: "https://mixed.example.com/v1",
+			Credentials: []store.CredentialRecord{
+				{ID: "m1", Label: "USD Key", MaskedHint: "sk-•••m001", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "USD", Amount: 20.00}}},
+				{ID: "m2", Label: "CNY Key", MaskedHint: "sk-•••m002", Enabled: true, ConnectionState: "connected", Quotas: []store.QuotaItem{{Kind: store.QuotaKindMoney, Currency: "CNY", Amount: 50.00}}},
+			},
+		},
+	}
+
+	// Default state: ALL collapsed, showing aggregated sums and zero child rows!
+	pop0 := eng.RenderPopover()
+	blk0 := findPopoverServicesBlock(t, pop0)
+	if blk0.Type != "list" || blk0.Layout != "compact" {
+		t.Fatalf("expected pop-services compact list, got type=%q layout=%q", blk0.Type, blk0.Layout)
+	}
+	if len(blk0.Rows) != 5 {
+		t.Fatalf("expected 5 collapsed parent rows (0 child rows), got %d: %+v", len(blk0.Rows), blk0.Rows)
+	}
+	rowByID := func(rows []UIRowItem, id string) *UIRowItem {
+		for i := range rows {
+			if rows[i].ID == id {
+				return &rows[i]
+			}
+		}
+		return nil
+	}
+
+	// Alert provider (PartialAPI) sits first and is expandable.
+	if blk0.Rows[0].ID != "pop-provider-p-partial" {
+		t.Fatalf("expected alert provider p-partial first, got %q", blk0.Rows[0].ID)
+	}
+	woyao0 := rowByID(blk0.Rows, "pop-provider-p-woyaopro")
+	if woyao0 == nil || woyao0.Value != "$807.16" || woyao0.Subtitle != "3 把 Key" || woyao0.Badge != "" {
+		t.Fatalf("unexpected default WOYAOPRO row: %+v", woyao0)
+	}
+	if woyao0.Action == nil || woyao0.Action.ID != "popover.provider.toggleExpand" || woyao0.Action.Title != "展开" || woyao0.Action.SystemImage != "chevron.down" {
+		t.Fatalf("expected collapsed Expand action on WOYAOPRO, got %+v", woyao0.Action)
+	}
+
+	// Shared-quota DeepSeek and single-key SingleAPI MUST NOT have expand action.
+	if ds := rowByID(blk0.Rows, "pop-provider-p-deepseek"); ds == nil || ds.Action != nil || !strings.Contains(ds.Subtitle, "共享额度") {
+		t.Fatalf("shared-quota DeepSeek must not be expandable: %+v", ds)
+	}
+	if sg := rowByID(blk0.Rows, "pop-provider-p-single"); sg == nil || sg.Action != nil {
+		t.Fatalf("single-key SingleAPI must not be expandable: %+v", sg)
+	}
+	// Mixed-units provider is expandable so users can inspect individual key currencies.
+	if mx := rowByID(blk0.Rows, "pop-provider-p-mixed"); mx == nil || mx.Action == nil || mx.Value != "口径不一致" {
+		t.Fatalf("mixed-units MixedAPI should be expandable: %+v", mx)
+	}
+
+	// Toggle expand on WOYAOPRO: immediate popover invalidation, ZERO storage write, ZERO menubar push!
+	payloadWoyao, _ := json.Marshal(map[string]any{"providerId": "p-woyaopro"})
+	_ = eng.HandleAction(context.Background(), "popover.provider.toggleExpand", payloadWoyao)
+	if len(host.storage) != 0 {
+		t.Fatalf("popover expand toggle must be ephemeral in-memory only (0 storage writes), got %+v", host.storage)
+	}
+	if len(host.menuBarPushes) != 0 {
+		t.Fatalf("popover expand toggle must not push menubar updates, got %d", len(host.menuBarPushes))
+	}
+	if len(host.invalidateTargets) != 1 || host.invalidateTargets[0] != "popover" {
+		t.Fatalf("expected immediate single 'popover' invalidation, got %+v", host.invalidateTargets)
+	}
+
+	pop1 := eng.RenderPopover()
+	blk1 := findPopoverServicesBlock(t, pop1)
+	if len(blk1.Rows) != 8 { // 5 parents + 3 enabled WOYAOPRO children (disabled c4 excluded)
+		t.Fatalf("expected 8 rows after expanding WOYAOPRO, got %d: %+v", len(blk1.Rows), blk1.Rows)
+	}
+	woyao1 := rowByID(blk1.Rows, "pop-provider-p-woyaopro")
+	if woyao1 == nil || woyao1.Action == nil || woyao1.Action.Title != "收起" || woyao1.Action.SystemImage != "chevron.up" {
+		t.Fatalf("expected Collapse action on expanded WOYAOPRO, got %+v", woyao1)
+	}
+	if rowByID(blk1.Rows, "pop-cred-p-woyaopro-c4") != nil {
+		t.Fatal("disabled credential c4 must not appear in expanded popover rows")
+	}
+
+	// Verify each expanded child row: indentLevel == 1, pure quota display (Action == nil),
+	// quiet baseline (no noisy green checkmark / done state), no duplicated hint subtitle.
+	c1 := rowByID(blk1.Rows, "pop-cred-p-woyaopro-c1")
+	c2 := rowByID(blk1.Rows, "pop-cred-p-woyaopro-c2")
+	c3 := rowByID(blk1.Rows, "pop-cred-p-woyaopro-c3")
+	if c1 == nil || c1.IndentLevel == nil || *c1.IndentLevel != 1 || c1.Title != "主号" || c1.Subtitle != "sk-•••1111" || c1.Value != "$500" || c1.Action != nil || c1.Badge != "" || c1.State != "" || c1.Symbol != "" {
+		t.Fatalf("unexpected child row c1: %+v", c1)
+	}
+	if c2 == nil || c2.IndentLevel == nil || *c2.IndentLevel != 1 || c2.Title != "sk-•••2222" || c2.Subtitle != "" || c2.Value != "$275.19" || c2.Action != nil {
+		t.Fatalf("expected c2 with label==hint to omit duplicate subtitle, got %+v", c2)
+	}
+	if c3 == nil || c3.IndentLevel == nil || *c3.IndentLevel != 1 || c3.Title != "sk-•••3333" || c3.Subtitle != "" || c3.Value != "$31.97" || c3.Action != nil {
+		t.Fatalf("expected c3 with empty label to fall back to masked hint, got %+v", c3)
+	}
+
+	// Expand PartialAPI + MixedAPI and verify English locale labels too.
+	payloadPartial, _ := json.Marshal(map[string]any{"providerId": "p-partial"})
+	payloadMixed, _ := json.Marshal(map[string]any{"providerId": "p-mixed"})
+	_ = eng.HandleAction(context.Background(), "popover.provider.toggleExpand", payloadPartial)
+	_ = eng.HandleAction(context.Background(), "popover.provider.toggleExpand", payloadMixed)
+
+	eng.SetLocale("en")
+	popEn := eng.RenderPopover()
+	blkEn := findPopoverServicesBlock(t, popEn)
+	if w := rowByID(blkEn.Rows, "pop-provider-p-woyaopro"); w == nil || w.Action == nil || w.Action.Title != "Collapse" || w.Subtitle != "3 keys" {
+		t.Fatalf("unexpected English expanded WOYAOPRO row: %+v", w)
+	}
+	pa1 := rowByID(blkEn.Rows, "pop-cred-p-partial-pa1")
+	pa2 := rowByID(blkEn.Rows, "pop-cred-p-partial-pa2")
+	if pa1 == nil || pa1.Value != "$50" || pa1.Badge != "" || pa1.Action != nil {
+		t.Fatalf("unexpected healthy partial child pa1: %+v", pa1)
+	}
+	if pa2 == nil || pa2.Value != "—" || pa2.Badge != "Failed" || pa2.BadgeTone != "critical" || !strings.Contains(pa2.Subtitle, "HTTP 401") || pa2.Action != nil {
+		t.Fatalf("unexpected failed partial child pa2: %+v", pa2)
+	}
+	m1 := rowByID(blkEn.Rows, "pop-cred-p-mixed-m1")
+	m2 := rowByID(blkEn.Rows, "pop-cred-p-mixed-m2")
+	if m1 == nil || m1.Value != "$20" || m2 == nil || m2.Value != "¥50" {
+		t.Fatalf("expected mixed-unit child rows to reveal $20 and ¥50, got m1=%+v m2=%+v", m1, m2)
+	}
+
+	// Toggle WOYAOPRO again -> collapses back cleanly!
+	_ = eng.HandleAction(context.Background(), "popover.provider.toggleExpand", payloadWoyao)
+	popCollapsed := eng.RenderPopover()
+	blkCollapsed := findPopoverServicesBlock(t, popCollapsed)
+	if rowByID(blkCollapsed.Rows, "pop-cred-p-woyaopro-c1") != nil {
+		t.Fatal("WOYAOPRO child rows should disappear after collapsing")
+	}
+	if w := rowByID(blkCollapsed.Rows, "pop-provider-p-woyaopro"); w == nil || w.Action == nil || w.Action.Title != "Expand" || w.Action.SystemImage != "chevron.down" {
+		t.Fatalf("expected WOYAOPRO button to flip back to Expand, got %+v", w)
+	}
+
+	// Deleting an expanded provider cleans up in-memory expansion map.
+	eng.handleDeleteProvider(context.Background(), "p-partial", nil)
+	if eng.popoverExpandedProviders["p-partial"] {
+		t.Fatal("deleting provider should clear its popoverExpandedProviders entry")
+	}
+
+	// Protocol 100-row cap safety: flattening large expanded groups never exceeds 100 rows
+	// and never emits a partial child subset.
+	var huge [][]UIRowItem
+	for i := 0; i < 40; i++ {
+		pid := fmt.Sprintf("p-%d", i)
+		group := []UIRowItem{{
+			ID: "pop-provider-" + pid, IndentLevel: intPtr(0), Title: pid,
+			Action: &UIAction{ID: "popover.provider.toggleExpand", Title: "收起", SystemImage: "chevron.up", Style: "quiet"},
+		}}
+		for j := 0; j < 3; j++ {
+			group = append(group, UIRowItem{ID: fmt.Sprintf("pop-cred-%s-%d", pid, j), IndentLevel: intPtr(1), Title: fmt.Sprintf("K%d", j)})
+		}
+		huge = append(huge, group)
+	}
+	capped := flattenPopoverRowGroups(huge, false)
+	if len(capped) > maxPopoverListRows {
+		t.Fatalf("flattenPopoverRowGroups exceeded 100-row protocol cap: got %d", len(capped))
+	}
+	// 40 parents + 20 * 3 children = 100 rows exact; 21st parent reverts to Expand!
+	if len(capped) != 100 {
+		t.Fatalf("expected exact 100 packed rows (40 parents + 20 expanded groups of 3), got %d", len(capped))
+	}
+	reverted := rowByID(capped, "pop-provider-p-20")
+	if reverted == nil || reverted.Action == nil || reverted.Action.Title != "展开" || reverted.Action.SystemImage != "chevron.down" {
+		t.Fatalf("expected unexpanded overflow parent p-20 to revert action to Expand, got %+v", reverted)
 	}
 }
