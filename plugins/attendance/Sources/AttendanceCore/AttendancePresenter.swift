@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.5.0"
+    public static let pluginVersion = "2.6.0"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")
@@ -319,60 +319,6 @@ public enum AttendancePresenter {
         return lines.joined(separator: "\n")
     }
 
-    private static func sqlBlock(_ reading: SQLReading, locale: AttendanceLocale) -> [String: Any] {
-        ["type": "list", "id": "attendance-today-sql", "layout": "compact",
-         "rows": [sqlItem(reading, locale: locale, asReading: false)]]
-    }
-
-    private static func sqlItem(_ reading: SQLReading, locale: AttendanceLocale, asReading: Bool) -> [String: Any] {
-        let t = locale.t
-        var row: [String: Any] = [
-            "id": "today-sql", "title": t("今日 SQL 查询", "SQL queries today"),
-        ]
-        if !asReading { row["symbol"] = "cylinder.split.1x2" }
-        let action: String
-        switch reading {
-        case .idle:
-            row["subtitle"] = asReading ? t("磐龙 · 成功次数", "Successful runs") : t("磐龙 · 仅统计成功执行", "Panlong · Successful runs only")
-            action = t("读取", "Load")
-        case .reading:
-            if asReading {
-                row["value"] = t("读取中", "Loading")
-                row["subtitle"] = t("点击取消", "Click to cancel")
-            } else {
-                row["state"] = "running"
-                row["subtitle"] = t("正在核对磐龙记录", "Checking Panlong history")
-            }
-            action = t("取消", "Cancel")
-        case let .ready(count, time):
-            let formatted = AttendanceTime.formatCount(count)
-            if asReading {
-                row["value"] = formatted
-                if !locale.isEnglish { row["unit"] = "次" }
-                row["subtitle"] = t("成功 · \(time) 更新", "Success · \(time)")
-            } else {
-                row["value"] = t("\(formatted) 次", formatted)
-                row["subtitle"] = t("成功执行 · 截至 \(time)", "Successful · \(time) UTC+8")
-            }
-            action = t("刷新", "Refresh")
-        case let .failed(problem):
-            row["subtitle"] = switch problem {
-            case .component: t("请检查磐龙组件", "Check Panlong")
-            case .busy: t("磐龙正忙", "Panlong is busy")
-            case .signIn: t("请先登录磐龙", "Sign in to Panlong")
-            case .owner: t("请确认本人账号", "Verify account")
-            case .access: t("无历史记录权限", "Access denied")
-            case .project: t("请检查项目权限", "Check project")
-            case .network: t("请检查公司网络", "Check network")
-            case .incomplete: t("记录未核全", "Incomplete data")
-            }
-            action = t("重试", "Retry")
-        }
-        if asReading, row["value"] == nil { row["value"] = action }
-        row["action"] = ["id": reading == .reading ? "sql-cancel" : "sql-read", "title": action, "style": "quiet"]
-        return row
-    }
-
     // MARK: - 380pt Menu Bar Popover Document (Zero Forms, Direct 1-Click Actions)
 
     public static func popoverDocument(
@@ -385,7 +331,6 @@ public enum AttendancePresenter {
         isBackfilling: Bool = false,
         backfillState: AttendanceActivityState? = nil,
         countsKeys: Bool = true,
-        sql: SQLReading? = nil,
         capabilities: AttendanceHostCapabilities = .v28,
         locale: AttendanceLocale,
         now: Date = .now,
@@ -529,8 +474,6 @@ public enum AttendancePresenter {
                 "items": [avgCard, screenCard, thirdCard, fourthCard],
             ],
         ]
-
-        if let sql { blocks.append(sqlBlock(sql, locale: locale)) }
 
         // Surface a compact warning/auth strip ONLY when user intervention is actually needed.
         var abnormalStripCount = 0
@@ -706,7 +649,6 @@ public enum AttendancePresenter {
         trendDays: [TrendDayPoint] = [],
         heatmapDays: [HeatmapDayCell] = [],
         recentlyAutoFilledDates: Set<String> = [],
-        sql: SQLReading? = nil,
         locale: AttendanceLocale,
         now: Date,
         calendar: Calendar = .current
@@ -881,8 +823,6 @@ public enum AttendancePresenter {
             "style": "bento",
             "items": kpiItems,
         ])
-
-        if summary.isCurrentMonth, let sql { blocks.append(sqlBlock(sql, locale: locale)) }
 
         // Stage 2: Visual Analytics — Multi-metric daily/90d bars, composition breakdown, 16-week rhythm heatmap.
         if let barsOutput = dailyBarsBlock(
@@ -3367,7 +3307,7 @@ extension AttendancePresenter {
     /// including the first/last-punch rule and the office Wi-Fi boundary.
     static func workDocument(_ summary: MonthlyAttendanceSummary, store: AttendanceStore, wifi: AttendanceWifiScopeState,
                              page: WorkPage, banner: StatusBanner?, compact: Bool, locale l: AttendanceLocale,
-                             now: Date, sql: SQLReading? = nil) -> [String: Any] {
+                             now: Date) -> [String: Any] {
         let t = l.t
         let calendar = store.calendar, today = summary.today
         let schedule = store.wifiSchedule, rules = schedule.rules
@@ -3428,13 +3368,13 @@ extension AttendancePresenter {
             if let first = record?.clockInMinutes, let last = record?.clockOutMinutes {
                 let start = AttendanceTime.formatCompactClockMinutes(first)
                 let end = AttendanceTime.formatClockMinutes(last,locale:l)
-                detail = sql == nil ? t("首卡 \(start) · 末卡 \(end)", "First \(start) · Last \(end)") : "\(start) – \(end)"
+                detail = t("首卡 \(start) · 末卡 \(end)", "First \(start) · Last \(end)")
             } else if let first = record?.clockInMinutes {
                 let time = AttendanceTime.formatClockMinutes(first,locale:l)
                 detail = overnight == nil ? t("首卡 \(time)", "First punch \(time)") : t("昨日 \(time)", "Yesterday \(time)")
             } else { detail = t("尚未打卡","Not clocked in") }
             var live: Wire = ["id":"today","title":overnight == nil ? t("今日工时","Today") : t("跨夜工时","Overnight"),
-                              "value":duration.map { AttendanceTime.formatDuration(minutes:$0) } ?? t("未开始",sql == nil ? "Not started" : "Not in"),
+                              "value":duration.map { AttendanceTime.formatDuration(minutes:$0) } ?? t("未开始","Not started"),
                               "tone":active ? "success" : "neutral"]
             if active {
                 live["status"] = t("计时中","Live")
@@ -3445,19 +3385,10 @@ extension AttendancePresenter {
             } else if record?.clockOutMinutes != nil {
                 live["subtitle"] = t("缺少首卡","Missing clock-in")
             }
-            var stats: [Wire] = [live,
+            let stats: [Wire] = [live,
                 ["id":"avg","title":t("近 30 天 · 日均","30-day average"),"value":avg,"unit":recent.isEmpty ? "" : "h",
                  "subtitle":recent.isEmpty ? t("暂无已结算工时","No settled days") : t("已结算 \(recent.count) 天",recent.count == 1 ? "1 settled day" : "\(recent.count) settled days")]
             ]
-            if !compact, let sql {
-                if store.countsKeys, let keys = today.keystrokes {
-                    let byHour = t("按小时查看", "View by hour")
-                    stats.append(["id":"today-keys", "title":t("今日敲击", "Keystrokes today"),
-                                  "value":AttendanceTime.formatCount(keys), "unit":t("次", ""), "subtitle":byHour,
-                                  "action":["id":"work-tab-keyboard", "title":byHour, "style":"quiet"]])
-                }
-                stats.append(sqlItem(sql, locale: l, asReading: true))
-            }
             let label = !active ? t("上班打卡","Clock in") : record?.clockOutMinutes != nil ?
                 t("更新末卡","Update last punch") : overnight != nil ? t("跨夜打卡","Clock out overnight") : t("下班打卡","Clock out")
             let punch: Wire = ["id":"punch","title":label,"style":"primary","systemImage":"clock"]

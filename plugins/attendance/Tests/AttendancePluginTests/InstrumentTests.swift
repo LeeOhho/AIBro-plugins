@@ -70,7 +70,7 @@ import Testing
     }
 }
 
-func capture(_ key: String, _ document: [String: Any]) throws {
+private func capture(_ key: String, _ document: [String: Any]) throws {
     let bytes = try JSONSerialization.data(withJSONObject: document)
     #expect(bytes.count < 4_194_304)
     guard let path = ProcessInfo.processInfo.environment["AIBRO_REVIEW_DIR"] else { return }

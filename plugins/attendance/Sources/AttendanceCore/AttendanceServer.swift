@@ -33,12 +33,6 @@ public final class AttendanceServer: @unchecked Sendable {
     private let keyboardProbe: any KeyboardCounterProbing
     private let wifiProbe: any WifiStateProbing
     private let logBackfiller: any ScreenLogBackfilling
-    private let sqlReader: PanlongSQLReader?
-    private let sqlQueue = DispatchQueue(label: "com.aibro.plugin.attendance.sql", qos: .utility)
-    private var sqlDay = ""
-    private var sqlTicket = 0
-    private var sqlRequest: PanlongSQLReader.Request?
-    private var sqlReading: SQLReading?
     private let customWriter: LineWriter?
     private let customHostCaller: HostCaller?
     private let enableTimers: Bool
@@ -80,7 +74,6 @@ public final class AttendanceServer: @unchecked Sendable {
         keyboardProbe: (any KeyboardCounterProbing)? = nil,
         wifiProbe: (any WifiStateProbing)? = nil,
         logBackfiller: (any ScreenLogBackfilling)? = nil,
-        sqlReader: PanlongSQLReader? = nil,
         writer: LineWriter? = nil,
         hostCaller: HostCaller? = nil,
         enableTimers: Bool = true,
@@ -96,7 +89,6 @@ public final class AttendanceServer: @unchecked Sendable {
         self.wifiProbe = wifiProbe ?? CoreWLANWifiProbe()
         self.wifiHardwareStatus = .unavailable
         self.logBackfiller = logBackfiller ?? MacOSScreenLogBackfiller()
-        self.sqlReader = sqlReader
         self.customWriter = writer
         self.customHostCaller = hostCaller
         self.enableTimers = enableTimers
@@ -180,7 +172,6 @@ public final class AttendanceServer: @unchecked Sendable {
                 _ = store.recordKeyboardSample(keyReading, at: now)
             }
             isShuttingDown = true
-            sqlRequest = nil
             store.flushIfDirty(now: now, force: true)
             return item
         }
@@ -207,9 +198,6 @@ public final class AttendanceServer: @unchecked Sendable {
                 alertMode = incomingAlert
                 hostCapabilities = parsedCaps
                 useHostClock = hostCaps.contains("host.schedule.live")
-                sqlRequest = nil
-                sqlReading = nil
-                sqlDay = ""
                 hasCompletedInitialWifiRefresh = false
                 lastWifiRefreshAt = .distantPast
                 lastMenuBarSignature = nil
@@ -361,7 +349,6 @@ public final class AttendanceServer: @unchecked Sendable {
                     isBackfilling: backfillInFlight,
                     backfillState: backfillActivityState,
                     countsKeys: store.countsKeys,
-                    sql: currentSQLLocked(now: now),
                     capabilities: hostCapabilities,
                     locale: locale,
                     now: now,
@@ -372,7 +359,6 @@ public final class AttendanceServer: @unchecked Sendable {
 
         case "page.render":
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
-            if forceRefresh { readSQL(now: now, refreshOnly: true) }
             sampleLiveScreen(
                 now: now,
                 shouldPush: false,
@@ -417,14 +403,6 @@ public final class AttendanceServer: @unchecked Sendable {
             return
         }
         switch actionID {
-        case "sql-read", "sql-cancel":
-            if actionID == "sql-read" {
-                readSQL(now: now)
-            } else {
-                stateLock.withLock { sqlRequest = nil }
-            }
-            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
-            sendNotification(method: "host.ui.invalidate", params: ["target": "popover"])
         case "work-count-keys":
             if let enabled = payload["enabled"] as? Bool {
                 stateLock.withLock { store.setKeyCounting(enabled) }
@@ -2324,52 +2302,6 @@ public final class AttendanceServer: @unchecked Sendable {
         existing?.cancel()
     }
 
-    // MARK: - Today’s SQL count
-
-    /// Beijing midnight is independent of local time and the attendance overnight cutoff.
-    private func currentSQLLocked(now: Date) -> SQLReading? {
-        guard let sqlReader else { return nil }
-        let day = PanlongSQLReader.dayKey(now)
-        if sqlDay != day {
-            sqlDay = day
-            sqlRequest = nil
-            sqlReading = sqlReader.isPresent ? .idle : nil
-        }
-        return sqlRequest == nil ? sqlReading : .reading
-    }
-
-    private func readSQL(now: Date, refreshOnly: Bool = false) {
-        guard let sqlReader else { return }
-        let request = stateLock.withLock { () -> PanlongSQLReader.Request? in
-            let state = currentSQLLocked(now: now)
-            guard !isShuttingDown, sqlRequest == nil else { return nil }
-            if refreshOnly {
-                // An ordinary refresh may rediscover a newly installed helper, but never opts in.
-                guard workPage == .attendance, selectedMonth == YearMonth(date: now, calendar: store.calendar) else { return nil }
-                if state == nil, sqlReader.isPresent { sqlReading = .idle }
-                guard state != nil, state != .idle else { return nil }
-            }
-            sqlTicket = sqlTicket % 999_999_999_999 + 1
-            sqlRequest = PanlongSQLReader.Request(now: now, ticket: sqlTicket)
-            return sqlRequest
-        }
-        guard let request else { return }
-        sqlQueue.async { [weak self] in
-            let reading = sqlReader.read(request) {
-                guard let self else { return true }
-                return self.stateLock.withLock { self.sqlRequest != request }
-            }
-            guard let self else { return }
-            let accepted = self.stateLock.withLock {
-                guard self.sqlRequest == request, !self.isShuttingDown else { return false }
-                self.sqlRequest = nil
-                self.sqlReading = reading
-                return true
-            }
-            if accepted { self.sendNotification(method: "host.ui.invalidate", params: ["target": "all"]) }
-        }
-    }
-
     // MARK: - Rendering & JSON-RPC Transport
 
     private func buildCurrentPageDocument(now: Date) -> [String: Any] {
@@ -2380,7 +2312,7 @@ public final class AttendanceServer: @unchecked Sendable {
             let wifiScope = currentWifiScopeLocked()
             if hostCapabilities.instruments && workPage != .advanced {
                 return AttendancePresenter.workDocument(summary,store:store,wifi:wifiScope,page:workPage,
-                    banner:banner,compact:false,locale:locale,now:now,sql:currentSQLLocked(now: now))
+                    banner:banner,compact:false,locale:locale,now:now)
             }
             let scheduleSnap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
             let chartMetric = store.chartMetric
@@ -2407,7 +2339,6 @@ public final class AttendanceServer: @unchecked Sendable {
                 trendDays: trendDays,
                 heatmapDays: heatmapDays,
                 recentlyAutoFilledDates: recentlyAutoFilledDates,
-                sql: hostCapabilities.instruments || !summary.isCurrentMonth ? nil : currentSQLLocked(now: now),
                 locale: locale,
                 now: now,
                 calendar: store.calendar
