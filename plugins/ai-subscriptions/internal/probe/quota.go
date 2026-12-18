@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/big"
 	"net/url"
 	"path"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"aibro.plugins/ai-subscriptions/internal/config"
 	"aibro.plugins/ai-subscriptions/internal/endpoint"
 	"aibro.plugins/ai-subscriptions/internal/opencode"
+	"aibro.plugins/ai-subscriptions/internal/reading"
 )
 
 const maximumQuotaMagnitude = 1e18
@@ -33,7 +35,7 @@ var genericQuotaCandidates = []quotaCandidate{
 	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_NEW_API_TOKEN_USAGE, endpoint: "/api/open/usage/token", parse: parseNewAPIQuota},
 	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_NEW_API_TOKEN_USAGE, endpoint: "/api/open/usage/token/", parse: parseNewAPIQuota},
 	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_NEW_API_TOKEN_USAGE, endpoint: "/api/token/usage", parse: parseNewAPIQuota},
-	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_NEW_API_TOKEN_USAGE, endpoint: "/api/user/self", parse: parseNewAPIQuota},
+	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_NEW_API_TOKEN_USAGE, endpoint: "/api/user/self", parse: parseNewAPIAccountQuota},
 	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_DEEPSEEK_OFFICIAL, endpoint: "/user/balance", parse: parseDeepSeekQuota},
 	{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_OPENAI_COMPATIBLE_USAGE, endpoint: "/api/plugin/usage", parse: parseOpenKodoQuota},
 }
@@ -95,10 +97,20 @@ func (service *Service) readQuota(
 		)
 	}
 	if isOfficialMiniMax(quotaSource.BaseURL) {
-		return service.readQuotaCandidate(ctx, quotaSource,
-			&url.URL{Scheme: quotaSource.BaseURL.Scheme, Host: quotaSource.BaseURL.Host, Path: "/v1/token_plan/remains"},
-			quotaCandidate{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_MINIMAX_TOKEN_PLAN, endpoint: "/v1/token_plan/remains", parse: parseMiniMaxQuota},
-		)
+		const legacy = "/v1/token_plan/remains"
+		const current = "/backend/account/token_plan/remains_percent"
+		paths := []string{legacy, current}
+		if hint.GetEndpointPath() == current {
+			paths[0], paths[1] = paths[1], paths[0]
+		}
+		for i, path := range paths {
+			result, err := service.readQuotaCandidate(ctx, quotaSource,
+				&url.URL{Scheme: quotaSource.BaseURL.Scheme, Host: quotaSource.BaseURL.Host, Path: path},
+				quotaCandidate{backend: gatewayv1.QuotaBackend_QUOTA_BACKEND_MINIMAX_TOKEN_PLAN, endpoint: path, parse: parseMiniMaxQuota})
+			if i == 1 || !(errors.Is(err, probeError{code: "invalid_quota_response"}) || errors.Is(err, probeError{code: "endpoint_not_found"})) {
+				return result, err
+			}
+		}
 	}
 
 	attempted := make(map[string]struct{})
@@ -293,7 +305,7 @@ func isOfficialMiniMax(baseURL *url.URL) bool {
 	}
 	host := strings.ToLower(baseURL.Hostname())
 	// 国际站 .chat/.com 与国内站 .cn 共用同一套 token_plan 额度接口。
-	return host == "api.minimax.chat" || host == "api.minimaxi.chat" || host == "api.minimaxi.com" ||
+	return host == "api.minimax.io" || host == "api.minimax.chat" || host == "api.minimaxi.chat" || host == "api.minimaxi.com" ||
 		host == "api.minimax.cn" || host == "api.minimaxi.cn" ||
 		strings.HasSuffix(host, ".minimax.chat") || strings.HasSuffix(host, ".minimaxi.chat") ||
 		strings.HasSuffix(host, ".minimaxi.com") ||
@@ -307,64 +319,63 @@ func parseOpenKodoQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 	}
 	fields := quotaPayloadFields(root)
 
-	microsToCredits := func(micros float64) float64 {
-		return math.Round(micros/10_000) / 100
+	var metrics []*gatewayv1.QuotaMetric
+	add := func(w gatewayv1.QuotaWindow, scope string, total, used, left any, reset string) {
+		remaining, ok := reading.Remaining(total, used, left)
+		if !ok {
+			return
+		}
+		m := percentMetric(w, remaining)
+		m.Scope, m.ResetAt = scope, reset
+		metrics = append(metrics, m)
 	}
-
-	metrics := make([]*gatewayv1.QuotaMetric, 0, 4)
-	has5h := false
-
-	// 1. 5-hour rolling credit spend window
-	if cap5h, ok := firstQuotaNumber(fields, "credits_per_5h_micros"); ok && cap5h.value > 0 {
-		used5h, _ := firstQuotaNumber(fields, "cost_5h_micros")
-		remPct := math.Round(math.Max(0, math.Min(100, 100*(1-used5h.value/cap5h.value)))*100) / 100
-		metrics = append(metrics, percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR, remPct))
-		has5h = true
-	}
-
-	// 2. 7-day rolling credit spend window
-	if cap7d, ok := firstQuotaNumber(fields, "credits_per_week_micros"); ok && cap7d.value > 0 {
-		used7d, _ := firstQuotaNumber(fields, "cost_7d_micros")
-		remPct := math.Round(math.Max(0, math.Min(100, 100*(1-used7d.value/cap7d.value)))*100) / 100
-		metrics = append(metrics, percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY, remPct))
-	}
-
-	// 3. Monthly plan pool vs welcome/wallet credit balance
+	const five = gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR
+	add(five, "", fields["credits_per_5h_micros"], fields["cost_5h_micros"], nil, reading.Reset(fields, "reset_5h_at", "reset_at_5h"))
+	add(gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY, "", fields["credits_per_week_micros"], fields["cost_7d_micros"], nil, reading.Reset(fields, "reset_7d_at", "reset_at_7d"))
 	included, hasIncluded := firstQuotaNumber(fields, "credits_included_micros")
-	remaining, hasRemaining := firstQuotaNumber(fields, "credits_remaining_micros")
-	if hasIncluded && included.value > 0 && hasRemaining {
-		remPct := math.Round(math.Max(0, math.Min(100, 100*(remaining.value/included.value)))*100) / 100
-		metrics = append(metrics, percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY, remPct))
-	} else if hasRemaining && remaining.value >= 0 {
-		credits := microsToCredits(remaining.value)
-		metrics = append(metrics, &gatewayv1.QuotaMetric{
-			Kind:          gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_POINTS,
-			AmountDecimal: quotaNumberFromFloat(credits).decimal,
-		})
-	}
-
-	// 4. Fallback 5-hour request guardrail when no 5-hour credit spend window is present
-	if !has5h {
-		var reqUsed, reqLimit quotaNumber
-		var hasLimit bool
-		if mw, ok := firstQuotaObject(root, fields, "model_window"); ok {
-			reqLimit, hasLimit = firstQuotaNumber(mw, "limit")
-			reqUsed, _ = firstQuotaNumber(mw, "used")
-		}
-		if !hasLimit {
-			reqLimit, hasLimit = firstQuotaNumber(fields, "requests_limit_5h")
-			reqUsed, _ = firstQuotaNumber(fields, "requests_5h")
-		}
-		if hasLimit && reqLimit.value > 0 {
-			remPct := math.Round(math.Max(0, math.Min(100, 100*(1-reqUsed.value/reqLimit.value)))*100) / 100
-			metrics = append(metrics, percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR, remPct))
+	if hasIncluded && included.value > 0 {
+		add(gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY, "", included.value, nil, fields["credits_remaining_micros"], reading.Reset(fields, "monthly_reset_at"))
+	} else if fields["credits_included_micros"] == nil || hasIncluded && included.value == 0 {
+		if remaining, ok := firstQuotaNumber(fields, "credits_remaining_micros"); ok && remaining.value >= 0 {
+			metrics = append(metrics, &gatewayv1.QuotaMetric{Kind: gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_POINTS, AmountDecimal: quotaNumberFromFloat(remaining.value / 1000000).decimal})
 		}
 	}
-
+	// Request counters constrain a different resource. Preserve their scope
+	// even when the plan has a cost limit with exactly the same duration.
+	if mw, ok := firstQuotaObject(root, fields, "model_window"); ok {
+		window, known := sub2APIWindow(firstQuotaString(mw, "window", "period"))
+		if !known {
+			window = gatewayv1.QuotaWindow_QUOTA_WINDOW_OVERALL
+		}
+		add(window, "modelRequests", mw["limit"], mw["used"], nil, reading.Reset(mw, "reset_at", "resets_at", "resetAt"))
+	}
+	add(five, "requests", fields["requests_limit_5h"], fields["requests_5h"], nil, reading.Reset(fields, "requests_reset_5h_at"))
 	if len(metrics) == 0 {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	return metrics, nil
+}
+
+func deepSeekBalance(row map[string]any) (quotaNumber, bool) {
+	if isQuotaErrorEnvelope(row) {
+		return quotaNumber{}, false
+	}
+	if n, ok := firstQuotaNumber(row, "total_balance", "balance", "available_balance", "remaining_balance"); ok {
+		return n, true
+	}
+	grant, g := firstQuotaNumber(row, "granted_balance")
+	paid, p := firstQuotaNumber(row, "topped_up_balance")
+	if !g || !p || row["total_balance"] != nil {
+		return quotaNumber{}, false
+	}
+	// Sum decimal amounts before rounding to the stored float once.
+	a, aOK := new(big.Rat).SetString(grant.decimal)
+	b, bOK := new(big.Rat).SetString(paid.decimal)
+	if !aOK || !bOK {
+		return quotaNumber{}, false
+	}
+	n, _ := a.Add(a, b).Float64()
+	return parseQuotaNumber(n)
 }
 
 func parseDeepSeekQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
@@ -373,6 +384,9 @@ func parseDeepSeekQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	fields := quotaPayloadFields(root)
+	if isQuotaErrorEnvelope(fields) {
+		return nil, probeError{code: "invalid_quota_response"}
+	}
 	for _, candidate := range []any{root["balance_infos"], fields["balance_infos"]} {
 		items, ok := candidate.([]any)
 		if !ok {
@@ -384,12 +398,11 @@ func parseDeepSeekQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 			if !ok {
 				continue
 			}
-			amount, ok := firstQuotaNumber(balanceFields,
-				"total_balance", "balance", "available_balance", "granted_balance", "remaining_balance")
+			amount, ok := deepSeekBalance(balanceFields)
 			if !ok {
 				continue
 			}
-			metrics = append(metrics, measuredQuotaMetric(amount, mergedQuotaFields(fields, balanceFields), "CNY", "额度"))
+			metrics = append(metrics, measuredQuotaMetric(amount, mergedQuotaFields(fields, balanceFields), "", "额度"))
 			if len(metrics) == 4 {
 				break
 			}
@@ -406,12 +419,11 @@ func parseDeepSeekQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 			break
 		}
 	}
-	amount, ok := firstQuotaNumber(balanceFields,
-		"total_balance", "balance", "available_balance", "granted_balance", "remaining_balance")
+	amount, ok := deepSeekBalance(balanceFields)
 	if !ok {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
-	return []*gatewayv1.QuotaMetric{measuredQuotaMetric(amount, balanceFields, "CNY", "额度")}, nil
+	return []*gatewayv1.QuotaMetric{measuredQuotaMetric(amount, balanceFields, "", "额度")}, nil
 }
 
 func parseOpenAIOfficialQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
@@ -421,86 +433,84 @@ func parseOpenAIOfficialQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 	}
 	fields := quotaPayloadFields(root)
 	amount, ok := firstQuotaNumber(fields, "total_available", "available", "balance")
-	if !ok || amount.value < 0 {
+	if !ok || amount.value < 0 || isQuotaErrorEnvelope(fields) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
-	return []*gatewayv1.QuotaMetric{{
-		Kind: gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_MONEY, AmountDecimal: amount.decimal, Currency: "USD",
-	}}, nil
+	return []*gatewayv1.QuotaMetric{measuredQuotaMetric(amount, fields, "USD", "额度")}, nil
 }
 
+// A legacy /v1/usage hint may point to an endpoint reporting consumption
+// alone. Only explicit remaining amounts and constraints are spendable.
 func parseOpenAICompatibleQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
-	root, err := decodeQuotaObject(body)
-	if err != nil || isQuotaErrorEnvelope(root) {
-		return nil, probeError{code: "invalid_quota_response"}
-	}
-	fields := quotaPayloadFields(root)
-	amount, ok := firstQuotaNumber(fields, "total_tokens", "tokens", "token_usage", "used_tokens")
-	if !ok || amount.value < 0 {
-		return nil, probeError{code: "invalid_quota_response"}
-	}
-	return []*gatewayv1.QuotaMetric{quantityQuotaMetric(amount, "已用 tok")}, nil
+	return parseSub2APIQuota(body)
 }
 
 func parseMiniMaxQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
-	root, err := decodeQuotaObject(body)
-	if err != nil || isQuotaErrorEnvelope(root) {
+	var out []*gatewayv1.QuotaMetric
+	for _, w := range reading.MiniMaxPlan(body) {
+		window := gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR
+		if w.Window == "sevenDay" {
+			window = gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY
+		}
+		metric := percentMetric(window, w.Remaining)
+		metric.ResetAt = w.ResetAt
+		out = append(out, metric)
+	}
+	if len(out) == 0 {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
-	if baseResponse, ok := root["base_resp"].(map[string]any); ok {
-		if status, exists := firstQuotaNumber(baseResponse, "status_code"); exists && status.value != 0 {
-			return nil, probeError{code: "invalid_quota_response"}
-		}
-	}
-	items, ok := root["model_remains"].([]any)
-	if !ok {
-		return nil, probeError{code: "invalid_quota_response"}
-	}
-	for _, item := range items {
-		fields, ok := item.(map[string]any)
-		if !ok || firstQuotaString(fields, "model_name") != "general" {
-			continue
-		}
-		fiveHour, hasFiveHour := firstQuotaNumber(fields, "current_interval_remaining_percent")
-		week, hasWeek := firstQuotaNumber(fields, "current_weekly_remaining_percent")
-		if !hasFiveHour || fiveHour.value < 0 || fiveHour.value > 100 ||
-			(hasWeek && (week.value < 0 || week.value > 100)) {
-			return nil, probeError{code: "invalid_quota_response"}
-		}
-		metrics := []*gatewayv1.QuotaMetric{
-			percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR, math.Round(fiveHour.value)),
-		}
-		if hasWeek {
-			metrics = append(metrics,
-				percentMetric(gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY, math.Round(week.value)))
-		}
-		return metrics, nil
-	}
-	return nil, probeError{code: "invalid_quota_response"}
+	return out, nil
 }
 
+// New API stores user.quota as the current wallet, with used_quota tracked
+// separately. Token billing responses use distinct granted/available fields.
+func parseNewAPIAccountQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
+	return newAPIQuota(body, true)
+}
 func parseNewAPIQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
+	return newAPIQuota(body, false)
+}
+func newAPIQuota(body []byte, account bool) ([]*gatewayv1.QuotaMetric, error) {
 	root, err := decodeQuotaObject(body)
 	if err != nil || isQuotaErrorEnvelope(root) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	fields := quotaPayloadFields(root)
-	if amount, ok := firstQuotaNumber(fields,
-		"total_available", "remaining_quota", "remain_quota", "available_quota"); ok {
-		return []*gatewayv1.QuotaMetric{measuredQuotaMetric(amount, fields, "", "额度")}, nil
+	if isQuotaErrorEnvelope(fields) {
+		return nil, probeError{code: "invalid_quota_response"}
 	}
-	if amount, ok := firstQuotaNumber(fields, "balance", "available_balance", "money"); ok {
-		return []*gatewayv1.QuotaMetric{measuredQuotaMetric(amount, fields, "USD", "额度")}, nil
+	if flag := fields["unlimited_quota"]; flag != nil && flag != false {
+		// New API may expose the account wallet only when the key is
+		// permitted to read it. The unlimited token's own zero is a sentinel.
+		wallet, ok := fields["user_quota"].(map[string]any)
+		if flag != true || !ok || isQuotaErrorEnvelope(wallet) {
+			return nil, probeError{code: "invalid_quota_response"}
+		}
+		n, ok := firstQuotaNumber(wallet, "total_available")
+		if !ok {
+			return nil, probeError{code: "invalid_quota_response"}
+		}
+		metric := measuredQuotaMetric(n, mergedQuotaFields(fields, wallet), "", "额度")
+		metric.Scope = "account"
+		return []*gatewayv1.QuotaMetric{metric}, nil
 	}
-	total, hasTotal := firstQuotaNumber(fields, "quota", "total_quota", "total", "total_granted")
-	used, hasUsed := firstQuotaNumber(fields, "used_quota", "used", "used_tokens", "total_used")
-	if hasTotal && hasUsed && total.value >= 0 && used.value >= 0 && total.value >= used.value {
-		return []*gatewayv1.QuotaMetric{quantityQuotaMetric(
-			quotaNumberFromFloat(total.value-used.value), "额度",
-		)}, nil
+	output := func(n quotaNumber) ([]*gatewayv1.QuotaMetric, error) {
+		return []*gatewayv1.QuotaMetric{measuredQuotaMetric(n, fields, "", "额度")}, nil
 	}
-	if hasTotal {
-		return []*gatewayv1.QuotaMetric{quantityQuotaMetric(total, "额度")}, nil
+	if n, ok := firstQuotaNumber(fields, "total_available", "remaining_quota", "remain_quota", "available_quota", "balance", "available_balance", "money"); ok {
+		return output(n)
+	}
+	if account {
+		if n, ok := firstQuotaNumber(fields, "quota"); ok {
+			return output(n)
+		}
+	}
+	for _, pair := range [][2]string{{"total_granted", "total_used"}, {"total_quota", "used_quota"}, {"total", "used"}} {
+		total, h := firstQuotaNumber(fields, pair[0])
+		used, u := firstQuotaNumber(fields, pair[1])
+		if h && u && total.value >= 0 && used.value >= 0 && total.value >= used.value {
+			return output(quotaNumberFromFloat(total.value - used.value))
+		}
 	}
 	return nil, probeError{code: "invalid_quota_response"}
 }
@@ -511,6 +521,12 @@ func parseSub2APIQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	fields := quotaPayloadFields(root)
+	if isQuotaErrorEnvelope(fields) {
+		return nil, probeError{code: "invalid_quota_response"}
+	}
+	if fields["object"] == "token_usage" || fields["unlimited_quota"] != nil {
+		return parseNewAPIQuota(body)
+	}
 	windows := make(map[gatewayv1.QuotaWindow]*gatewayv1.QuotaMetric)
 
 	for _, candidate := range []any{root["rate_limits"], fields["rate_limits"]} {
@@ -534,39 +550,47 @@ func parseSub2APIQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 		break
 	}
 
-	if subscription, ok := firstQuotaObject(root, fields, "subscription"); ok {
+	if sub, ok := firstQuotaObject(root, fields, "subscription"); ok {
 		for _, item := range []struct {
 			window gatewayv1.QuotaWindow
-			used   string
-			limit  string
+			prefix string
 		}{
-			{gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY, "weekly_usage_usd", "weekly_limit_usd"},
-			{gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY, "monthly_usage_usd", "monthly_limit_usd"},
+			{gatewayv1.QuotaWindow_QUOTA_WINDOW_DAILY, "daily_"},
+			{gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY, "weekly_"},
+			{gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY, "monthly_"},
 		} {
-			used, hasUsed := firstQuotaNumber(subscription, item.used)
-			limit, hasLimit := firstQuotaNumber(subscription, item.limit)
-			if hasUsed && hasLimit && limit.value > 0 {
-				windows[item.window] = percentMetric(item.window, 100*(limit.value-used.value)/limit.value)
+			if windows[item.window] != nil {
+				continue
+			}
+			if left, valid := reading.Remaining(sub[item.prefix+"limit_usd"], sub[item.prefix+"usage_usd"], nil); valid {
+				m := percentMetric(item.window, left)
+				m.ResetAt = reading.Reset(sub, item.prefix+"reset_at", item.prefix+"resets_at")
+				windows[item.window] = m
 			}
 		}
 	}
-
 	var balanceMetric *gatewayv1.QuotaMetric
-	if amount, ok := firstQuotaNumber(fields,
-		"balance", "available_balance", "remaining_balance", "quota_remaining", "remaining", "remaining_quota"); ok && amount.value >= 0 {
-		balanceMetric = measuredQuotaMetric(amount, fields, "USD", "额度")
+	if amount, ok := firstQuotaNumber(fields, "balance", "available_balance", "remaining_balance", "quota_remaining", "remaining", "remaining_quota", "total_available"); ok && amount.value >= 0 {
+		balanceMetric = measuredQuotaMetric(amount, fields, "", "额度")
 	} else {
-		total, hasTotal := firstQuotaNumber(fields,
-			"soft_limit_usd", "hard_limit_usd", "total", "quota_total", "total_quota")
-		used, hasUsed := firstQuotaNumber(fields, "used", "used_amount", "total_usage")
-		if hasTotal && hasUsed && total.value >= used.value {
-			balanceMetric = measuredQuotaMetric(quotaNumberFromFloat(total.value-used.value), fields, "USD", "额度")
+		for _, pair := range [][2]string{{"total", "used"}, {"quota_total", "quota_used"}, {"total_quota", "used_quota"}, {"hard_limit_usd", "used_usd"}} {
+			total, t := firstQuotaNumber(fields, pair[0])
+			used, u := firstQuotaNumber(fields, pair[1])
+			if t && u && used.value >= 0 && total.value >= used.value {
+				currency := ""
+				if strings.HasSuffix(pair[0], "_usd") {
+					currency = "USD"
+				}
+				balanceMetric = measuredQuotaMetric(quotaNumberFromFloat(total.value-used.value), fields, currency, "额度")
+				break
+			}
 		}
 	}
 
 	metrics := make([]*gatewayv1.QuotaMetric, 0, 4)
 	for _, window := range []gatewayv1.QuotaWindow{
 		gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR,
+		gatewayv1.QuotaWindow_QUOTA_WINDOW_DAILY,
 		gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY,
 		gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY,
 	} {
@@ -576,11 +600,6 @@ func parseSub2APIQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 	}
 	if balanceMetric != nil {
 		metrics = append(metrics, balanceMetric)
-	}
-	if len(metrics) == 0 {
-		if amount, ok := firstQuotaNumber(fields, "total_tokens", "tokens", "token_usage", "used_tokens"); ok && amount.value >= 0 {
-			metrics = append(metrics, quantityQuotaMetric(amount, "已用 tok"))
-		}
 	}
 	if len(metrics) == 0 {
 		return nil, probeError{code: "invalid_quota_response"}
@@ -603,7 +622,10 @@ func decodeQuotaObject(body []byte) (map[string]any, error) {
 }
 
 func isQuotaErrorEnvelope(root map[string]any) bool {
-	if value, exists := root["error"]; exists && value != nil {
+	if value, exists := root["error"]; exists && value != nil && value != false && value != "" {
+		return true
+	}
+	if code, ok := reading.Number(root["code"]); ok && (code >= 400 || code < 0) {
 		return true
 	}
 	for _, key := range []string{"success", "ok", "code", "isValid", "is_valid"} {
@@ -710,8 +732,10 @@ func measuredQuotaMetric(
 		return &gatewayv1.QuotaMetric{
 			Kind: gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_POINTS, AmountDecimal: amount.decimal,
 		}
-	case unit == "token" || unit == "tokens":
+	case unit == "token" || unit == "tokens" || unit == "tok":
 		return quantityQuotaMetric(amount, "tok")
+	case unit == "request" || unit == "requests" || unit == "req":
+		return quantityQuotaMetric(amount, "requests")
 	}
 	currency := quotaCurrency(fields)
 	if currency == "" {
@@ -749,6 +773,8 @@ func sub2APIWindow(value string) (gatewayv1.QuotaWindow, bool) {
 	switch strings.ToLower(value) {
 	case "5h", "five-hour", "five_hour":
 		return gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR, true
+	case "24h", "1d", "daily", "day":
+		return gatewayv1.QuotaWindow_QUOTA_WINDOW_DAILY, true
 	case "7d", "1w", "weekly", "week":
 		return gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY, true
 	case "monthly", "month", "1m":
@@ -759,19 +785,34 @@ func sub2APIWindow(value string) (gatewayv1.QuotaWindow, bool) {
 }
 
 func remainingPercentMetric(fields map[string]any, window gatewayv1.QuotaWindow) *gatewayv1.QuotaMetric {
-	if percent, ok := firstQuotaNumber(fields, "remaining_percent", "remaining_percentage"); ok {
-		return percentMetric(window, percent.value)
+	var left float64
+	var ok bool
+	for _, k := range []string{"remaining_percent", "remaining_percentage"} {
+		if fields[k] != nil {
+			left, ok = reading.Percent(fields[k])
+			if !ok {
+				return nil
+			}
+			break
+		}
 	}
-	remaining, hasRemaining := firstQuotaNumber(fields, "remaining")
-	limit, hasLimit := firstQuotaNumber(fields, "limit", "total")
-	if !hasRemaining || !hasLimit || limit.value <= 0 {
+	if !ok {
+		total := fields["limit"]
+		if total == nil {
+			total = fields["total"]
+		}
+		left, ok = reading.Remaining(total, fields["used"], fields["remaining"])
+	}
+	if !ok {
 		return nil
 	}
-	return percentMetric(window, 100*remaining.value/limit.value)
+	metric := percentMetric(window, left)
+	metric.ResetAt = reading.Reset(fields, "reset_at", "resets_at", "resetAt", "resetsAt")
+	return metric
 }
 
 func percentMetric(window gatewayv1.QuotaWindow, value float64) *gatewayv1.QuotaMetric {
-	value = math.Max(0, math.Min(100, value))
+	value = math.Round(math.Max(0, math.Min(100, value))*1e8) / 1e8
 	return &gatewayv1.QuotaMetric{
 		Kind:   gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_REMAINING_PERCENT,
 		Window: window, AmountDecimal: strconv.FormatFloat(value, 'f', -1, 64),

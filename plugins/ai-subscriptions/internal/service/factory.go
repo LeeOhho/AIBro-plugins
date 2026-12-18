@@ -290,6 +290,8 @@ func (e *Engine) upsertFactoryLoginSnapshot(
 				next.Accounts[idx].Identity = ident
 			}
 			next.Accounts[idx].HasLocalAuth = true
+			delete(e.pendingFactory, existingID)
+			next.Accounts[idx].Renewal = ""
 			next.Accounts[idx].AuthBlobSHA256 = blobHash
 			if next.Accounts[idx].Status == "session_expired" || next.Accounts[idx].Status == "missing_snapshot" || next.Accounts[idx].Status == "invalid_key" {
 				next.Accounts[idx].Status = "available"
@@ -611,6 +613,10 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 		e.factoryMu.Unlock()
 		return
 	}
+	if !e.flushFactorySaveLocked(ctx, targetID) {
+		e.factoryMu.Unlock()
+		return
+	}
 	targetLabel := next.Accounts[targetIdx].Label
 	targetIdentity := next.Accounts[targetIdx].Identity
 	snapKey := store.FactoryAuthSnapVaultKey(targetID)
@@ -723,9 +729,15 @@ func (e *Engine) switchFactoryLocal(ctx context.Context, targetID string) {
 
 	if outgoingSaved && outgoingIdx >= 0 && outgoingIdx < len(next.Accounts) {
 		next.Accounts[outgoingIdx].HasLocalAuth = true
+		if next.Accounts[outgoingIdx].AuthBlobSHA256 != outgoingHash {
+			next.Accounts[outgoingIdx].Renewal = ""
+		}
 		next.Accounts[outgoingIdx].AuthBlobSHA256 = outgoingHash
 	}
 	next.Accounts[targetIdx].HasLocalAuth = true
+	if next.Accounts[targetIdx].AuthBlobSHA256 != newHash {
+		next.Accounts[targetIdx].Renewal = ""
+	}
 	next.Accounts[targetIdx].AuthBlobSHA256 = newHash
 	next.Selected = targetID
 	next.FollowMode = store.FactoryFollowAuto
@@ -799,6 +811,7 @@ func (e *Engine) removeFactory(ctx context.Context, id string) {
 		}
 		return
 	}
+	delete(e.pendingFactory, id)
 	e.setBanner(nil)
 }
 
@@ -814,8 +827,6 @@ func (e *Engine) refreshFactoryAccountInternal(ctx context.Context, id string, d
 		return
 	}
 	a := e.state.Factory.Accounts[i]
-	localActive := e.state.Factory.LocalActive
-	allAccounts := e.state.Factory.Clone().Accounts
 	e.busyFactory[id] = true
 	notifyRunning := e.hostCapabilities["ui.activityState"] && !e.refreshing
 	e.mu.Unlock()
@@ -834,164 +845,21 @@ func (e *Engine) refreshFactoryAccountInternal(ctx context.Context, id string, d
 	readCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
 	defer cancel()
 
-	env := e.getFactoryEnv()
-	now := e.now()
+	login, status := e.loadFactoryLogin(readCtx, a)
 	var quotas []store.QuotaItem
-	status := "unavailable"
-	updatedHash := a.AuthBlobSHA256
-	updatedLabel := a.Label
-	updatedRegion := a.Region
-
-	isLocalActive := matchFactoryActiveSessionID(allAccounts, localActive) == id
-	if !isLocalActive && a.AuthBlobSHA256 != "" {
-		if liveHash := localsubs.HashLocalDroidAuthFile(env); liveHash != "" && liveHash == a.AuthBlobSHA256 {
-			isLocalActive = true
+	renewal := a.Renewal
+	if login != nil {
+		if login.hash != a.AuthBlobSHA256 {
+			renewal = "adopted"
+			if !login.live {
+				renewal = "adopted_from_vault"
+			}
+		}
+		quotas, status, renewal = e.readFactoryLimits(readCtx, a, login, renewal)
+		if login.superseded || status == "busy" || status == "account_switched" {
+			return
 		}
 	}
-
-	var blob []byte
-	var blobHash string
-	var payload *localsubs.DroidAuthPayload
-	var key []byte
-	usedLiveFile := false
-
-	// Step 1: Load encrypted snapshot (lockless atomic read of ~/.factory/auth.v2.loginkeychain
-	// for the active account, or AI Bro vault snapshot for inactive accounts). Droid locks are
-	// only acquired if an expired token actually requires writing back to disk.
-	if isLocalActive {
-		if liveBlob, liveHash, err := localsubs.ReadDroidAuthSnapshotNoLock(env); err == nil {
-			if p, k, derr := e.decryptDroidBlobWithRetry(liveBlob); derr == nil && (a.Identity.UserID == "" || p.UserID == a.Identity.UserID) {
-				blob = liveBlob
-				blobHash = liveHash
-				payload = p
-				key = k
-				usedLiveFile = true
-				if liveHash != a.AuthBlobSHA256 {
-					// Keep vault snapshot synchronized with Droid's freshest rotated token.
-					_ = e.host.SecretSet(readCtx, store.FactoryAuthSnapVaultKey(id), base64.StdEncoding.EncodeToString(liveBlob))
-					updatedHash = liveHash
-				}
-			}
-		}
-	}
-
-	if payload == nil {
-		rawB64, exists, err := e.host.SecretGet(readCtx, store.FactoryAuthSnapVaultKey(id))
-		if err != nil {
-			status = "vault_unavailable"
-		} else if !exists || strings.TrimSpace(rawB64) == "" {
-			status = "missing_snapshot"
-		} else if decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(rawB64)); decErr != nil {
-			status = "session_expired"
-		} else {
-			p, k, derr := e.decryptDroidBlobWithRetry(decoded)
-			if derr != nil {
-				if errors.Is(derr, localsubs.ErrFactoryKeychainUnavailable) {
-					status = "keychain_unavailable"
-				} else {
-					status = "session_expired"
-				}
-			} else {
-				blob = decoded
-				blobHash = localsubs.HashAuthBlob(decoded)
-				payload = p
-				key = k
-			}
-		}
-	}
-
-	// Step 2: Refresh OAuth token if expired (under Droid locks for active account, or vault-only for inactive),
-	// then call GET /api/billing/limits (with one 401 refresh retry).
-	if payload != nil {
-		if lbl := payload.DisplayLabel(); lbl != "" && lbl != "Factory" {
-			updatedLabel = lbl
-		}
-		if payload.Region != "" {
-			updatedRegion = payload.Region
-		}
-		if updatedRegion == "" {
-			updatedRegion = "global"
-		}
-
-		doTokenRefresh := func(force bool) (string, bool) {
-			if usedLiveFile {
-				newBlob, newPayload, _, rStatus, rErr := localsubs.RefreshLocalDroidAuthUnderLock(
-					env,
-					payload.UserID,
-					key,
-					now,
-					force,
-					func(lp *localsubs.DroidAuthPayload) (string, string, string) {
-						return e.factoryClient.RefreshOAuthToken(readCtx, lp.ClientID, lp.RefreshToken, lp.Issuer)
-					},
-				)
-				if rErr != nil {
-					if errors.Is(rErr, localsubs.ErrFactoryAuthBusy) {
-						return "busy", false
-					}
-					return rStatus, false
-				}
-				payload = newPayload
-				blob = newBlob
-				blobHash = localsubs.HashAuthBlob(newBlob)
-				updatedHash = blobHash
-				_ = e.host.SecretSet(readCtx, store.FactoryAuthSnapVaultKey(id), base64.StdEncoding.EncodeToString(newBlob))
-				return "available", true
-			}
-
-			newAccess, newRefresh, rStatus := e.factoryClient.RefreshOAuthToken(readCtx, payload.ClientID, payload.RefreshToken, payload.Issuer)
-			if rStatus != "available" {
-				return rStatus, false
-			}
-			newBlob, newPayload, rErr := localsubs.UpdateAndReencryptDroidAuth(payload, newAccess, newRefresh, key)
-			if rErr != nil {
-				return "unavailable", false
-			}
-			// Persist rotated refresh_token immediately so it is never lost.
-			b64 := base64.StdEncoding.EncodeToString(newBlob)
-			if err := e.host.SecretSet(readCtx, store.FactoryAuthSnapVaultKey(id), b64); err != nil {
-				retryCtx, retryCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				_ = e.host.SecretSet(retryCtx, store.FactoryAuthSnapVaultKey(id), b64)
-				retryCancel()
-			}
-			payload = newPayload
-			blob = newBlob
-			blobHash = localsubs.HashAuthBlob(newBlob)
-			updatedHash = blobHash
-			return "available", true
-		}
-
-		didRefresh := false
-		if payload.IsExpiredAt(now) {
-			rStatus, ok := doTokenRefresh(false)
-			if rStatus == "busy" {
-				return
-			}
-			if !ok {
-				status = rStatus
-			} else {
-				didRefresh = true
-			}
-		}
-
-		if status == "unavailable" {
-			quotas, status = e.factoryClient.Limits(readCtx, payload.AccessToken, updatedRegion)
-			if status == "session_expired" && !didRefresh {
-				rStatus, ok := doTokenRefresh(true)
-				if rStatus == "busy" {
-					return
-				}
-				if ok {
-					quotas, status = e.factoryClient.Limits(readCtx, payload.AccessToken, updatedRegion)
-				} else {
-					status = rStatus
-				}
-			}
-		}
-		_ = blob
-		_ = blobHash
-	}
-
 	if ctx.Err() != nil {
 		return
 	}
@@ -1001,21 +869,19 @@ func (e *Engine) refreshFactoryAccountInternal(ctx context.Context, id string, d
 	defer e.factoryMu.Unlock()
 	next := e.factoryCopy()
 	i = next.Index(id)
-	if i < 0 {
-		return
-	} // a late result must not resurrect an account removed during the request
-	next.Accounts[i].Status = status
-	next.Accounts[i].Quotas = quotas
-	next.Accounts[i].CheckedAt = nowISO
-	if updatedLabel != "" {
-		next.Accounts[i].Label = updatedLabel
+	if i < 0 || next.Accounts[i].AuthBlobSHA256 != a.AuthBlobSHA256 || next.Accounts[i].Identity != a.Identity {
+		return // A late result must not overwrite a replacement login or undo removal.
 	}
-	if updatedRegion != "" {
-		next.Accounts[i].Region = updatedRegion
-	}
-	if updatedHash != "" {
-		next.Accounts[i].HasLocalAuth = true
-		next.Accounts[i].AuthBlobSHA256 = updatedHash
+	entry := &next.Accounts[i]
+	entry.Status, entry.Quotas, entry.CheckedAt = status, quotas, nowISO
+	if login != nil {
+		entry.Renewal = renewal
+		if label := login.auth.DisplayLabel(); label != "" && label != "Factory" {
+			entry.Label = label
+		}
+		entry.Region = login.auth.Region
+		entry.HasLocalAuth = true
+		entry.AuthBlobSHA256 = login.hash
 	}
 	if status == "available" {
 		recordFactoryAccountHistory(&next.Accounts[i], quotas, nowISO)

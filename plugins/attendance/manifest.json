@@ -3,12 +3,12 @@
   "id": "com.aibro.plugin.attendance",
   "name": "工作助手",
   "nameEn": "Work Assistant",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "minHostVersion": "3.4.0",
   "category": "本机记录",
   "categoryEn": "Local records",
-  "summary": "打卡、补卡和查看月报",
-  "summaryEn": "Clock in, fill missed days and review monthly reports",
+  "summary": "查看今日工时、亮屏和敲击，打卡与补卡",
+  "summaryEn": "See today’s hours, screen time and keystrokes, clock in and fill missed days",
   "icon": "briefcase",
   "replaces": [
     "com.aibro.plugin.wifi-schedule"

@@ -66,22 +66,14 @@ extension UsageMonitor {
         try cancelHistoryRebuild()
         try UsageStorageMigration.removeCandidate(database.url.appendingPathExtension("rebuild"))
         var statuses = try snapshot().sources
-        var rebuildSources: [UsageSource] = []
         for index in statuses.indices {
             let source = statuses[index].source
             let cutoff = try database.acceptedStart(source)
             let archived = try database.scalar("SELECT EXISTS(SELECT 1 FROM usage_rollups WHERE source=? AND bucket<?) OR EXISTS(SELECT 1 FROM usage_activity_rollups WHERE source=? AND bucket<?) OR EXISTS(SELECT 1 FROM usage_token_archive WHERE source=?)",
                 [source.rawValue, String(cutoff), source.rawValue, String(cutoff), source.rawValue]) > 0
             statuses[index].enabled = statuses[index].enabled && archived
-            if statuses[index].enabled { rebuildSources.append(source) }
         }
-        if !rebuildSources.isEmpty {
-            let rebuild = try UsageMonitor(rebuilding: database.url.appendingPathExtension("rebuild"), toolHome: home, environment: environment, configurationKey: configurationKey)
-            try await rebuild.prepareHistoryRebuild(statuses: statuses,
-                roots: database.read([UsageStoredRoot].self, table: "usage_settings", id: "roots") ?? [])
-            try database.save(rebuildSources, table: "usage_settings", id: "history-rebuild-sources")
-            historySources = rebuildSources; historyRebuild = rebuild
-        }
+        try await startHistoryRebuild(statuses)
         replayIndexes = [:]; replayHeaders = [:]; codexCopySelections = [:]
         persistedReplayHeaders = [:]; replayHeadersDirty = false
         try database.execute("DELETE FROM usage_settings WHERE id='replay-headers-v1'")

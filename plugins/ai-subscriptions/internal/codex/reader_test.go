@@ -96,6 +96,23 @@ func TestProjectQuotaAndSwiftCompatibleJSON(t *testing.T) {
 	}
 }
 
+func TestProjectQuotaWeeklyOnlyIsNotFiveHoursOrCredits(t *testing.T) {
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	reset := now.Add(6 * 24 * time.Hour)
+	raw := map[string]any{"rateLimits": map[string]any{
+		"primary": map[string]any{"windowDurationMins": 10080, "usedPercent": 25, "resetsAt": reset.Unix()},
+		"credits": map[string]any{"hasCredits": true, "balance": "8.50"},
+	}}
+	got := ProjectQuota(raw, "", now)
+	if got == nil || len(got.Quota) != 1 || got.Quota[0].RemainingPercent == nil {
+		t.Fatalf("expected one percentage window: %+v", got)
+	}
+	window := got.Quota[0].RemainingPercent
+	if window.Window != WindowSevenDay || window.Amount != 75 || len(got.ResetDates) != 1 || !got.ResetDates[WindowSevenDay].Equal(reset) {
+		t.Fatalf("the only window is weekly: %+v, resets %+v", window, got.ResetDates)
+	}
+}
+
 func TestProjectQuotaRejectsInconsistentPercentages(t *testing.T) {
 	raw := map[string]any{
 		"rateLimits": map[string]any{
@@ -151,5 +168,29 @@ func TestCodexPlanTypeExtractionAndFreePlanFiltering(t *testing.T) {
 	payload := ProjectQuota(raw, "user@example.com", time.Now())
 	if payload == nil || payload.PlanType != "pro" {
 		t.Fatalf("expected PlanType=pro extracted from rateLimits, got %+v", payload)
+	}
+}
+
+func TestCodexActualPeriodAndPrecision(t *testing.T) {
+	at := time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC)
+	for _, days := range []int{28, 29, 30, 31} {
+		byID := map[string]any{
+			"codex_aux":     map[string]any{"primary": map[string]any{"windowDurationMins": 300, "usedPercent": 10}},
+			"codex_default": map[string]any{"primary": map[string]any{"windowDurationMins": days * 1440, "usedPercent": "25.5%", "resetsAt": at.UnixMilli()}, "secondary": map[string]any{"windowDurationMins": 301, "usedPercent": 30}},
+		}
+		a := ProjectQuota(map[string]any{"rateLimitsByLimitId": byID}, "", at)
+		if a == nil || len(a.Quota) != 1 || a.Quota[0].RemainingPercent.Window != WindowMonthly || a.Quota[0].RemainingPercent.Amount != 74.5 || !a.ResetDates[WindowMonthly].Equal(at) {
+			t.Fatalf("%d-day payload: %+v", days, a)
+		}
+	}
+	for _, m := range []map[string]any{
+		{"usedPercent": 100.01, "windowDurationMins": 300},
+		{"usedPercent": 99.7, "remainingPercent": 0.4, "windowDurationMins": 300},
+		{"remainingPercent": 30, "durationMinutes": 10080, "windowDurationMins": 300},
+		{"remainingPercent": 30, "windowDurationMins": 120},
+	} {
+		if _, _, ok := parseQuotaWindow(m); ok {
+			t.Fatalf("accepted invalid window %v", m)
+		}
 	}
 }

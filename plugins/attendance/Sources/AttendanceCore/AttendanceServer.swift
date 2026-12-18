@@ -424,6 +424,9 @@ public final class AttendanceServer: @unchecked Sendable {
                 stateLock.withLock { workPage = .month; selectedMonth = YearMonth(date:now,calendar:store.calendar) }
                 sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
                 return
+            case "lock-office-wifi", "unlock-office-wifi":
+                changeOfficeWifi(lock:actionID == "lock-office-wifi",payload:payload,requestID:requestID,now:now)
+                return
             case "save-plan", "plan-toggle", "remove-plan", "undo-plan":
                 handlePlan(actionID, payload: payload, requestID:requestID, now:now)
                 return
@@ -444,8 +447,10 @@ public final class AttendanceServer: @unchecked Sendable {
                 stateLock.withLock {
                     if enabled && baseline == nil {
                         banner = StatusBanner(title:locale.t("无法开启计数","Could not start counting"),message:"")
+                    } else if !store.setKeyCounting(enabled) {
+                        banner = StatusBanner(title:enabled ? locale.t("无法开启计数","Could not start counting")
+                            : locale.t("已停止计数，设置未保存","Counting stopped. Could not save."),message:"")
                     } else {
-                        store.setKeyCounting(enabled)
                         if let baseline { _ = store.recordKeyboardSample(baseline, at:now) }
                         banner = nil
                     }
@@ -849,6 +854,37 @@ public final class AttendanceServer: @unchecked Sendable {
         if form { doc["formError"] = error }
         if error == nil { pushUpdates(now:now,target:"all") }
         sendResponse(id:requestID,result:doc)
+    }
+
+    private func changeOfficeWifi(lock: Bool, payload: [String:Any], requestID: Any?, now: Date) {
+        var names = [String]()
+        if lock {
+            let values = payload["values"] as? [String:Any] ?? payload
+            // Only newlines separate names here. Commas and semicolons are valid SSID characters.
+            let raw = values["companySSIDs"] as? String ?? ""
+            names = AttendanceWifiSSIDMatcher.distinctNames(raw.components(separatedBy:.newlines))
+            guard !names.isEmpty else {
+                respondToEdit(requestID:requestID,now:now,error:locale.t("请输入 Wi-Fi 名称","Enter a Wi-Fi name"),form:true)
+                return
+            }
+            refreshWifiStatus(requestAuthorization:true,force:true,includeSavedSSIDs:false,now:now)
+        }
+        let error: String? = stateLock.withLock {
+            if lock && wifiHardwareStatus.locationAuthStatus != .authorized {
+                return locale.t("请允许读取 Wi-Fi 名称后再锁定","Allow Wi-Fi name access to lock this network")
+            }
+            guard store.saveOfficeNetworks(names,now:now) else {
+                return locale.t("未能保存公司 Wi-Fi","Could not save office Wi-Fi")
+            }
+            lastQuickAddedCompanySSID = nil
+            banner = nil
+            return nil
+        }
+        if error == nil {
+            sampleLiveScreen(now:now,shouldPush:false,refreshWifi:false)
+            syncWifiHostSchedule(now:now)
+        }
+        respondToEdit(requestID:requestID,now:now,error:error,form:lock)
     }
 
     private func handlePlan(_ action:String, payload:[String:Any], requestID:Any?, now:Date) {

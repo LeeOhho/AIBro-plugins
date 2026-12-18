@@ -1,6 +1,7 @@
 package service
 
 import (
+	"aibro.plugins/ai-subscriptions/internal/reading"
 	"context"
 	"encoding/json"
 	"errors"
@@ -107,7 +108,8 @@ type Engine struct {
 	factoryLoginLauncher   func(accountLabel string, en bool) (*localsubs.DroidLoginSession, error)
 	factoryBindPollEvery   time.Duration
 	factoryBindTimeout     time.Duration
-	factoryMu              sync.Mutex // serialize Factory vault and metadata commits, never network probes
+	factoryMu              sync.Mutex                    // serialize Factory vault and metadata commits, never network probes
+	pendingFactory         map[string]pendingFactorySave // factoryMu, encrypted only
 	busyFactory            map[string]bool
 	bindingFactoryID       string
 	bindCancel             context.CancelFunc
@@ -277,7 +279,15 @@ func (e *Engine) refreshFactoryLocalActive(force bool) bool {
 	}
 	e.state.Factory.LocalActive = next
 	e.factoryActiveAt = now
+	recoverLogin := changed && !force && next != nil && !e.refreshing && e.rootCtx != nil && e.rootCtx.Err() == nil
 	e.mu.Unlock()
+	if recoverLogin {
+		e.launchBackground(func(ctx context.Context) {
+			if e.recoverChangedFactoryLogin(ctx) {
+				e.pushLiveUpdates()
+			}
+		})
+	}
 	return changed
 }
 
@@ -420,6 +430,8 @@ func (e *Engine) Start(ctx context.Context) {
 		if shouldRefresh {
 			e.RefreshAll(runCtx)
 		} else {
+			// A fresh aggregate cache can outlive the local Droid sign-in.
+			e.recoverChangedFactoryLogin(runCtx)
 			e.pushLiveUpdates()
 		}
 
@@ -1412,93 +1424,21 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 	// Read-only CLI fallback: when ChatGPT.app is missing/signedOut, try ~/.codex/auth.json
 	// strictly read-only (access_token only, NEVER refreshes tokens) if local auto-detect is active.
 	// Never run fallback when ChatGPT.app explicitly reported a free-tier subscription.
-	var fallbackFiveH, fallbackSevenD *float64
-	var fallbackFiveReset, fallbackSevenReset, fallbackPlan string
-	usedFallback := false
 	if resp.Status != "available" && !isFreeResp {
 		e.mu.RLock()
 		allowFallback := e.options.EnableLocalAutoDetect && e.localScanner != nil
 		e.mu.RUnlock()
 		if allowFallback {
-			f5, f7, r5, r7, pType, ok := localsubs.ProbeCodexAuthJSON(qCtx, localsubs.Env{}, "")
-			fallbackPlan = pType
-			if codex.IsFreePlan(pType) {
-				isFreeResp = true
-			} else if ok {
-				fallbackFiveH, fallbackSevenD = f5, f7
-				fallbackFiveReset, fallbackSevenReset = r5, r7
-				usedFallback = true
+			account, plan := localsubs.ProbeCodexAuthJSON(qCtx, localsubs.Env{}, "")
+			if codex.IsFreePlan(plan) {
+				resp = codex.ReadResponse{Status: "freePlan"}
+			} else if account != nil {
+				resp = codex.ReadResponse{Status: "available", Account: account}
 			}
 		}
 	}
-
 	e.mu.Lock()
-	e.state.Codex.LastCheckedAt = nowISO
-	if isFreeResp {
-		e.state.Codex.Status = "freePlan"
-		e.state.Codex.PlanType = emptyFallback(fallbackPlan, "free")
-		if resp.Account != nil && resp.Account.PlanType != "" {
-			e.state.Codex.PlanType = codex.NormalizePlanType(resp.Account.PlanType)
-		}
-		e.state.Codex.MaskedEmail = ""
-		e.state.Codex.FiveHourPercent = nil
-		e.state.Codex.SevenDayPercent = nil
-		e.state.Codex.FiveHourResetAt = ""
-		e.state.Codex.SevenDayResetAt = ""
-	} else if resp.Status == "available" && resp.Account != nil {
-		e.state.Codex.Status = "available"
-		e.state.Codex.PlanType = codex.NormalizePlanType(resp.Account.PlanType)
-		if resp.Account.MaskedEmail != nil {
-			e.state.Codex.MaskedEmail = *resp.Account.MaskedEmail
-		}
-		e.state.Codex.FiveHourPercent = nil
-		e.state.Codex.SevenDayPercent = nil
-		e.state.Codex.FiveHourResetAt = ""
-		e.state.Codex.SevenDayResetAt = ""
-		for _, m := range resp.Account.Quota {
-			if m.RemainingPercent == nil {
-				continue
-			}
-			val := m.RemainingPercent.Amount
-			switch m.RemainingPercent.Window {
-			case codex.WindowFiveHour:
-				e.state.Codex.FiveHourPercent = &val
-				e.state.Codex.HistoryFiveHour, e.state.Codex.HistoryFiveHourAt = store.AppendTimedPercentHistory(e.state.Codex.HistoryFiveHour, e.state.Codex.HistoryFiveHourAt, val/100.0, nowISO)
-			case codex.WindowSevenDay:
-				e.state.Codex.SevenDayPercent = &val
-				e.state.Codex.HistorySevenDay, e.state.Codex.HistorySevenDayAt = store.AppendTimedPercentHistory(e.state.Codex.HistorySevenDay, e.state.Codex.HistorySevenDayAt, val/100.0, nowISO)
-			}
-		}
-		if resp.Account.ResetDates != nil {
-			if ts, ok := resp.Account.ResetDates[codex.WindowFiveHour]; ok {
-				e.state.Codex.FiveHourResetAt = ts.UTC().Format(time.RFC3339)
-			}
-			if ts, ok := resp.Account.ResetDates[codex.WindowSevenDay]; ok {
-				e.state.Codex.SevenDayResetAt = ts.UTC().Format(time.RFC3339)
-			}
-		}
-	} else if usedFallback {
-		e.state.Codex.Status = "available"
-		e.state.Codex.PlanType = fallbackPlan
-		e.state.Codex.FiveHourPercent = fallbackFiveH
-		e.state.Codex.SevenDayPercent = fallbackSevenD
-		e.state.Codex.FiveHourResetAt = fallbackFiveReset
-		e.state.Codex.SevenDayResetAt = fallbackSevenReset
-		if fallbackFiveH != nil {
-			e.state.Codex.HistoryFiveHour, e.state.Codex.HistoryFiveHourAt = store.AppendTimedPercentHistory(e.state.Codex.HistoryFiveHour, e.state.Codex.HistoryFiveHourAt, *fallbackFiveH/100.0, nowISO)
-		}
-		if fallbackSevenD != nil {
-			e.state.Codex.HistorySevenDay, e.state.Codex.HistorySevenDayAt = store.AppendTimedPercentHistory(e.state.Codex.HistorySevenDay, e.state.Codex.HistorySevenDayAt, *fallbackSevenD/100.0, nowISO)
-		}
-	} else {
-		e.state.Codex.Status = resp.Status
-		e.state.Codex.PlanType = ""
-		e.state.Codex.MaskedEmail = ""
-		e.state.Codex.FiveHourPercent = nil
-		e.state.Codex.SevenDayPercent = nil
-		e.state.Codex.FiveHourResetAt = ""
-		e.state.Codex.SevenDayResetAt = ""
-	}
+	e.state.Codex = codexSnapshot(e.state.Codex, resp, nowISO)
 	e.codexBusy = false
 	inBatch := e.refreshing
 	snapshot := cloneState(e.state)
@@ -1510,6 +1450,54 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		_ = e.saveState(ctx, snapshot)
 		e.pushLiveUpdates()
 	}
+}
+
+// Build each reading from the current account. An absent window cannot carry
+// a reset, a value or a chart from a different plan into this response.
+func codexSnapshot(previous store.CodexSnapshot, resp codex.ReadResponse, at string) store.CodexSnapshot {
+	next := store.CodexSnapshot{Status: resp.Status, LastCheckedAt: at}
+	a := resp.Account
+	if resp.Status == "freePlan" || a != nil && codex.IsFreePlan(a.PlanType) {
+		next.Status = "freePlan"
+		next.PlanType = "free"
+		return next
+	}
+	if resp.Status != "available" || a == nil {
+		return next
+	}
+	next.PlanType = codex.NormalizePlanType(a.PlanType)
+	if a.MaskedEmail != nil {
+		next.MaskedEmail = *a.MaskedEmail
+	}
+	if previous.PlanType != next.PlanType || previous.MaskedEmail != next.MaskedEmail {
+		previous = store.CodexSnapshot{}
+	}
+	for _, m := range a.Quota {
+		pct := m.RemainingPercent
+		if pct == nil || !(pct.Amount >= 0 && pct.Amount <= 100) {
+			continue
+		}
+		val := pct.Amount
+		var reset string
+		if ts, ok := a.ResetDates[pct.Window]; ok && !ts.IsZero() {
+			reset = ts.UTC().Format(time.RFC3339)
+		}
+		switch pct.Window {
+		case codex.WindowFiveHour:
+			next.FiveHourPercent = &val
+			next.FiveHourResetAt = reset
+			next.HistoryFiveHour, next.HistoryFiveHourAt = store.AppendTimedPercentHistory(previous.HistoryFiveHour, previous.HistoryFiveHourAt, val/100, at)
+		case codex.WindowSevenDay:
+			next.SevenDayPercent = &val
+			next.SevenDayResetAt = reset
+			next.HistorySevenDay, next.HistorySevenDayAt = store.AppendTimedPercentHistory(previous.HistorySevenDay, previous.HistorySevenDayAt, val/100, at)
+		case codex.WindowMonthly:
+			next.MonthlyPercent = &val
+			next.MonthlyResetAt = reset
+			next.HistoryMonthly, next.HistoryMonthlyAt = store.AppendTimedPercentHistory(previous.HistoryMonthly, previous.HistoryMonthlyAt, val/100, at)
+		}
+	}
+	return next
 }
 
 // RefreshProvider refreshes all enabled credentials under one URL provider with bounded concurrency.
@@ -1738,11 +1726,11 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 		target.ConnectionError = formatProbeError(resp.GetErrorCode(), resp.GetErrorMessage())
 	}
 
-	if len(resp.GetQuota()) > 0 {
-		items := convertProtoQuotas(resp.GetQuota())
+	items := convertProtoQuotas(resp.GetQuota())
+	if len(items) > 0 {
 		target.Quotas = items
 		target.LastBalance, target.LastBalanceAt = nil, ""
-		target.QuotaScope = quotaScopeFromProbe(provider.BaseURL, resp.GetQuotaBackend(), resp.GetQuotaEndpointPath())
+		target.QuotaScope = quotaScopeFromProbe(provider.BaseURL, resp)
 		if resp.GetQuotaEndpointPath() != "" && resp.GetQuotaBackend() != 0 {
 			target.QuotaHintBackend = int32(resp.GetQuotaBackend())
 			target.QuotaHintPath = resp.GetQuotaEndpointPath()
@@ -1757,7 +1745,10 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 		} else if numeric := extractNumericQuotas(items); len(numeric) > 0 {
 			target.BalanceHistory, target.BalanceHistoryAt = store.AppendTimedHistory(target.BalanceHistory, target.BalanceHistoryAt, numeric[0].Amount, nowISO)
 		}
-	} else if code := resp.GetQuotaErrorCode(); code != "" {
+	} else if code := resp.GetQuotaErrorCode(); code != "" || len(resp.GetQuota()) != 0 {
+		if code == "" {
+			code = "invalid_quota_response"
+		}
 		if (code == "quota_unsupported" || code == "unsupported") && hasQuotaRoute(target) {
 			code = "quota_unavailable"
 		}
@@ -1951,6 +1942,7 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 // MARK: - Declarative Action Dispatcher
 
 type actionPayload struct {
+	Pool         string         `json:"pool,omitempty"`
 	Receipt      string         `json:"receipt,omitempty"`
 	AccountID    string         `json:"accountId,omitempty"`
 	ProviderID   string         `json:"providerId,omitempty"`
@@ -3279,19 +3271,26 @@ func convertProtoQuotas(raw []*gatewayv1.QuotaMetric) []store.QuotaItem {
 		if m == nil {
 			continue
 		}
-		amt, err := strconv.ParseFloat(strings.TrimSpace(m.GetAmountDecimal()), 64)
-		if err != nil {
+		amt, ok := reading.Number(m.GetAmountDecimal())
+		if !ok {
 			continue
 		}
 		item := store.QuotaItem{
 			Currency: m.GetCurrency(),
-			Unit:     m.GetUnit(),
-			Amount:   amt,
+			Scope:    m.GetScope(), ResetAt: reading.Timestamp(m.GetResetAt()),
+			Unit:   m.GetUnit(),
+			Amount: amt,
 		}
 		switch m.GetKind() {
 		case gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_REMAINING_PERCENT:
+			if amt < 0 || amt > 100 {
+				continue
+			}
 			item.Kind = store.QuotaKindPercent
 			item.Window = protoWindowName(m.GetWindow())
+			if item.Window == "" {
+				continue
+			}
 		case gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_MONEY:
 			item.Kind = store.QuotaKindMoney
 		case gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_POINTS:
@@ -3306,7 +3305,11 @@ func convertProtoQuotas(raw []*gatewayv1.QuotaMetric) []store.QuotaItem {
 	return out
 }
 
-func quotaScopeFromProbe(baseURL string, backend gatewayv1.QuotaBackend, endpointPath string) string {
+func quotaScopeFromProbe(baseURL string, resp *gatewayv1.ProbeSourceResponse) string {
+	if metrics := resp.GetQuota(); len(metrics) == 1 && metrics[0].GetScope() == store.QuotaScopeAccount {
+		return store.QuotaScopeAccount
+	}
+	backend, endpointPath := resp.GetQuotaBackend(), resp.GetQuotaEndpointPath()
 	if inferred := store.InferQuotaScopeFromURL(baseURL); inferred != "" {
 		return inferred
 	}
@@ -3341,8 +3344,12 @@ func protoWindowName(w gatewayv1.QuotaWindow) string {
 		return "sevenDay"
 	case gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY:
 		return "monthly"
-	default:
+	case gatewayv1.QuotaWindow_QUOTA_WINDOW_DAILY:
+		return "daily"
+	case gatewayv1.QuotaWindow_QUOTA_WINDOW_OVERALL:
 		return "overall"
+	default:
+		return ""
 	}
 }
 
@@ -3404,10 +3411,16 @@ func cloneStateInternal(st store.State, includeModels bool) store.State {
 		v := *st.Codex.SevenDayPercent
 		cp.Codex.SevenDayPercent = &v
 	}
+	if st.Codex.MonthlyPercent != nil {
+		v := *st.Codex.MonthlyPercent
+		cp.Codex.MonthlyPercent = &v
+	}
 	cp.Codex.HistoryFiveHour = append([]float64(nil), st.Codex.HistoryFiveHour...)
 	cp.Codex.HistoryFiveHourAt = append([]string(nil), st.Codex.HistoryFiveHourAt...)
 	cp.Codex.HistorySevenDay = append([]float64(nil), st.Codex.HistorySevenDay...)
 	cp.Codex.HistorySevenDayAt = append([]string(nil), st.Codex.HistorySevenDayAt...)
+	cp.Codex.HistoryMonthly = append([]float64(nil), st.Codex.HistoryMonthly...)
+	cp.Codex.HistoryMonthlyAt = append([]string(nil), st.Codex.HistoryMonthlyAt...)
 	cp.LocalSubs = make([]store.LocalSubSnapshot, len(st.LocalSubs))
 	for i, ls := range st.LocalSubs {
 		lsCopy := ls

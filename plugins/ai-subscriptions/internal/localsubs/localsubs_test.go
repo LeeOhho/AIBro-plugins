@@ -20,6 +20,41 @@ import (
 	"aibro.plugins/ai-subscriptions/internal/testhttp"
 )
 
+// Keep the same input number across services to expose inverted percentages
+// and accidental cross-provider assumptions about absent periods.
+func TestLocalSubscriptionQuotaMeaning(t *testing.T) {
+	cases := []struct {
+		name         string
+		parse        func([]byte) []store.QuotaItem
+		response     string
+		kind, window string
+		remaining    float64
+	}{
+		{"Claude uses utilization", parseClaudeOAuthUsage,
+			`{"five_hour":{"utilization":25},"extra_usage":{"used_credits":480}}`, store.QuotaKindPercent, "fiveHour", 75},
+		{"Copilot already reports remaining", parseCopilotUserQuota,
+			`{"quota_snapshots":{"premium_interactions":{"percent_remaining":25}}}`, store.QuotaKindPercent, "monthly", 25},
+		{"Grok uses shared period usage", parseGrokBilling,
+			`{"config":{"creditUsagePercent":25,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}}}`, store.QuotaKindPercent, "sevenDay", 75},
+		{"Kimi without a week", parseKimiUsages,
+			`{"limits":[{"window":{"duration":5,"timeUnit":"HOUR"},"detail":{"limit":200,"remaining":50}}]}`, store.QuotaKindPercent, "fiveHour", 25},
+		{"MiniMax weekly only", parseMiniMaxPlanRemains,
+			`{"model_remains":[{"model_name":"general","current_interval_status":3,"current_interval_remaining_percent":0,"current_weekly_used_percent":25,"current_weekly_total_percent":100}]}`, store.QuotaKindPercent, "sevenDay", 75},
+		{"ZCode skips tool calls and uses the real denominator", parseZhipuQuotaLimit,
+			`{"limits":[{"type":"TIME_LIMIT","unit":2,"number":1,"percentage":80},{"type":"TOKENS_LIMIT","unit":6,"number":1,"usage":200,"remaining":50}]}`, store.QuotaKindPercent, "sevenDay", 25},
+		{"WorkBuddy summary does not double count points", parseWorkBuddySummary,
+			`{"Packages":[{"CycleRemainCapacity":25}],"CreditGroups":[{"CycleRemainCapacity":25}]}`, store.QuotaKindPoints, "", 25},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.parse([]byte(tc.response))
+			if len(got) != 1 || got[0].Kind != tc.kind || got[0].Window != tc.window || got[0].Amount != tc.remaining {
+				t.Fatalf("want one %s %s reading of %v, got %+v", tc.kind, tc.window, tc.remaining, got)
+			}
+		})
+	}
+}
+
 func TestMiniMaxProberReadOnlyPlanAndCredits(t *testing.T) {
 	tmp := t.TempDir()
 	authDir := filepath.Join(tmp, ".minimax", "auth", "prod", "cn", "mcode-public")
@@ -426,15 +461,13 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 			t.Fatalf("unexpected Copilot snapshot: %+v", found[2])
 		}
 
-		f5, f7, _, _, planType, ok := ProbeCodexAuthJSON(context.Background(), env, srv.URL+"/codex")
-		if !ok || planType != "pro" || f5 == nil || *f5 != 88 || f7 == nil || *f7 != 76 {
-			t.Fatalf("unexpected Codex auth.json fallback: ok=%v plan=%q f5=%v f7=%v", ok, planType, f5, f7)
+		account, planType := ProbeCodexAuthJSON(context.Background(), env, srv.URL+"/codex")
+		if account == nil || planType != "pro" || len(account.Quota) != 2 || account.Quota[0].RemainingPercent.Amount != 88 || account.Quota[1].RemainingPercent.Amount != 76 {
+			t.Fatalf("unexpected Codex auth.json fallback: plan=%q account=%+v", planType, account)
 		}
-
-		// Live wham/usage free plan_type -> hidden (ok=false, planType="free").
-		ff5, ff7, _, _, freePlan, freeOK := ProbeCodexAuthJSON(context.Background(), env, srv.URL+"/codex-free")
-		if freeOK || freePlan != "free" || ff5 != nil || ff7 != nil {
-			t.Fatalf("expected free plan hidden from Codex fallback, got ok=%v plan=%q f5=%v f7=%v", freeOK, freePlan, ff5, ff7)
+		free, freePlan := ProbeCodexAuthJSON(context.Background(), env, srv.URL+"/codex-free")
+		if free != nil || freePlan != "free" {
+			t.Fatalf("expected free plan hidden from Codex fallback, got plan=%q account=%+v", freePlan, free)
 		}
 
 		// Local JWT with chatgpt_plan_type="free" -> short-circuits with ZERO HTTP calls!
@@ -449,9 +482,9 @@ func TestDroidGrokWorkBuddyZCodeClaudeKimiCopilotProbers(t *testing.T) {
 		pay := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_plan_type":"free"}}`))
 		fakeFreeJWT := hdr + "." + pay + ".sig"
 		_ = os.WriteFile(filepath.Join(freeTmp, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"`+fakeFreeJWT+`"}}`), 0o600)
-		_, _, _, _, jwtFreePlan, jwtFreeOK := ProbeCodexAuthJSON(context.Background(), Env{HomeDir: freeTmp, Client: freeSrv.Client()}, freeSrv.URL)
-		if jwtFreeOK || jwtFreePlan != "free" || freeJWTCalls.Load() != 0 {
-			t.Fatalf("expected free JWT to short-circuit with zero HTTP calls, got ok=%v plan=%q calls=%d", jwtFreeOK, jwtFreePlan, freeJWTCalls.Load())
+		jwtFreeAccount, jwtFreePlan := ProbeCodexAuthJSON(context.Background(), Env{HomeDir: freeTmp, Client: freeSrv.Client()}, freeSrv.URL)
+		if jwtFreeAccount != nil || jwtFreePlan != "free" || freeJWTCalls.Load() != 0 {
+			t.Fatalf("expected free JWT to short-circuit with zero HTTP calls, got ok=%v plan=%q calls=%d", jwtFreeAccount != nil, jwtFreePlan, freeJWTCalls.Load())
 		}
 	})
 }
@@ -513,5 +546,33 @@ func TestCachedZCodeKeyProviderMemoizesAndCoolsDown(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("expected exactly 2 total fetch calls (1 denied + 1 cached success), got %d", calls.Load())
+	}
+}
+
+func TestCodexCLIWindowsMatchNative(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".codex"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"test-fixture"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected method %s", r.Method)
+		}
+		w.Write([]byte(`{"plan_type":"go","rate_limit":{"primary_window":{"limit_window_seconds":2592000,"used_percent":25,"reset_at":"1798761600000"},"secondary_window":{"limit_window_seconds":7200,"used_percent":4}}}`))
+	}))
+	defer srv.Close()
+	a, p := ProbeCodexAuthJSON(context.Background(), Env{HomeDir: home, Client: srv.Client()}, srv.URL)
+	if p != "go" || a == nil || len(a.Quota) != 1 || a.Quota[0].RemainingPercent.Window != "monthly" || a.Quota[0].RemainingPercent.Amount != 75 || a.ResetDates["monthly"].Unix() != 1798761600 {
+		t.Fatalf("plan=%s account=%+v", p, a)
+	}
+}
+
+func TestMiniMaxCurrentPlanLocal(t *testing.T) {
+	got := parseMiniMaxPlanRemains([]byte(`{"model_remains":[{"model_name":"general","current_interval_used_percent":"8%","current_interval_total_percent":"100%","current_interval_status":1,"end_time":1798761600000,"current_weekly_used_percent":"20%","current_weekly_total_percent":"125%","weekly_end_time":"2027-01-04T00:00:00Z"}]}`))
+	if len(got) != 2 || got[0].Amount != 92 || got[1].Amount != 84 || got[0].ResetAt != "2027-01-01T00:00:00Z" || got[1].ResetAt != "2027-01-04T00:00:00Z" {
+		t.Fatalf("M Plan: %+v", got)
 	}
 }

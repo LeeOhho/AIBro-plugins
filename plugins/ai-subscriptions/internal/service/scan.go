@@ -541,7 +541,7 @@ func (e *Engine) applyScanProbeResult(
 				}
 				if len(resp.GetQuota()) > 0 {
 					k.Quotas = convertProtoQuotas(resp.GetQuota())
-					k.QuotaScope = quotaScopeFromProbe(e.scanSession.Candidates[i].BaseURL, resp.GetQuotaBackend(), resp.GetQuotaEndpointPath())
+					k.QuotaScope = quotaScopeFromProbe(e.scanSession.Candidates[i].BaseURL, resp)
 					k.QuotaError = ""
 					k.QuotaUnsupported = false
 					k.QuotaNotEntitled = false

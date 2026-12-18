@@ -47,19 +47,23 @@ import AIBroDomain
             var status = row
             if row.source == .zcode || row.source == .dsh {
                 status.incomplete = true
-                status.message = row.source == .dsh ? (UsageReadError.compression.errorDescription ?? "") : "private error"
+                status.message = row.source == .dsh ? (UsageReadError.incompatible.errorDescription ?? "") : "private error"
             }
             return status
         }
         let affected = UsageDeclarativePresenter.pageDocument(summary:partial,locale:lang,capabilities:caps)
         let tray = UsageDeclarativePresenter.popoverDocument(summary:partial,locale:lang)
         let blocks = try #require(tray["blocks"] as? [[String:Any]])
-        #expect(blocks.compactMap { $0["id"] as? String } == ["pop-window-actions", "coverage", "usage-timeline"])
+        #expect(blocks.compactMap { $0["id"] as? String } == ["pop-window-actions", "usage-timeline"])
         let popProbe = try #require(blocks.last?["probe"] as? [String:Any])
         let values = try #require((popProbe["points"] as? [[String:Any]])?.compactMap { $0["value"] as? Int64 })
         #expect(values.reduce(0,+) == summary.totalTokens.total)
-        #expect(blocks[1]["title"] as? String == (lang == "en"
-            ? "Some records are unavailable. Totals may be incomplete." : "部分记录暂不可用，统计可能不全。"))
+        // A source failure outside this period must not change either document or any reading.
+        for (clean, mixed) in [(doc,affected),(pop,tray)] {
+            let expected = try JSONSerialization.data(withJSONObject:clean, options:.sortedKeys)
+            let result = try JSONSerialization.data(withJSONObject:mixed, options:.sortedKeys)
+            #expect(expected == result)
+        }
         let legacy = UsageDeclarativePresenter.popoverDocument(summary:summary,locale:lang,supportsTimeline:false)
         #expect(!String(describing:legacy).contains(lang == "en" ? "Last 24h" : "近 24 小时"))
         let periods = try #require(blocks.first?["items"] as? [[String:String]])
@@ -85,7 +89,7 @@ import AIBroDomain
         #expect(headerIDs.isEmpty)
         for view in [doc, pop, affected, tray] {
             let content = String(describing: view)
-            for retired in ["view.sources", "view.analysis", "sources.", "zstd", "private error", "重新索引", "采集来源"] {
+            for retired in ["view.sources", "view.analysis", "sources.", "zstd", "private error", "重新索引", "采集来源", "coverage", "统计可能不全", "Totals may be incomplete"] {
                 #expect(!content.contains(retired))
             }
         }

@@ -89,6 +89,8 @@ message QuotaMetric {
   string amount_decimal = 3;
   string currency = 4;
   string unit = 5;
+  string reset_at = 6;
+  string scope = 7;
 }
 
 message ControlError {
@@ -136,6 +138,7 @@ enum QuotaWindow {
   QUOTA_WINDOW_SEVEN_DAY = 2;
   QUOTA_WINDOW_MONTHLY = 3;
   QUOTA_WINDOW_OVERALL = 4;
+  QUOTA_WINDOW_DAILY = 5;
 }
 
 enum InvocationCheckState {

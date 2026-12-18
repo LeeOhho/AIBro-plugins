@@ -229,10 +229,6 @@ extension UsageMonitor {
                     dshParents[usageHash(id)] = (usageHash(parent), seed)
                 }
             } catch is CancellationError { throw CancellationError() }
-            catch UsageReadError.compression {
-                preparation.index -= 1; preparation.queued.insert(file)
-                throw UsageReadError.compression
-            }
             catch {
                 if source == .dsh { dshUnreadable.insert(file) }
                 continue // The normal reader reports malformed/inaccessible files with its source status.

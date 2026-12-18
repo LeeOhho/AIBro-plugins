@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"aibro.plugins/ai-subscriptions/internal/codex"
+	"aibro.plugins/ai-subscriptions/internal/reading"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
@@ -95,33 +96,17 @@ func loadClaudeCredentials(env Env) (string, bool) {
 }
 
 func parseClaudeOAuthUsage(body []byte) []store.QuotaItem {
-	type win struct {
-		Utilization *float64 `json:"utilization"`
-		ResetsAt    string   `json:"resets_at"`
-	}
-	var raw struct {
-		FiveHour *win `json:"five_hour"`
-		SevenDay *win `json:"seven_day"`
-	}
-	if json.Unmarshal(body, &raw) != nil {
-		return nil
-	}
+	raw := localUsageObject(body)
 	var out []store.QuotaItem
-	if raw.FiveHour != nil && raw.FiveHour.Utilization != nil {
-		out = append(out, store.QuotaItem{
-			Kind:    store.QuotaKindPercent,
-			Window:  "fiveHour",
-			Amount:  clampPercent(100.0 - *raw.FiveHour.Utilization),
-			ResetAt: parseFlexibleTimeISO(raw.FiveHour.ResetsAt),
-		})
-	}
-	if raw.SevenDay != nil && raw.SevenDay.Utilization != nil {
-		out = append(out, store.QuotaItem{
-			Kind:    store.QuotaKindPercent,
-			Window:  "sevenDay",
-			Amount:  clampPercent(100.0 - *raw.SevenDay.Utilization),
-			ResetAt: parseFlexibleTimeISO(raw.SevenDay.ResetsAt),
-		})
+	for _, w := range []struct{ key, window, scope string }{
+		{"five_hour", "fiveHour", ""}, {"seven_day", "sevenDay", ""},
+		{"seven_day_opus", "sevenDay", "opus"}, {"seven_day_sonnet", "sevenDay", "sonnet"},
+		{"seven_day_overage_included", "sevenDay", "fable"},
+	} {
+		row, _ := raw[w.key].(map[string]any)
+		if used, ok := reading.Percent(row["utilization"]); ok {
+			out = append(out, store.QuotaItem{Kind: store.QuotaKindPercent, Window: w.window, Scope: w.scope, Amount: 100 - used, ResetAt: reading.Timestamp(row["resets_at"])})
+		}
 	}
 	return out
 }
@@ -206,80 +191,81 @@ func loadKimiCredentials(env Env) (string, bool) {
 	return "", false
 }
 
-func parseKimiUsages(body []byte) []store.QuotaItem {
-	type detail struct {
-		Limit     any    `json:"limit"`
-		Used      any    `json:"used"`
-		Remaining any    `json:"remaining"`
-		ResetTime string `json:"resetTime"`
+func kimiWindow(w map[string]any) string {
+	n, ok := reading.Number(w["duration"])
+	if !ok || n <= 0 || n > 31*86400 || n != float64(int64(n)) {
+		return ""
 	}
-	var raw struct {
-		Usage  *detail `json:"usage"`
-		Limits []struct {
-			Window *struct {
-				Duration int64  `json:"duration"`
-				TimeUnit string `json:"timeUnit"`
-			} `json:"window"`
-			Detail *detail `json:"detail"`
-		} `json:"limits"`
-	}
-	if json.Unmarshal(body, &raw) != nil {
-		return nil
-	}
-	calcRem := func(d *detail) (float64, bool) {
-		if d == nil {
-			return 0, false
-		}
-		lim, lok := parseFlexibleFloat(d.Limit)
-		if !lok || lim <= 0 {
-			return 0, false
-		}
-		if rem, rok := parseFlexibleFloat(d.Remaining); rok {
-			return clampPercent(rem / lim * 100.0), true
-		}
-		if used, uok := parseFlexibleFloat(d.Used); uok {
-			return clampPercent((lim - used) / lim * 100.0), true
-		}
-		return 0, false
-	}
+	unit := strings.ToUpper(firstNonEmptyString(w, "timeUnit", "time_unit"))
+	unit = strings.TrimSuffix(strings.TrimPrefix(unit, "TIME_UNIT_"), "S")
+	multipliers := map[string]int64{"SECOND": 1, "MINUTE": 60, "HOUR": 3600, "DAY": 86400, "WEEK": 604800, "MONTH": 2592000}
+	return reading.Window(int64(n) * multipliers[unit])
+}
 
-	var out []store.QuotaItem
-	seen := make(map[string]bool)
-	for _, l := range raw.Limits {
-		rem, ok := calcRem(l.Detail)
-		if !ok {
-			continue
+func parseKimiUsages(body []byte) []store.QuotaItem {
+	raw := localUsageObject(body)
+	byPeriod := map[string]store.QuotaItem{}
+	add := func(w string, row map[string]any, ratio bool) {
+		if w == "" || byPeriod[w].Kind != "" {
+			return
 		}
-		win := "fiveHour"
-		if l.Window != nil && l.Window.Duration > 0 {
-			unit := strings.ToUpper(l.Window.TimeUnit)
-			switch {
-			case strings.Contains(unit, "MINUTE"):
-				win = windowFromSpanSeconds(l.Window.Duration * 60)
-			case strings.Contains(unit, "HOUR"):
-				win = windowFromSpanSeconds(l.Window.Duration * 3600)
-			case strings.Contains(unit, "DAY"):
-				win = windowFromSpanSeconds(l.Window.Duration * 24 * 3600)
+		var amount float64
+		if ratio {
+			v := row["used_ratio"]
+			if v == nil {
+				v = row["usedRatio"]
+			}
+			used, ok := reading.Number(v)
+			if !ok || used < 0 || used > 1 {
+				return
+			}
+			amount = 100 - used*100
+		} else {
+			n, ok := reading.Remaining(row["limit"], row["used"], row["remaining"])
+			if !ok {
+				return
+			}
+			amount = n
+		}
+		byPeriod[w] = store.QuotaItem{Kind: store.QuotaKindPercent, Window: w, Amount: amount, ResetAt: reading.Reset(row, "resetTime", "resetAt", "reset_time", "reset_at")}
+	}
+	// New usage shares are per period. A top-level aggregate in this
+	// response is not evidence of a weekly Kimi Code entitlement.
+	shares, _ := raw["usages"].(map[string]any)
+	for _, k := range []struct{ wire, camel, window string }{
+		{"limit_5h", "limit5h", "fiveHour"}, {"limit_7d", "limit7d", "sevenDay"},
+		{"limit_month_code", "limitMonthCode", "monthly"}, {"limit_month_total", "limitMonthTotal", "monthly"},
+	} {
+		for _, key := range []string{k.wire, k.camel} {
+			if row, ok := shares[key].(map[string]any); ok {
+				add(k.window, row, true)
 			}
 		}
-		if seen[win] {
-			continue
-		}
-		seen[win] = true
-		out = append(out, store.QuotaItem{
-			Kind:    store.QuotaKindPercent,
-			Window:  win,
-			Amount:  rem,
-			ResetAt: parseFlexibleTimeISO(l.Detail.ResetTime),
-		})
 	}
-	if rem, ok := calcRem(raw.Usage); ok && !seen["sevenDay"] {
-		out = append(out, store.QuotaItem{
-			Kind:    store.QuotaKindPercent,
-			Window:  "sevenDay",
-			Amount:  rem,
-			ResetAt: parseFlexibleTimeISO(raw.Usage.ResetTime),
-		})
+	limits, _ := raw["limits"].([]any)
+	for _, item := range limits {
+		l, _ := item.(map[string]any)
+		window, _ := l["window"].(map[string]any)
+		detail, ok := l["detail"].(map[string]any)
+		if !ok {
+			detail = window
+		}
+		add(kimiWindow(window), detail, false)
+	}
+	if usage, ok := raw["usage"].(map[string]any); ok {
+		if w, ok := usage["window"].(map[string]any); ok {
+			add(kimiWindow(w), usage, false)
+		} else if raw["usages"] == nil && byPeriod["sevenDay"].Kind == "" {
+			// Legacy unscoped counters are useful, but a plan cannot be inferred
+			// solely from the presence of usage. Never label this a weekly limit.
+			add("overall", usage, false)
+		}
+	}
+	var out []store.QuotaItem
+	for _, w := range []string{"fiveHour", "daily", "sevenDay", "monthly", "overall"} {
+		if q, ok := byPeriod[w]; ok {
+			out = append(out, q)
+		}
 	}
 	return out
 }
@@ -354,36 +340,83 @@ func loadCopilotOAuthToken(env Env) (string, bool) {
 	return "", false
 }
 
+func copilotReset(row map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if ts := reading.Timestamp(row[k]); ts != "" {
+			return ts
+		}
+		if day, ok := row[k].(string); ok {
+			if t, err := time.Parse(time.DateOnly, day); err == nil && t.Unix() > 0 {
+				return t.UTC().Format(time.RFC3339)
+			}
+		}
+	}
+	return ""
+}
+
 func parseCopilotUserQuota(body []byte) []store.QuotaItem {
-	type snap struct {
-		Unlimited        bool     `json:"unlimited"`
-		PercentRemaining *float64 `json:"percent_remaining"`
+	raw := localUsageObject(body)
+	snapshots, _ := raw["quota_snapshots"].(map[string]any)
+	plan := strings.ToLower(firstNonEmptyString(raw, "copilot_plan"))
+	managed := plan == "enterprise" || plan == "business"
+	rootReset := copilotReset(raw, "quota_reset_date_utc", "quota_reset_date", "limited_user_reset_date")
+	quota := func(n float64, scope, reset string) []store.QuotaItem {
+		if reset == "" {
+			reset = rootReset
+		}
+		return []store.QuotaItem{{Kind: store.QuotaKindPercent, Window: "monthly", Scope: scope, Amount: n, ResetAt: reset}}
 	}
-	var raw struct {
-		QuotaResetDateUTC string `json:"quota_reset_date_utc"`
-		QuotaResetDate    string `json:"quota_reset_date"`
-		QuotaSnapshots    *struct {
-			PremiumInteractions *snap `json:"premium_interactions"`
-			Chat                *snap `json:"chat"`
-		} `json:"quota_snapshots"`
-	}
-	if json.Unmarshal(body, &raw) != nil || raw.QuotaSnapshots == nil {
-		return nil
-	}
-	reset := parseFlexibleTimeISO(raw.QuotaResetDateUTC)
-	if reset == "" {
-		reset = parseFlexibleTimeISO(raw.QuotaResetDate)
-	}
-	for _, cand := range []*snap{raw.QuotaSnapshots.PremiumInteractions, raw.QuotaSnapshots.Chat} {
-		if cand == nil || cand.Unlimited || cand.PercentRemaining == nil {
+	for _, kind := range []string{"premium_interactions", "chat"} {
+		row, ok := snapshots[kind].(map[string]any)
+		if !ok {
 			continue
 		}
-		return []store.QuotaItem{{
-			Kind:    store.QuotaKindPercent,
-			Window:  "monthly",
-			Amount:  clampPercent(*cand.PercentRemaining),
-			ResetAt: reset,
-		}}
+		scope := "premium"
+		credits, known := row["token_based_billing"].(bool)
+		if !known {
+			credits, _ = raw["token_based_billing"].(bool)
+		}
+		switch {
+		case kind == "chat":
+			scope = "chat"
+		case managed:
+			scope = "shared"
+		case credits:
+			scope = "credits"
+		}
+		reset := copilotReset(row, "quota_reset_at")
+		if row["unlimited"] == true {
+			if kind == "premium_interactions" && managed && row["has_quota"] == false {
+				return quota(0, scope, reset)
+			}
+			continue
+		}
+		if rawLimit := row["entitlement"]; rawLimit != nil {
+			limit, ok := reading.Number(rawLimit)
+			if !ok || limit <= 0 {
+				continue
+			}
+			remaining := row["quota_remaining"]
+			if remaining == nil {
+				remaining = row["remaining"]
+			}
+			if remaining != nil {
+				if n, ok := reading.Remaining(limit, nil, remaining); ok {
+					return quota(n, scope, reset)
+				}
+				continue
+			}
+		}
+		if n, ok := reading.Percent(row["percent_remaining"]); ok {
+			return quota(n, scope, reset)
+		}
+	}
+	if snapshots == nil {
+		monthly, _ := raw["monthly_quotas"].(map[string]any)
+		left, _ := raw["limited_user_quotas"].(map[string]any)
+		if n, ok := reading.Remaining(monthly["chat"], nil, left["chat"]); ok {
+			return quota(n, "chat", rootReset)
+		}
 	}
 	return nil
 }
@@ -391,15 +424,15 @@ func parseCopilotUserQuota(body []byte) []store.QuotaItem {
 // ProbeCodexAuthJSON provides a strictly read-only fallback for Codex CLI users who do not have
 // ChatGPT.app installed, reading ~/.codex/auth.json (access_token only, NEVER calls refresh_token)
 // and issuing read-only GET https://chatgpt.com/backend-api/wham/usage.
-// Free-tier accounts are detected from local JWT claims or live plan_type and return ok=false with planType="free".
-func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (fiveH, sevenD *float64, fiveReset, sevenReset, planType string, ok bool) {
+// Free-tier accounts are detected from local JWT claims or live plan_type and return nil with planType="free".
+func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (*codex.AccountPayload, string) {
 	home := env.home()
 	if home == "" {
-		return nil, nil, "", "", "", false
+		return nil, ""
 	}
 	raw, err := os.ReadFile(filepath.Join(home, ".codex", "auth.json"))
 	if err != nil {
-		return nil, nil, "", "", "", false
+		return nil, ""
 	}
 	var auth struct {
 		Tokens *struct {
@@ -409,7 +442,7 @@ func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (
 		} `json:"tokens"`
 	}
 	if json.Unmarshal(raw, &auth) != nil || auth.Tokens == nil || strings.TrimSpace(auth.Tokens.AccessToken) == "" {
-		return nil, nil, "", "", "", false
+		return nil, ""
 	}
 
 	jwtPlan := extractCodexJWTPlanType(auth.Tokens.AccessToken)
@@ -417,7 +450,7 @@ func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (
 		jwtPlan = extractCodexJWTPlanType(auth.Tokens.IDToken)
 	}
 	if codex.IsFreePlan(jwtPlan) {
-		return nil, nil, "", "", jwtPlan, false
+		return nil, jwtPlan
 	}
 
 	endpoint := "https://chatgpt.com/backend-api/wham/usage"
@@ -426,7 +459,7 @@ func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, nil, "", "", jwtPlan, false
+		return nil, jwtPlan
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(auth.Tokens.AccessToken))
 	req.Header.Set("Accept", "application/json")
@@ -436,53 +469,42 @@ func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (
 
 	status, body, err := doJSONRequest(ctx, env.httpClient(), req)
 	if err != nil || status < 200 || status >= 300 {
-		return nil, nil, "", "", jwtPlan, false
-	}
-	type win struct {
-		UsedPercent        *float64 `json:"used_percent"`
-		LimitWindowSeconds int64    `json:"limit_window_seconds"`
-		ResetAt            any      `json:"reset_at"`
+		return nil, jwtPlan
 	}
 	var usage struct {
-		PlanType  string `json:"plan_type"`
-		RateLimit *struct {
-			Primary   *win `json:"primary_window"`
-			Secondary *win `json:"secondary_window"`
-		} `json:"rate_limit"`
+		PlanType  string         `json:"plan_type"`
+		RateLimit map[string]any `json:"rate_limit"`
 	}
 	if json.Unmarshal(body, &usage) != nil {
-		return nil, nil, "", "", jwtPlan, false
+		return nil, jwtPlan
 	}
-	resolvedPlan := codex.NormalizePlanType(usage.PlanType)
-	if resolvedPlan == "" {
-		resolvedPlan = jwtPlan
+	plan := codex.NormalizePlanType(usage.PlanType)
+	if plan == "" {
+		plan = jwtPlan
 	}
-	if codex.IsFreePlan(resolvedPlan) {
-		return nil, nil, "", "", resolvedPlan, false
+	if codex.IsFreePlan(plan) {
+		return nil, plan
 	}
-	if usage.RateLimit == nil {
-		return nil, nil, "", "", resolvedPlan, false
-	}
-	assign := func(w *win) {
-		if w == nil || w.UsedPercent == nil {
-			return
+	now := env.now()
+	limits := map[string]any{"planType": plan}
+	for _, slot := range []string{"primary", "secondary"} {
+		w, ok := usage.RateLimit[slot+"_window"].(map[string]any)
+		if !ok {
+			continue
 		}
-		rem := clampPercent(100.0 - *w.UsedPercent)
-		reset := parseFlexibleTimeISO(w.ResetAt)
-		if w.LimitWindowSeconds > 0 && w.LimitWindowSeconds <= 6*3600 {
-			fiveH = &rem
-			fiveReset = reset
-		} else {
-			sevenD = &rem
-			sevenReset = reset
+		seconds, ok := reading.Number(w["limit_window_seconds"])
+		if !ok || seconds <= 0 || seconds > 31*86400 {
+			continue
 		}
+		reset := reading.Timestamp(w["reset_at"])
+		if reset == "" {
+			if after, ok := reading.Number(w["reset_after_seconds"]); ok && after > 0 && after <= seconds {
+				reset = now.Add(time.Duration(after) * time.Second).UTC().Format(time.RFC3339)
+			}
+		}
+		limits[slot] = map[string]any{"windowDurationMins": seconds / 60, "remainingPercent": w["remaining_percent"], "usedPercent": w["used_percent"], "resetsAt": reset}
 	}
-	assign(usage.RateLimit.Primary)
-	assign(usage.RateLimit.Secondary)
-	if fiveH == nil && sevenD == nil {
-		return nil, nil, "", "", resolvedPlan, false
-	}
-	return fiveH, sevenD, fiveReset, sevenReset, resolvedPlan, true
+	return codex.ProjectQuota(map[string]any{"rateLimits": limits}, "", now), plan
 }
 
 func extractCodexJWTPlanType(token string) string {

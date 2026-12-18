@@ -138,6 +138,13 @@ extension UsageMonitor {
         return .completed(incomplete: incomplete, pending: !outstanding.isEmpty, success: "已检查 App 与 CLI 本机用量数据库")
     }
 
+    private nonisolated static func hasWALHeader(_ file: URL) throws -> Bool {
+        let input = try UsageDatabase.inputHandle(file)
+        defer { try? input.close() }
+        guard let header = try input.read(upToCount:20), header.count == 20 else { return false }
+        return header.starts(with:"SQLite format 3\0".utf8) && header[18] == 2 && header[19] == 2
+    }
+
     private nonisolated static func readAntiGravityFile(
         _ file: URL,
         key: String,
@@ -147,26 +154,32 @@ extension UsageMonitor {
     ) -> AntiGravityFileResult {
         do {
             var cursor = initialCursor
-            var fingerprint = ""
-            var mainIdentity = ""
-            var mainSize: UInt64 = 0
-            for suffix in ["", "-wal", "-shm"] {
-                let part = URL(fileURLWithPath: file.path + suffix)
-                try UsageDatabase.checkPath(part, allowMissing: !suffix.isEmpty)
-                guard FileManager.default.fileExists(atPath: part.path) else { continue }
-                let attributes = try FileManager.default.attributesOfItem(atPath: part.path)
-                guard attributes[.type] as? FileAttributeType == .typeRegular else { throw UsageReadError.unsafePath }
-                if suffix != "-shm" {
-                    let mod = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                    let sz = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-                    let ino = attributes[.systemFileNumber] ?? 0
-                    if suffix.isEmpty {
-                        mainIdentity = "\(attributes[.systemNumber] ?? 0)|\(ino)"
-                        mainSize = sz
+            func fileState() throws -> (stamp: String, identity: String, size: UInt64, standalone: Bool) {
+                var fingerprint = ""
+                var mainIdentity = ""
+                var mainSize: UInt64 = 0
+                var standalone = true
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let part = URL(fileURLWithPath: file.path + suffix)
+                    try UsageDatabase.checkPath(part, allowMissing: !suffix.isEmpty)
+                    guard FileManager.default.fileExists(atPath: part.path) else { continue }
+                    let attributes = try FileManager.default.attributesOfItem(atPath: part.path)
+                    guard attributes[.type] as? FileAttributeType == .typeRegular else { throw UsageReadError.unsafePath }
+                    if !suffix.isEmpty { standalone = false }
+                    if suffix != "-shm" {
+                        let mod = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                        let sz = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+                        let ino = attributes[.systemFileNumber] ?? 0
+                        if suffix.isEmpty {
+                            mainIdentity = "\(attributes[.systemNumber] ?? 0)|\(ino)"
+                            mainSize = sz
+                        }
+                        fingerprint += "\(suffix):\(ino):\(sz):\(mod)|"
                     }
-                    fingerprint += "\(suffix):\(ino):\(sz):\(mod)|"
                 }
+                return (fingerprint,mainIdentity,mainSize,standalone)
             }
+            let (fingerprint,mainIdentity,mainSize,standalone) = try fileState()
 
             if cursor.offset == 0, cursor.signature == fingerprint {
                 return AntiGravityFileResult(file: file, key: key, incomplete: cursor.incomplete, pending: false, didRead: false)
@@ -177,7 +190,11 @@ extension UsageMonitor {
             }
 
             let queryDeadline = max(deadline, DispatchTime.now().uptimeNanoseconds + 600_000_000)
-            let reader = try UsageReadOnlySQLite(file: file, deadline: queryDeadline, maximumBlobBytes: 32 * 1_024 * 1_024)
+            // SQLite can create -wal/-shm even on a read-only connection. A closed,
+            // checkpointed WAL database has neither. Verify its identity again before commit.
+            let closedWAL = try standalone && Self.hasWALHeader(file)
+            let reader = try UsageReadOnlySQLite(file:file,deadline:queryDeadline,
+                                                 maximumBlobBytes:32 * 1_024 * 1_024,closedWAL:closedWAL)
 
             let isInsiders = file.path.contains("/antigravity-insiders/")
             let nsPrefix = isInsiders ? "insiders|" : ""
@@ -370,6 +387,13 @@ extension UsageMonitor {
                 activities.append(UsageActivity(source: .antigravity, id: eventID, session: sessionID, date: ts, role: .assistant))
             }
 
+            // Never commit a result spanning a concurrent checkpoint or write.
+            if closedWAL {
+                let after = try fileState()
+                guard after.standalone, after.stamp == fingerprint, after.identity == mainIdentity else {
+                    throw UsageReadError.interrupted
+                }
+            }
             cursor.offset = 0
             cursor.signature = fingerprint
             cursor.boundaryHash = ""
@@ -408,9 +432,11 @@ final class UsageReadOnlySQLite {
     private let connection: OpaquePointer
     private let deadline: UnsafeMutablePointer<UInt64>
     private let maximumBlobBytes: Int
-    init(file: URL, deadline: UInt64, maximumBlobBytes: Int = 1_048_576) throws {
+    init(file: URL, deadline: UInt64, maximumBlobBytes: Int = 1_048_576, closedWAL: Bool = false) throws {
         var pointer: OpaquePointer?
-        guard sqlite3_open_v2(file.path, &pointer, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK,
+        let path = closedWAL ? file.absoluteString + "?mode=ro&immutable=1" : file.path
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW | (closedWAL ? SQLITE_OPEN_URI : 0)
+        guard sqlite3_open_v2(path, &pointer, flags, nil) == SQLITE_OK,
               let pointer else {
             if let pointer { sqlite3_close(pointer) }
             throw UsageReadError.unsafePath

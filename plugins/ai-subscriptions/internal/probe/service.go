@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
+
+	"aibro.plugins/ai-subscriptions/internal/reading"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -358,69 +360,46 @@ func modelName(value any) string {
 	return ""
 }
 
-type openCodeGoEnvelope struct {
-	Usage struct {
-		Rolling openCodeGoWindow `json:"rolling"`
-		Weekly  openCodeGoWindow `json:"weekly"`
-		Monthly openCodeGoWindow `json:"monthly"`
-	} `json:"usage"`
-}
-
-type openCodeGoWindow struct {
-	Status   string  `json:"status"`
-	Percent  float64 `json:"percent"`
-	ResetsAt string  `json:"resetsAt"`
-}
-
 func parseOpenCodeGoQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
-	var envelope openCodeGoEnvelope
-	if err := json.Unmarshal(body, &envelope); err != nil {
+	root, err := decodeQuotaObject(body)
+	if err != nil || isQuotaErrorEnvelope(root) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
-	windows := []struct {
-		value  openCodeGoWindow
+	usage, _ := root["usage"].(map[string]any)
+	var metrics []*gatewayv1.QuotaMetric
+	for _, w := range []struct {
+		name   string
 		window gatewayv1.QuotaWindow
 	}{
-		{envelope.Usage.Rolling, gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR},
-		{envelope.Usage.Weekly, gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY},
-		{envelope.Usage.Monthly, gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY},
-	}
-	metrics := make([]*gatewayv1.QuotaMetric, 0, len(windows))
-	for _, item := range windows {
-		remaining, err := openCodeGoRemaining(item.value)
-		if err != nil {
-			return nil, err
+		{"rolling", gatewayv1.QuotaWindow_QUOTA_WINDOW_FIVE_HOUR},
+		{"weekly", gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY},
+		{"monthly", gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY},
+	} {
+		row, ok := usage[w.name].(map[string]any)
+		if !ok {
+			continue
 		}
-		metrics = append(metrics, &gatewayv1.QuotaMetric{
-			Kind:          gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_REMAINING_PERCENT,
-			Window:        item.window,
-			AmountDecimal: strconv.FormatFloat(remaining, 'f', -1, 64),
-		})
+		status, _ := row["status"].(string)
+		used, valid := reading.Percent(row["percent"])
+		if status == "rate-limited" {
+			used = 100
+		} else if status != "ok" || !valid {
+			continue
+		}
+		metric := percentMetric(w.window, math.Round((100-used)*100)/100)
+		// Before first usage the reset may move with every request.
+		if used > 0 && row["resetsAt"] != nil {
+			metric.ResetAt = reading.Timestamp(row["resetsAt"])
+			if metric.ResetAt == "" {
+				continue
+			}
+		}
+		metrics = append(metrics, metric)
+	}
+	if len(metrics) == 0 {
+		return nil, probeError{code: "invalid_quota_response"}
 	}
 	return metrics, nil
-}
-
-func openCodeGoRemaining(window openCodeGoWindow) (float64, error) {
-	if window.Status != "ok" && window.Status != "rate-limited" {
-		return 0, probeError{code: "invalid_quota_response"}
-	}
-	if window.Percent < 0 || window.Percent > 100 {
-		return 0, probeError{code: "invalid_quota_response"}
-	}
-	if len(window.ResetsAt) == 0 || len(window.ResetsAt) > 64 {
-		return 0, probeError{code: "invalid_quota_response"}
-	}
-	if _, err := time.Parse(time.RFC3339Nano, window.ResetsAt); err != nil {
-		return 0, probeError{code: "invalid_quota_response"}
-	}
-	if window.Status == "rate-limited" {
-		return 0, nil
-	}
-	remaining, err := strconv.ParseFloat(strconv.FormatFloat(100-window.Percent, 'f', 2, 64), 64)
-	if err != nil {
-		return 0, probeError{code: "invalid_quota_response"}
-	}
-	return remaining, nil
 }
 
 type probeError struct{ code string }

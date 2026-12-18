@@ -35,10 +35,24 @@
 | 事件型插件动态浮起、通知/顶栏直达、空闲隐身与受控聚焦 | `host.surface.promote` / `host.notify.route` / `host.menubar.hideWhenIdle` / `host.app.activate`（权限 `system.appFocus`）+ `PluginMenuBarPayload.activityLevel` / `hideWhenIdle` + `host.notify.target` | `v3.1.0` | 协议仍为 v1；旧宿主忽略新增可选字段，未广播 `host.app.activate` 时不得调用聚焦 RPC |
 | 权限全量收归基座、`ui.linkedProbe` 区间总览态与声明式图表渲染精修 | `host.permissions`（`host.permissions.status` / `request`）、`host.keychain.importOnce`（`system.keychainImport`）、`host.privilegedHelper`（`system.privilegedHelper`）、`PluginUILinkedProbe.initialSelectionMode`（`"range" \| "point"`） | `v3.2.0` | 协议仍为 v1；插件禁止直连 macOS 钥匙串/管理员提权；旧宿主忽略 `initialSelectionMode` 按单点态展示 |
 | 权限中心统一托管钥匙串一键同步、`plugin.vaultUpdated`、Wi-Fi 实时同步与 App 管理引导 | `host.keychain.managedInSettings`、`plugin.vaultUpdated`、`host.permissions.status`（`managedInSettings` / `profiles`）、`host.keychain.importOnce`（`profile: "all"` / `profiles`） | `v3.2.1` | 协议仍为 v1，零破坏性变更；旧插件可继续使用原有单项 RPC，新插件可直接移除导入按钮并监听 `plugin.vaultUpdated` |
+| 弹层两级构成 | `ui.linkedProbe.compactHierarchy` | `v3.4.2` | 省略 `compactHierarchy`，保留两维选择器 |
+| 读数卡双项切换 | `ui.metric.tabs` | `v3.4.1` | 缺少该能力时沿用查看对象选择器 |
 | 进程内动态定时、到期唤醒与独立预热 | `host.schedule.live`、`plugin.scheduleTick` | `v3.3.1` | 协议 v1，按能力协商，缺省保留原计时器 |
 | 非阻塞通知权限申请与插件管理详情页去噪 | 基座通知横幅非阻塞调度与插件详情页移除底层工程字段 | `v3.2.2` | 协议仍为 v1，零破坏性变更，所有插件零改动受益 |
 
 ---
+
+## v3.4.3（2026-12-18）
+
+- `linkedProbe` 的紧凑区间总览（`initialSelectionMode: "range"` 且无 `inspector`）使用单行读数和全宽柱图。弹层通过柱图直接选点，主窗保留拨盘。复用原有文档，协议 v1、能力、权限与最低版本要求不变。
+
+## v3.4.2（2026-12-18）
+
+- 可选 `ui.linkedProbe.compactHierarchy` 允许插件在弹层探针设置 `compactHierarchy: true`。第一维为组，第二维为直接可见的子项，沿用现有 `series`。主窗、未启用该布局的插件和旧宿主仍按维度切换。协议 v1、权限和最低版本要求不变。
+
+## v3.4.1（2026-12-18）
+
+- 可选 `ui.metric.tabs` 在同一读数卡内直接切换两个视图，支持与 `choices` 的查看对象选择器并用。只有一项时省略。协议仍为 v1，权限和已有字段不变。
 
 ## v3.4.0（2026-12-18）
 

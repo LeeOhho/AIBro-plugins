@@ -108,14 +108,13 @@ extension MacMonitorPresenter {
         }
         var blocks: [Wire] = summary.isEmpty ? [] : [note("machine",summary)]
         blocks.append(["type":"metrics","id":ctx.compact ? "pop-metrics" : "page-metrics", "style":"bento","items":items])
-        guard !ctx.compact else { return blocks }
         if let composition { blocks.append(composition) }
         let rows: [Wire] = snap.topProcesses.prefix(5).map { proc in
             ["id":stableProcessRowID(prefix:"proc",proc:proc), "title":proc.name, "symbol":processSymbol(for:proc.name),
              "secondaryValue":"CPU  " + String(format:"%.1f%%", proc.cpuPercent), "value":formatBytes(proc.rssBytes)]
         }
         if !rows.isEmpty {
-            blocks.append(["type":"list","layout":"compact","id":"page-processes","title":t("高占用应用","Top Apps"),"rows":rows])
+            blocks.append(["type":"list","layout":"compact","id":ctx.compact ? "pop-processes" : "page-processes","title":t("高占用应用","Top Apps"),"rows":rows])
         }
         return blocks
     }

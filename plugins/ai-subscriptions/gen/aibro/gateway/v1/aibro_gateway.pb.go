@@ -200,6 +200,7 @@ const (
 	QuotaWindow_QUOTA_WINDOW_SEVEN_DAY   QuotaWindow = 2
 	QuotaWindow_QUOTA_WINDOW_MONTHLY     QuotaWindow = 3
 	QuotaWindow_QUOTA_WINDOW_OVERALL     QuotaWindow = 4
+	QuotaWindow_QUOTA_WINDOW_DAILY       QuotaWindow = 5
 )
 
 // Enum value maps for QuotaWindow.
@@ -210,6 +211,7 @@ var (
 		2: "QUOTA_WINDOW_SEVEN_DAY",
 		3: "QUOTA_WINDOW_MONTHLY",
 		4: "QUOTA_WINDOW_OVERALL",
+		5: "QUOTA_WINDOW_DAILY",
 	}
 	QuotaWindow_value = map[string]int32{
 		"QUOTA_WINDOW_UNSPECIFIED": 0,
@@ -217,6 +219,7 @@ var (
 		"QUOTA_WINDOW_SEVEN_DAY":   2,
 		"QUOTA_WINDOW_MONTHLY":     3,
 		"QUOTA_WINDOW_OVERALL":     4,
+		"QUOTA_WINDOW_DAILY":       5,
 	}
 )
 
@@ -1175,6 +1178,8 @@ type QuotaMetric struct {
 	AmountDecimal string                 `protobuf:"bytes,3,opt,name=amount_decimal,json=amountDecimal,proto3" json:"amount_decimal,omitempty"`
 	Currency      string                 `protobuf:"bytes,4,opt,name=currency,proto3" json:"currency,omitempty"`
 	Unit          string                 `protobuf:"bytes,5,opt,name=unit,proto3" json:"unit,omitempty"`
+	ResetAt       string                 `protobuf:"bytes,6,opt,name=reset_at,json=resetAt,proto3" json:"reset_at,omitempty"`
+	Scope         string                 `protobuf:"bytes,7,opt,name=scope,proto3" json:"scope,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1240,6 +1245,20 @@ func (x *QuotaMetric) GetCurrency() string {
 func (x *QuotaMetric) GetUnit() string {
 	if x != nil {
 		return x.Unit
+	}
+	return ""
+}
+
+func (x *QuotaMetric) GetResetAt() string {
+	if x != nil {
+		return x.ResetAt
+	}
+	return ""
+}
+
+func (x *QuotaMetric) GetScope() string {
+	if x != nil {
+		return x.Scope
 	}
 	return ""
 }
@@ -1441,13 +1460,15 @@ const file_proto_aibro_gateway_proto_rawDesc = "" +
 	"\x13retry_after_unix_ms\x18\x05 \x01(\x03R\x10retryAfterUnixMs\"o\n" +
 	"\x0eQuotaProbeHint\x128\n" +
 	"\abackend\x18\x01 \x01(\x0e2\x1e.aibro.gateway.v1.QuotaBackendR\abackend\x12#\n" +
-	"\rendpoint_path\x18\x02 \x01(\tR\fendpointPath\"\xd2\x01\n" +
+	"\rendpoint_path\x18\x02 \x01(\tR\fendpointPath\"\x83\x02\n" +
 	"\vQuotaMetric\x125\n" +
 	"\x04kind\x18\x01 \x01(\x0e2!.aibro.gateway.v1.QuotaMetricKindR\x04kind\x125\n" +
 	"\x06window\x18\x02 \x01(\x0e2\x1d.aibro.gateway.v1.QuotaWindowR\x06window\x12%\n" +
 	"\x0eamount_decimal\x18\x03 \x01(\tR\ramountDecimal\x12\x1a\n" +
 	"\bcurrency\x18\x04 \x01(\tR\bcurrency\x12\x12\n" +
-	"\x04unit\x18\x05 \x01(\tR\x04unit\"<\n" +
+	"\x04unit\x18\x05 \x01(\tR\x04unit\x12\x19\n" +
+	"\breset_at\x18\x06 \x01(\tR\aresetAt\x12\x14\n" +
+	"\x05scope\x18\a \x01(\tR\x05scope\"<\n" +
 	"\fControlError\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"\xa9\x01\n" +
@@ -1477,13 +1498,14 @@ const file_proto_aibro_gateway_proto_rawDesc = "" +
 	"\x1cQUOTA_BACKEND_SUB2_API_USAGE\x10\x04\x12)\n" +
 	"%QUOTA_BACKEND_OPENAI_COMPATIBLE_USAGE\x10\x05\x12#\n" +
 	"\x1fQUOTA_BACKEND_OPENCODE_GO_USAGE\x10\x06\x12$\n" +
-	" QUOTA_BACKEND_MINIMAX_TOKEN_PLAN\x10\a*\x97\x01\n" +
+	" QUOTA_BACKEND_MINIMAX_TOKEN_PLAN\x10\a*\xaf\x01\n" +
 	"\vQuotaWindow\x12\x1c\n" +
 	"\x18QUOTA_WINDOW_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16QUOTA_WINDOW_FIVE_HOUR\x10\x01\x12\x1a\n" +
 	"\x16QUOTA_WINDOW_SEVEN_DAY\x10\x02\x12\x18\n" +
 	"\x14QUOTA_WINDOW_MONTHLY\x10\x03\x12\x18\n" +
-	"\x14QUOTA_WINDOW_OVERALL\x10\x04*\x84\x01\n" +
+	"\x14QUOTA_WINDOW_OVERALL\x10\x04\x12\x16\n" +
+	"\x12QUOTA_WINDOW_DAILY\x10\x05*\x84\x01\n" +
 	"\x14InvocationCheckState\x12&\n" +
 	"\"INVOCATION_CHECK_STATE_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dINVOCATION_CHECK_STATE_PASSED\x10\x01\x12!\n" +

@@ -3,7 +3,6 @@ package service
 import (
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -114,27 +113,40 @@ func factoryChoices(accounts []store.FactoryAccount, selected string, en bool) [
 // Each dial belongs to a single observed pool and window. A balance and a period are never summed.
 func serviceCards(id, name, symbol string, qs []store.QuotaItem, threshold float64, en bool, now time.Time) []UIMetricItem {
 	periods := extractPeriodicQuotas(qs)
-	sort.SliceStable(periods, func(i, j int) bool { return periods[i].Pool != "core" && periods[j].Pool == "core" })
-	coreCount := 0
-	for _, q := range periods {
-		if q.Pool == "core" {
-			coreCount++
-		}
-	}
 	var cards []UIMetricItem
 	for len(periods) > 0 {
 		n := min(len(periods), 4)
+		// Four dials fit on one card. On overflow keep account windows
+		// together and all model or request limits together.
+		if len(periods) > 4 {
+			for i := 1; i < n; i++ {
+				if periods[i].Scope != "" {
+					n = i
+					break
+				}
+			}
+		}
 		key := fmt.Sprintf("%s-%d", id, len(cards))
 		card := UIMetricItem{ID: key, Label: name, Symbol: symbol, Tone: "neutral", Visual: &UIVisual{DialStyle: "arc270", ShowsValue: boolPtr(false), InteractiveProbe: boolPtr(false)}}
+		modelWeek := false
+		if len(cards) > 0 {
+			switch periods[0].Scope {
+			case "opus", "sonnet", "fable":
+				card.Label = tr(en, "Claude · 每周", "Claude · Weekly")
+				modelWeek = true
+			case "requests", "modelRequests":
+				card.Label = name + tr(en, " · 次数", " · Requests")
+			}
+		}
 		var firstReset time.Time
 		for i, q := range periods[:n] {
 			label := periodLabel(q, true, en)
-			if q.Pool == "core" {
-				if coreCount == 1 {
-					label = "Core"
-				} else {
-					label = "Core " + label
-				}
+			if modelWeek {
+				label = strings.TrimSuffix(label, tr(en, " 周", " 7D"))
+			}
+			// Keep model and request labels below the dial, clear of the arc.
+			if q.Scope != "" {
+				card.Visual.DialStyle = "ring360"
 			}
 			fraction := math.Max(0, math.Min(1, q.Amount/100))
 			tone := "success"
@@ -152,6 +164,9 @@ func serviceCards(id, name, symbol string, qs []store.QuotaItem, threshold float
 				if firstReset.IsZero() || at.Before(firstReset) {
 					firstReset = at
 					card.Detail = detail
+					if n > 1 {
+						card.Detail = label + " · " + detail
+					}
 				}
 			}
 			card.Rings = append(card.Rings, UIRingItem{ID: fmt.Sprintf("%s-%d", key, i), Label: label, Value: value, Fraction: fraction, Tone: tone, Detail: detail})
@@ -162,7 +177,80 @@ func serviceCards(id, name, symbol string, qs []store.QuotaItem, threshold float
 	return cards
 }
 
-func simpleServices(st store.State, opts Options, activity renderActivity, expanded string, banner *statusBanner, mini, en bool, now time.Time) PageDocument {
+// A manual selection can expire while other accounts are still readable.
+// Resolve the same account for rendering and for accepting a switch.
+func readableFactoryView(st store.State, opts Options, en bool) factoryResolvedView {
+	view := resolveFactoryView(st, opts, en)
+	if view.Selected.Status != "available" || len(view.Selected.Quotas) == 0 {
+		for _, a := range view.Accounts {
+			if a.Status == "available" && len(a.Quotas) > 0 {
+				view.Selected = a
+				break
+			}
+		}
+	}
+	return view
+}
+
+func factoryMetric(view factoryResolvedView, preferred string, threshold float64, en bool, now time.Time) (UIMetricItem, bool) {
+	account := view.Selected
+	pools := factoryPools(account.Quotas, en)
+	if len(pools) == 0 {
+		return UIMetricItem{}, false
+	}
+	current := pools[0]
+	var tabs []UIAction
+	// The legacy ungrouped snapshot is never a third selectable tier.
+	if len(pools) >= 2 && pools[0].id == "standard" && pools[1].id == "core" {
+		if preferred == "core" {
+			current = pools[1]
+		}
+		for _, p := range pools[:2] {
+			style := "quiet"
+			if p.id == current.id {
+				style = "primary"
+			}
+			title := p.label
+			if p.id == "core" {
+				title = "Core"
+			}
+			tabs = append(tabs, UIAction{ID: "factory.pool", Title: title, Style: style, Payload: map[string]string{"accountId": account.ID, "pool": p.id}})
+		}
+	}
+	title := "Factory"
+	if len(tabs) == 0 {
+		switch current.id {
+		case "standard":
+			title += " Standard"
+		case "core":
+			title += " Core"
+		}
+	}
+	// Factory publishes up to three windows within each pool. Keep the
+	// pool in the ring identities so no dial animates across unrelated data.
+	card := serviceCards("local-"+store.FactoryLocalID+"-"+current.id, title, "cpu", current.windows, threshold, en, now)[0]
+	card.ID = "local-" + store.FactoryLocalID
+	card.Choices = factoryChoices(view.Accounts, account.ID, en)
+	card.Tabs = tabs
+	return card, true
+}
+
+// A half-width popover tile has room for three labelled dials. Keep the
+// service order stable and give any four-window or account picker tile a row.
+func layoutPopoverCards(cards []UIMetricItem) {
+	wide := false
+	for i := range cards {
+		if len(cards[i].Rings) == 4 || len(cards[i].Choices) > 0 || len(cards[i].Tabs) > 0 {
+			cards[i].Span = intPtr(2)
+			wide = true
+		}
+	}
+	if !wide && len(cards)%2 != 0 && canExpandBentoSpan(cards[len(cards)-1]) {
+		cards[len(cards)-1].Span = intPtr(2)
+	}
+}
+
+func (caps renderCapabilities) simpleServices(st store.State, opts Options, activity renderActivity, expanded string, banner *statusBanner, mini, en bool, now time.Time) PageDocument {
 	doc := PageDocument{Title: pluginTitle(en), Blocks: []UIBlock{}}
 	if banner != nil && (banner.Tone == "critical" || banner.Tone == "warning") {
 		doc.Blocks = append(doc.Blocks, simpleNote("notice", banner.Title, "warning"))
@@ -177,67 +265,52 @@ func simpleServices(st store.State, opts Options, activity renderActivity, expan
 		break
 	}
 	var cards []UIMetricItem
-	var balances, details []map[string]any
-	threshold := float64(quotaPercent(st)) / 100
-	hasStale := false
-	if opts.EnableCodex {
+	var balances, details, services []map[string]any
+	threshold := quotaThreshold(st)
+	if opts.EnableCodex && isCodexVisible(st.Codex) {
 		cx := st.Codex
-		var quotas []store.QuotaItem
-		if cx.Status == "available" || cx.Status == "freePlan" || cx.Status == "unavailable" {
-			if cx.FiveHourPercent != nil {
-				quotas = append(quotas, store.QuotaItem{Kind: store.QuotaKindPercent, Window: "fiveHour", Amount: *cx.FiveHourPercent, ResetAt: cx.FiveHourResetAt})
-			}
-			if cx.SevenDayPercent != nil {
-				quotas = append(quotas, store.QuotaItem{Kind: store.QuotaKindPercent, Window: "sevenDay", Amount: *cx.SevenDayPercent, ResetAt: cx.SevenDayResetAt})
-			}
-			hasStale = cx.Status == "unavailable" && len(quotas) > 0
-		}
+		quotas := codexQuotaItems(cx)
 		items := serviceCards("codex", codexDisplayName(cx.PlanType), "chevron.left.forwardslash.chevron.right", quotas, threshold, en, now)
 		for i := range items {
 			items[i].State = activity.codexState()
 		}
 		cards = append(cards, items...)
 	}
-	local := visibleLocalSubscriptions(st, opts, en)
-	view := resolveFactoryView(st, opts, en)
-	// An expired manual selection must not hide all the other usable accounts.
-	if view.Selected.Status != "available" || len(view.Selected.Quotas) == 0 {
-		for _, account := range view.Accounts {
-			if account.Status != "available" || len(account.Quotas) == 0 {
-				continue
+	view := readableFactoryView(st, opts, en)
+	if a := view.Selected; a.Status == "available" && len(a.Quotas) > 0 {
+		if card, ok := factoryMetric(view, st.Factory.ViewedPool, threshold, en, now); ok {
+			card.State = activity.factoryAccountState(a.ID)
+			if !caps.metricTabs && len(card.Tabs) > 0 {
+				// On 3.4.0 reuse the existing picker. If it already chooses
+				// accounts, keep the two actions next to the card instead.
+				if len(card.Choices) == 0 {
+					card.Choices = card.Tabs
+				} else {
+					doc.Blocks = append(doc.Blocks, UIBlock{Type: "actions", ID: "factory-pools", Items: card.Tabs})
+				}
+				card.Tabs = nil
 			}
-			view.Selected = account
-			local = append(local, store.LocalSubSnapshot{ID: store.FactoryLocalID, Name: "Factory", Symbol: "cpu", Status: account.Status, Quotas: account.Quotas})
-			break
+			cards = append([]UIMetricItem{card}, cards...)
 		}
 	}
-	for _, s := range local {
-		name := s.Name
-		factory := s.ID == store.FactoryLocalID
-		if factory {
-			name = "Factory"
+	for _, s := range st.LocalSubs {
+		if !opts.EnableLocalAutoDetect || s.ID == store.FactoryLocalID || !isLocalSubVisible(s) {
+			continue
 		}
-		items := serviceCards("local-"+s.ID, name, s.Symbol, s.Quotas, threshold, en, now)
-		if factory && len(items) > 0 {
-			items[0].Choices = factoryChoices(view.Accounts, view.Selected.ID, en)
-			items[0].State = activity.factoryAccountState(view.Selected.ID)
-		}
-		if mini && factory {
-			cards = append(items, cards...)
-		} else {
-			cards = append(cards, items...)
-		}
+		id := "local-" + s.ID
+		cards = append(cards, serviceCards(id, s.Name, s.Symbol, s.Quotas, threshold, en, now)...)
 		if numeric := extractNumericQuotas(s.Quotas); len(numeric) > 0 {
-			balances = append(balances, map[string]any{"id": "local-" + s.ID, "title": name, "systemImage": s.Symbol, "subtitle": tr(en, "本机订阅", "Local subscription"), "value": formatQuotaListLocalized(numeric, en)})
+			origin := tr(en, "本机订阅", "Local subscription")
+			if numeric[0].Scope == "seat" {
+				origin = tr(en, "企业个人额度", "Seat allowance")
+			}
+			balances = append(balances, map[string]any{"id": id, "title": s.Name, "systemImage": s.Symbol, "subtitle": origin, "value": formatQuotaListLocalized(numeric, en)})
 		}
 	}
 	for _, p := range st.Providers {
-		agg := AggregateProviderLocalized(p, en)
+		agg := liveProviderQuota(p, en)
 		periodic := serviceCards("api-"+p.ID, p.Name, "gauge.with.dots.needle.67percent", agg.CombinedQuotas, threshold, en, now)
 		numeric := extractNumericQuotas(agg.CombinedQuotas)
-		if agg.HasAttention && len(agg.CombinedQuotas) > 0 {
-			hasStale = true
-		}
 		isOpen := p.ID == expanded && !mini
 		toggle := serviceToggle(p, isOpen, en)
 		if len(periodic) > 0 {
@@ -250,15 +323,22 @@ func simpleServices(st store.State, opts Options, activity renderActivity, expan
 			}
 			cards = append(cards, periodic...)
 		}
-		if len(numeric) > 0 || len(periodic) == 0 {
-			info, _ := providerModelInfo(p, en)
-			value := formatQuotaListLocalized(numeric, en)
-			if len(numeric) == 0 {
-				value = agg.Summary
-				if value == "" || value == "—" {
-					value = tr(en, "暂无额度", "No reading")
+		// A configured endpoint with no measured allowance is still removable
+		// from the app. It has no reading to contribute to the menu or wallet.
+		if len(periodic) == 0 && len(numeric) == 0 {
+			if !mini {
+				info, _ := providerModelInfo(p, en)
+				row := map[string]any{"id": "api-" + p.ID, "title": p.Name, "systemImage": "key.horizontal", "subtitle": info, "action": toggle, "selected": isOpen}
+				services = append(services, row)
+				if isOpen {
+					services = append(services, serviceDetail(p, en))
 				}
 			}
+			continue
+		}
+		if len(numeric) > 0 {
+			info, _ := providerModelInfo(p, en)
+			value := formatQuotaListLocalized(numeric, en)
 			row := map[string]any{"id": "api-" + p.ID, "title": p.Name, "systemImage": "creditcard", "subtitle": info, "value": value}
 			if !mini {
 				row["action"] = toggle
@@ -270,22 +350,21 @@ func simpleServices(st store.State, opts Options, activity renderActivity, expan
 			}
 		}
 	}
-	if hasStale {
-		doc.Blocks = append(doc.Blocks, simpleNote("cached", tr(en, "部分额度未更新，显示上次读数。", "Some readings are from the last update."), "warning"))
-	}
-	if len(cards) == 0 && len(balances) == 0 {
+	if len(cards) == 0 && len(balances) == 0 && len(services) == 0 {
 		doc.Blocks = append(doc.Blocks, UIBlock{Type: "empty", ID: "no-accounts", Title: tr(en, "未发现本机订阅", "No local subscriptions found"), SystemImage: "key.horizontal", Message: "", Action: ptrAction(simpleAddAction(en))})
 		return doc
 	}
 	if !mini {
 		doc.HeaderActions = []UIAction{simpleAddAction(en)}
 	}
-	if mini && len(cards) > 0 && (len(cards)%2 == 1 || len(cards[0].Choices) > 0) {
-		span := 2
-		cards[0].Span = &span
-	}
 	for i := 0; len(cards) > 0; i++ {
 		n := min(12, len(cards))
+		if mini {
+			layoutPopoverCards(cards[:n])
+		} else if n == 4 {
+			// Two equal pairs keep related windows together instead of a 3+1 grid.
+			n = 2
+		}
 		title := ""
 		if !mini && i == 0 {
 			title = tr(en, "周期额度", "Periodic quotas")
@@ -296,14 +375,22 @@ func simpleServices(st store.State, opts Options, activity renderActivity, expan
 	if len(details) > 0 {
 		doc.Blocks = append(doc.Blocks, UIBlock{Type: "instrument", ID: "service-detail", Panel: map[string]any{"layout": "rows", "items": details}})
 	}
-	for i := 0; len(balances) > 0; i++ {
-		n := min(len(balances), 128)
-		panel := map[string]any{"layout": "rows", "items": balances[:n]}
-		if i == 0 {
-			panel["title"] = tr(en, "余额与积分", "Balances & credits")
+	for _, group := range []struct {
+		id, title string
+		rows      []map[string]any
+	}{
+		{"balances", tr(en, "余额与积分", "Balances & credits"), balances},
+		{"services", tr(en, "已添加服务", "Added services"), services},
+	} {
+		for i := 0; len(group.rows) > 0; i++ {
+			n := min(len(group.rows), 128)
+			panel := map[string]any{"layout": "rows", "items": group.rows[:n]}
+			if i == 0 {
+				panel["title"] = group.title
+			}
+			doc.Blocks = append(doc.Blocks, UIBlock{Type: "instrument", ID: fmt.Sprintf("%s-%d", group.id, i), Panel: panel})
+			group.rows = group.rows[n:]
 		}
-		doc.Blocks = append(doc.Blocks, UIBlock{Type: "instrument", ID: fmt.Sprintf("balances-%d", i), Panel: panel})
-		balances = balances[n:]
 	}
 	return doc
 }

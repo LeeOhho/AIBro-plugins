@@ -215,10 +215,15 @@ public enum AttendanceWifiSSIDMatcher {
             .replacingOccurrences(of: ";", with: "\n")
             .replacingOccurrences(of: ",", with: "\n")
 
+        return distinctNames(normalized.components(separatedBy:.newlines))
+    }
+
+    // Stored SSIDs are individual names. Punctuation inside a name is significant.
+    static func distinctNames(_ names: [String]) -> [String] {
         var result: [String] = []
         var seenLower: Set<String> = []
-        for segment in normalized.split(whereSeparator: \.isNewline) {
-            guard let clean = normalize(String(segment)) else { continue }
+        for segment in names {
+            guard let clean = normalize(segment) else { continue }
             if seenLower.insert(clean.lowercased()).inserted {
                 result.append(clean)
             }

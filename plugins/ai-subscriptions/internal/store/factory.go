@@ -26,21 +26,24 @@ type FactoryActiveSession struct {
 }
 
 type FactoryAccount struct {
-	ID              string          `json:"id"`
-	Label           string          `json:"label"`
-	Region          string          `json:"region"`
-	Identity        FactoryIdentity `json:"identity"`
-	Status          string          `json:"status"`
-	Quotas          []QuotaItem     `json:"quotas,omitempty"`
-	CheckedAt       string          `json:"checkedAt,omitempty"`
-	HistoryStandard []float64       `json:"historyStandard,omitempty"`
-	HistoryCore     []float64       `json:"historyCore,omitempty"`
-	HistoryAt       []string        `json:"historyAt,omitempty"`
-	HasLocalAuth    bool            `json:"hasLocalAuth,omitempty"`
-	AuthBlobSHA256  string          `json:"authBlobSha256,omitempty"`
+	ID       string          `json:"id"`
+	Label    string          `json:"label"`
+	Region   string          `json:"region"`
+	Identity FactoryIdentity `json:"identity"`
+	Status   string          `json:"status"`
+	// Fixed local outcome only. A spent grant stays retired until the snapshot changes.
+	Renewal         string      `json:"renewal,omitempty"`
+	Quotas          []QuotaItem `json:"quotas,omitempty"`
+	CheckedAt       string      `json:"checkedAt,omitempty"`
+	HistoryStandard []float64   `json:"historyStandard,omitempty"`
+	HistoryCore     []float64   `json:"historyCore,omitempty"`
+	HistoryAt       []string    `json:"historyAt,omitempty"`
+	HasLocalAuth    bool        `json:"hasLocalAuth,omitempty"`
+	AuthBlobSHA256  string      `json:"authBlobSha256,omitempty"`
 }
 
 type FactoryState struct {
+	ViewedPool        string                `json:"viewedPool,omitempty"`        // Display only. Empty selects Standard when available.
 	SchemaVersion     int                   `json:"schemaVersion,omitempty"`     // 2 = v1.9.0 pure login-snapshot mode
 	AutoImportedLocal bool                  `json:"autoImportedLocal,omitempty"` // true once local ~/.factory login was auto-imported
 	Selected          string                `json:"selected,omitempty"`

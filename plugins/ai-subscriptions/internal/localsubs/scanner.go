@@ -9,12 +9,12 @@ import (
 	"net/http"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"aibro.plugins/ai-subscriptions/internal/endpoint"
+	"aibro.plugins/ai-subscriptions/internal/reading"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
@@ -243,80 +243,8 @@ func doJSONRequest(ctx context.Context, client *http.Client, req *http.Request) 
 	return resp.StatusCode, body, nil
 }
 
-func clampPercent(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 100 {
-		return 100
-	}
-	return v
-}
-
-func parseFlexibleFloat(raw any) (float64, bool) {
-	switch v := raw.(type) {
-	case float64:
-		return v, true
-	case int:
-		return float64(v), true
-	case int64:
-		return float64(v), true
-	case json.Number:
-		f, err := v.Float64()
-		return f, err == nil
-	case string:
-		s := strings.TrimSpace(strings.ReplaceAll(v, ",", ""))
-		if s == "" {
-			return 0, false
-		}
-		f, err := strconv.ParseFloat(s, 64)
-		return f, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func parseFlexibleTimeISO(raw any) string {
-	switch v := raw.(type) {
-	case string:
-		s := strings.TrimSpace(v)
-		if s == "" {
-			return ""
-		}
-		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			return t.UTC().Format(time.RFC3339)
-		}
-		if t, err := time.Parse(time.RFC3339, s); err == nil {
-			return t.UTC().Format(time.RFC3339)
-		}
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
-			return epochToRFC3339(n)
-		}
-	case float64:
-		if v > 0 {
-			return epochToRFC3339(int64(v))
-		}
-	case int64:
-		if v > 0 {
-			return epochToRFC3339(v)
-		}
-	case json.Number:
-		if n, err := v.Int64(); err == nil && n > 0 {
-			return epochToRFC3339(n)
-		}
-	}
-	return ""
-}
-
-func epochToRFC3339(v int64) string {
-	if v <= 0 {
-		return ""
-	}
-	if v > 1_000_000_000_000 {
-		return time.UnixMilli(v).UTC().Format(time.RFC3339)
-	}
-	return time.Unix(v, 0).UTC().Format(time.RFC3339)
-}
+func parseFlexibleFloat(raw any) (float64, bool) { return reading.Number(raw) }
+func parseFlexibleTimeISO(raw any) string        { return reading.Timestamp(raw) }
 
 func sortQuotasCanonical(items []store.QuotaItem) []store.QuotaItem {
 	rankWindow := func(w string) int {
@@ -349,17 +277,25 @@ func sortQuotasCanonical(items []store.QuotaItem) []store.QuotaItem {
 	return items
 }
 
-func windowFromSpanSeconds(spanSec int64) string {
-	switch {
-	case spanSec <= 0:
-		return "overall"
-	case spanSec <= 6*3600:
-		return "fiveHour"
-	case spanSec <= 36*3600:
-		return "daily"
-	case spanSec <= 10*24*3600:
-		return "sevenDay"
-	default:
-		return "monthly"
+// Only unwrap successful vendor replies. A failed response can still carry
+// a partially populated payload.
+func localUsageObject(body []byte) map[string]any {
+	var row map[string]any
+	if json.Unmarshal(body, &row) != nil {
+		return nil
 	}
+	for i := 0; i < 2; i++ {
+		if row["success"] == false || row["ok"] == false || row["error"] != nil && row["error"] != false && row["error"] != "" {
+			return nil
+		}
+		if code, ok := reading.Number(row["code"]); ok && code != 0 && code != 200 {
+			return nil
+		}
+		nested, ok := row["data"].(map[string]any)
+		if !ok || i != 0 {
+			break
+		}
+		row = nested
+	}
+	return row
 }

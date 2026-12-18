@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.7.0"
+    public static let pluginVersion = "2.7.1"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")
@@ -2604,7 +2604,13 @@ public enum AttendancePresenter {
 
         let secondaryValue: String
         if let rec = day.record, !rec.isEmpty {
-            secondaryValue = punchRangeText(rec, locale: locale)
+            if compactPopover, rec.clockInMinutes == nil, let end = rec.clockOutMinutes {
+                secondaryValue = locale.t("末卡 ","Out ") + AttendanceTime.formatClockMinutes(end,locale:locale)
+            } else if compactPopover, rec.clockOutMinutes == nil, let first = rec.clockInMinutes {
+                secondaryValue = locale.t("首卡 ","In ") + AttendanceTime.formatClockMinutes(first,locale:locale)
+            } else {
+                secondaryValue = punchRangeText(rec, locale: locale)
+            }
         } else {
             secondaryValue = "—"
         }
@@ -3320,6 +3326,24 @@ enum WorkPage: String, Sendable { case attendance, month, keyboard, wifi }
 extension AttendancePresenter {
     private typealias Wire = [String: Any]
 
+    private static func officeWifiRow(_ wifi: AttendanceWifiScopeState, locale l: AttendanceLocale) -> Wire {
+        let t = l.t
+        let names = wifi.companySSIDs
+        let value = names.isEmpty ? (wifi.hardware.currentSSID ?? "") : names.joined(separator:"\n")
+        let field: Wire = ["kind":"multiline","key":"companySSIDs","required":true,
+                           "label":t("Wi-Fi 名称（每行一个）","Wi-Fi names (one per line)"),"defaultValue":value]
+        var form: Wire = ["title":t("公司 Wi-Fi","Office Wi-Fi"),
+            "subtitle":t("仅在这些网络下统计在司亮屏和补卡。","Only screen time on these networks counts toward office time and missed punches."),
+            "fields":[field],"submitTitle":t("保存","Save")]
+        if !names.isEmpty {
+            form["removal"] = ["id":"unlock-office-wifi","title":t("解除锁定","Unlock")]
+        }
+        let edit: Wire = ["id":"lock-office-wifi","style":"secondary","form":form,
+                          "title":names.isEmpty ? t("锁定","Lock") : t("修改","Edit")]
+        return ["id":"office","title":t("公司 Wi-Fi","Office Wi-Fi"),"systemImage":"wifi",
+                "subtitle":names.isEmpty ? t("未锁定","Unlocked") : formatCompanySSIDSummary(names,locale:l),"actions":[edit]]
+    }
+
     private static func wifiPlanAction(_ rule: WifiScheduleRule?, store: AttendanceStore,
                                        wifi: AttendanceWifiScopeState, locale l: AttendanceLocale) -> Wire {
         let t = l.t
@@ -3380,6 +3404,124 @@ extension AttendancePresenter {
                 "style":"quiet", "form":form, "payload":payload]
     }
 
+    private static func dailyActivity(_ summary: MonthlyAttendanceSummary, store: AttendanceStore,
+                                      wifi: AttendanceWifiScopeState, locale l: AttendanceLocale) -> Wire {
+        let t = l.t
+        let today = summary.today
+        let calendar = store.calendar
+        var screen: Wire = ["id":"screen", "title":wifi.isRestricted ? t("在司亮屏","Office screen") : t("今日亮屏","Screen time"),
+                            "value":"—"]
+        if let sample = today.screen, sample.totalSeconds > 0 {
+            let first = AttendanceTime.formatClockDate(sample.firstOnDate, calendar:calendar)
+            let last = AttendanceTime.formatClockDate(sample.lastOnDate, calendar:calendar)
+            screen["value"] = AttendanceTime.formatDuration(minutes:sample.totalMinutes)
+            screen["subtitle"] = t("首 \(first) · 末 \(last)", "\(first) – \(last)")
+        } else if wifi.isRestricted, case .notMatched = wifi.matchStatus {
+            screen["subtitle"] = t("未连公司 Wi-Fi", "Outside office")
+        }
+        var keys: Wire = ["id":"keys","title":t("今日敲击","Keystrokes today"),"value":"—"]
+        var panel: Wire = ["layout":"readings"]
+        if store.countsKeys {
+            if let count = today.keystrokes {
+                keys["value"] = AttendanceTime.formatCount(count)
+                if !l.isEnglish { keys["unit"] = "次" }
+            }
+            if summary.totalKeystrokes > 0 {
+                let total = AttendanceTime.formatCount(summary.totalKeystrokes)
+                keys["subtitle"] = t("本月 \(total) 次", "\(total) this month")
+            }
+        } else {
+            keys["value"] = t("未开启","Off")
+            panel["actions"] = [["id":"work-count-keys", "title":t("开启敲击计数","Start counting keystrokes"),
+                                 "style":"secondary", "payload":["enabled":true]]]
+        }
+        panel["items"] = [keys, screen]
+        return ["type":"instrument","id":"today-activity","panel":panel]
+    }
+
+    private static func wifiOverview(store: AttendanceStore, wifi: AttendanceWifiScopeState,
+                                     locale l: AttendanceLocale, now: Date) -> Wire? {
+        let t = l.t
+        let schedule = store.wifiSchedule
+        guard !schedule.rules.isEmpty || wifi.isRestricted else { return nil }
+        var row: Wire = ["id":"wifi","systemImage":"wifi",
+            "action":["id":"work-tab-wifi","title":"Wi-Fi","style":"quiet","openInWindow":true]]
+        if schedule.rules.isEmpty {
+            row["title"] = t("公司 Wi-Fi", "Office Wi-Fi")
+            row["subtitle"] = formatCompanySSIDSummary(wifi.companySSIDs,locale:l)
+            if case .matched = wifi.matchStatus { row["value"] = t("已连接","Connected") }
+            if case .notMatched = wifi.matchStatus { row["value"] = t("未连接","Disconnected") }
+            return row
+        }
+        let snapshot = store.scheduleSnapshot(hardware:wifi.hardware,now:now,locale:l)
+        row["title"] = t("Wi-Fi 定时","Wi-Fi schedule")
+        if schedule.globalPaused || snapshot.enabledRuleCount == 0 {
+            row["value"] = schedule.globalPaused ? t("已暂停","Paused") : t("已关闭","Off")
+        } else if snapshot.isTodaySkipped {
+            row["value"] = t("今日跳过","Skipped today")
+        } else if let next = snapshot.nextEvent {
+            let day = ScheduleTime.relativeDayLabel(for:next.scheduledAt,now:now,locale:l,calendar:store.calendar)
+            let off = next.action == .turnOff
+            row["title"] = off ? t("定时断开 Wi-Fi","Disconnect Wi-Fi") : t("定时开启 Wi-Fi","Turn on Wi-Fi")
+            let network = schedule.rules.first { $0.id == next.ruleID }?.networkName
+            let scope = network ?? (snapshot.effectiveAllowedSSIDs.isEmpty ? nil : formatCompanySSIDSummary(snapshot.effectiveAllowedSSIDs,locale:l))
+            row["subtitle"] = off ? [day,scope].compactMap { $0 }.joined(separator:" · ") : day
+            row["value"] = AttendanceTime.formatClockDate(next.scheduledAt, calendar:store.calendar)
+        } else {
+            row["value"] = t("今日无计划","None today")
+        }
+        return row
+    }
+
+    private static func hourlyActivity(on date: String, store: AttendanceStore, locale l: AttendanceLocale) -> Wire? {
+        guard store.countsKeys else { return nil }
+        let hours = store.hours(on: date)
+        guard let peak = hours.compactMap({ $0 }).max(), peak > 0 else { return nil }
+        // A restart can recover a daily total without reconstructing individual hours.
+        // Preserve the time axis without inventing zero readings for unknown slots.
+        let items = hours.enumerated().map { index, count -> Wire in
+            let slot = String(format: "%02d", index)
+            var bar: Wire = ["id":slot, "label":slot, "tone":"neutral", "fraction":0.0, "valueText":"—"]
+            if let count {
+                bar["value"] = count
+                bar["valueText"] = AttendanceTime.formatCount(count) + l.t(" 次", "")
+                bar["fraction"] = Double(count) / Double(peak)
+                if count == peak { bar["tone"] = "accent" }
+            }
+            return bar
+        }
+        let visual: Wire = ["barStyle":"skyline", "showGrid":false, "showBenchmark":false, "interactiveProbe":true]
+        return ["type":"bars", "id":"hourly-keys", "title":l.t("分时敲击", "Keystrokes by hour"),
+                "visual":visual, "items":items]
+    }
+
+    private static func recentWork(_ summary: MonthlyAttendanceSummary, store: AttendanceStore,
+                                   locale l: AttendanceLocale, now: Date) -> Wire? {
+        let overnight = summary.activeOvernight?.dateKey
+        func isRecent(_ day: DayAttendanceSnapshot) -> Bool {
+            day.date < now && !day.isToday && day.dateKey != overnight &&
+                (day.record?.isEmpty == false || day.screen != nil || (store.countsKeys && (day.keystrokes ?? 0) > 0))
+        }
+        var recent = Array(summary.listDays.lazy.filter(isRecent).prefix(2))
+        let calendar = store.calendar
+        // At the month boundary use the preceding days without loading another monthly report.
+        if recent.count < 2 {
+            for n in 1...14 where recent.count < 2 {
+                guard let date = calendar.date(byAdding:.day,value:-n,to:now),
+                      YearMonth(date:date,calendar:calendar) != summary.month,
+                      let day = store.daySnapshot(for:AttendanceTime.dateKey(for:date,calendar:calendar),now:now),
+                      isRecent(day) else { continue }
+                recent.append(day)
+            }
+        }
+        guard !recent.isEmpty else { return nil }
+        let rows = recent.map { dayRow($0,isOfficeWifiScoped:summary.isOfficeWifiScoped,maxDurationMinutes:0,
+            isRecentlyFilled:false,capabilities:.v28,locale:l,calendar:calendar,includeEditAction:false,
+            allowWash:false,compactPopover:true,showKeystrokes:store.countsKeys) }
+        return ["type":"list","id":"attendance-popover-recent","title":l.t("近期记录","Recent"),
+                "layout":"compact","rows":rows]
+    }
+
     /// All measurements are projections of the same store as the monthly detail,
     /// including the first/last-punch rule and the office Wi-Fi boundary.
     static func workDocument(_ summary: MonthlyAttendanceSummary, store: AttendanceStore, wifi: AttendanceWifiScopeState,
@@ -3418,7 +3560,7 @@ extension AttendancePresenter {
             let first = record?.clockInMinutes.map { AttendanceTime.formatClockMinutes($0,locale:l) }
             let end = record?.clockOutMinutes.map { AttendanceTime.formatClockMinutes($0,locale:l) }
             let stamp: String
-            if let end { stamp = (first ?? "—") + " – " + end }
+            if let end { stamp = (first.map { $0 + " – " } ?? t("末卡 ","Out ")) + end }
             else if let first { stamp = (overnight == nil ? t("首卡 ","First ") : t("昨日 ","Yesterday ")) + first }
             else { stamp = t("未打卡","Not clocked in") }
             var live: Wire = ["id":"today","title":overnight == nil ? t("今日工时","Today") : t("本次工时","This shift"),
@@ -3442,7 +3584,13 @@ extension AttendancePresenter {
                     "subtitle":t("\(count) 天",count == 1 ? "1 day" : "\(count) days"),
                     "value":AttendanceTime.formatDuration(minutes:summary.totalWorkMinutes),
                     "action":["id":"show-current-month","title":t("月报","Monthly"),"style":"quiet","openInWindow":true]]
-                add("rows","quick-work",[month])
+                blocks.append(dailyActivity(summary,store:store,wifi:wifi,locale:l))
+                var links = [Wire]()
+                if let wifiRow = wifiOverview(store:store,wifi:wifi,locale:l,now:now) { links.append(wifiRow) }
+                links.append(month)
+                add("rows","quick-work",links)
+                if let recent = recentWork(summary,store:store,locale:l,now:now) { blocks.append(recent) }
+                if let hourly = hourlyActivity(on:today.dateKey,store:store,locale:l) { blocks.append(hourly) }
             } else {
                 let cells = days.map { day, missing -> Wire in
                     let d = calendar.dateComponents([.year,.month,.day], from:day.date)
@@ -3558,6 +3706,7 @@ extension AttendancePresenter {
             } else {
                 add("rows","wifi-plans",rows,actions:[create])
             }
+            add("rows","wifi-office",[officeWifiRow(wifi,locale:l)])
         }
         if let banner, !compact || banner.actionID == "undo-auto-fill" || banner.actionID == "undo-record" || banner.tone == "warning" {
             blocks.insert(["type":"callout","id":"notice","title":banner.title,"message":banner.message,"tone":banner.tone,

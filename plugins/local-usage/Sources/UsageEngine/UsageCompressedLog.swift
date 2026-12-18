@@ -1,13 +1,12 @@
 import AIBroDomain
-import Darwin
+import libzstd
 import Foundation
 
 extension UsageMonitor {
     func collectCompressedLog(_ file: URL, source: UsageSource) throws -> UsageReadBatch {
         guard source == .dsh else { throw UsageReadError.incompatible }
         let fingerprint = try usageFingerprint(file)
-        // v3：只为「速度明细一次性补齐」的重放碰撞换键；行内幂等，既有计量不落第二份。
-        let key = usageHash("compressed-v3|" + source.rawValue + file.path)
+        let key = usageCursorID(file, source: source)
         var cursor = try database.readCursor(key) ?? UsageLogCursor()
         if cursor.signature == fingerprint, cursor.offset == 0 { return UsageReadBatch(incomplete: cursor.incomplete) }
         if cursor.boundaryHash != fingerprint {
@@ -16,9 +15,9 @@ extension UsageMonitor {
             cursor.generation = UUID().uuidString
             cursor.session = UsageSourcePaths.sessionIdentity(file, source: source)
         }
-        // Once decompressed into memory (<= 32 MiB hard bound), decode the entire buffer in one pass
-        // instead of discarding the decompressed bytes after 8 MiB and re-spawning zstd repeatedly.
-        let data = try UsageZstandard.decode(file)
+        var data = try UsageZstandard.decode(file)
+        // The verified end of a complete frame closes the last record even without LF.
+        if !data.isEmpty && data.last != 10 { data.append(10) }
         guard cursor.offset <= data.count else { throw UsageReadError.incompatible }
         let start = Int(cursor.offset)
         let slice = start == 0 ? data : data.subdata(in: start..<data.count)
@@ -34,48 +33,45 @@ extension UsageMonitor {
     }
 }
 
-/// Explicitly enabled DSH only. No shell, PTY, network, output files, or Node runtime.
+/// Decode only the bounded usage file opened by the collector. No shell, helper or output file.
 enum UsageZstandard {
     static func decode(_ file: URL) throws -> Data {
-        try UsageDatabase.checkPath(file)
-        guard let executable = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"]
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { throw UsageReadError.compression }
         let input = try UsageDatabase.inputHandle(file)
         defer { try? input.close() }
-        let pipe = Pipe(), process = Process()
-        process.executableURL = URL(fileURLWithPath: executable).resolvingSymlinksInPath()
-        process.arguments = ["--decompress", "--stdout", "--quiet"]
-        process.environment = ["PATH": "/usr/bin:/bin", "LC_ALL": "C"]
-        process.standardInput = input
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        try pipe.fileHandleForWriting.close()
-        let descriptor = pipe.fileHandleForReading.fileDescriptor
-        _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
-        defer {
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            process.waitUntilExit()
-            try? pipe.fileHandleForReading.close()
+        guard let stream = ZSTD_createDStream() else { throw UsageReadError.budget }
+        defer { ZSTD_freeDStream(stream) }
+        guard ZSTD_isError(ZSTD_initDStream(stream)) == 0,
+              ZSTD_isError(ZSTD_DCtx_setParameter(stream, ZSTD_d_windowLogMax, 25)) == 0 else {
+            throw UsageReadError.incompatible
         }
+
         let deadline = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
-        var output = Data(), buffer = [UInt8](repeating: 0, count: 65_536)
-        while true {
-            try Task.checkCancellation()
-            guard DispatchTime.now().uptimeNanoseconds < deadline else { throw UsageReadError.budget }
-            let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
-            if count == 0 { break }
-            if count > 0 {
-                guard output.count + count <= 32 * 1_024 * 1_024 else { throw UsageReadError.budget }
-                output.append(contentsOf: buffer.prefix(count))
-            } else {
-                guard errno == EAGAIN || errno == EINTR else { throw UsageReadError.incompatible }
-                var event = pollfd(fd: descriptor, events: Int16(POLLIN | POLLHUP), revents: 0)
-                _ = poll(&event, 1, 20)
+        let limit = 32 * 1024 * 1024
+        var result = Data()
+        var buffer = [UInt8](repeating:0, count:65_536)
+        var remaining = 1
+        while let chunk = try input.read(upToCount:65_536), !chunk.isEmpty {
+            try chunk.withUnsafeBytes { bytes in
+                var source = ZSTD_inBuffer(src:bytes.baseAddress, size:bytes.count, pos:0)
+                repeat {
+                    try Task.checkCancellation()
+                    guard DispatchTime.now().uptimeNanoseconds < deadline else { throw UsageReadError.budget }
+                    let previous = source.pos
+                    let produced = try buffer.withUnsafeMutableBytes { output in
+                        var target = ZSTD_outBuffer(dst:output.baseAddress, size:output.count, pos:0)
+                        remaining = ZSTD_decompressStream(stream, &target, &source)
+                        guard ZSTD_isError(remaining) == 0, target.pos > 0 || source.pos > previous || source.pos == source.size else {
+                            throw UsageReadError.incompatible
+                        }
+                        guard result.count + target.pos <= limit else { throw UsageReadError.budget }
+                        result.append(output.bindMemory(to:UInt8.self).baseAddress!, count:target.pos)
+                        return target.pos
+                    }
+                    if source.pos == source.size && (remaining == 0 || produced < buffer.count) { break }
+                } while true
             }
         }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw UsageReadError.incompatible }
-        return output
+        guard remaining == 0 else { throw UsageReadError.incompatible }
+        return result
     }
 }

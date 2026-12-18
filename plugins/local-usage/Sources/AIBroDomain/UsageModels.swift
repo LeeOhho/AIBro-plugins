@@ -36,7 +36,7 @@ public enum UsageSource: String, Codable, CaseIterable, Sendable, Identifiable {
         case .amp: ".local/share/amp/threads 的用量账本"
         case .alma: "Application Support/alma/chat_threads.db 的用量账本"
         case .droid: ".factory/sessions 的时间与累计用量"
-        case .dsh: ".dsh/sessions 的 JSONL/Zstandard 用量日志；压缩记录需要本机 zstd"
+        case .dsh: ".dsh/sessions 的 JSONL/Zstandard 用量日志"
         case .trae: "Library/Caches/trae-cli/sessions 的遥测用量，不包含 Trae IDE"
         case .hermes: ".hermes 默认及 profiles 的 state.db 用量字段"
         case .mcode: ".minimax/v2/sqlite/runtime-state.sqlite 的 Token 账本"

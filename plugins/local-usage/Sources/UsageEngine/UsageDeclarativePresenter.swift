@@ -35,6 +35,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
     public var supportsHeatmap: Bool
     public var supportsInspector: Bool
     public var supportsMirrorTrace: Bool
+    public var supportsCompactHierarchy: Bool
 
     public init(
         supportsBarsBlock: Bool = true,
@@ -45,7 +46,8 @@ public struct UsageHostCapabilities: Equatable, Sendable {
         supportsFiveColumnComposition: Bool = true,
         supportsHeatmap: Bool = true,
         supportsInspector: Bool = false,
-        supportsMirrorTrace: Bool = true
+        supportsMirrorTrace: Bool = true,
+        supportsCompactHierarchy: Bool = false
     ) {
         self.supportsBarsBlock = supportsBarsBlock
         self.supportsRowIndent = supportsRowIndent
@@ -56,6 +58,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
         self.supportsHeatmap = supportsHeatmap
         self.supportsInspector = supportsInspector
         self.supportsMirrorTrace = supportsMirrorTrace
+        self.supportsCompactHierarchy = supportsCompactHierarchy
     }
 
     public static let v28Full = UsageHostCapabilities()
@@ -82,7 +85,8 @@ public struct UsageHostCapabilities: Equatable, Sendable {
                 && UsageDeclarativePresenter.isHostVersionAtLeast(hostVersion, major: 2, minor: 8, patch: 1),
             supportsHeatmap: hostCapabilities.contains("ui.heatmap"),
             supportsInspector: hostCapabilities.contains("ui.instrument"),
-            supportsMirrorTrace: hostCapabilities.contains("ui.mirrorTrace")
+            supportsMirrorTrace: hostCapabilities.contains("ui.mirrorTrace"),
+            supportsCompactHierarchy: hostCapabilities.contains("ui.linkedProbe.compactHierarchy")
         )
     }
 }
@@ -119,7 +123,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.6.0"
+    public static let pluginVersion = "1.6.2"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -1178,7 +1182,9 @@ public enum UsageDeclarativePresenter {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let total = summary.totalTokens.total
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
-        if supportsTimeline, let probe = summary.probe { return timeline(probe, summary, locale, compact: true) }
+        if supportsTimeline, let probe = summary.probe {
+            return timeline(probe, summary, locale, compact: true, hierarchy: capabilities.supportsCompactHierarchy)
+        }
         let effectiveIndent = supportsRowIndent && capabilities.supportsRowIndent
         var blocks: [[String: Any]] = []
 
@@ -1449,18 +1455,21 @@ public enum UsageDeclarativePresenter {
 
     private static func timeline(
         _ probe: UsageProbeData, _ summary: UsageDashboardSummary,
-        _ locale: String, compact: Bool
+        _ locale: String, compact: Bool, hierarchy: Bool = false
     ) -> [String: Any] {
         var blocks: [[String: Any]] = []
         if compact { blocks.append(menuPeriods(summary, locale: locale)) }
-        if !summary.incompleteSources.isEmpty {
-            blocks.append(["type": "callout", "id": "coverage", "tone": "warning", "message": "",
-                           "title": t("部分记录暂不可用，统计可能不全。", "Some records are unavailable. Totals may be incomplete.", locale: locale)])
-        } else if summary.totalTokens.total == 0 && !summary.pendingSources.isEmpty {
+        // Source health spans all history. It cannot qualify a particular time range.
+        if summary.totalTokens.total == 0 && !summary.pendingSources.isEmpty {
             blocks.append(["type": "callout", "id": "loading", "tone": "neutral", "message": "",
                            "title": t("正在读取用量…", "Reading usage…", locale: locale)])
         }
-        blocks.append(["type": "linkedProbe", "id": "usage-timeline", "probe": probe.payload(summary, locale: locale)])
+        var payload = probe.payload(summary, locale: locale)
+        if compact && hierarchy {
+            payload["compactHierarchy"] = true
+            payload["breakdownTitle"] = t("AGENT / 模型", "AGENT / MODEL", locale: locale)
+        }
+        blocks.append(["type": "linkedProbe", "id": "usage-timeline", "probe": payload])
         var document: [String: Any] = ["title": t("AI 用量", "AI Usage", locale: locale), "blocks": blocks]
         if !compact { document["refreshedAt"] = formatISO8601UTC(summary.generatedAt) }
         return document

@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"aibro.plugins/ai-subscriptions/internal/reading"
 )
 
 const (
@@ -568,17 +570,17 @@ func ProjectQuota(result map[string]any, email string, now time.Time) *AccountPa
 		}
 		windowMap, ok := raw.(map[string]any)
 		if !ok {
-			return nil
+			continue
 		}
 		win, remaining, ok := parseQuotaWindow(windowMap)
 		if !ok {
-			return nil
+			continue
 		}
 		if existing, exists := windows[win]; exists && existing != remaining {
 			return nil
 		}
 		windows[win] = remaining
-		if ts, ok := parseResetTimestamp(windowMap["resetsAt"]); ok {
+		if ts, ok := reading.Time(windowMap["resetsAt"]); ok {
 			resetDates[win] = ts
 		}
 	}
@@ -586,7 +588,7 @@ func ProjectQuota(result map[string]any, email string, now time.Time) *AccountPa
 		return nil
 	}
 
-	order := []QuotaWindow{WindowFiveHour, WindowSevenDay}
+	order := []QuotaWindow{WindowFiveHour, WindowSevenDay, WindowMonthly}
 	quota := make([]QuotaMetric, 0, len(windows))
 	for _, w := range order {
 		if amount, ok := windows[w]; ok {
@@ -633,7 +635,7 @@ func preferredRateLimits(result map[string]any) map[string]any {
 		}
 	}
 	if rlMap, ok := result["rateLimits"].(map[string]any); ok {
-		if containsQuotaWindow(rlMap) {
+		if id, _ := normalizedString(rlMap["limitId"]); (id == "" || isCodexLimit(id)) && containsQuotaWindow(rlMap) {
 			return rlMap
 		}
 		for _, k := range sortedKeys(rlMap) {
@@ -682,9 +684,9 @@ func containsQuotaWindow(m map[string]any) bool {
 }
 
 func parseQuotaWindow(m map[string]any) (QuotaWindow, float64, bool) {
-	remaining, hasRemaining := parsePercentage(m["remainingPercent"])
-	used, hasUsed := parsePercentage(m["usedPercent"])
-	if hasRemaining && hasUsed && remaining != 100-used {
+	remaining, hasRemaining := reading.Percent(m["remainingPercent"])
+	used, hasUsed := reading.Percent(m["usedPercent"])
+	if (m["remainingPercent"] != nil && !hasRemaining) || (m["usedPercent"] != nil && !hasUsed) || (hasRemaining && hasUsed && math.Abs(remaining+used-100) > 1e-7) {
 		return "", 0, false
 	}
 	var resolved float64
@@ -704,7 +706,12 @@ func parseQuotaWindow(m map[string]any) (QuotaWindow, float64, bool) {
 	seen := make(map[int]struct{})
 	var duration int
 	for _, k := range durationKeys {
-		if val, ok := parsePositiveInt(m[k]); ok {
+		if m[k] == nil {
+			continue
+		}
+		if val, ok := parsePositiveInt(m[k]); !ok {
+			return "", 0, false
+		} else {
 			seen[val] = struct{}{}
 			duration = val
 		}
@@ -712,45 +719,15 @@ func parseQuotaWindow(m map[string]any) (QuotaWindow, float64, bool) {
 	if len(seen) != 1 {
 		return "", 0, false
 	}
-	switch duration {
-	case 300:
-		return WindowFiveHour, resolved, true
-	case 10_080:
-		return WindowSevenDay, resolved, true
+	if duration > 31*24*60 {
+		return "", 0, false
+	}
+	switch w := QuotaWindow(reading.Window(int64(duration) * 60)); w {
+	case WindowFiveHour, WindowSevenDay, WindowMonthly:
+		return w, resolved, true
 	default:
 		return "", 0, false
 	}
-}
-
-func parsePercentage(raw any) (float64, bool) {
-	var num float64
-	switch v := raw.(type) {
-	case json.Number:
-		f, err := v.Float64()
-		if err != nil {
-			return 0, false
-		}
-		num = f
-	case float64:
-		num = v
-	case int:
-		num = float64(v)
-	case int64:
-		num = float64(v)
-	case string:
-		trimmed := strings.Trim(v, "%")
-		f, err := strconv.ParseFloat(strings.TrimSpace(trimmed), 64)
-		if err != nil {
-			return 0, false
-		}
-		num = f
-	default:
-		return 0, false
-	}
-	if math.IsNaN(num) || math.IsInf(num, 0) || num < 0 || num > 100 {
-		return 0, false
-	}
-	return math.Round(num), true
 }
 
 func parsePositiveInt(raw any) (int, bool) {
@@ -787,33 +764,6 @@ func parsePositiveInt(raw any) (int, bool) {
 	}
 }
 
-func parseResetTimestamp(raw any) (time.Time, bool) {
-	var num float64
-	switch v := raw.(type) {
-	case bool:
-		return time.Time{}, false
-	case json.Number:
-		f, err := v.Float64()
-		if err != nil {
-			return time.Time{}, false
-		}
-		num = f
-	case float64:
-		num = v
-	case int64:
-		num = float64(v)
-	case int:
-		num = float64(v)
-	default:
-		return time.Time{}, false
-	}
-	if math.IsNaN(num) || math.IsInf(num, 0) || num <= 0 || num >= 32_503_680_000 {
-		return time.Time{}, false
-	}
-	sec := int64(num)
-	return time.Unix(sec, 0).UTC(), true
-}
-
 func normalizedString(raw any) (string, bool) {
 	s, ok := raw.(string)
 	if !ok {
@@ -828,7 +778,7 @@ func normalizedString(raw any) (string, bool) {
 
 func isCodexLimit(value string) bool {
 	lower := strings.ToLower(value)
-	return lower == "codex" || strings.HasPrefix(lower, "codex_") || strings.HasPrefix(lower, "codex-")
+	return lower == "codex" || lower == "codex_default" || lower == "codex-default"
 }
 
 func extractPlanType(m map[string]any) string {

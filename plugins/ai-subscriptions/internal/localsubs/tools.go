@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"aibro.plugins/ai-subscriptions/internal/reading"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
@@ -38,7 +39,7 @@ func (p *DroidProber) Probe(ctx context.Context, env Env) store.LocalSubSnapshot
 	if p.BaseURLOverride != "" {
 		baseURL = p.BaseURLOverride
 	}
-	client := FactoryClient{Client: env.httpClient(), base: baseURL, org: orgID}
+	client := FactoryClient{Client: env.httpClient(), base: baseURL, org: orgID, Now: env.now}
 	quotas, status := client.Limits(ctx, token, "")
 	if status != "available" {
 		return absentSnapshot(p)
@@ -98,8 +99,13 @@ func loadDroidNonKeychainAuth(env Env) (token, orgID, baseURL string, ok bool) {
 				continue
 			}
 		}
-		org := firstNonEmptyString(doc, "activeOrganizationId", "organizationId", "org_id")
-		if region := strings.ToLower(firstNonEmptyString(doc, "region", "dataRegion")); region == "eu" {
+		org := firstNonEmptyString(doc, "active_organization_id", "activeOrganizationId", "organizationId", "org_id")
+		who, _ := doc["whoami"].(map[string]any)
+		region := firstNonEmptyString(who, "inferenceRegion")
+		if region == "" {
+			region = firstNonEmptyString(doc, "inferenceRegion", "region", "dataRegion")
+		}
+		if strings.EqualFold(region, "eu") {
 			baseURL = "https://api.eu.factory.ai"
 		}
 		return tok, org, baseURL, true
@@ -207,40 +213,21 @@ func loadGrokLocalAuth(env Env) (string, bool) {
 }
 
 func parseGrokBilling(body []byte) []store.QuotaItem {
-	var raw struct {
-		Config *struct {
-			CreditUsagePercent *float64 `json:"creditUsagePercent"`
-			BillingPeriodEnd   string   `json:"billingPeriodEnd"`
-			CurrentPeriod      *struct {
-				Type string `json:"type"`
-				End  string `json:"end"`
-			} `json:"currentPeriod"`
-		} `json:"config"`
-	}
-	if json.Unmarshal(body, &raw) != nil || raw.Config == nil || raw.Config.CreditUsagePercent == nil {
+	cfg, _ := localUsageObject(body)["config"].(map[string]any)
+	used, ok := reading.Percent(cfg["creditUsagePercent"])
+	if !ok {
 		return nil
 	}
-	win := "sevenDay"
-	end := raw.Config.BillingPeriodEnd
-	if raw.Config.CurrentPeriod != nil {
-		if raw.Config.CurrentPeriod.End != "" {
-			end = raw.Config.CurrentPeriod.End
-		}
-		switch strings.TrimPrefix(strings.ToUpper(raw.Config.CurrentPeriod.Type), "USAGE_PERIOD_TYPE_") {
-		case "DAILY":
-			win = "daily"
-		case "WEEKLY":
-			win = "sevenDay"
-		case "MONTHLY":
-			win = "monthly"
-		}
+	period, _ := cfg["currentPeriod"].(map[string]any)
+	kind := strings.TrimPrefix(strings.ToUpper(firstNonEmptyString(period, "type")), "USAGE_PERIOD_TYPE_")
+	w := map[string]string{"DAILY": "daily", "WEEKLY": "sevenDay", "MONTHLY": "monthly"}[kind]
+	var reset string
+	if w == "" {
+		w = "overall"
+	} else {
+		reset = reading.Timestamp(period["end"])
 	}
-	return []store.QuotaItem{{
-		Kind:    store.QuotaKindPercent,
-		Window:  win,
-		Amount:  clampPercent(100.0 - *raw.Config.CreditUsagePercent),
-		ResetAt: parseFlexibleTimeISO(end),
-	}}
+	return []store.QuotaItem{{Kind: store.QuotaKindPercent, Window: w, Amount: 100 - used, ResetAt: reset}}
 }
 
 // MARK: - WorkBuddy (Read-Only Plain .info / Plugin OAuth -> /billing/meter/get-user-resource-summary)
@@ -323,7 +310,7 @@ func (p *WorkBuddyProber) fetchSummary(ctx context.Context, env Env, endpoint st
 	if err != nil || status < 200 || status >= 300 {
 		return nil
 	}
-	return parseWorkBuddySummary(body)
+	return workBuddySummaryAt(body, env.now())
 }
 
 func (p *WorkBuddyProber) fetchEnterpriseUsage(ctx context.Context, env Env, endpoint string, cand workBuddyAuthCandidate) []store.QuotaItem {
@@ -527,98 +514,75 @@ func isExpiredTimestamp(v any, nowMs int64) bool {
 	return expMs <= nowMs
 }
 
-type workBuddyPackageItem struct {
-	CycleTotalCapacity  any `json:"CycleTotalCapacity"`
-	CycleRemainCapacity any `json:"CycleRemainCapacity"`
-	CycleUsedCapacity   any `json:"CycleUsedCapacity"`
-}
-
 func parseWorkBuddySummary(body []byte) []store.QuotaItem {
-	var raw struct {
-		Data *struct {
-			Packages     []workBuddyPackageItem `json:"Packages"`
-			CreditGroups []workBuddyPackageItem `json:"CreditGroups"`
-		} `json:"data"`
-		Packages     []workBuddyPackageItem `json:"Packages"`
-		CreditGroups []workBuddyPackageItem `json:"CreditGroups"`
-	}
-	if json.Unmarshal(body, &raw) != nil {
-		return nil
-	}
-	pkgs := raw.Packages
-	if len(pkgs) == 0 && raw.Data != nil {
-		pkgs = raw.Data.Packages
-	}
-	if len(pkgs) == 0 {
-		pkgs = raw.CreditGroups
-		if len(pkgs) == 0 && raw.Data != nil {
-			pkgs = raw.Data.CreditGroups
-		}
-	}
-	if len(pkgs) == 0 {
-		return nil
-	}
-	var totalRemain float64
-	var anyFound bool
-	for _, pkg := range pkgs {
-		if rem, rok := parseFlexibleFloat(pkg.CycleRemainCapacity); rok {
-			if rem < 0 {
-				rem = 0
-			}
-			totalRemain += rem
-			anyFound = true
-			continue
-		}
-		if tot, tok := parseFlexibleFloat(pkg.CycleTotalCapacity); tok && tot > 0 {
-			used, _ := parseFlexibleFloat(pkg.CycleUsedCapacity)
-			rem := tot - used
-			if rem < 0 {
-				rem = 0
-			}
-			totalRemain += rem
-			anyFound = true
-		}
-	}
-	if !anyFound {
-		return nil
-	}
-	return []store.QuotaItem{{
-		Kind:   store.QuotaKindPoints,
-		Amount: totalRemain,
-	}}
+	return workBuddySummaryAt(body, time.Now())
 }
 
+func workBuddyPackageActive(p map[string]any, now time.Time) bool {
+	for _, key := range []string{"DeductionEndTime", "ExpiredTime", "CycleEndTime"} {
+		if end, ok := reading.Time(p[key]); ok {
+			return end.After(now)
+		}
+		if raw, ok := p[key].(string); ok {
+			if end, err := time.ParseInLocation("2006-01-02 15:04:05", strings.TrimSpace(raw), time.FixedZone("UTC+8", 8*3600)); err == nil {
+				return end.After(now)
+			}
+		}
+	}
+	return true
+}
+
+func workBuddySummaryAt(body []byte, now time.Time) []store.QuotaItem {
+	root := localUsageObject(body)
+	// Packages and CreditGroups can be two views of the same allowance.
+	// Aggregated groups are used only if package counters are unavailable.
+	for _, key := range []string{"Packages", "CreditGroups"} {
+		rows, _ := root[key].([]any)
+		var total float64
+		var valid, expired bool
+		for _, r := range rows {
+			row, ok := r.(map[string]any)
+			if !ok {
+				continue
+			}
+			if !workBuddyPackageActive(row, now) {
+				expired = true
+				continue
+			}
+			if row["CycleRemainCapacity"] != nil && row["CycleRemainCapacity"] != "" {
+				if rem, ok := reading.Number(row["CycleRemainCapacity"]); ok && rem >= 0 {
+					total += rem
+					valid = true
+				}
+				continue
+			}
+			amount, ok := reading.Number(row["CycleTotalCapacity"])
+			used, hasUsed := reading.Number(row["CycleUsedCapacity"])
+			if ok && amount > 0 && hasUsed && used >= 0 {
+				total += max(0, amount-used)
+				valid = true
+			}
+		}
+		if valid {
+			return []store.QuotaItem{{Kind: store.QuotaKindPoints, Amount: total}}
+		}
+		if expired {
+			return nil
+		}
+	}
+	return nil
+}
+
+// /get-enterprise-user-usage is the allocation of this user. Never read the
+// organization total or add this fallback to the personal package summary.
 func parseWorkBuddyEnterpriseUsage(body []byte) []store.QuotaItem {
-	var raw struct {
-		Data *struct {
-			LimitNum any `json:"limitNum"`
-			Credit   any `json:"credit"`
-		} `json:"data"`
-		LimitNum any `json:"limitNum"`
-		Credit   any `json:"credit"`
-	}
-	if json.Unmarshal(body, &raw) != nil {
+	raw := localUsageObject(body)
+	limit, ok := reading.Number(raw["limitNum"])
+	used, hasUsed := reading.Number(raw["credit"])
+	if !ok || limit <= 0 || !hasUsed || used < 0 {
 		return nil
 	}
-	limitVal := raw.LimitNum
-	creditVal := raw.Credit
-	if raw.Data != nil && raw.Data.LimitNum != nil {
-		limitVal = raw.Data.LimitNum
-		creditVal = raw.Data.Credit
-	}
-	limit, lok := parseFlexibleFloat(limitVal)
-	if !lok || limit <= 0 {
-		return nil
-	}
-	used, _ := parseFlexibleFloat(creditVal)
-	rem := limit - used
-	if rem < 0 {
-		rem = 0
-	}
-	return []store.QuotaItem{{
-		Kind:   store.QuotaKindPoints,
-		Amount: rem,
-	}}
+	return []store.QuotaItem{{Kind: store.QuotaKindPoints, Amount: max(0, limit-used), Scope: "seat"}}
 }
 
 // MARK: - ZCode (Read-Only enc:v1 / enc:v2:env / enc:v2:os Keychain / Plugin OAuth Credentials)
@@ -630,7 +594,7 @@ type ZCodeProber struct {
 }
 
 func (p *ZCodeProber) ID() string     { return "zcode" }
-func (p *ZCodeProber) Name() string   { return "zCode" }
+func (p *ZCodeProber) Name() string   { return "ZCode" }
 func (p *ZCodeProber) Symbol() string { return "terminal" }
 
 type zcodeAuth struct {
@@ -1079,147 +1043,145 @@ func decryptZCodeV1(encoded string, key []byte) (string, bool) {
 }
 
 func parseZhipuQuotaLimit(body []byte) []store.QuotaItem {
-	var raw struct {
-		Data *struct {
-			Limits []zhipuLimitItem `json:"limits"`
-		} `json:"data"`
-		Limits []zhipuLimitItem `json:"limits"`
-	}
-	if json.Unmarshal(body, &raw) != nil {
-		return nil
-	}
-	limits := raw.Limits
-	if len(limits) == 0 && raw.Data != nil {
-		limits = raw.Data.Limits
-	}
+	rows, _ := localUsageObject(body)["limits"].([]any)
+	seen := map[string]bool{}
 	var out []store.QuotaItem
-	seen := make(map[string]bool)
-	for _, x := range limits {
-		if strings.EqualFold(x.Type, "TIME_LIMIT") {
+	for _, raw := range rows {
+		x, ok := raw.(map[string]any)
+		if !ok {
 			continue
 		}
-		if x.Usage != nil && *x.Usage == 0 {
+		switch strings.ToUpper(firstNonEmptyString(x, "type")) {
+		case "", "TOKENS_LIMIT", "CREDIT_LIMIT":
+		default:
+			continue // Includes the separate MCP TIME_LIMIT.
+		}
+		win := zhipuWindowName(x["unit"], x["number"])
+		if win == "" || seen[win] {
 			continue
 		}
-		var usedPct float64
-		var hasPct bool
-		if x.Usage != nil && *x.Usage > 0 && x.Remaining != nil {
-			usedPct = 100.0 * (*x.Usage - *x.Remaining) / *x.Usage
-			hasPct = true
-		} else if x.Percentage != nil {
-			usedPct = *x.Percentage
-			hasPct = true
-		} else if x.Usage != nil && *x.Usage > 0 && x.CurrentValue != nil {
-			usedPct = 100.0 * (*x.CurrentValue) / *x.Usage
-			hasPct = true
+		var left float64
+		if x["usage"] != nil {
+			if limit, ok := reading.Number(x["usage"]); !ok || limit <= 0 {
+				continue
+			}
 		}
-		if !hasPct {
-			continue
-		}
-		win := zhipuWindowName(x.Unit, x.Number)
-		if seen[win] {
+		if x["usage"] != nil && (x["remaining"] != nil || x["currentValue"] != nil) {
+			left, ok = reading.Remaining(x["usage"], x["currentValue"], x["remaining"])
+			if !ok {
+				continue
+			}
+		} else if used, ok := reading.Percent(x["percentage"]); ok {
+			left = 100 - used
+		} else {
 			continue
 		}
 		seen[win] = true
-		out = append(out, store.QuotaItem{
-			Kind:    store.QuotaKindPercent,
-			Window:  win,
-			Amount:  clampPercent(100.0 - usedPct),
-			ResetAt: parseFlexibleTimeISO(x.NextResetTime),
-		})
+		out = append(out, store.QuotaItem{Kind: store.QuotaKindPercent, Window: win, Amount: left, ResetAt: reading.Reset(x, "nextResetTime", "next_reset_time")})
 	}
 	return out
 }
 
-type zhipuLimitItem struct {
-	Type          string   `json:"type"`
-	Unit          int      `json:"unit"`
-	Number        int      `json:"number"`
-	Percentage    *float64 `json:"percentage"`
-	Usage         *float64 `json:"usage"`
-	Remaining     *float64 `json:"remaining"`
-	CurrentValue  *float64 `json:"currentValue"`
-	NextResetTime any      `json:"nextResetTime"`
+// The monitor endpoint uses minutes, hours, days, months and weeks. A team
+// five-hour limit may omit number. No other unknown unit implies five hours.
+func zhipuWindowName(unit, number any) string {
+	u, ok := reading.Number(unit)
+	if !ok {
+		return ""
+	}
+	n, valid := reading.Number(number)
+	if number == nil {
+		n = 1
+		if u == 3 {
+			n = 5
+		}
+	} else if !valid || n <= 0 || n > 44640 || n != float64(int64(n)) {
+		return ""
+	}
+	multiplier := map[float64]int64{1: 60, 3: 3600, 4: 86400, 5: 2592000, 6: 604800}[u]
+	return reading.Window(int64(n) * multiplier)
 }
 
-func zhipuWindowName(unit, number int) string {
-	// Zhipu unit codes: 1=day, 2=month, 3=hour, 5=minute, 6=week
-	var spanSec int64
-	if number <= 0 {
-		number = 1
+func zcodePeriodActive(row map[string]any, now time.Time) bool {
+	if status := strings.ToLower(firstNonEmptyString(row, "status")); status != "" && status != "active" {
+		return false
 	}
-	switch unit {
-	case 3:
-		spanSec = int64(number) * 3600
-	case 1:
-		spanSec = int64(number) * 24 * 3600
-	case 6:
-		spanSec = int64(number) * 7 * 24 * 3600
-	case 2:
-		spanSec = int64(number) * 30 * 24 * 3600
-	default:
-		return "fiveHour"
+	if start, ok := reading.Time(row["starts_at"]); ok && start.After(now) {
+		return false
 	}
-	return windowFromSpanSeconds(spanSec)
+	for _, key := range []string{"ends_at", "expires_at"} {
+		if end, ok := reading.Time(row[key]); ok && !end.After(now) {
+			return false
+		}
+	}
+	return true
 }
 
-type zcodeBalanceItem struct {
-	Remaining any `json:"remaining"`
-	Balance   any `json:"balance"`
-	Amount    any `json:"amount"`
-	ExpiresAt any `json:"expires_at"`
+func zcodePlanMatches(balance, plan map[string]any) bool {
+	for _, key := range []string{"user_plan_id", "plan_id"} {
+		a, b := balance[key], plan[key]
+		if a == nil || b == nil || a == "" || b == "" {
+			continue
+		}
+		switch a.(type) {
+		case string, float64:
+			return a == b
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func parseZCodeStartPlanBalance(body []byte, now time.Time) []store.QuotaItem {
-	var raw struct {
-		Data *struct {
-			Balances []zcodeBalanceItem `json:"balances"`
-		} `json:"data"`
-		Balances []zcodeBalanceItem `json:"balances"`
+	raw := localUsageObject(body)
+	if server, ok := reading.Time(raw["server_time"]); ok {
+		now = server
 	}
-	if json.Unmarshal(body, &raw) != nil {
-		return nil
-	}
-	balances := raw.Balances
-	if len(balances) == 0 && raw.Data != nil {
-		balances = raw.Data.Balances
-	}
-	if len(balances) == 0 {
-		return nil
-	}
-	nowSec := now.Unix()
+	plans, _ := raw["plans"].([]any)
+	balances, _ := raw["balances"].([]any)
 	var total float64
-	var anyLive bool
-	for _, b := range balances {
-		if exp, ok := parseFlexibleFloat(b.ExpiresAt); ok && exp > 0 {
-			expSec := int64(exp)
-			if exp > 1_000_000_000_000 {
-				expSec /= 1000
+	for _, r := range balances {
+		b, ok := r.(map[string]any)
+		if !ok || !zcodePeriodActive(b, now) {
+			continue
+		}
+		if len(plans) > 0 {
+			active := false
+			for _, item := range plans {
+				p, _ := item.(map[string]any)
+				if zcodePlanMatches(b, p) && zcodePeriodActive(p, now) {
+					active = true
+					break
+				}
 			}
-			if expSec <= nowSec {
+			if !active {
 				continue
 			}
 		}
-		var rem float64
-		var ok bool
-		for _, candidate := range []any{b.Remaining, b.Balance, b.Amount} {
-			if v, vok := parseFlexibleFloat(candidate); vok {
-				rem, ok = v, true
+		var left float64
+		valid := false
+		for _, key := range []string{"remaining_units", "remaining", "balance"} {
+			if b[key] != nil {
+				left, valid = reading.Number(b[key])
 				break
 			}
 		}
-		if ok && rem >= 0 {
-			total += rem
-			anyLive = true
+		if !valid && b["remaining_units"] == nil {
+			n, nok := reading.Number(b["total_units"])
+			u, uok := reading.Number(b["used_units"])
+			if nok && uok && n > 0 && u >= 0 {
+				left, valid = n-u, true
+			}
+		}
+		if valid && left > 0 {
+			total += left
 		}
 	}
-	if !anyLive || total <= 0 {
+	if total <= 0 {
 		return nil
 	}
-	return []store.QuotaItem{{
-		Kind:   store.QuotaKindPoints,
-		Amount: total,
-	}}
+	return []store.QuotaItem{{Kind: store.QuotaKindPoints, Amount: total}}
 }
 
 func firstNonEmptyString(m map[string]any, keys ...string) string {

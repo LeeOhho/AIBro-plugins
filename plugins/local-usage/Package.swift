@@ -8,11 +8,14 @@ let package = Package(
     products: [
         .executable(name: "aibro-plugin-local-usage", targets: ["LocalUsagePlugin"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/meta/zstd.git", exact: "1.6.0"),
+    ],
     targets: [
         .target(name: "AIBroDomain"),
         .target(
             name: "UsageEngine",
-            dependencies: ["AIBroDomain"],
+            dependencies: ["AIBroDomain", .product(name: "libzstd", package: "zstd")],
             linkerSettings: [.linkedLibrary("sqlite3")]
         ),
         .executableTarget(
@@ -21,7 +24,7 @@ let package = Package(
         ),
         .testTarget(
             name: "UsageEngineTests",
-            dependencies: ["AIBroDomain", "UsageEngine"]
+            dependencies: ["AIBroDomain", "UsageEngine", .product(name:"libzstd",package:"zstd")]
         ),
     ],
     swiftLanguageModes: [.v6]

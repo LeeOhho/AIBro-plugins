@@ -174,7 +174,19 @@ enum UsageAdditionalLogs {
                 normalized["i"] = try UsageValue.count(raw, "prompt_cache_miss_tokens") + UsageValue.count(normalized, "r")
             }
             let time = try UsageValue.date(object["completedAt"] ?? object["completed_at"] ?? rawTime)
-            try add(UsageValue.tokens(normalized, input: "i", output: "o", read: "r", reasoning: "t", inputIncludesCache: true),
+            // Some WorkBuddy providers report reasoning separately. Only add it when the
+            // provider's explicit total reconciles exactly, never from the relative sizes.
+            let input = try UsageValue.count(normalized, "i")
+            let output = try UsageValue.count(normalized, "o")
+            let reasoning = try UsageValue.count(normalized, "t")
+            let totals = [usage["totalTokens"], usage["total_tokens"], raw["total_tokens"]]
+                .compactMap { $0 }.filter { !($0 is NSNull) }
+            let known = ["i","o"].allSatisfy { normalized[$0] != nil && !(normalized[$0] is NSNull) }
+            let separate = known && reasoning > 0 && !totals.isEmpty && totals.allSatisfy {
+                (try? UsageValue.count(["total":$0], "total", required:true)) == input + output + reasoning
+            }
+            try add(UsageValue.tokens(normalized, input: "i", output: "o", read: "r", reasoning: "t",
+                                     inputIncludesCache: true, outputIncludesReasoning: !separate),
                 model: provider["requestModelId"] ?? object["requestModelName"] ?? provider["model"], id: object["id"], date: time)
             activity(.assistant, id: object["id"], date: time)
         case .trae:

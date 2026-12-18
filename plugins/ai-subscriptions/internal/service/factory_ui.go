@@ -130,11 +130,19 @@ func resolveFactoryView(st store.State, opts Options, en bool) factoryResolvedVi
 					Source:     "cli_auth",
 					ObservedAt: s.LastCheckedAt,
 				}
-				for _, a := range list {
-					if a.Identity == local.Identity {
-						duplicate = a.ID
-						break
+				for i := range list {
+					a := &list[i]
+					if a.Identity != local.Identity {
+						continue
 					}
+					duplicate = a.ID
+					// A read-only CLI session can still have valid limits when
+					// the stored grant has lapsed. Merge only the reading on
+					// this view copy. Never replace the login or its history.
+					if hasReadableFactoryQuota(s) && (a.Status != "available" || len(factoryPools(a.Quotas, false)) == 0) {
+						a.Status, a.Quotas, a.CheckedAt = s.Status, s.Quotas, s.LastCheckedAt
+					}
+					break
 				}
 			} else {
 				localFallbackActiveID = store.FactoryLocalID
@@ -146,6 +154,13 @@ func resolveFactoryView(st store.State, opts Options, en bool) factoryResolvedVi
 			}
 			break
 		}
+	}
+
+	// Project both stored accounts and local CLI snapshots as subscriptions.
+	// Factory's extraUsageBalanceCents is separate from every plan limit.
+	// Keep raw readings intact for refresh and storage.
+	for i := range list {
+		list[i].Quotas = extractPeriodicQuotas(list[i].Quotas)
 	}
 
 	activeID := matchFactoryActiveSessionID(list, localActive)
@@ -227,7 +242,7 @@ func hasReadableFactoryQuota(s store.LocalSubSnapshot) bool {
 	if s.Status != "available" || len(s.Quotas) == 0 {
 		return false
 	}
-	return len(factoryPools(s.Quotas, false)) > 0 || len(extractNumericQuotas(s.Quotas)) > 0
+	return len(factoryPools(s.Quotas, false)) > 0
 }
 
 // Retain the Droid pin and its position while projecting just the selected Factory account
@@ -286,7 +301,7 @@ func factoryLeft(q store.QuotaItem) string {
 func factoryLowest(qs []store.QuotaItem) store.QuotaItem {
 	best := qs[0]
 	for _, q := range qs[1:] {
-		if (!q.Unlimited && best.Unlimited) || q.Amount < best.Amount {
+		if quotaBindsBefore(q, best) {
 			best = q
 		}
 	}
@@ -319,16 +334,6 @@ func factoryRingTone(w store.QuotaItem) string {
 		return "neutral"
 	}
 	return uiToneForFraction(floatPtr(w.Amount / 100))
-}
-
-func positiveMoneyQuotas(items []store.QuotaItem) []store.QuotaItem {
-	var out []store.QuotaItem
-	for _, q := range items {
-		if q.Kind == store.QuotaKindMoney && q.Amount > 0 {
-			out = append(out, q)
-		}
-	}
-	return out
 }
 
 func abbreviateEmailLocal(local string, maxWidth, headRunes, tailRunes int) string {
@@ -542,20 +547,6 @@ func factorySummaryWithMode(s store.LocalSubSnapshot, rings, compact, isActive, 
 			}
 		}
 	}
-	// Only display extra usage balance on the summary card when positive (or when there
-	// are no rolling limits). A $0 extra balance stays visible on the account detail page
-	// without cluttering the Bento rings or overriding the rolling percentage in the directory.
-	if posMoney := positiveMoneyQuotas(s.Quotas); len(posMoney) > 0 {
-		item.Value = formatQuotaListLocalized(posMoney, en)
-		if len(pools) == 0 {
-			details = append(details, tr(en, "额外余额", "Extra usage balance"))
-		}
-	} else if len(pools) == 0 {
-		if money := extractNumericQuotas(s.Quotas); len(money) > 0 {
-			item.Value = formatQuotaListLocalized(money, en)
-			details = append(details, tr(en, "额外余额", "Extra usage balance"))
-		}
-	}
 	if compactHandle != "" {
 		details = append([]string{compactHandle}, details...)
 	}
@@ -628,7 +619,7 @@ func factoryMenuBar(s store.LocalSubSnapshot, isActive, en bool) MenuBarPayload 
 	}
 	mb.DetailedText = strings.Join(detailedParts, " · ")
 
-	// Rich hover tooltip carries full account name, active status, all pools, and positive extra balance.
+	// The tooltip follows the same subscription-only projection.
 	tipHeader := s.Name
 	if isActive {
 		tipHeader += " · " + tr(en, "本机使用中", "Active locally")
@@ -640,11 +631,6 @@ func factoryMenuBar(s store.LocalSubSnapshot, isActive, en bool) MenuBarPayload 
 	}
 	if len(pools) == 0 && s.Status == "available" {
 		tipMetrics = append(tipMetrics, item.Value)
-	}
-	if len(pools) > 0 {
-		if money := positiveMoneyQuotas(s.Quotas); len(money) > 0 {
-			tipMetrics = append(tipMetrics, tr(en, "额外余额", "Extra usage balance")+" "+formatQuotaListLocalized(money, en))
-		}
 	}
 	if len(tipMetrics) > 0 {
 		tipLines = append(tipLines, strings.Join(tipMetrics, " · "))
@@ -748,13 +734,6 @@ func factoryAccountRowSubtitle(entry store.FactoryAccount, duplicateLabel bool, 
 					lbl = "Core"
 				}
 				parts = append(parts, lbl+" "+factoryLeft(factoryLowest(p.windows)))
-			}
-		}
-		if posMoney := positiveMoneyQuotas(entry.Quotas); len(posMoney) > 0 {
-			parts = append(parts, formatQuotaListLocalized(posMoney, en))
-		} else if len(pools) == 0 {
-			if money := extractNumericQuotas(entry.Quotas); len(money) > 0 {
-				parts = append(parts, tr(en, "额外余额 ", "Extra ")+formatQuotaListLocalized(money, en))
 			}
 		}
 	}
@@ -1009,9 +988,6 @@ func renderFactoryPage(st store.State, opts Options, caps renderCapabilities, ac
 				rows = append(rows, r)
 			}
 			doc.Blocks = append(doc.Blocks, UIBlock{Type: "list", Layout: "compact", ID: "factory-pool-" + p.id, Title: p.label + tr(en, " 剩余", " remaining"), Rows: rows})
-		}
-		if qs := extractNumericQuotas(a.Quotas); len(qs) > 0 {
-			doc.Blocks = append(doc.Blocks, UIBlock{Type: "list", Layout: "compact", ID: "factory-extra", Rows: []UIRowItem{{BadgeTone: "neutral", ID: "extra", Title: tr(en, "组织额外余额", "Organization extra usage balance"), Value: formatQuotaListLocalized(qs, en)}}})
 		}
 	}
 	refreshTarget := a.ID

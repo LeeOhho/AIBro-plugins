@@ -87,8 +87,13 @@ func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
                     let expectedIDs = compact ? ["pm-cpu","pm-gpu","pm-mem","pm-disk","pm-net","pm-power"]
                         : ["m-net","m-cpu","m-gpu","m-mem","m-disk","m-power"]
                     #expect(meters.compactMap { $0["id"] as? String } == expectedIDs)
-                    if compact { #expect(ids == ["env-pop-tabs","machine","pop-metrics"]) }
-                    else {
+                    if compact {
+                        let expected = ["env-pop-tabs","machine","pop-metrics"] + (snap.topProcesses.isEmpty ? [] : ["pop-processes"])
+                        #expect(ids == expected)
+                        let rows = blocks.first { $0["id"] as? String == "pop-processes" }?["rows"] as? [Wire] ?? []
+                        #expect(rows.compactMap { $0["title"] as? String } == snap.topProcesses.prefix(5).map(\.name))
+                        #expect(rows.allSatisfy { $0["value"] != nil && $0["secondaryValue"] != nil && $0["action"] == nil })
+                    } else {
                         #expect(ids.contains("page-memory-composition"))
                         #expect(ids.contains("page-processes") == !snap.topProcesses.isEmpty)
                     }
@@ -245,7 +250,9 @@ func serverDecouplesMainAndPopoverTabsAndCapsPopoverBlocks() throws {
     )
     let worstPopBlocks = try #require(worstPopDoc["blocks"] as? [[String: Any]])
     #expect(worstPopBlocks.count <= 8)
-    #expect(worstPopBlocks.count == 3)
+    #expect(worstPopBlocks.count == 4)
+    let top = try #require(worstPopBlocks.last?["rows"] as? [[String:Any]])
+    #expect(top.compactMap { $0["title"] as? String } == worstCaseSnap.topProcesses.prefix(5).map(\.name))
     #expect(worstPopBlocks.contains { ($0["id"] as? String) == "machine" })
     #expect(worstPopBlocks.contains { ($0["id"] as? String) == "pop-metrics" })
 }

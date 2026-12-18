@@ -191,7 +191,8 @@ func TestProbeTriesPersistedQuotaHintBeforeGenericDiscovery(t *testing.T) {
 	if result.GetQuotaErrorCode() != "" || len(result.GetQuota()) != 1 {
 		t.Fatalf("quota result = %#v", result)
 	}
-	if got := result.GetQuota()[0]; got.GetAmountDecimal() != "875000" {
+	// /api/user/self returns the current wallet. used_quota has already been debited.
+	if got := result.GetQuota()[0]; got.GetAmountDecimal() != "1000000" || got.GetKind() != gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_QUANTITY {
 		t.Fatalf("quota = %#v", got)
 	}
 	if !reflect.DeepEqual(requestedPaths, []string{"/api/user/self"}) {
@@ -222,7 +223,7 @@ func TestProbeReadsOfficialMiniMaxPlanWindows(t *testing.T) {
 	if result.GetQuotaErrorCode() != "" || len(result.GetQuota()) != 2 {
 		t.Fatalf("quota result = %#v", result)
 	}
-	if result.GetQuota()[0].GetAmountDecimal() != "82" || result.GetQuota()[1].GetAmountDecimal() != "62" {
+	if result.GetQuota()[0].GetAmountDecimal() != "82.4" || result.GetQuota()[1].GetAmountDecimal() != "61.5" {
 		t.Fatalf("quota = %#v", result.GetQuota())
 	}
 	if result.GetQuotaBackend() != gatewayv1.QuotaBackend_QUOTA_BACKEND_MINIMAX_TOKEN_PLAN ||
@@ -255,7 +256,7 @@ func TestProbeReadsOfficialMiniMaxChinaDomainPlanWindows(t *testing.T) {
 	if result.GetQuotaErrorCode() != "" || len(result.GetQuota()) != 2 {
 		t.Fatalf("quota result = %#v", result)
 	}
-	if result.GetQuota()[0].GetAmountDecimal() != "74" || result.GetQuota()[1].GetAmountDecimal() != "41" {
+	if result.GetQuota()[0].GetAmountDecimal() != "73.6" || result.GetQuota()[1].GetAmountDecimal() != "41.2" {
 		t.Fatalf("quota = %#v", result.GetQuota())
 	}
 	if result.GetQuotaBackend() != gatewayv1.QuotaBackend_QUOTA_BACKEND_MINIMAX_TOKEN_PLAN ||
@@ -512,5 +513,151 @@ func TestProbeThirdPartyAnthropicRelayReadsQuotaViaBearerAndKeepsOfficialAnthrop
 	kodoRes := NewServiceWithClient(kodoClient, time.Now).Probe(context.Background(), protocolSource(t, config.ProtocolAnthropic, "https://api.openkodo.dev/v1"), true)
 	if len(kodoRes.GetQuota()) != 1 || kodoRes.GetQuota()[0].GetAmountDecimal() != "80" {
 		t.Fatalf("expected OpenKodo 80%% 5h window even under Anthropic protocol, got %#v", kodoRes.GetQuota())
+	}
+}
+
+func TestMiniMaxPlanEndpointCompatibility(t *testing.T) {
+	const current = "/backend/account/token_plan/remains_percent"
+	for _, status := range []int{200, 404, 401, 403, 429, 500} {
+		var paths []string
+		svc := NewServiceWithClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "api.minimax.io" || r.Method != "GET" {
+				t.Fatalf("bad target %s %s", r.Method, r.URL.Host)
+			}
+			paths = append(paths, r.URL.Path)
+			if r.URL.Path == current {
+				return jsonResponse(`{"model_remains":[{"model_name":"general","current_interval_status":3,"current_weekly_used_percent":"20%","current_weekly_total_percent":"125%","weekly_end_time":1798761600000}]}`), nil
+			}
+			return statusJSONResponse(status, `{}`), nil
+		})}, time.Now)
+		src := protocolSource(t, config.ProtocolOpenAI, "https://api.minimax.io/v1")
+		result, err := svc.readQuota(context.Background(), src, nil)
+		if status == 404 || status == 200 {
+			if err != nil || len(paths) != 2 || len(result.metrics) != 1 || result.metrics[0].GetWindow() != gatewayv1.QuotaWindow_QUOTA_WINDOW_SEVEN_DAY || result.metrics[0].GetAmountDecimal() != "84" || result.metrics[0].GetResetAt() != "2027-01-01T00:00:00Z" {
+				t.Fatalf("status %d: %v %v, %v", status, result, paths, err)
+			}
+			_, err = svc.readQuota(context.Background(), src, &gatewayv1.QuotaProbeHint{Backend: result.backend, EndpointPath: result.endpointPath})
+			if err != nil || len(paths) != 3 || paths[2] != current {
+				t.Fatalf("did not reuse working endpoint: %v", paths)
+			}
+		} else if err == nil || len(paths) != 1 {
+			t.Fatalf("status %d tried %v", status, paths)
+		}
+	}
+}
+
+func TestOpenCodeGoPartialWindowsAndResets(t *testing.T) {
+	got, err := parseOpenCodeGoQuota([]byte(`{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2027-01-01T00:00:00Z"},"weekly":{"status":"ok","resetsAt":"2027-01-02T00:00:00Z"},"monthly":{"status":"ok","percent":"12.5%","resetsAt":"2027-01-05T08:00:00+08:00"}}}`))
+	if err != nil || len(got) != 2 || got[0].GetAmountDecimal() != "100" || got[0].GetResetAt() != "" || got[1].GetWindow() != gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY || got[1].GetAmountDecimal() != "87.5" || got[1].GetResetAt() != "2027-01-05T00:00:00Z" {
+		t.Fatalf("partial Go: %v %v", got, err)
+	}
+	got, err = parseOpenCodeGoQuota([]byte(`{"usage":{"rolling":false,"weekly":{"status":"rate-limited","resetsAt":1798761600000},"monthly":{"status":"ok","percent":-1}}}`))
+	if err != nil || len(got) != 1 || got[0].GetAmountDecimal() != "0" || got[0].GetResetAt() != "2027-01-01T00:00:00Z" {
+		t.Fatalf("limited Go: %v %v", got, err)
+	}
+	if _, err := parseOpenCodeGoQuota([]byte(`{"usage":{"rolling":{"status":"ok","percent":null}}}`)); err == nil {
+		t.Fatal("absent percent became 100%")
+	}
+}
+
+func TestOpenKodoScopeAndCompleteness(t *testing.T) {
+	got, err := parseOpenKodoQuota([]byte(`{"credits_per_5h_micros":200,"cost_5h_micros":25,"credits_per_week_micros":400,"credits_included_micros":300,"credits_remaining_micros":240,"model_window":{"limit":10,"used":8,"reset_at":"1798761600000"},"requests_5h":5,"requests_limit_5h":20}`))
+	if err != nil || len(got) != 4 || got[0].GetAmountDecimal() != "87.5" || got[0].GetScope() != "" || got[1].GetWindow() != gatewayv1.QuotaWindow_QUOTA_WINDOW_MONTHLY || got[1].GetAmountDecimal() != "80" || got[2].GetScope() != "modelRequests" || got[2].GetAmountDecimal() != "20" || got[2].GetResetAt() != "2027-01-01T00:00:00Z" || got[3].GetScope() != "requests" || got[3].GetAmountDecimal() != "75" {
+		t.Fatalf("scoped readings %v, %v", got, err)
+	}
+	for _, raw := range []string{
+		`{"credits_per_5h_micros":100,"credits_per_week_micros":100,"model_window":{"limit":10},"requests_limit_5h":50}`,
+		`{"credits_per_5h_micros":100,"cost_5h_micros":null,"cost_7d_micros":1}`,
+		`{"credits_per_5h_micros":100,"cost_5h_micros":-5}`,
+		`{"credits_included_micros":"invalid","credits_remaining_micros":500}`,
+	} {
+		if got, err := parseOpenKodoQuota([]byte(raw)); err == nil || len(got) > 0 {
+			t.Errorf("false allowance %v", got)
+		}
+	}
+	q, err := parseOpenKodoQuota([]byte(`{"credits_per_5h_micros":100,"cost_5h_micros":0,"credits_per_week_micros":100,"cost_7d_micros":100}`))
+	if err != nil || len(q) != 2 || q[0].GetAmountDecimal() != "100" || q[1].GetAmountDecimal() != "0" {
+		t.Fatalf("zeros: %v", q)
+	}
+}
+
+func TestBalancesAndUnitSemantics(t *testing.T) {
+	const money = gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_MONEY
+	const points = gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_POINTS
+	const units = gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_QUANTITY
+	for _, tc := range []struct {
+		parse                  quotaParser
+		response               string
+		kind                   gatewayv1.QuotaMetricKind
+		amount, currency, unit string
+	}{
+		{parseDeepSeekQuota, `{"is_available":false,"balance_infos":[{"currency":"CNY","total_balance":"0","granted_balance":"0","topped_up_balance":"0"}]}`, money, "0", "CNY", ""},
+		{parseDeepSeekQuota, `{"balance_infos":[{"currency":"USD","total_balance":"18","granted_balance":"3","topped_up_balance":"15"}]}`, money, "18", "USD", ""},
+		{parseDeepSeekQuota, `{"balance_infos":[{"currency":"CNY","granted_balance":"4.5","topped_up_balance":"6"}]}`, money, "10.5", "CNY", ""},
+		{parseDeepSeekQuota, `{"balance_infos":[{"currency":"CNY","granted_balance":"0.1","topped_up_balance":"0.2"}]}`, money, "0.3", "CNY", ""},
+		{parseOpenAIOfficialQuota, `{"total_available":"5.50","currency":"EUR"}`, money, "5.5", "EUR", ""},
+		{parseDeepSeekQuota, `{"balance":200}`, units, "200", "", "额度"},
+		{parseOpenAIOfficialQuota, `{"total_available":"12.25","total_granted":500,"total_used":487.75}`, money, "12.25", "USD", ""},
+		{parseNewAPIAccountQuota, `{"data":{"quota":75,"used_quota":25}}`, units, "75", "", "额度"},
+		{parseNewAPIQuota, `{"data":{"total_granted":100,"total_used":25}}`, units, "75", "", "额度"},
+		{parseNewAPIQuota, `{"data":{"total_available":0,"total_granted":200,"total_used":50}}`, units, "0", "", "额度"},
+		{parseNewAPIQuota, `{"unit":"credits","available_quota":1200}`, points, "1200", "", ""},
+		{parseNewAPIQuota, `{"unit":"tokens","remaining_quota":77}`, units, "77", "", "tok"},
+		{parseSub2APIQuota, `{"quota":{"remaining":20}}`, units, "20", "", "额度"},
+		{parseSub2APIQuota, `{"unit":"requests","remaining":3}`, units, "3", "", "requests"},
+		{parseOpenAICompatibleQuota, `{"quota":{"remaining":75,"unit":"RMB"},"used_tokens":999}`, money, "75", "CNY", ""},
+	} {
+		got, err := tc.parse([]byte(tc.response))
+		if err != nil || len(got) != 1 || got[0].Kind != tc.kind || got[0].AmountDecimal != tc.amount || got[0].Currency != tc.currency || got[0].Unit != tc.unit {
+			t.Errorf("wrong metric %s: %v %v", tc.response, got, err)
+		}
+	}
+}
+
+func TestConsumptionAndUnverifiedBalancesAreNotSpendable(t *testing.T) {
+	for _, tc := range []struct {
+		parse    quotaParser
+		response string
+	}{
+		{parseDeepSeekQuota, `{"is_available":true,"balance_infos":[{"currency":"CNY","granted_balance":"2.00"}]}`},
+		{parseDeepSeekQuota, `{"balance_infos":[{"currency":"CNY","total_balance":"bad","topped_up_balance":2,"granted_balance":4}]}`},
+		{parseOpenAIOfficialQuota, `{"total_granted":150,"total_used":100}`},
+		{parseOpenAIOfficialQuota, `{"total_available":"NaN"}`},
+		{parseNewAPIQuota, `{"total":200}`},
+		{parseNewAPIQuota, `{"unlimited_quota":true,"total_available":0}`},
+		{parseNewAPIQuota, `{"unlimited_quota":true,"total_available":0,"user_quota":{"total_used":25}}`},
+		{parseSub2APIQuota, `{"data":{"object":"token_usage","unlimited_quota":true,"total_available":0}}`},
+		{parseDeepSeekQuota, `{"data":{"success":false,"total_balance":50}}`},
+		{parseDeepSeekQuota, `{"balance_infos":[{"error":"disabled","total_balance":50}]}`},
+		{parseNewAPIQuota, `{"total_quota":2000,"used_tokens":50}`},
+		{parseNewAPIQuota, `{"code":403,"data":{"total_available":100}}`},
+		{parseSub2APIQuota, `{"total_tokens":500,"used_tokens":500}`},
+		{parseSub2APIQuota, `{"soft_limit_usd":100,"total_usage":3}`},
+		{parseOpenAICompatibleQuota, `{"usage":{"total_tokens":1205}}`},
+	} {
+		if m, e := tc.parse([]byte(tc.response)); e == nil || len(m) != 0 {
+			t.Errorf("false balance: %s gave %v", tc.response, m)
+		}
+	}
+}
+
+func TestSub2APIIndependentResetsAndPriority(t *testing.T) {
+	got, err := parseSub2APIQuota([]byte(`{"rate_limits":[{"window":"daily","limit":20,"remaining":0,"reset_at":1798761600000},{"period":"weekly","remaining_percent":"33.25%","resetsAt":"2027-01-04T00:00:00Z"},{"period":"5h","remaining_percent":120}],"subscription":{"weekly_limit_usd":200,"weekly_usage_usd":10,"monthly_limit_usd":200,"monthly_usage_usd":100,"monthly_reset_at":1801440000}}`))
+	if err != nil || len(got) != 3 || got[0].Window != gatewayv1.QuotaWindow_QUOTA_WINDOW_DAILY || got[0].AmountDecimal != "0" || got[0].ResetAt != "2027-01-01T00:00:00Z" || got[1].AmountDecimal != "33.25" || got[1].ResetAt != "2027-01-04T00:00:00Z" || got[2].AmountDecimal != "50" || got[2].ResetAt != "2027-02-01T00:00:00Z" {
+		t.Fatalf("rate limits %v %v", got, err)
+	}
+}
+
+func TestGeminiAndAnthropicAreNotSubscriptionBalanceSources(t *testing.T) {
+	svc := NewServiceWithClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("official API must not probe a subscription endpoint")
+		return nil, nil
+	})}, time.Now)
+	for _, host := range []string{"https://generativelanguage.googleapis.com/v1beta", "https://api.anthropic.com/v1"} {
+		src := protocolSource(t, config.ProtocolOpenAI, host)
+		got, err := svc.readQuota(context.Background(), src, nil)
+		if err == nil || err.Error() != "quota_unsupported" || len(got.metrics) != 0 {
+			t.Fatalf("official API %s: %v %v", host, got, err)
+		}
 	}
 }

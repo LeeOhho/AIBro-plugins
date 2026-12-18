@@ -4,6 +4,8 @@ AI Bro 的独立官方插件仓库与商店索引。
 
 AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 下载并校验 SHA-256 后按需安装运行；所有插件通过统一的 **AIBro Plugin Protocol v1（JSON-RPC 2.0 over stdio）** 与基座通信，不持久化明文密钥、不开放对外 TCP 监听。
 
+[AI 订阅开发手册](docs/ai-subscriptions.md) 按服务列出套餐、额度单位、重置规则、接口字段、显示取舍与回归案例。
+
 ## 官方插件列表
 
 ### AI Bro 3.4.0 配套版本

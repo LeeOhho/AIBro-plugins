@@ -45,6 +45,8 @@ func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPay
 		failed = !e.removeService(ctx, p.ProviderID)
 	case "service.undo":
 		failed = !e.undoService(ctx, p.Receipt)
+	case "factory.pool":
+		failed = !e.viewFactoryPool(ctx, p.AccountID, p.Pool, en)
 	case "factory.select":
 		// This branch calls only the account-view selection handler. No bind, login, logout or CLI writes.
 		e.mu.RLock()
@@ -64,6 +66,29 @@ func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPay
 	}
 	e.pushAfterSyncPageAction()
 	return e.RenderPage()
+}
+
+// Select a cached view only. A delayed action must not change another account
+// or reintroduce a pool that disappeared during a refresh.
+func (e *Engine) viewFactoryPool(ctx context.Context, id, pool string, en bool) bool {
+	if pool != "standard" && pool != "core" {
+		return true
+	}
+	e.factoryMu.Lock()
+	defer e.factoryMu.Unlock()
+	e.mu.RLock()
+	a := readableFactoryView(e.state, e.options, en).Selected
+	next := e.state.Factory.Clone()
+	e.mu.RUnlock()
+	if id == "" || a.ID != id || a.Status != "available" || next.ViewedPool == pool {
+		return true
+	}
+	pools := factoryPools(a.Quotas, en)
+	if len(pools) < 2 || pools[0].id != "standard" || pools[1].id != "core" {
+		return true
+	}
+	next.ViewedPool = pool
+	return e.commitFactory(ctx, next)
 }
 
 // Save the metadata transaction before exposing it. e.mu protects concurrent refresh merges.
@@ -158,7 +183,7 @@ func (e *Engine) addService(ctx context.Context, data map[string]any, en bool) s
 		Enabled: true, SelectedModel: model, Models: response.GetModels(), ModelsCheckedAt: nowISO, ConnectionState: "connected",
 		LastCheckedAt: nowISO, Quotas: convertProtoQuotas(response.GetQuota())}
 	if len(c.Quotas) > 0 {
-		c.QuotaScope = quotaScopeFromProbe(base, response.GetQuotaBackend(), response.GetQuotaEndpointPath())
+		c.QuotaScope = quotaScopeFromProbe(base, response)
 		if response.GetQuotaBackend() != 0 && response.GetQuotaEndpointPath() != "" {
 			c.QuotaHintBackend = int32(response.GetQuotaBackend())
 			c.QuotaHintPath = response.GetQuotaEndpointPath()

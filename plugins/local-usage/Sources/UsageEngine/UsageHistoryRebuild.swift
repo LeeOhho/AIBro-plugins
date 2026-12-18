@@ -8,13 +8,40 @@ func usageCursorID(_ file: URL, source: UsageSource) -> String {
     switch file.pathExtension {
     case "db", "sqlite": prefix = "ledger-v2|"
     case "json": prefix = "document-v2|"
-    case "zstd": prefix = "compressed-v2|"
+    case "zstd": prefix = "compressed-v3|"
     default: prefix = "logs-v2|"
     }
     return usageHash(prefix + source.rawValue + file.path)
 }
 
 extension UsageMonitor {
+    func startHistoryRebuild(_ statuses: [UsageSourceStatus]) async throws {
+        let sources = statuses.filter(\.enabled).map(\.source)
+        guard !sources.isEmpty else { return }
+        let rebuild = try UsageMonitor(rebuilding:historyRebuildURL,toolHome:home,environment:environment,configurationKey:configurationKey)
+        try await rebuild.prepareHistoryRebuild(statuses:statuses,
+            roots:database.read([UsageStoredRoot].self,table:"usage_settings",id:"roots") ?? [])
+        try database.save(sources,table:"usage_settings",id:"history-rebuild-sources")
+        historySources = sources
+        historyRebuild = rebuild
+    }
+
+    // The old WorkBuddy decoder also undercounted some *accepted* events. Sealed
+    // IDs cannot be patched by a cursor replay. Reuse the verified, atomic rebuild
+    // for this source only, leaving other cursors and disabled roots untouched.
+    private static let workBuddyMigration = "workbuddy-totals-v2"
+    func reconcileWorkBuddyHistoryIfNeeded() async throws {
+        guard try database.read(Bool.self,table:"usage_settings",id:Self.workBuddyMigration) != true else { return }
+        if try database.scalar("SELECT EXISTS(SELECT 1 FROM usage_archived_ids WHERE source=?)",[UsageSource.workbuddy.rawValue]) == 0 {
+            try database.save(true,table:"usage_settings",id:Self.workBuddyMigration)
+            return
+        }
+        var statuses = try database.statusSnapshot().sources
+        guard statuses.contains(where: { $0.source == .workbuddy && $0.enabled }) else { return }
+        for i in statuses.indices where statuses[i].source != .workbuddy { statuses[i].enabled = false }
+        try await startHistoryRebuild(statuses)
+    }
+
     func prepareHistoryRebuild(statuses: [UsageSourceStatus], roots: [UsageStoredRoot]) throws {
         for var status in statuses {
             status.lastCheckedAt = nil; status.pending = status.enabled; status.historyNotice = nil
@@ -41,6 +68,10 @@ extension UsageMonitor {
                 let replaced = try rebuilt.incomplete != true && database.replaceArchivedHistory(from: historyRebuildURL, source: source)
                 status.historyNotice = replaced ? "封存历史已完整核对" : "部分历史源记录缺失或不完整，保留原汇总"
                 status.rebuildingHistory = false
+                if source == .workbuddy {
+                    // A partial replay retains the prior totals. Do not repeatedly rescan missing files.
+                    try database.save(true,table:"usage_settings",id:Self.workBuddyMigration)
+                }
                 historySources.removeAll { $0 == source }
                 try await historyRebuild.disableRebuiltSource(source)
             }
