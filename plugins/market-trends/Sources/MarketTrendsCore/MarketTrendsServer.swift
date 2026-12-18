@@ -22,7 +22,13 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
     private var locale: MarketLocale = .zhHans
     private var instrumentsEnabled = false
-    private var editingList = false
+    private struct ChartUndo {
+        let id = UUID().uuidString
+        let before: [String]
+        let after: [String]
+        let removed: MarketInstrument
+    }
+    private var chartUndo: ChartUndo?
     private var selectedMarketID: String?
     private var options: MarketOptions = MarketOptions()
     private var banner: MarketStatusBanner?
@@ -106,12 +112,12 @@ public final class MarketTrendsServer: @unchecked Sendable {
     }
 
     private func refreshCoreTrendsSync(range: MarketRange, now: Date) {
-        let quotesSnapshot = stateLock.withLock { store.state.cachedQuotes }
+        let (quotesSnapshot, tracked) = stateLock.withLock { (store.state.cachedQuotes,store.allTrackedInstruments) }
         let group = DispatchGroup()
         let collector = TrendCollectorBox()
 
         let concurrentQueue = DispatchQueue.global(qos: .userInitiated)
-        for inst in CoreInstruments.all {
+        for inst in tracked.filter(\.isCore) {
             if stateLock.withLock({ isShuttingDown }) { return }
             group.enter()
             concurrentQueue.async { [weak self] in
@@ -166,7 +172,9 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 useHostClock = capabilities.contains("host.schedule.live")
                 locale = incomingLocale
                 applyOptionsLocked(incomingOptions, clearPinOverride: false)
-                return store.configure(dataDirectory: dataDirectory)
+                let warning = store.configure(dataDirectory: dataDirectory)
+                missedQuotes = Set(store.state.cachedQuotes.keys)
+                return warning
             }
 
             sendResponse(id: requestID, result: [
@@ -289,9 +297,51 @@ public final class MarketTrendsServer: @unchecked Sendable {
             pushUpdates(now: now, target: "popover")
             queueSelectedTrend(now: now)
 
-        case "watchlist-edit", "watchlist-close":
-            stateLock.withLock { editingList = actionID == "watchlist-edit" }
-            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+        case "chart-add", "chart-remove", "chart-undo":
+            let changed: Bool = stateLock.withLock {
+                let current = store.state.visibleCharts
+                let before = current.map(\.id)
+                switch actionID {
+                case "chart-add":
+                    guard let id = (payload["values"] as? [String:Any])?["symbol"] as? String, !before.contains(id),
+                          store.updateCharts(before + [id], replacing: before) else { return false }
+                    selectedMarketID = id
+                    chartUndo = nil
+                case "chart-remove":
+                    guard let id = payload["instrumentId"] as? String,
+                          let removed = current.first(where: { $0.id == id }),
+                          (selectedMarketID ?? current.first?.id) == id else { return false }
+                    let after = before.filter { $0 != id }
+                    guard store.updateCharts(after, replacing: before) else { return false }
+                    selectedMarketID = after.first
+                    chartUndo = ChartUndo(before: before, after: after, removed: removed)
+                default:
+                    guard let undo = chartUndo, undo.id == payload["undoId"] as? String,
+                          store.updateCharts(undo.before, replacing: undo.after) else { return false }
+                    selectedMarketID = undo.removed.id
+                    chartUndo = nil
+                }
+                banner = nil
+                return true
+            }
+            var doc = buildCurrentPageDocument(now: now)
+            if !changed {
+                let title = locale.t("自选未更改，请重试","Watchlist unchanged. Try again.")
+                if actionID == "chart-add" { doc["formError"] = title }
+                else {
+                    var blocks = doc["blocks"] as? [[String:Any]] ?? []
+                    blocks.insert(["type":"instrument","id":"watch-error","panel":["layout":"note","title":title,"tone":"warning"]],at:0)
+                    doc["blocks"] = blocks
+                }
+            }
+            sendResponse(id: requestID, result: doc)
+            if changed {
+                pushUpdates(now: now, target: "popover")
+                if enableTimers {
+                    triggerAsyncRefresh(includeTrends: false, forceTrends: false)
+                    queueSelectedTrend(now: now)
+                }
+            }
 
         case "inspect-series":
             stateLock.withLock {
@@ -313,7 +363,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             let needsTrendFetch: Bool = stateLock.withLock {
                 store.setRange(targetRange)
                 banner = nil
-                let hasAll = CoreInstruments.all.allSatisfy {
+                let hasAll = store.allTrackedInstruments.filter(\.isCore).allSatisfy {
                     store.trend(for: $0.id, range: targetRange) != nil
                 }
                 return !hasAll
@@ -517,7 +567,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             if runTrend {
                 let quotesSnapshot = self.stateLock.withLock { self.store.state.cachedQuotes }
                 var fetchedAny = false
-                for inst in CoreInstruments.all {
+                for inst in instruments.filter(\.isCore) {
                     if self.stateLock.withLock({ self.isShuttingDown }) { break }
                     if let series = self.fetcher.fetchTrend(
                         for: inst,
@@ -569,7 +619,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             guard let self else { return }
             let work: (MarketInstrument, MarketRange, MarketQuote?)? = self.stateLock.withLock {
                 guard !self.isShuttingDown,
-                      let item = self.store.state.watchlist.first(where: { $0.id == self.selectedMarketID }) else { return nil }
+                      let item = self.store.state.visibleCharts.first(where: { $0.id == (self.selectedMarketID ?? self.store.state.visibleCharts.first?.id) }) else { return nil }
                 let range = self.store.state.selectedRange
                 if let trend = self.store.trend(for: item.id, range: range), now.timeIntervalSince(trend.fetchedAt) < 60 { return nil }
                 return (item, range, self.store.quote(for: item.id))
@@ -577,9 +627,9 @@ public final class MarketTrendsServer: @unchecked Sendable {
             guard let (item, range, quote) = work, let series = self.fetcher.fetchTrend(
                 for: item, range: range, currentQuote: quote, now: now) else { return }
             let show = self.stateLock.withLock {
-                guard !self.isShuttingDown, self.store.state.watchlist.contains(where: { $0.id == item.id }) else { return false }
+                guard !self.isShuttingDown, self.store.state.visibleCharts.contains(where: { $0.id == item.id }) else { return false }
                 self.store.updateTrend(series, now: now)
-                return self.selectedMarketID == item.id && self.store.state.selectedRange == range
+                return (self.selectedMarketID ?? self.store.state.visibleCharts.first?.id) == item.id && self.store.state.selectedRange == range
             }
             if show { self.pushUpdates(now: .now, target: "all") }
         }
@@ -594,7 +644,8 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 banner: banner,
                 locale: locale,
                 lastSyncAt: lastSnapshotSyncAt,
-                now: now, instruments: instrumentsEnabled, editing: editingList, selected: selectedMarketID, missed: missedQuotes
+                now: now, instruments: instrumentsEnabled,
+                undoChart: chartUndo.map { ($0.id, MarketPresenter.chartName($0.removed, locale)) }, selected: selectedMarketID, missed: missedQuotes
             )
         }
     }

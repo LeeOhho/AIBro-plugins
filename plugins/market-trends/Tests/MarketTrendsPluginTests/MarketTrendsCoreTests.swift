@@ -1,5 +1,5 @@
 import Foundation
-import MarketTrendsCore
+@testable import MarketTrendsCore
 import XCTest
 
 final class MarketTrendsCoreTests: XCTestCase {
@@ -382,6 +382,37 @@ final class MarketTrendsCoreTests: XCTestCase {
         let mon = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10, minute: 0))!
         XCTAssertEqual(MarketSchedule.recommendedSnapshotInterval(for: CoreInstruments.all, isUIActive: true, at: mon), 5)
         XCTAssertEqual(MarketSchedule.recommendedSnapshotInterval(for: CoreInstruments.all, isUIActive: false, at: mon), 15)
+    }
+    func testCandidateClickRemovalAndUndoUseCurrentSelectionAndSingleUseReceipt() throws {
+        let collector = OutputCollector()
+        let store = MarketStore()
+        let transport = MockHTTPTransport { _ in HTTPResponseData(statusCode:503,data:Data()) }
+        let server = MarketTrendsServer(store:store,fetcher:MarketDataFetcher(transport:transport),
+                                       writer:{ collector.append($0) },enableTimers:false)
+        server.handleMessageSync(["jsonrpc":"2.0","id":1,"method":"plugin.handshake",
+            "params":["protocolVersion":1,"locale":"zh-Hans","hostCapabilities":["ui.instrument","ui.form.inlineFeedback"]]])
+        func invoke(_ id:Int, _ action:String, _ payload:[String:Any]) throws -> [[String:Any]] {
+            server.handleMessageSync(["jsonrpc":"2.0","id":id,"method":"page.action",
+                                     "params":["actionId":action,"payload":payload]])
+            let page = try XCTUnwrap(collector.response(id:id)?["result"] as? [String:Any])
+            return try XCTUnwrap(page["blocks"] as? [[String:Any]])
+        }
+        let added = try invoke(2, "chart-add", ["values":["symbol":"us_msft"]])
+        let panel = try XCTUnwrap(added.last?["panel"] as? [String:Any])
+        let rows = try XCTUnwrap(panel["items"] as? [[String:Any]])
+        XCTAssertEqual(rows.last?["selected"] as? Bool,true)
+        let before = store.state.visibleCharts.map(\.id)
+        _ = try invoke(3,"chart-remove",["instrumentId":"spx"])
+        XCTAssertEqual(store.state.visibleCharts.map(\.id),before)
+        let removed = try invoke(4,"chart-remove",["instrumentId":"us_msft"])
+        XCTAssertEqual(store.state.visibleCharts.map(\.id),Array(before.dropLast()))
+        let note = try XCTUnwrap(removed.first?["panel"] as? [String:Any])
+        let undo = try XCTUnwrap((note["actions"] as? [[String:Any]])?.first?["payload"] as? [String:Any])
+        _ = try invoke(5,"chart-undo",undo)
+        XCTAssertEqual(store.state.visibleCharts.map(\.id),before)
+        _ = try invoke(6,"chart-remove",["instrumentId":"us_msft"])
+        _ = try invoke(7,"chart-undo",undo)
+        XCTAssertEqual(store.state.visibleCharts.map(\.id),Array(before.dropLast()))
     }
 }
 

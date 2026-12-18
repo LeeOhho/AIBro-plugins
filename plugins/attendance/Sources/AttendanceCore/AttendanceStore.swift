@@ -444,13 +444,91 @@ public final class AttendanceStore {
         return formatter.string(from: now)
     }
 
-    public func saveNow() {
+    // All UI edits use one atomic ledger write. On failure restore the previous records and exclusion flags.
+    struct RecordChange {
+        fileprivate var previous: [String: DailyAttendanceRecord?]
+        fileprivate var excluded: Set<String>
+        fileprivate var after: [String: DailyAttendanceRecord?]
+        var count: Int { previous.count }
+    }
+
+    func changeRecords<T>(_ body: () -> T) -> (T, RecordChange?)? {
+        precondition(batchSaveDepth == 0)
+        let before = ledger, writes = diskWriteCount
+        let result = performBatch(body)
+        let changed = Set(before.records.keys).union(ledger.records.keys)
+            .filter { before.records[$0] != ledger.records[$0] }
+            .union(before.autoFillExcludedDates.symmetricDifference(ledger.autoFillExcludedDates))
+        guard !changed.isEmpty else { return (result, nil) }
+        if fileURL != nil && diskWriteCount == writes {
+            ledger = before
+            invalidateViewCaches()
+            return nil
+        }
+        return (result, RecordChange(
+            previous: Dictionary(uniqueKeysWithValues: changed.map { ($0, before.records[$0]) }),
+            excluded: before.autoFillExcludedDates.intersection(changed),
+            after: Dictionary(uniqueKeysWithValues: changed.map { ($0, ledger.records[$0]) })
+        ))
+    }
+
+    func undo(_ change: RecordChange) -> Bool {
+        guard change.after.allSatisfy({ ledger.records[$0.key] == $0.value }) else { return false }
+        let before = ledger
+        for (key, value) in change.previous {
+            ledger.records[key] = value
+            if change.excluded.contains(key) { ledger.autoFillExcludedDates.insert(key) }
+            else { ledger.autoFillExcludedDates.remove(key) }
+        }
+        guard saveNow() else {
+            ledger = before
+            invalidateViewCaches()
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func updatePlans(_ change: (inout [WifiScheduleRule]) -> Bool) -> Bool {
+        let previous = ledger.wifiSchedule
+        // An older master pause becomes individual pauses. Enabling one plan must not enable the rest.
+        if previous.globalPaused {
+            for i in ledger.wifiSchedule.rules.indices { ledger.wifiSchedule.rules[i].enabled = false }
+            ledger.wifiSchedule.globalPaused = false
+        }
+        guard change(&ledger.wifiSchedule.rules), saveNow() else {
+            ledger.wifiSchedule = previous
+            return false
+        }
+        return true
+    }
+
+    var hasActiveSchedules: Bool {
+        !ledger.wifiSchedule.globalPaused && ledger.wifiSchedule.rules.contains(where: \.enabled)
+    }
+
+    func pauseForRemoval(now: Date) -> Bool {
+        guard hasActiveSchedules else { return true }
+        let previous = ledger.wifiSchedule
+        for index in ledger.wifiSchedule.rules.indices where ledger.wifiSchedule.rules[index].enabled {
+            ledger.wifiSchedule.rules[index].enabled = false
+            ledger.wifiSchedule.rules[index].updatedAt = now
+        }
+        guard saveNow() else {
+            ledger.wifiSchedule = previous
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    public func saveNow() -> Bool {
         invalidateViewCaches()
         if batchSaveDepth > 0 {
             pendingBatchSave = true
-            return
+            return true
         }
-        guard let fileURL else { return }
+        guard let fileURL else { return true }
         let dirURL = fileURL.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(
@@ -474,8 +552,9 @@ public final class AttendanceStore {
             diskWriteCount += 1
             screenDirty = false
             lastScreenSaveAt = .now
+            return true
         } catch {
-            // Keep in-memory state intact if disk write fails transiently.
+            return false
         }
     }
 
@@ -507,13 +586,13 @@ public final class AttendanceStore {
     /// - First punch of the day sets `clockInMinutes` (上班).
     /// - Repeated punches keep the earliest punch as `clockInMinutes` (上班) and the latest punch as `clockOutMinutes` (下班).
     /// - Fully compatible with all existing/legacy `DailyAttendanceRecord` data (including manual edits, partial records, and auto-filled days).
-    /// - Overnight grace: before 05:00, if today has no record yet and yesterday has an open or overnight shift, updates yesterday's clock-out.
+    /// - Overnight grace: before 05:00, if today has no record yet and yesterday has an open shift, close it without ever extending a settled record.
     @discardableResult
     public func punch(now: Date) -> PunchOutcome {
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
         let mins = AttendanceTime.minutesOfDay(for: now, calendar: calendar)
 
-        // Overnight grace: before 05:00, if today has no punches yet, close or extend yesterday's overnight shift.
+        // Overnight grace: before 05:00, if today has no punches yet, close yesterday's still-open shift. A settled shift stays settled.
         let todayRecord = ledger.records[todayKey]
         if mins < Self.overnightCutoffHour * 60,
            (todayRecord == nil || todayRecord?.isEmpty == true),
@@ -529,18 +608,6 @@ public final class AttendanceStore {
                     ledger.autoFillExcludedDates.remove(yesterdayKey)
                     saveNow()
                     return PunchOutcome(record: yesterdayRec, kind: .overnightClockOut, punchMinutes: overnightMins)
-                }
-                if let existingOut = yesterdayRec.clockOutMinutes, existingOut >= 24 * 60 {
-                    if overnightMins > existingOut {
-                        yesterdayRec.clockOutMinutes = overnightMins
-                        yesterdayRec.updatedAt = now.timeIntervalSince1970
-                        ledger.records[yesterdayKey] = yesterdayRec
-                        ledger.autoFillExcludedDates.remove(yesterdayKey)
-                        saveNow()
-                        return PunchOutcome(record: yesterdayRec, kind: .overnightClockOut, punchMinutes: overnightMins)
-                    } else {
-                        return PunchOutcome(record: yesterdayRec, kind: .unchanged, punchMinutes: overnightMins)
-                    }
                 }
             }
         }
@@ -742,6 +809,14 @@ public final class AttendanceStore {
             return .success(nil)
         }
 
+        let currentMinutes = AttendanceTime.minutesOfDay(for: now, calendar: calendar)
+        if let date = AttendanceTime.parseDateKey(dateKey, calendar: calendar) {
+            let priorDays = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
+            let latest = max(0, priorDays) * 1440 + currentMinutes
+            if (clockInMinutes ?? 0) > latest || (clockOutMinutes ?? 0) > latest {
+                return .failure(.futureTime)
+            }
+        }
         if let inMins = clockInMinutes, let outMins = clockOutMinutes, outMins <= inMins {
             return .failure(.clockOutBeforeClockIn)
         }
@@ -756,6 +831,15 @@ public final class AttendanceStore {
         ledger.autoFillExcludedDates.remove(dateKey)
         saveNow()
         return .success(updated)
+    }
+
+    func canFill(_ day: DayAttendanceSnapshot, now: Date) -> Bool {
+        let today = AttendanceTime.dateKey(for: now, calendar: calendar)
+        return day.dateKey <= today && proposedAutoFillRecord(
+            dateKey: day.dateKey, dayDate: day.date, screen: day.screen, isToday: day.dateKey == today,
+            activeOvernightDateKey: activeOvernightShift(at: now)?.dateKey,
+            minAllowedDateKey: ledger.installedDateKey ?? today, now: now
+        ) != nil
     }
 
     /// Evaluates whether a weekday qualifies for screen-time auto-fill and computes the proposed record.
@@ -2227,8 +2311,7 @@ public final class AttendanceStore {
               let clockIn = yesterdayRec.clockInMinutes else {
             return nil
         }
-        let isOpenOrOvernight = yesterdayRec.clockOutMinutes == nil || (yesterdayRec.clockOutMinutes ?? 0) >= 24 * 60
-        guard isOpenOrOvernight else { return nil }
+        guard yesterdayRec.clockOutMinutes == nil else { return nil }
         let liveMinutes = max(0, (24 * 60 + mins) - clockIn)
         return OvernightShiftSnapshot(
             dateKey: yesterdayKey,
@@ -2240,7 +2323,7 @@ public final class AttendanceStore {
     /// True whenever either today's workday or yesterday's pre-05:00 overnight shift is actively tracking live duration.
     public func hasActiveLiveShift(at now: Date) -> Bool {
         let todayKey = AttendanceTime.dateKey(for: now, calendar: calendar)
-        if ledger.records[todayKey]?.clockInMinutes != nil {
+        if ledger.records[todayKey]?.clockInMinutes != nil && ledger.records[todayKey]?.clockOutMinutes == nil {
             return true
         }
         return activeOvernightShift(at: now) != nil
@@ -2271,7 +2354,7 @@ public final class AttendanceStore {
         let monthPrefix = currentMonth.id + "-"
         var completedDays = 0
         var totalWorkMinutes = 0
-        for (key, rec) in ledger.records where key.hasPrefix(monthPrefix) && key != todayKey {
+        for (key, rec) in ledger.records where key.hasPrefix(monthPrefix) && key <= todayKey {
             if let work = rec.completedWorkMinutes {
                 completedDays += 1
                 totalWorkMinutes += work
@@ -2311,7 +2394,7 @@ public final class AttendanceStore {
             fallbackScreen = nil
         }
         let liveMinutes: Int?
-        if isToday, let clockIn = record?.clockInMinutes {
+        if isToday, record?.clockOutMinutes == nil, let clockIn = record?.clockInMinutes {
             liveMinutes = max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - clockIn)
         } else {
             liveMinutes = nil
@@ -2402,7 +2485,7 @@ public final class AttendanceStore {
             let fallback: DailyScreenSummary? = (includeFallbackScreens && isOfficeWifiScoped && (screen?.totalSeconds ?? 0) <= 0)
                 ? allLocationScreenByDay[todayKey]
                 : nil
-            let liveMinutes = record?.clockInMinutes.map { max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - $0) }
+            let liveMinutes = record?.clockOutMinutes != nil ? nil : record?.clockInMinutes.map { max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - $0) }
             todaySnapshot = DayAttendanceSnapshot(
                 dateKey: todayKey,
                 date: todayEntry.dayStart,
@@ -2459,7 +2542,7 @@ public final class AttendanceStore {
             let fallbackScreen: DailyScreenSummary? = (includeFallbackScreens && isOfficeWifiScoped && (screen?.totalSeconds ?? 0) <= 0)
                 ? allLocationScreenByDay[key]
                 : nil
-            let liveMinutes: Int? = (isToday && record?.clockInMinutes != nil)
+            let liveMinutes: Int? = (isToday && record?.clockInMinutes != nil && record?.clockOutMinutes == nil)
                 ? max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - record!.clockInMinutes!)
                 : nil
             let snap = DayAttendanceSnapshot(
@@ -2625,12 +2708,12 @@ public final class AttendanceStore {
         let built: [TrendDayPoint] = ordered.map { item in
             let isToday = (item.dateKey == todayKey)
             let rec = ledger.records[item.dateKey]
-            let isWorking = isToday && rec?.clockInMinutes != nil
+            let isWorking = isToday && rec?.clockInMinutes != nil && rec?.clockOutMinutes == nil
             let effectiveWork: Int?
             if isWorking, let clockIn = rec?.clockInMinutes {
                 effectiveWork = max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - clockIn)
             } else {
-                effectiveWork = isToday ? nil : rec?.completedWorkMinutes
+                effectiveWork = rec?.completedWorkMinutes
             }
             return TrendDayPoint(
                 dateKey: item.dateKey,
@@ -2662,10 +2745,10 @@ public final class AttendanceStore {
             guard let date = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
             let key = AttendanceTime.dateKey(for: date, calendar: calendar)
             let rec = ledger.records[key]
-            let live = offset == 0 ? rec?.clockInMinutes.map { max(0,AttendanceTime.minutesOfDay(for: now, calendar: calendar) - $0) } : nil
+            let live = offset == 0 && rec?.clockOutMinutes == nil ? rec?.clockInMinutes.map { max(0,AttendanceTime.minutesOfDay(for: now, calendar: calendar) - $0) } : nil
             let day = DayAttendanceSnapshot(dateKey:key,date:date,isToday:offset == 0,record:rec,screen:screens[key],
                                             fallbackScreen:nil,liveWorkMinutes:live,keystrokes:ledger.dailyKeystrokes[key])
-            let missing = !compact && offset <= 0 && screens[key] != nil && proposedAutoFillRecord(
+            let missing = !compact && offset <= 0 && calendar.isDate(date, equalTo: now, toGranularity: .month) && screens[key] != nil && proposedAutoFillRecord(
                 dateKey:key,dayDate:date,screen:screens[key],isToday:offset == 0,activeOvernightDateKey:overnight,
                 minAllowedDateKey:earliest,now:now) != nil
             return (day, missing)
@@ -2716,10 +2799,10 @@ public final class AttendanceStore {
             let isToday = (item.dateKey == todayKey)
             let rec = ledger.records[item.dateKey]
             let workMinutes: Int?
-            if isToday, let clockIn = rec?.clockInMinutes {
+            if isToday, rec?.clockOutMinutes == nil, let clockIn = rec?.clockInMinutes {
                 workMinutes = max(0, AttendanceTime.minutesOfDay(for: now, calendar: calendar) - clockIn)
             } else {
-                workMinutes = isToday ? nil : rec?.completedWorkMinutes
+                workMinutes = rec?.completedWorkMinutes
             }
             let screen = screenByDay[item.dateKey]
             let activeMinutes = workMinutes ?? (screen.map { $0.totalMinutes > 0 ? $0.totalMinutes : 0 } ?? 0)

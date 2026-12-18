@@ -674,7 +674,7 @@ struct AttendanceCoreTests {
         ], now: midOut)
         let pageAfterMidOut = try #require(recorder.response(for: 50))
         #expect((pageAfterMidOut["subtitle"] as? String)?.contains("10:30–18:00") == true)
-        #expect((pageAfterMidOut["subtitle"] as? String)?.contains("在岗 7h 30m") == true)
+        #expect((pageAfterMidOut["subtitle"] as? String)?.contains("已结算 7h 30m") == true)
 
         // 5b. Third Punch at 19:00 -> keeps earliest 10:30, updates latest to 19:00, and keeps live working state!
         let later = makeDate(2026, 12, 7, 19, 0, cal: cal)
@@ -689,7 +689,7 @@ struct AttendanceCoreTests {
         #expect(actionsAfterOut.count == 2)
         #expect(actionsAfterOut[0]["style"] as? String == "primary")
         #expect((pageAfterOut["subtitle"] as? String)?.contains("10:30–19:00") == true)
-        #expect((pageAfterOut["subtitle"] as? String)?.contains("在岗 8h 30m") == true)
+        #expect((pageAfterOut["subtitle"] as? String)?.contains("已结算 8h 30m") == true)
 
         // 6. Manual edit via Host-shaped form payload (`payload.values`)
         server.handleMessageSync([
@@ -712,7 +712,7 @@ struct AttendanceCoreTests {
         let pageEdited = try #require(recorder.response(for: 6))
         let subtitleEdited = try #require(pageEdited["subtitle"] as? String)
         #expect(subtitleEdited.contains("09:00–18:30"))
-        #expect(subtitleEdited.contains("10h 00m"))
+        #expect(subtitleEdited.contains("9h 30m"))
 
         // 7. Switch locale to English -> page & menubar update cleanly (live elapsed 09:00 -> 19:00 = 10h00m)
         server.handleMessageSync([
@@ -729,7 +729,7 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "menubar.render", "params": [:]], now: later)
         let enMenu = try #require(recorder.response(for: 8))
         #expect(enMenu["pluginName"] as? String == "Work Assistant")
-        #expect(enMenu["compactText"] as? String == "10h00m")
+        #expect(enMenu["compactText"] as? String == "9h30m")
         server.handleMessageSync(["jsonrpc": "2.0", "id": 10, "method": "popover.render", "params": [:]], now: later)
         #expect(recorder.response(for: 10)?["title"] as? String == "Work Assistant")
     }
@@ -748,7 +748,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.6.0")
+        #expect(manifest["version"] as? String == "2.7.0")
         #expect(manifest["version"] as? String == AttendancePresenter.pluginVersion)
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
@@ -950,8 +950,9 @@ struct AttendanceCoreTests {
         ], now: now)
         let pageFilled = try #require(recorder.response(for: 5))
         let pageJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageFilled), as: UTF8.self)
-        #expect(pageJSON.contains("已完成一键补考勤"))
-        #expect(pageJSON.contains("已跳过周末"))
+        #expect(pageJSON.contains("已补卡 3 天"))
+        #expect(pageJSON.contains("2026 年 12 月 · 上班 2 次 · 下班 2 次"))
+        #expect(!pageJSON.contains("auto-fill-missing"))
         #expect(pageJSON.contains("undo-auto-fill"))
 
         let filledBlocks = try #require(pageFilled["blocks"] as? [[String: Any]])
@@ -1000,6 +1001,96 @@ struct AttendanceCoreTests {
         #expect(dec4Row["secondaryValue"] as? String == "09:00–18:00")
         #expect(dec6Row["secondaryValue"] as? String == "10:00–16:00")
         #expect((pageUndone["subtitle"] as? String)?.contains("今日未打卡") == true)
+    }
+
+    @Test("All three fill actions use the visible month, need no confirmation and disappear until undone",
+          arguments: [AttendanceLocale.zhHans, .en])
+    func directFillActions(_ locale: AttendanceLocale) throws {
+        typealias Wire = [String: Any]
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 10, 17, 0, cal: cal)
+        let spans = [(11, 30), (12, 1), (12, 2), (12, 3)].map { month, day in
+            ScreenOnInterval(start: makeDate(2026, month, day, 9, 0, cal: cal).timeIntervalSince1970,
+                             end: makeDate(2026, month, day, 18, 0, cal: cal).timeIntervalSince1970)
+        }
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(
+            calendar: cal, screenProbe: StubScreenProbe(false), keyboardProbe: StubKeyboardProbe(nil),
+            wifiProbe: StubWifiProbe(), logBackfiller: StubBackfiller(intervals: spans),
+            writer: { recorder.append($0) }, enableTimers: false, installedDateKey: "2026-11-01", now: now
+        )
+        var id = 0
+        func request(_ method: String, _ params: Wire = [:]) throws -> Wire {
+            id += 1
+            server.handleMessageSync(["jsonrpc": "2.0", "id": id, "method": method, "params": params], now: now)
+            return try #require(recorder.response(for: id))
+        }
+        func action(_ name: String, _ payload: Wire = [:]) throws -> Wire {
+            try request("page.action", ["actionId": name, "payload": payload])
+        }
+        func find(_ doc: Wire, _ target: String) -> [Wire] {
+            func collect(_ value: Any) -> [Wire] {
+                if let array = value as? [Any] { return array.flatMap(collect) }
+                guard let object = value as? Wire else { return [] }
+                if object["id"] as? String == target { return [object] }
+                return object.values.flatMap(collect)
+            }
+            return collect(doc)
+        }
+        func checkFill(_ doc: Wire, count: Int = 3, month: String = "2026-12") throws -> Wire {
+            let all = find(doc, "auto-fill-missing")
+            #expect(all.count == 1)
+            let fill = try #require(all.first)
+            #expect(fill["title"] as? String == locale.t("补卡 (\(count))", "Fill (\(count))"))
+            #expect(fill["systemImage"] as? String == "wand.and.stars")
+            #expect(fill["style"] as? String == "secondary")
+            #expect(fill["form"] == nil && fill["filePicker"] == nil)
+            let payload = try #require(fill["payload"] as? Wire)
+            #expect(payload["month"] as? String == month)
+            return payload
+        }
+        func checkDone(_ doc: Wire) throws {
+            #expect(find(doc, "auto-fill-missing").isEmpty)
+            let undo = try #require(find(doc, "undo-auto-fill").first)
+            #expect(undo["title"] as? String == locale.t("撤销", "Undo"))
+            #expect(undo["form"] == nil)
+        }
+
+        _ = try request("plugin.handshake", ["protocolVersion": 1, "locale": locale.rawValue, "hostCapabilities": ["ui.instrument", "ui.form"]])
+        server.runBackfillSync(now: now, fullLookback: true)
+        let grid = try request("page.render")
+        let pop = try request("popover.render")
+        let report = try action("work-tab-month")
+        let gridAction = try checkFill(grid)
+        let popAction = try checkFill(pop)
+        let reportAction = try checkFill(report)
+        let november = try checkFill(action("prev-month"), count: 1, month: "2026-11")
+        try checkDone(action("auto-fill-missing", november))
+        _ = try checkFill(request("popover.render"))
+        let december = try action("next-month")
+        _ = try checkFill(december)
+        #expect(find(december, "undo-auto-fill").count == 1)
+        #expect(find(try request("popover.render"), "undo-auto-fill").count == 1)
+        try checkDone(action("prev-month"))
+        _ = try checkFill(action("undo-auto-fill"), count: 1, month: "2026-11")
+        try checkDone(action("auto-fill-missing", november))
+        _ = try checkFill(action("current-month"))
+        _ = try checkFill(action("undo-auto-fill"))
+        _ = try checkFill(action("prev-month"), count: 1, month: "2026-11")
+        _ = try action("current-month")
+
+        for payload in [reportAction, gridAction, popAction] {
+            try checkDone(action("auto-fill-missing", payload))
+            try checkDone(action("auto-fill-missing", payload)) // Delayed duplicate from another surface.
+            try checkDone(request("popover.render"))
+            try checkDone(action("work-tab-attendance"))
+            try checkDone(action("work-tab-month"))
+            let restored = try action("undo-auto-fill")
+            #expect(find(restored, "undo-auto-fill").isEmpty)
+            _ = try checkFill(restored)
+            _ = try checkFill(request("popover.render"))
+            _ = try checkFill(action("work-tab-attendance"))
+        }
     }
 
     @Test("v1.0.2 one-time migration clears legacy weekend records while keeping weekdays and future manual weekend fills")
@@ -1130,6 +1221,7 @@ struct AttendanceCoreTests {
         let store1 = AttendanceStore(calendar: cal)
         store1.configure(dataDirectory: tmpDir.path)
 
+        store1.setKeyCounting(true)
         // 1. First reading on a Mac booted 6 days ago -> establishes baseline (0 for today, does NOT dump 100,000!)
         let t1 = makeDate(2026, 12, 7, 14, 0, 0, cal: cal)
         #expect(store1.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 100_000, bootTimeSeconds: oldBoot), at: t1) == 0)
@@ -1189,6 +1281,8 @@ struct AttendanceCoreTests {
             "params": ["protocolVersion": 1, "locale": "zh-Hans"],
         ], now: nowUI)
 
+        server.handleMessageSync(["jsonrpc":"2.0","id":101,"method":"page.action",
+            "params":["actionId":"work-count-keys","payload":["enabled":true]]],now:nowUI)
         // User types 1,234 keys
         keyProbe.set(KeyboardCounterReading(totalKeyUpCount: 11_234, bootTimeSeconds: oldBoot))
         server.handleMessageSync(["jsonrpc": "2.0", "id": 2, "method": "page.render", "params": [:]], now: nowUI.addingTimeInterval(30))
@@ -1308,7 +1402,7 @@ struct AttendanceCoreTests {
         #expect(dec9Early.record.clockInMinutes == 8 * 60 + 40)
         #expect(dec9Early.record.clockOutMinutes == 19 * 60)
 
-        // 3. Pre-05:00 overnight shift: Dec 11 open -> Dec 12 01:20 closes & 01:45 extends Dec 11
+        // 3. Pre-05:00 overnight shift: Dec 11 open -> Dec 12 01:20 closes Dec 11; a subsequent clock-in starts Dec 12
         _ = store.punch(now: makeDate(2026, 12, 11, 9, 30, cal: cal))
         let over1 = store.punch(now: makeDate(2026, 12, 12, 1, 20, cal: cal))
         #expect(over1.kind == .overnightClockOut)
@@ -1316,9 +1410,12 @@ struct AttendanceCoreTests {
         #expect(over1.record.clockOutMinutes == 25 * 60 + 20)
 
         let over2 = store.punch(now: makeDate(2026, 12, 12, 1, 45, cal: cal))
-        #expect(over2.kind == .overnightClockOut)
-        #expect(over2.record.date == "2026-12-11")
-        #expect(over2.record.clockOutMinutes == 25 * 60 + 45)
+        #expect(over2.kind == .clockedIn)
+        #expect(over2.record.date == "2026-12-12")
+        #expect(over2.record.clockInMinutes == 105)
+        #expect(over2.record.clockOutMinutes == nil)
+        #expect(store.records["2026-12-11"]?.clockOutMinutes == 25 * 60 + 20)
+        _ = store.punch(now: makeDate(2026, 12, 12, 12, 0, cal: cal))
 
         // Early morning punch at 04:30 when previous day (Dec 10) was normal closed -> starts new day!
         let normalEarly = store.punch(now: makeDate(2026, 12, 13, 4, 30, cal: cal))
@@ -1327,8 +1424,8 @@ struct AttendanceCoreTests {
         #expect(normalEarly.record.clockInMinutes == 4 * 60 + 30)
     }
 
-    @Test("Plan A: repeated punches never stop today's live work timer and settle into monthly average next day")
-    func repeatedPunchesStayLiveAndSettleNextDay() throws {
+    @Test("A shift settles on clock-out. A legacy edit revises only that day")
+    func clockOutSettlesImmediatelyAndSurvivesRollover() throws {
         let cal = makeShanghaiCalendar()
         let recorder = MessageRecorder()
         let server = AttendanceServer(
@@ -1365,23 +1462,21 @@ struct AttendanceCoreTests {
             "params": ["actionId": "punch"],
         ], now: makeDate(2026, 12, 9, 10, 15, cal: cal))
 
-        // 3. At 14:30 (4h15m AFTER the 2nd punch!):
-        //    - Live work duration MUST still be counting (09:00 -> 14:30 = 5h 30m), NOT frozen at 1h 15m!
-        //    - Monthly average MUST stay 9.0h (1 settled day), NOT polluted by today's mid-day 1h 15m!
+        // 10:15 ends the shift. Elapsed time must stay unchanged at 14:30.
         let afternoon = makeDate(2026, 12, 9, 14, 30, cal: cal)
         server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "menubar.render", "params": [:]], now: afternoon)
         let menu = try #require(recorder.response(for: 5))
-        #expect(menu["compactText"] as? String == "5h30m")
-        #expect(menu["standardText"] as? String == "在岗 5h30m")
-        #expect((menu["detailedText"] as? String)?.contains("末卡 10:15") == true)
-        #expect(menu["tone"] as? String == "healthy")
+        #expect(menu["compactText"] as? String == "1h15m")
+        #expect(menu["standardText"] as? String == "已结算 1h15m")
+        #expect((menu["detailedText"] as? String)?.contains("09:00–10:15") == true)
+        #expect(menu["tone"] as? String == "neutral")
 
         server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "popover.render", "params": [:]], now: afternoon)
         let pop = try #require(recorder.response(for: 6))
         let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
         let popHero = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-today-hero" })
-        #expect(popHero["value"] as? String == "5h 30m")
-        #expect((popHero["subtitle"] as? String)?.contains("首 09:00 · 末 10:15") == true)
+        #expect(popHero["value"] as? String == "1h 15m")
+        #expect((popHero["subtitle"] as? String)?.contains("09:00–10:15") == true)
 
         server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.render", "params": [:]], now: afternoon)
         let page = try #require(recorder.response(for: 7))
@@ -1390,12 +1485,12 @@ struct AttendanceCoreTests {
         let kpiItems = try #require(kpis["items"] as? [[String: Any]])
         let todayCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-today-work" })
         let avgCard = try #require(kpiItems.first { ($0["id"] as? String) == "kpi-monthly-avg" })
-        #expect(todayCard["value"] as? String == "5h 30m")
-        #expect(todayCard["badge"] as? String == "在岗")
+        #expect(todayCard["value"] as? String == "1h 15m")
+        #expect(todayCard["badge"] as? String == "已结算")
         #expect((todayCard["detail"] as? String)?.contains("09:00–10:15") == true)
-        #expect(avgCard["value"] as? String == "9.0h") // Unpolluted!
+        #expect(avgCard["value"] as? String == "5.1h") // (540 + 75) / 120
 
-        // 4. Third punch at 19:00 (10.0h recorded) -> still live on Dec 9, then settles on Dec 10 into 9.5h monthly avg!
+        // A legacy client can still correct the last punch. Count that day exactly once.
         server.handleMessageSync([
             "jsonrpc": "2.0", "id": 8, "method": "page.action",
             "params": ["actionId": "punch"],
@@ -1879,6 +1974,7 @@ struct AttendanceCoreTests {
                 at: makeDate(2026, 12, 2, 9, 30, cal: cal).addingTimeInterval(TimeInterval(m * 60))
             )
         }
+        store.setKeyCounting(true)
         _ = store.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 10_000, bootTimeSeconds: 100), at: now.addingTimeInterval(-60))
         _ = store.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 12_345, bootTimeSeconds: 100), at: now)
 
@@ -2390,6 +2486,7 @@ struct AttendanceCoreTests {
         store.configure(dataDirectory: tmpDir.path, now: now)
 
         // 1. Initial keyboard baseline -> writes once, then 50 idle ticks with unchanged counter MUST stay clean (`isDirty == false`)!
+        store.setKeyCounting(true)
         let reading = KeyboardCounterReading(totalKeyUpCount: 12_345, bootTimeSeconds: 100)
         _ = store.recordKeyboardSample(reading, at: now)
         store.saveNow()
@@ -3177,6 +3274,7 @@ struct AttendanceCoreTests {
 
         // 7. Keystroke K-scale verification directly via AttendancePresenter
         let storeK = AttendanceStore(calendar: cal)
+        storeK.setKeyCounting(true)
         _ = storeK.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 1_000, bootTimeSeconds: 100), at: startNow.addingTimeInterval(-60))
         _ = storeK.recordKeyboardSample(KeyboardCounterReading(totalKeyUpCount: 19_520, bootTimeSeconds: 100), at: startNow)
         let summaryK = storeK.monthlySummary(for: YearMonth(year: 2026, month: 12), now: startNow)
@@ -3281,29 +3379,20 @@ struct AttendanceCoreTests {
         let mainBlocks = try #require(mainPage["blocks"] as? [[String: Any]])
         #expect(mainBlocks.contains { ($0["type"] as? String) == "instrument" && ($0["id"] as? String) == "attendance-grid" })
 
-        // 2. Popover renders one-screen `popoverDocument` (NO `work-pop-tabs`!), with Hero + [打卡]/[补卡 (1)],
-        //    2x2 Bento (monthly avg, screen with first/last times, keystrokes, next Wi-Fi), recent list, and 28pt Wi-Fi bar!
-        server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "popover.render", "params": [:]], now: now)
-        let pop = try #require(recorder.response(for: 7))
-        let popBlocks = try #require(pop["blocks"] as? [[String: Any]])
-        let popIDs = popBlocks.compactMap { $0["id"] as? String }
-        #expect(!popIDs.contains("work-pop-tabs"))
-        #expect(popIDs.contains("attendance-today-hero"))
-        #expect(popIDs.contains("attendance-popover-kpis"))
-        #expect(popIDs.contains("attendance-popover-recent"))
-        #expect(popIDs.contains("attendance-popover-wifi-actions"))
-        #expect(!containsActionForm(in: pop))
-        #expect(countPrimaryActions(in: pop) == 1)
-        #expect(estimatePopoverHeightPt(popBlocks) <= 460)
-
-        let hero = try #require(popBlocks.first { ($0["id"] as? String) == "attendance-today-hero" })
-        let heroActions = try #require(hero["actions"] as? [[String: Any]])
-        #expect(heroActions.map { $0["id"] as? String } == ["punch", "auto-fill-missing"])
-
-        let kpis = try #require((popBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })?["items"] as? [[String: Any]])
-        #expect(kpis.map { $0["id"] as? String } == ["kpi-monthly-avg", "kpi-today-screen", "kpi-today-keystrokes", "kpi-wifi-next"])
-        let screenDetail = try #require(kpis[1]["detail"] as? String)
-        #expect(screenDetail.contains("09:05"))
+        // Current month, time and two direct actions fit into one panel.
+        server.handleMessageSync(["jsonrpc":"2.0","id":7,"method":"popover.render","params":[:]],now:now)
+        let pop = try #require(recorder.response(for:7))
+        let popBlocks = try #require(pop["blocks"] as? [[String:Any]])
+        #expect(popBlocks.compactMap { $0["id"] as? String } == ["time","quick-work"])
+        #expect(!containsActionForm(in:pop))
+        let header = try #require(popBlocks.first?["panel"] as? [String:Any])
+        let actions = try #require(header["actions"] as? [[String:Any]])
+        #expect(actions.compactMap { $0["id"] as? String } == ["auto-fill-missing","punch"])
+        #expect(actions.filter { $0["style"] as? String == "primary" }.count == 1)
+        #expect((actions.first?["title"] as? String)?.hasPrefix("补卡 (") == true)
+        let readings = try #require(header["items"] as? [[String:Any]])
+        #expect(readings.compactMap { $0["id"] as? String } == ["today","avg"])
+        #expect((readings.first?["subtitle"] as? String)?.contains("09:05") == true)
 
         // 3. Switching main-window `work-tab-wifi` does NOT mutate Popover and does NOT emit spurious popover invalidation!
         recorder.clear()
@@ -3314,11 +3403,10 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "popover.render", "params": [:]], now: now)
         let popAfterTab = try #require(recorder.response(for: 9))
         let popAfterTabIDs = (popAfterTab["blocks"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
-        #expect(popAfterTabIDs.contains("attendance-today-hero"))
+        #expect(popAfterTabIDs == ["time","quick-work"])
         #expect(!popAfterTabIDs.contains("network-schedule"))
 
-        // 4. Disabling anonymous keyboard counting via `work-count-keys` invalidates Popover,
-        //    replaces `kpi-today-keystrokes` with `kpi-monthly-total` (maintaining 2x2 symmetry), and omits keystrokes from tooltip!
+        // Keyboard preferences never add a panel row.
         recorder.clear()
         server.handleMessageSync([
             "jsonrpc": "2.0", "id": 10, "method": "page.action",
@@ -3331,10 +3419,8 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 11, "method": "popover.render", "params": [:]], now: now)
         let popNoKeys = try #require(recorder.response(for: 11))
         let popNoKeysBlocks = try #require(popNoKeys["blocks"] as? [[String: Any]])
-        let noKeysKpis = try #require((popNoKeysBlocks.first { ($0["id"] as? String) == "attendance-popover-kpis" })?["items"] as? [[String: Any]])
-        #expect(noKeysKpis.map { $0["id"] as? String } == ["kpi-monthly-avg", "kpi-today-screen", "kpi-monthly-total", "kpi-wifi-next"])
-        #expect(estimatePopoverHeightPt(popNoKeysBlocks) <= 460)
-
+        #expect(popNoKeysBlocks.compactMap { $0["id"] as? String } == ["time","quick-work"])
+        #expect(!String(describing:popNoKeys).contains("keystrokes"))
         server.handleMessageSync(["jsonrpc": "2.0", "id": 12, "method": "menubar.render", "params": [:]], now: now)
         let menuNoKeys = try #require(recorder.response(for: 12))
         let tooltipNoKeys = try #require(menuNoKeys["tooltip"] as? String)
@@ -3595,17 +3681,18 @@ struct AttendanceCoreTests {
         #expect(!backgroundMethods.contains("host.permissions.request"))
         #expect(backgroundMethods.contains("host.wifi.status"))
 
-        // Popover shows `-32006` revoked guidance with `refresh-wifi` (NOT `request-wifi-auth`!)
+        // No background requests or stale pointers to a removed permission center.
         let pop = try #require(recorder.response(for: 5))
         let popJSON = String(decoding: try JSONSerialization.data(withJSONObject: pop), as: UTF8.self)
-        #expect(popJSON.contains("AI Bro 设置 → 权限管理"))
-        #expect(popJSON.contains("refresh-wifi"))
+        #expect(!popJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(!popJSON.contains("refresh-wifi"))
         #expect(!popJSON.contains("request-wifi-auth"))
 
         // Main window Wi-Fi instrument tab also renders clear revoked guidance
         server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.action", "params": ["actionId": "work-tab-wifi"]], now: now.addingTimeInterval(70))
         let wifiTabJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 7))), as: UTF8.self)
-        #expect(wifiTabJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(!wifiTabJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(wifiTabJSON.contains("save-plan"))
         #expect(!wifiTabJSON.contains("request-wifi-auth"))
 
         // Explicit user `page.action` `"request-wifi-auth"` IS permitted to call `host.wifi.requestAuthorization`
@@ -3831,4 +3918,120 @@ func hostSampleCadenceFollowsScreen() {
         ($0["params"] as? [String: Any])?["seconds"] as? Double
     }
     #expect(delays == [15, 30])
+}
+
+
+@Test("3.4 直接打卡、撤销、跨夜编辑、未来时刻与清除恢复")
+func workDayFlowWithRollback() throws {
+    typealias Wire = [String:Any]
+    let cal = makeShanghaiCalendar()
+    let day = makeDate(2026,12,17,9,0,cal:cal)
+    let box = MessageRecorder()
+    let server = AttendanceServer(calendar:cal, screenProbe:StubScreenProbe(false),
+        keyboardProbe:StubKeyboardProbe(nil), wifiProbe:StubWifiProbe(), logBackfiller:StubBackfiller(intervals:[]),
+        writer:{box.append($0)},enableTimers:false,installedDateKey:"2026-12-01",now:day)
+    server.handleMessageSync(["id":1,"method":"plugin.handshake","params":["hostCapabilities":["ui.instrument","ui.form"]]],now:day)
+    func send(_ name:String,_ payload:Wire = [:],offset:Double = 0) throws -> Wire {
+        box.clear()
+        server.handleMessageSync(["id":2,"method":"page.action","params":["actionId":name,"payload":payload]],now:day.addingTimeInterval(offset))
+        return try #require(box.response(for:2))
+    }
+    func find(_ value: Any, _ id: String) -> Wire? {
+        if let v = value as? Wire {
+            if v["id"] as? String == id { return v }
+            for child in v.values { if let hit = find(child,id) { return hit } }
+        } else if let a = value as? [Any] {
+            for child in a { if let hit = find(child,id) { return hit } }
+        }
+        return nil
+    }
+    let start:Wire = ["date":"2026-12-17","clockOut":false]
+    let first = try send("punch",start)
+    #expect(find(first,"undo-record") != nil)
+    #expect(find(first,"punch")?["title"] as? String == "下班打卡")
+    let duplicate = try send("punch",start,offset:60)
+    #expect(find(duplicate,"punch")?["title"] as? String == "下班打卡")
+    let settled = try send("punch",["date":"2026-12-17","clockOut":true],offset:3600)
+    #expect(find(settled,"punch") == nil)
+    #expect(find(settled,"today")?["subtitle"] as? String == "09:00 – 10:00")
+    let restored = try send("undo-record",offset:3700)
+    #expect(find(restored,"punch")?["title"] as? String == "下班打卡")
+    let editor = try #require(find(restored,"edit-day-2026-12-17"))
+    var payload = try #require(editor["payload"] as? Wire)
+    payload["values"] = ["clockIn":"09:00","clockOut":"12:00"]
+    let rejected = try send("edit-day-2026-12-17",payload,offset:3700)
+    #expect(rejected["formError"] as? String == "打卡时间不能晚于现在")
+    let cleared = try send("clear-day",payload,offset:3700)
+    #expect(find(cleared,"punch")?["title"] as? String == "上班打卡")
+    let back = try send("undo-record",offset:3700)
+    #expect(find(back,"today")?["subtitle"] as? String == "首卡 09:00")
+    let night = try send("edit-day-2026-12-16",["date":"2026-12-16","values":["clockIn":"22:00","clockOut":"01:00"]])
+    #expect(night["formError"] == nil)
+    #expect((find(night,"2026-12-16")?["subtitle"] as? String)?.contains("次日 01:00") == true)
+    let blocked = try send("work-count-keys",["enabled":true])
+    #expect(find(blocked,"notice")?["title"] as? String == "无法开启计数")
+}
+
+@Test("3.4 写入失败时保留原卡，撤销不覆盖后续修改")
+func attendanceChangesFailClosed() throws {
+    let cal = makeShanghaiCalendar()
+    let now = makeDate(2026,12,17,9,0,cal:cal)
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:root) }
+    let store = AttendanceStore(calendar:cal)
+    store.configure(dataDirectory:root.path,now:now)
+    let (_,first) = try #require(store.changeRecords { store.punch(now:now) })
+    _ = store.punch(now:now.addingTimeInterval(3600))
+    let stale = try #require(first)
+    #expect(!store.undo(stale))
+    let prior = store.records
+    let url = root.appendingPathComponent(AttendanceStore.ledgerFilename)
+    try FileManager.default.removeItem(at:url)
+    try FileManager.default.createDirectory(at:url,withIntermediateDirectories:false)
+    let failed = store.changeRecords { store.editDay(dateRaw:"2026-12-17",clockInRaw:"",clockOutRaw:"",clearRecord:true,now:now) }
+    #expect(failed == nil)
+    #expect(store.records == prior)
+}
+
+@Test("3.4 定时断网限制在所选网络，卸载暂停持久化且不修改考勤范围")
+func workSchedulesAreIsolatedAndStayPaused() throws {
+    let cal = makeShanghaiCalendar(), box = MessageRecorder()
+    let now = makeDate(2026,12,17,9,0,cal:cal)
+    let wifi = StubWifiProbe(.init(interfaceName:"en0",isPowerOn:true,currentSSID:"Desk",savedSSIDs:["Desk"],locationAuthStatus:.authorized))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:root) }
+    let server = AttendanceServer(calendar:cal,screenProbe:StubScreenProbe(false),keyboardProbe:StubKeyboardProbe(nil),
+        wifiProbe:wifi,logBackfiller:StubBackfiller(intervals:[]),writer:{box.append($0)},enableTimers:false,now:now)
+    func request(_ method: String,_ params:[String:Any] = [:]) -> Any? {
+        box.clear()
+        server.handleMessageSync(["id":10,"method":method,"params":params],now:now)
+        return box.all().last { $0["id"] as? Int == 10 }?["result"]
+    }
+    _ = request("plugin.handshake",["dataDirectory":root.path,"hostCapabilities":["ui.instrument","host.removalProtection"]])
+    #expect(request("plugin.removal.status") as? Bool == false)
+    _ = request("page.action",["actionId":"save-plan","payload":["values":["networkName":"Desk","offTime":"18:00","dayScope":"workdays"]]])
+    #expect(request("plugin.removal.status") as? Bool == true)
+    let before = AttendanceStore(calendar:cal)
+    before.configure(dataDirectory:root.path,now:now)
+    #expect(before.companySSIDs.isEmpty)
+    let id = try #require(before.wifiSchedule.rules.first?.id)
+    func wouldDisconnect(_ ssid:String, allowed:Bool = true) -> Bool {
+        let status = AttendanceWifiStatus(interfaceName:"en0",isPowerOn:true,currentSSID:ssid,locationAuthStatus:allowed ? .authorized : .notDetermined)
+        return WifiScheduleEngine.evaluateTick(state:before.wifiSchedule,workdays:before.workdays,companySSIDs:[],
+            hardware:status,now:makeDate(2026,12,17,18,0,cal:cal),alertMode:.warnAndNotify,calendar:cal).actionToExecute?.action == .turnOff
+    }
+    #expect(wouldDisconnect("Desk"))
+    #expect(!wouldDisconnect("Home"))
+    #expect(!wouldDisconnect("Desk",allowed:false))
+    _ = request("page.action",["actionId":"remove-plan","payload":["ruleId":id]])
+    #expect(request("plugin.removal.status") as? Bool == false)
+    _ = request("page.action",["actionId":"undo-plan"])
+    #expect(request("plugin.removal.status") as? Bool == true)
+    #expect(request("plugin.removal.pause") as? Bool == true)
+    #expect(request("plugin.removal.status") as? Bool == false)
+    let after = AttendanceStore(calendar:cal)
+    after.configure(dataDirectory:root.path,now:now)
+    #expect(!after.hasActiveSchedules)
+    #expect(after.wifiSchedule.rules.first?.id == id)
+    #expect(after.wifiSchedule.rules.first?.networkName == "Desk")
 }

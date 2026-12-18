@@ -40,7 +40,26 @@ public final class MarketStore: @unchecked Sendable {
     }
 
     public var allTrackedInstruments: [MarketInstrument] {
-        CoreInstruments.all + state.watchlist
+        if state.chartOrder != nil { return state.visibleCharts }
+        return CoreInstruments.all + state.watchlist
+    }
+
+    /// Accept only IDs currently offered, and reject a stale undo or a failed atomic write.
+    func updateCharts(_ ids: [String], replacing expected: [String]) -> Bool {
+        let known = Set(state.candidates.map(\.id))
+        guard state.visibleCharts.map(\.id) == expected, ids.count <= 36, ids.count == Set(ids).count,
+              Set(ids).isSubset(of: known) else { return false }
+        let previous = state.chartOrder
+        let wasDirty = isDirty
+        state.chartOrder = ids
+        isDirty = true
+        flushIfDirty(force: true)
+        if fileURL != nil && isDirty {
+            state.chartOrder = previous
+            isDirty = wasDirty
+            return false
+        }
+        return true
     }
 
     public func setRange(_ range: MarketRange) {

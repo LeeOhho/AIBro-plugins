@@ -3,12 +3,12 @@
   "id": "com.aibro.plugin.custom-triggers",
   "name": "自定义触发",
   "nameEn": "Custom Triggers",
-  "version": "1.3.0",
-  "minHostVersion": "1.2.4",
+  "version": "1.4.0",
+  "minHostVersion": "3.4.0",
   "category": "本地执行",
   "categoryEn": "Local actions",
-  "summary": "把常用动作放在手边，也能按时间触发。",
-  "summaryEn": "Keep local actions close at hand. Launch them manually or on a schedule.",
+  "summary": "手动或定时运行常用操作",
+  "summaryEn": "Run local actions manually or on a schedule",
   "icon": "bolt",
   "runtime": {
     "kind": "executable",
@@ -17,6 +17,7 @@
     "lifecycle": "resident"
   },
   "capabilities": [
+    "plugin.removalProtection",
     "companion",
     "ui.page",
     "ui.popover",

@@ -115,6 +115,28 @@ public final class TriggerStore: @unchecked Sendable {
         config.scripts.first { $0.id == id }
     }
 
+    var hasActiveSchedules: Bool {
+        !config.globalPaused && config.scripts.contains { $0.schedule.isArmed }
+    }
+
+    // Pausing individual entries keeps them off after an undo, even if another entry is enabled later.
+    func pauseForRemoval(now: Date) -> Bool {
+        guard hasActiveSchedules else { return true }
+        let prior = config, priorDirty = dirty
+        for i in config.scripts.indices where config.scripts[i].schedule.isArmed {
+            config.scripts[i].schedule.enabled = false
+            config.scripts[i].schedule.updatedAt = now
+        }
+        dirty = true
+        flushIfDirty()
+        guard fileURL == nil || !dirty else {
+            config = prior
+            dirty = priorDirty
+            return false
+        }
+        return true
+    }
+
     public func armedTriggers(for kind: TriggerScheduleKind) -> [CustomScriptTrigger] {
         guard !config.globalPaused else { return [] }
         return config.scripts.filter { $0.schedule.isArmed && $0.schedule.kind == kind }
@@ -584,27 +606,111 @@ public final class TriggerStore: @unchecked Sendable {
         return .success(updated)
     }
 
+    private func writeChange(_ change: (inout CustomTriggersConfig) -> Void) -> Bool {
+        let prior = config, hadChanges = dirty
+        change(&config)
+        dirty = true
+        flushIfDirty()
+        if fileURL != nil && dirty {
+            config = prior
+            dirty = hadChanges
+            return false
+        }
+        return true
+    }
+
+    // Convert an existing global pause without ever arming another task.
+    private static func separatePauses(_ config: inout CustomTriggersConfig, now:Date) {
+        guard config.globalPaused else { return }
+        for i in config.scripts.indices where config.scripts[i].schedule.isArmed {
+            config.scripts[i].schedule.enabled = false
+        }
+        config.globalPaused = false
+        config.lastTickAt = now
+    }
+
+    func saveTask(id:String?, path:String?, frequency:String, time:String, now:Date, locale l:TriggerLocale) -> String? {
+        let i = id.flatMap { key in config.scripts.firstIndex { $0.id == key } }
+        let previous = i.map { config.scripts[$0] }
+        guard i != nil || id == nil else { return l.t("任务已移除","Task was removed") }
+        guard i != nil || config.scripts.count < Self.maxScripts else { return l.t("任务数量已达上限","Task limit reached") }
+        let target = path ?? previous?.scriptPath ?? ""
+        var item: CustomScriptTrigger
+        if let previous, target == previous.scriptPath {
+            item = previous
+        } else {
+            guard case let .success(normalized) = TriggerPathHelper.normalizePath(target,homeDirectory:homeDirectory),
+                  FileManager.default.fileExists(atPath:normalized) else { return l.t("请选择可用的文件或应用","Choose an available file or app") }
+            let inferred = TriggerPathHelper.inferFinderEnrollment(for: normalized)
+            var kind = inferred.kind
+            guard case .success = validateTargetFields(kind:&kind,pathRaw:normalized,commandOrURLRaw:"",
+                excludingID:id,verifyOnDisk:true,checkDuplicate:false) else { return l.t("无法使用所选文件","Cannot use that file") }
+            // A replacement target must not inherit the arguments or environment of a different executable.
+            item = CustomScriptTrigger(id:id ?? generateShortID(),targetKind:kind,scriptPath:normalized,runMode:inferred.runMode,
+                confirmBeforeRun:previous?.confirmBeforeRun ?? false,timeoutSeconds:kind == .script ? CustomScriptTrigger.defaultTimeoutSeconds : 30,
+                showInMenuBar:previous?.showInMenuBar ?? true,createdAt:previous?.createdAt ?? now,updatedAt:now)
+        }
+        guard let kind = TriggerScheduleKind(rawValue:frequency) else { return l.t("请选择触发条件","Choose when to run") }
+        switch kind {
+        case .manual: item.schedule = TriggerSchedule(kind:.manual,updatedAt:now)
+        case .daily, .workdays:
+            guard let clock = TriggerTimeHelper.parseClockMinutes(time) else { return l.t("请选择执行时间","Enter a valid time") }
+            let enabled = previous == nil || previous?.schedule.kind == .manual ||
+                (previous?.schedule.enabled == true && !config.globalPaused)
+            item.schedule = TriggerSchedule(kind:kind,enabled:enabled,timeMinutes:clock,updatedAt:now)
+        default:
+            guard let previous, previous.schedule.kind == kind, previous.scriptPath == target else {
+                return l.t("请选择触发条件","Choose when to run")
+            }
+            item.schedule = previous.schedule
+        }
+        if config.scripts.contains(where:{ $0.id != id && $0.targetKind == item.targetKind && $0.scriptPath == item.scriptPath
+            && $0.commandOrURL == item.commandOrURL && $0.schedule.kind == item.schedule.kind
+            && $0.schedule.timeMinutes == item.schedule.timeMinutes && $0.arguments == item.arguments }) {
+            return l.t("已有相同的触发任务。","That trigger already exists.")
+        }
+        item.updatedAt = now
+        let saved = writeChange { config in
+            if item.schedule.isArmed && (i == nil || previous?.schedule.kind == .manual) {
+                Self.separatePauses(&config,now:now)
+            }
+            if let i { config.scripts[i] = item }
+            else { config.scripts.append(item) }
+        }
+        return saved ? nil : l.t("未能保存，请重试","Could not save. Try again.")
+    }
+
+    func removeTask(id:String) -> (CustomScriptTrigger, Int)? {
+        guard let i = config.scripts.firstIndex(where:{ $0.id == id }) else { return nil }
+        let entry = config.scripts[i]
+        guard writeChange({ $0.scripts.remove(at:i) }) else { return nil }
+        return (entry,i)
+    }
+
+    func restoreTask(_ removal:(CustomScriptTrigger, Int), now:Date) -> Bool {
+        var (entry,index) = removal
+        guard !config.scripts.contains(where:{ $0.id == entry.id }), config.scripts.count < Self.maxScripts else { return false }
+        entry.schedule.updatedAt = now
+        if entry.schedule.kind == .interval { entry.schedule.lastScheduledAt = now }
+        return writeChange { $0.scripts.insert(entry,at:min(index,$0.scripts.count)) }
+    }
+
     @discardableResult
     func setScheduleEnabled(id: String, enabled: Bool, now: Date) -> Bool {
         guard let i = config.scripts.firstIndex(where: { $0.id == id }),
               config.scripts[i].schedule.kind != .manual else { return false }
         var item = config.scripts[i]
-        if item.schedule.enabled == enabled { return true }
+        if (item.schedule.enabled && !config.globalPaused) == enabled { return true }
         if enabled, item.schedule.kind == .once, (item.schedule.onceAt ?? .distantPast) <= now { return false }
         // Retain fired slots so toggling cannot re-run the current slot.
         item.schedule.enabled = enabled
         item.schedule.updatedAt = now
         if enabled && item.schedule.kind == .interval { item.schedule.lastScheduledAt = now }
         item.updatedAt = now
-        let prior = config.scripts[i]
-        config.scripts[i] = item
-        dirty = true
-        flushIfDirty()
-        if fileURL != nil && dirty {
-            config.scripts[i] = prior
-            return false
+        return writeChange { config in
+            if enabled { Self.separatePauses(&config,now:now) }
+            config.scripts[i] = item
         }
-        return true
     }
 
     @discardableResult
@@ -749,7 +855,8 @@ public final class TriggerStore: @unchecked Sendable {
         pathRaw: String,
         commandOrURLRaw: String,
         excludingID: String?,
-        verifyOnDisk: Bool
+        verifyOnDisk: Bool,
+        checkDuplicate: Bool = true
     ) -> Result<(path: String, commandOrURL: String), TriggerValidationError> {
         switch kind {
         case .script, .application, .openItem:
@@ -788,7 +895,7 @@ public final class TriggerStore: @unchecked Sendable {
                 break
             }
 
-            if let existing = config.scripts.first(where: {
+            if checkDuplicate, let existing = config.scripts.first(where: {
                 $0.id != excludingID && $0.targetKind == kind && $0.scriptPath == normalizedPath
             }) {
                 return .failure(.duplicateTarget(existing.displayName))

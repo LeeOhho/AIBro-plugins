@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"aibro.plugins/ai-subscriptions/internal/endpoint"
@@ -156,7 +157,18 @@ type FocusTarget struct {
 }
 
 // State is the complete non-secret persisted state stored via host.storage.
+type RemovedService struct {
+	Provider  ProviderRecord `json:"provider"`
+	Position  int            `json:"position"`
+	Focus     *FocusTarget   `json:"focus,omitempty"`
+	ExpiresAt time.Time      `json:"expiresAt"`
+	Receipt   string         `json:"receipt"`
+}
+
 type State struct {
+	// A short-lived recovery record never includes an API key. The owner vault retains the original key until expiry.
+	RemovedServices   []RemovedService   `json:"removedServices,omitempty"`
+	ServiceRevision   uint64             `json:"-"`
 	Factory           FactoryState       `json:"-"` // independently persisted, so a concurrent provider refresh cannot revert an account change
 	SchemaVersion     int                `json:"schemaVersion"`
 	LegacyMigrated    bool               `json:"legacyMigrated,omitempty"`

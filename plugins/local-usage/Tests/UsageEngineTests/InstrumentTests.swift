@@ -3,7 +3,7 @@ import Testing
 import AIBroDomain
 @testable import UsageEngine
 
-@Test func inspectorUsesOnlySourcesWithRecordsInSelectedDay() throws {
+@Test func bothSurfacesShareTheSelectedPeriodWithoutSourceControls() throws {
     let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
         .appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories:true)
@@ -35,8 +35,9 @@ import AIBroDomain
         let pop = UsageDeclarativePresenter.popoverDocument(summary:summary,locale:lang)
         let block = try #require((doc["blocks"] as? [[String:Any]])?.last)
         let probe = try #require(block["probe"] as? [String:Any])
-        let inspector = try #require(probe["inspector"] as? [String:Any])
-        #expect(inspector["count"] as? String == (lang == "en" ? "4 sources" : "4 个来源"))
+        #expect(probe["inspector"] == nil)
+        #expect(probe["initialSelectionMode"] as? String == "range")
+        #expect(doc["headerActions"] == nil)
         let suffix = lang == "en" ? "-en" : ""
         try capture("usage"+suffix,doc)
         try capture("usage-mini"+suffix,pop)
@@ -53,23 +54,25 @@ import AIBroDomain
         let affected = UsageDeclarativePresenter.pageDocument(summary:partial,locale:lang,capabilities:caps)
         let tray = UsageDeclarativePresenter.popoverDocument(summary:partial,locale:lang)
         let blocks = try #require(tray["blocks"] as? [[String:Any]])
-        #expect(blocks.compactMap { $0["id"] as? String } == ["pop-window-actions", "pop-total", "usage-timeline"])
-        let totals = try #require(blocks[1]["rows"] as? [[String:String]])
-        #expect(totals.first?["value"] == UsageDeclarativePresenter.formatCompactTokens(summary.totalTokens.total) + " tokens")
+        #expect(blocks.compactMap { $0["id"] as? String } == ["pop-window-actions", "coverage", "usage-timeline"])
+        let popProbe = try #require(blocks.last?["probe"] as? [String:Any])
+        let values = try #require((popProbe["points"] as? [[String:Any]])?.compactMap { $0["value"] as? Int64 })
+        #expect(values.reduce(0,+) == summary.totalTokens.total)
+        #expect(blocks[1]["title"] as? String == (lang == "en"
+            ? "Some records are unavailable. Totals may be incomplete." : "部分记录暂不可用，统计可能不全。"))
         let legacy = UsageDeclarativePresenter.popoverDocument(summary:summary,locale:lang,supportsTimeline:false)
         #expect(!String(describing:legacy).contains(lang == "en" ? "Last 24h" : "近 24 小时"))
         let periods = try #require(blocks.first?["items"] as? [[String:String]])
-        #expect(periods.map { $0["title"] } == (lang == "en" ? ["Today","7 days","30 days","All time"] : ["今天","近 7 天","近 30 天","全部"]))
+        #expect(periods.map { $0["title"] } == (lang == "en" ? ["Today","7 days","30 days","90 days","All time"] : ["今天","7 天","30 天","90 天","全部"]))
         #expect(periods.allSatisfy { $0["style"] == "quiet" }) // A historical day is not today's window.
         let probePeriods = try #require(probe["periods"] as? [[String: Any]])
         #expect((probePeriods.first?["title"] as? String) == (lang == "en" ? "Today" : "今天"))
         let probeMetrics = try #require(probe["summaryMetrics"] as? [[String: Any]])
         #expect(probeMetrics.count == 4)
         #expect((probeMetrics.first?["label"] as? String) == (lang == "en" ? "Requests" : "请求数"))
-        if lang == "en" {
-            let scopeSub = try #require(probeMetrics.first?["subtitle"] as? String)
-            #expect(scopeSub.contains("tools") && scopeSub.contains("models") && !scopeSub.contains("T ·"))
-        }
+        #expect(probeMetrics[2]["label"] as? String == (lang == "en" ? "Active Tools" : "活跃工具"))
+        #expect(probeMetrics[2]["value"] as? String == "4")
+        #expect(probeMetrics.allSatisfy { $0["subtitle"] == nil })
         let dims = try #require(probe["dimensions"] as? [[String: Any]])
         let toolMembers = try #require(dims.first?["members"] as? [[String: String]])
         for member in toolMembers {
@@ -79,46 +82,29 @@ import AIBroDomain
         }
         #expect(!String(describing:tray).contains("private error"))
         let headerIDs = (affected["headerActions"] as? [[String:String]])?.compactMap { $0["id"] } ?? []
-        #expect(headerIDs == ["view.analysis", "view.sources"])
-        let message = UsageDeclarativePresenter.coverageCaption(partial,locale:lang)
-        #expect(message.contains("zCode") && message.contains("DSH") && !message.contains("Codex"))
-        if lang == "zh-Hans" {
-            #expect(!message.contains(" 的部分记录未核实"))
+        #expect(headerIDs.isEmpty)
+        for view in [doc, pop, affected, tray] {
+            let content = String(describing: view)
+            for retired in ["view.sources", "view.analysis", "sources.", "zstd", "private error", "重新索引", "采集来源"] {
+                #expect(!content.contains(retired))
+            }
         }
-        let review = UsageDeclarativePresenter.sourcePage(partial, locale:lang, expanded:false, confirming:false)
-        let first = try #require((review["blocks"] as? [[String:Any]])?.first)
-        let list = try #require((first["panel"] as? [String:Any])?["items"] as? [[String:Any]])
-        #expect(first["id"] as? String == "issues")
-        #expect(list.compactMap { $0["id"] as? String } == ["zcode","dsh"])
-        #expect((list.last?["subtitle"] as? String)?.contains("zstd") == true)
-        #expect(!String(describing: review).contains("private error"))
-        let activeSection = try #require((review["blocks"] as? [[String:Any]])?.first { ($0["id"] as? String) == "active" })
-        let activeItems = try #require((activeSection["panel"] as? [String:Any])?["items"] as? [[String:Any]])
-        let topActiveSub = try #require(activeItems.first?["subtitle"] as? String)
-        #expect(topActiveSub.contains(lang == "en" ? "reqs" : "请求"))
-        #expect(topActiveSub.contains(lang == "en" ? "model" : "模型"))
-        let full = UsageDeclarativePresenter.sourcePage(partial, locale:lang, expanded:true, confirming:false)
-        let groups = try #require(full["blocks"] as? [[String:Any]])
-        let items = groups.flatMap { (($0["panel"] as? [String:Any])?["items"] as? [[String:Any]]) ?? [] }
-        #expect(items.count == UsageSource.allCases.count)
-        #expect(items.allSatisfy { $0["toggle"] != nil })
-        let confirm = UsageDeclarativePresenter.sourcePage(partial, locale:lang, expanded:false, confirming:true)
-        #expect(String(describing:confirm).contains("sources.reindex"))
-        #expect(!String(describing:review).contains("sources.reindex"))
+        #expect(UsageSource.allCases.count == 30)
+        #expect(partial.incompleteSources.count == 2)
         let points = try #require(probe["points"] as? [[String:Any]])
         #expect(points[11]["value"] as? Int64 == 0)
         #expect(points[11]["previous"] as? Int64 == 8540)
         try capture("usage-partial"+suffix,affected)
         try capture("usage-zero"+suffix,affected)
         try capture("usage-zero-mini"+suffix,tray)
-        try capture("usage-sources"+suffix,review)
-        try capture("usage-reindex"+suffix,confirm)
         for i in partial.sources.indices where partial.sources[i].incomplete == true { partial.sources[i].enabled = false }
-        #expect(!UsageDeclarativePresenter.coverageCaption(partial,locale:lang).contains("DSH"))
+        #expect(partial.incompleteSources.isEmpty)
+        let recovered = UsageDeclarativePresenter.pageDocument(summary:partial,locale:lang,capabilities:caps)
+        #expect(!String(describing: recovered).contains("coverage"))
     }
 }
 
-@Test func allTimeRangeTitleAndIoRatioStayCompactAcrossLocales() throws {
+@Test func weeksClipBothBoundariesWithoutLosingTotalsAndSelectedMetrics() throws {
     let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
         .appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -140,13 +126,21 @@ import AIBroDomain
         #expect((probe["title"] as? String) == "10/15 – 12/14")
         let points = try #require(probe["points"] as? [[String: Any]])
         let lastTitle = try #require(points.last?["title"] as? String)
-        #expect(lastTitle == (lang == "en" ? "2026-12-14" : "2026年12月14日"))
+        #expect(lastTitle == "12/14")
+        #expect(points.count == 10)
+        #expect(points.first?["title"] as? String == "10/15 – 10/18")
+        #expect(points.compactMap { $0["value"] as? Int64 }.reduce(0,+) == summary.totalTokens.total)
+        let recent = try #require(points.last?["summaryMetrics"] as? [[String:Any]])
+        #expect(recent.first?["value"] as? String == "3")
+        #expect(recent[2]["value"] as? String == "1")
         let metrics = try #require(probe["summaryMetrics"] as? [[String: Any]])
         let io = try #require(metrics.last)
         #expect((io["value"] as? String) == "12.4B / 49.7M")
-        let ratioSub = try #require(io["subtitle"] as? String)
-        #expect(ratioSub == (lang == "en" ? "Ratio 249:1" : "比例 249:1"))
-        #expect((probe["breakdownTitle"] as? String) == (lang == "en" ? "Daily breakdown" : "单日构成"))
+        #expect(io["subtitle"] == nil)
+        #expect((probe["breakdownTitle"] as? String) == (lang == "en" ? "Usage breakdown" : "用量构成"))
+        let long = try db.dashboardSummary(window: .days90, now: now, calendar: calendar, probeDay: now)
+        #expect(long.trendUnit == .weekOfYear)
+        #expect(long.trendBuckets.reduce(Int64(0)) { $0 + $1.totalTokens } == long.totalTokens.total)
     }
 }
 
@@ -171,7 +165,7 @@ import AIBroDomain
     let blocks7 = try #require(pop7["blocks"] as? [[String: Any]])
     #expect(blocks7.map { $0["id"] as? String } == ["pop-window-actions", "pop-hero-7d", "pop-kpis", "pop-tool-model-hierarchy"])
     let periods7 = try #require(blocks7[0]["items"] as? [[String: String]])
-    #expect(periods7.map { $0["title"] } == ["今天", "近 7 天", "近 30 天", "全部"])
+    #expect(periods7.map { $0["title"] } == ["今天", "7 天", "30 天", "90 天", "全部"])
     let rows7 = try #require(blocks7[3]["rows"] as? [[String: Any]])
     let rowIDs7 = rows7.compactMap { $0["id"] as? String }
     #expect(rowIDs7.contains("tool-codex") && rowIDs7.contains("tool-antigravity"))
@@ -183,7 +177,7 @@ import AIBroDomain
     #expect(sparkToday.count == 14) // 00:00 through 13:00 elapsed hours only
     let dayPage = UsageDeclarativePresenter.pageDocument(summary: day, locale: "zh-Hans")
     let dayProbe = try #require((dayPage["blocks"] as? [[String: Any]])?.last?["probe"] as? [String: Any])
-    #expect((dayProbe["breakdownTitle"] as? String) == "分时构成")
+    #expect((dayProbe["breakdownTitle"] as? String) == "用量构成")
 }
 
 private func capture(_ key: String, _ document: [String: Any]) throws {

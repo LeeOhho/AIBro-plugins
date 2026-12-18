@@ -15,6 +15,7 @@ extension MacMonitorPresenter {
         aiStorage: AIStorageGovernanceUIState = .empty,
         autopilot: AutopilotUIState = .empty,
         isUnloadingOllamaModels: Bool = false,
+        failedModelUnload: String? = nil,
         isReclaimingOrphanMCPs: Bool = false,
         plan: [OptimizationStepKind] = [],
         now: Date = .now
@@ -31,6 +32,7 @@ extension MacMonitorPresenter {
                 storage: aiStorage,
                 autopilot: autopilot,
                 isUnloadingOllamaModels: isUnloadingOllamaModels,
+                failedModelUnload: failedModelUnload,
                 isReclaimingOrphanMCPs: isReclaimingOrphanMCPs,
                 page: environmentPage,
                 plan: plan,

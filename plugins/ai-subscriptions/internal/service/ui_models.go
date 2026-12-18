@@ -15,7 +15,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.13.2"
+	PluginVersion = "1.14.0"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -140,6 +140,8 @@ const (
 )
 
 type UIMetricItem struct {
+	Choices            []UIAction   `json:"choices,omitempty"`
+	Disclosure         *UIAction    `json:"disclosure,omitempty"`
 	ID                 string       `json:"id"`
 	Label              string       `json:"label"`
 	Value              string       `json:"value"`
@@ -210,6 +212,7 @@ type UIBlock struct {
 }
 
 type PageDocument struct {
+	FormError     string     `json:"formError,omitempty"`
 	Title         string     `json:"title"`
 	Subtitle      string     `json:"subtitle,omitempty"`
 	HeaderActions []UIAction `json:"headerActions"`

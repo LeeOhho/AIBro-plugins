@@ -119,7 +119,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.5.3"
+    public static let pluginVersion = "1.6.0"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -828,8 +828,9 @@ public enum UsageDeclarativePresenter {
     private static func menuPeriods(_ summary: UsageDashboardSummary, locale: String) -> [String: Any] {
         let periods: [(UsageDashboardWindow, String, String)] = [
             (.hours24, "menu.today", t("今天", "Today", locale: locale)),
-            (.days7, "menu.7d", t("近 7 天", "7 days", locale: locale)),
-            (.days30, "menu.30d", t("近 30 天", "30 days", locale: locale)),
+            (.days7, "menu.7d", t("7 天", "7 days", locale: locale)),
+            (.days30, "menu.30d", t("30 天", "30 days", locale: locale)),
+            (.days90, "menu.90d", t("90 天", "90 days", locale: locale)),
             (.allTime, "menu.all", t("全部", "All time", locale: locale))
         ]
         let historical = summary.probe?.hourly == true && summary.trendBuckets.first?.start != summary.probe?.calendar.startOfDay(for: summary.generatedAt)
@@ -1011,20 +1012,9 @@ public enum UsageDeclarativePresenter {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let effectiveScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: false, locale: locale)
 
-        // Live scanning / brief completion confirmation feedback in menu bar
-        switch effectiveScan {
-        case let .scanning(progress, currentSource, complete, total):
-            if summary.probe != nil {
-                let status = t("同步中", "Syncing", locale: locale)
-                let source = currentSource ?? t("本机日志", "Local logs", locale: locale)
-                var result: [String: Any] = [
-                    "pluginID": pluginID, "pluginName": name, "symbol": "arrow.triangle.2.circlepath",
-                    "compactText": status, "standardText": status, "detailedText": "\(status) · \(source)",
-                    "tone": "neutral", "tooltip": "\(name) · \(status) · \(source)", "needsAttention": false
-                ]
-                if total > 0 && complete > 0 { result["gaugeFraction"] = min(1, Double(complete) / Double(total)) }
-                return result
-            }
+        // A background scan must not replace yesterday's readable measurements or reveal source paths.
+        switch summary.probe == nil ? effectiveScan : .idle {
+        case let .scanning(progress, currentSource, _, _):
             let clamped = min(0.96, max(0.08, progress))
             let pct = Int((clamped * 100.0).rounded())
             let srcHint = currentSource ?? t("本地日志", "local logs", locale: locale)
@@ -1188,7 +1178,7 @@ public enum UsageDeclarativePresenter {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let total = summary.totalTokens.total
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
-        if supportsTimeline, let probe = summary.probe { return timeline(probe, summary, resolvedScan, locale, compact: true) }
+        if supportsTimeline, let probe = summary.probe { return timeline(probe, summary, locale, compact: true) }
         let effectiveIndent = supportsRowIndent && capabilities.supportsRowIndent
         var blocks: [[String: Any]] = []
 
@@ -1416,7 +1406,7 @@ public enum UsageDeclarativePresenter {
     ) -> [String: Any] {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
-        if let probe = summary.probe { return timeline(probe, summary, resolvedScan, locale, compact: false, inspector: capabilities.supportsInspector) }
+        if let probe = summary.probe { return timeline(probe, summary, locale, compact: false) }
         var effectiveCaps = capabilities
         effectiveCaps.supportsBarsBlock = supportsBarsBlock && capabilities.supportsBarsBlock
 
@@ -1458,62 +1448,21 @@ public enum UsageDeclarativePresenter {
     }
 
     private static func timeline(
-        _ probe: UsageProbeData, _ summary: UsageDashboardSummary, _ scan: UsageScanVisualState,
-        _ locale: String, compact: Bool, inspector: Bool = false
+        _ probe: UsageProbeData, _ summary: UsageDashboardSummary,
+        _ locale: String, compact: Bool
     ) -> [String: Any] {
         var blocks: [[String: Any]] = []
-        var status: [String: Any]?
-        switch scan {
-        case let .scanning(_, source, completed, total):
-            let value = source ?? t("本机日志", "Local logs", locale: locale)
-            var item: [String: Any] = ["id": "sync", "state": "running", "label": t("正在同步", "Syncing", locale: locale), "value": value]
-            if total > 0 && completed > 0 { item["progress"] = min(1, Double(completed) / Double(total)) }
-            status = item
-        case let .completed(added, _):
-            status = ["id": "sync", "state": "done", "label": t("已同步", "Synced", locale: locale),
-                      "value": "+\(formatCompactTokens(added)) tokens"]
-        case .idle:
-            break
+        if compact { blocks.append(menuPeriods(summary, locale: locale)) }
+        if !summary.incompleteSources.isEmpty {
+            blocks.append(["type": "callout", "id": "coverage", "tone": "warning", "message": "",
+                           "title": t("部分记录暂不可用，统计可能不全。", "Some records are unavailable. Totals may be incomplete.", locale: locale)])
+        } else if summary.totalTokens.total == 0 && !summary.pendingSources.isEmpty {
+            blocks.append(["type": "callout", "id": "loading", "tone": "neutral", "message": "",
+                           "title": t("正在读取用量…", "Reading usage…", locale: locale)])
         }
-        if compact {
-            blocks.append(menuPeriods(summary, locale: locale))
-            let label = summary.window == .allTime ? t("累计用量", "All-time total", locale: locale)
-                : t("合计", "Total", locale: locale)
-            let total = formatCompactTokens(summary.totalTokens.total)
-            let row = ["id": "period-total", "title": label, "value": "\(total) tokens"]
-            blocks.append(["type": "list", "layout": "compact", "id": "pop-total", "rows": [row]])
-        }
-        if let status { blocks.append(["type": "metrics", "id": "sync-status", "items": [status]]) }
-        let analysis = ["id":"view.analysis", "title":t("更多分析","Analysis",locale:locale),
-                        "style":"quiet", "systemImage":"chart.xyaxis.line"]
-        var payload = probe.payload(summary,locale:locale)
-        if inspector {
-            let count = summary.tools.filter { $0.tokens.total > 0 && (summary.sourceFilter == nil || $0.source == summary.sourceFilter) }.count
-            payload["inspector"] = [
-                "title":t("时段明细","Period details",locale:locale),
-                "caption":coverageCaption(summary, locale: locale),
-                "count":t("\(count) 个来源", count == 1 ? "1 source" : "\(count) sources",locale:locale),
-                "action":analysis
-            ] as [String:Any]
-        }
-        blocks.append(["type":"linkedProbe", "id":"usage-timeline", "probe":payload])
+        blocks.append(["type": "linkedProbe", "id": "usage-timeline", "probe": probe.payload(summary, locale: locale)])
         var document: [String: Any] = ["title": t("AI 用量", "AI Usage", locale: locale), "blocks": blocks]
-        if !compact {
-            let headerAnalysis: [String: Any] = [
-                "id": "view.analysis",
-                "title": t("更多分析", "Analysis", locale: locale),
-                "style": "quiet",
-            ]
-            if inspector {
-                document["headerActions"] = [
-                    headerAnalysis,
-                    ["id": "view.sources", "title": t("采集来源", "Sources", locale: locale), "style": "quiet"],
-                ]
-            } else {
-                document["headerActions"] = [headerAnalysis]
-            }
-            document["refreshedAt"] = formatISO8601UTC(summary.generatedAt)
-        }
+        if !compact { document["refreshedAt"] = formatISO8601UTC(summary.generatedAt) }
         return document
     }
 

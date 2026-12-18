@@ -91,6 +91,9 @@ type ScheduleFiredEvent struct {
 
 // Engine owns state, encrypted secret persistence, refresh scheduling, action handling, and declarative rendering.
 type Engine struct {
+	serviceMu              sync.Mutex
+	savedServiceRevision   uint64
+	expandedService        string
 	showDirectory          bool
 	host                   hostrpc.HostClient
 	codex                  CodexReader
@@ -698,18 +701,16 @@ func (e *Engine) saveState(ctx context.Context, snapshot store.State) error {
 	sig := string(raw)
 
 	e.saveMu.Lock()
-	if sig != "" && sig == e.lastSavedStateJSON {
-		e.saveMu.Unlock()
+	defer e.saveMu.Unlock()
+	// A refresh which started before a user action must never resurrect a deleted provider or overwrite an undo.
+	if snapshot.ServiceRevision < e.savedServiceRevision || (sig != "" && sig == e.lastSavedStateJSON) {
 		return nil
 	}
-	e.saveMu.Unlock()
-
 	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
 		return err
 	}
-	e.saveMu.Lock()
 	e.lastSavedStateJSON = sig
-	e.saveMu.Unlock()
+	e.savedServiceRevision = snapshot.ServiceRevision
 	return nil
 }
 
@@ -791,6 +792,7 @@ func (e *Engine) loadInitialState(ctx context.Context) {
 		e.probeImportedKeyVaultState(ctx)
 		e.seedSavedSignatures(st)
 		e.loadedFlag.Store(true)
+		e.startRemovalCleanup(st.RemovedServices)
 		e.migrateFactoryToLoginSnapshots(ctx)
 		e.markLoaded()
 	} else if e.host != nil {
@@ -1949,6 +1951,7 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 // MARK: - Declarative Action Dispatcher
 
 type actionPayload struct {
+	Receipt      string         `json:"receipt,omitempty"`
 	AccountID    string         `json:"accountId,omitempty"`
 	ProviderID   string         `json:"providerId,omitempty"`
 	CredentialID string         `json:"credentialId,omitempty"`
@@ -1970,6 +1973,12 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 		_ = json.Unmarshal(rawPayload, &p)
 	}
 
+	e.mu.RLock()
+	simple := e.hostCapabilities["ui.metric.selection"]
+	e.mu.RUnlock()
+	if simple {
+		return e.handleServiceAction(ctx, actionID, p)
+	}
 	switch actionID {
 	case "banner.dismiss":
 		e.setBanner(nil)
@@ -3384,6 +3393,8 @@ func cloneStateSummary(st store.State) store.State {
 
 func cloneStateInternal(st store.State, includeModels bool) store.State {
 	cp := st
+	// Removed entries are immutable until restored.
+	cp.RemovedServices = append([]store.RemovedService(nil), st.RemovedServices...)
 	cp.Factory = st.Factory.Clone()
 	if st.Codex.FiveHourPercent != nil {
 		v := *st.Codex.FiveHourPercent

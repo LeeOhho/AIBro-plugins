@@ -392,7 +392,29 @@ public struct PersistedMarketState: Codable, Sendable, Equatable {
         return ([gold] + CoreInstruments.allIndices + watchlist.prefix(30)).filter { seen.insert($0.id).inserted }
     }
 
+    // nil uses the legacy gold preference and hidden rows. An explicit [] is a real empty list.
+    public var chartOrder: [String]?
+
+    static let suggested: [MarketInstrument] = [
+        ("AAPL","苹果","Apple"), ("NVDA","英伟达","NVIDIA"), ("MSFT","微软","Microsoft")
+    ].map { code, zh, en in
+        StockSearchCandidate(symbol: code, nameZh: zh, nameEn: en, market: .usStock,
+                             sinaCode: "gb_" + code.lowercased(), tencentCode: "us" + code,
+                             eastmoneySecID: "105." + code).toInstrument()
+    }
+
+    var candidates: [MarketInstrument] {
+        var seen = Set<String>()
+        return (chartOptions + [CoreInstruments.xau,CoreInstruments.au9999] + Self.suggested)
+            .filter { seen.insert($0.id).inserted }
+    }
+
     var visibleCharts: [MarketInstrument] {
+        if let chartOrder {
+            let lookup = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
+            var seen = Set<String>()
+            return chartOrder.filter { seen.insert($0).inserted }.prefix(36).compactMap { lookup[$0] }
+        }
         let options = chartOptions
         let hidden = Set(hiddenChartIDs ?? [])
         let visible = options.filter { !hidden.contains($0.id) }

@@ -449,6 +449,10 @@ public struct CustomScriptTrigger: Codable, Equatable, Hashable, Sendable, Ident
     public var lastDurationSeconds: Double?
     public var lastOutputSummary: String?
 
+    var needsRunConsent: Bool {
+        confirmBeforeRun || targetKind == .script || targetKind == .shellCommand || targetKind == .shortcut
+    }
+
     public static let defaultTimeoutSeconds = 300
     public static let maxTimeoutSeconds = 86_400
 

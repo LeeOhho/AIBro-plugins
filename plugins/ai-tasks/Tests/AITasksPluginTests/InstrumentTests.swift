@@ -40,9 +40,11 @@ import Testing
             let effective = filter == .waiting ? TaskFilter.all : filter
             #expect(sessions.count == phases.filter { effective.matches($0) }.count)
             #expect(sessions.allSatisfy { ($0["value"] as? String)?.contains(":") == true })
-            if filter == .all || filter == .running {
-                let firstMilestones = sessions.first { ($0["id"] as? String) == "pid-1" }?["milestones"] as? [String]
-                #expect((firstMilestones?.count ?? 0) > 1)
+            #expect(sessions.allSatisfy { $0["milestones"] == nil && $0["samples"] == nil && $0["action"] == nil })
+            #expect(!String(describing: document).contains("filter:analysis"))
+            if effective != .all {
+                let reset = try #require(rows["actions"] as? [[String:String]])
+                #expect(reset.first?["id"] == "menu.filter:all")
             }
             let action = try #require(counters[0]["action"] as? [String:String])
             #expect(action["id"] == (filter == .attention ? "menu.filter:all" : "menu.filter:attention"))
@@ -53,7 +55,11 @@ import Testing
             let doc = TaskPresenter.pageDocument(snapshot: snapshot, options: options, capabilities: caps, filter: filter)
             let blocks = try #require(doc["blocks"] as? [[String: Any]])
             let list = try #require(blocks[1]["panel"] as? [String: Any])
-            #expect((list["items"] as? [[String: Any]])?.count == phases.filter { filter.matches($0) }.count)
+            let sessions = try #require(list["items"] as? [[String: Any]])
+            #expect(sessions.count == phases.filter { filter.matches($0) }.count)
+            #expect(sessions.allSatisfy { ($0["samples"] as? [Double])?.count == 66 && $0["action"] == nil })
+            #expect(blocks.count == 2)
+            #expect((list["actions"] as? [[String:String]])?.first?["id"] == "filter:all")
         }
     }
     var idle = AITaskSnapshot.empty

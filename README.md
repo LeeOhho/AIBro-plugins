@@ -6,16 +6,24 @@ AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 
 ## 官方插件列表
 
-| 插件 ID | 名称 | 语言/形态 | 能力 |
-|---|---|---|---|
-| `com.aibro.plugin.ai-subscriptions` | AI 订阅 | Go 按需插件（含 macOS Security 签名校验） | 合并监控官方 ChatGPT / Codex 双周期额度与自定义 API 服务，提供独立原生声明式页面、菜单栏弹层与盯盘；单 URL 支持用户命名、录入多把基座 AES-GCM 加密 Key、模型目录与调用诊断（需 AI Bro v2.2.0+） |
-| `com.aibro.plugin.local-usage` | AI 用量 | Swift 按需插件 | 增量统计 30 个本机工具的 Token 用量、缓存命中率、工具与模型分布和实测生成速度。1.5.0 支持 AI Bro v2.2.0+。基座声明 `ui.linkedProbe` 时提供按小时、7 天、30 天、90 天和全部历史的联动时间轴。旧基座保留原分析页。 |
-| `com.aibro.plugin.mac-monitor` | AI 环境 | Swift 常驻陪伴插件 | 实时监控网速曲线、代理/VPN、CPU/GPU 与各核心柱阵、内存与 Swap、磁盘读写与 SMART、本机电源/SMC 功耗、蓝牙外设电量与高占用应用；支持 AI 软件与本机 CLI 检查/一键更新（含签名主体校验与可选静默更新）、屏幕常亮、外接显示器开关及免密深度清理（需 AI Bro v1.1.0+，曲线与柱阵需 v1.2.2+） |
-| `com.aibro.plugin.ai-tasks` | AI 任务 | Swift 常驻陪伴插件 | 只读展示会话状态、时长和活动变化。最近任务按插件原有策略显示，活动采样只在当前进程内保留（需 AI Bro v1.3.1+） |
-| `com.aibro.plugin.attendance` | 工作助手 | Swift 常驻陪伴插件 | 一键打卡（当日持续实时计时，多次点击不中断、仅更新首末打卡时间，次日自动按首末结算）、工作日一键按亮屏首尾补齐空白考勤（支持可选锁定公司 Wi-Fi 名单，仅记录在司首末亮屏，带电脑回家用再晚也不补到 23:59；要求 ≥15 分钟有效亮屏，跳过周末、安装前与已清除日期，支持主页面与弹层撤销）、跨夜在岗延续、手动修改、每日/月均工时统计，以及有效亮屏时长（排除锁屏与屏保）与零权限匿名每日键盘敲击次数（需 AI Bro v1.2.4+，自动识别当前 Wi-Fi 名称需宿主开放 `host.wifi`） |
-| `com.aibro.plugin.market-trends` | 投资趋势 | Swift 按需插件 | 免 API Key 实时查看纳指 100、标普 500、国际现货黄金（XAU）与国内上金所金价（AU9999）、上证指数、恒生指数的分时 / 5 日 / 30 日示波走势与昨收基准线，支持搜索添加 A 股 / 港股 / 美股自选并钉选顶部菜单栏（需 AI Bro v2.2.0+） |
-| `com.aibro.plugin.custom-triggers` | 自定义触发 | Swift 常驻陪伴插件 | 支持通过原生访达或新建表单统一触发本地脚本（`.sh` / `.zsh` / `.py` / `.js` / `.command` / `.scpt` / `.workflow` 等）、macOS `.app` 应用、任意文档/文件夹（支持指定应用打开或访达定位）、自定义 Shell 命令、网址/URL Scheme 与 Apple 快捷指令（不移动或删除原文件），支持后台静默运行、模拟双击的终端窗口交互运行、自定义工作目录与环境变量、防误触二次确认、进程组同步回收，以及间隔 / 每天 / 工作日 / 每周 / 每月 / 一次性 / Cron / 休眠唤醒 / 启动 / 文件变更自动触发（需 AI Bro v1.2.4+，一键呼出访达需宿主开放 `ui.filePicker`） |
-| `com.aibro.plugin.google-translate` | 谷歌翻译 | 零进程 WebApp 微应用 | 无框沉浸菜单栏与侧栏谷歌翻译，支持 `⌘⇧V` / 划词一键送译、中英双语入口实时联动、全量 19 变量深度主题（含动态圆角/字体/描边与毛玻璃半透明融合）、展开词典与二级释义深色适配及独立隔离会话（需 AI Bro v2.1.0+，划词送译与双语/承载感知需 v2.7.2+） |
+### AI Bro 3.4.0 配套版本
+
+先更新 [AI Bro](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.0)，再打开「插件管理」安装或更新插件。可下载的版本以 [插件目录](registry.json) 为准。插件 ID 均以 `com.aibro.plugin.` 开头。
+
+| 插件 | ID 后缀 | 版本 | 最低基座版本 | 主要变化 |
+| --- | --- | --- | --- | --- |
+| AI 用量 | `local-usage` | 1.6.0 | 2.2.0 | 五个时段，峰值与工具、模型构成联动。30 个来源默认自动采集，升级保留旧版明确关闭的来源 |
+| AI 订阅 | `ai-subscriptions` | 1.14.0 | 2.2.0 | 分周期显示额度，切换账户只改变查看对象。添加服务只填地址、Key 与模型。移除后可撤销 |
+| AI 环境 | `mac-monitor` | 2.7.0 | 1.1.0 | 本机状态、工具与空间。按对象更新，停止模型和清理可再生成缓存前确认影响 |
+| AI 任务 | `ai-tasks` | 1.5.0 | 1.3.1 | 按状态筛选，待处理项优先，保留原工具的批准流程 |
+| 工作助手 | `attendance` | 2.7.0 | 3.4.0 | 日历、今日考勤与月报按范围提供补卡，跨视图撤销。键盘统计和 Wi-Fi 计划需要用户主动开启 |
+| 投资趋势 | `market-trends` | 1.3.0 | 3.4.0 | 选择即加入，移出可撤销。分时、5 日、30 日查看走势，缓存数据带状态 |
+| 谷歌翻译 | `google-translate` | 1.6.0 | 3.4.0 | 原生输入共享草稿，明确方向并点击发送后才访问目标网页，无插件子进程 |
+| 自定义触发 | `custom-triggers` | 1.4.0 | 3.4.0 | 手动、每天、工作日触发，兼容历史规则。敏感执行需确认，移除可撤销 |
+
+工作助手和自定义触发支持卸载前查询与暂停计划，恢复插件时保持暂停。插件通过 `contracts/` 的协议 v1 快照和宿主协作，构建不读取基座源码。
+
+## 历史版本
 
 ### AI Bro 3.3.1 配套更新
 
@@ -93,11 +101,11 @@ scripts/          构建、发布、索引与合同校验工具
 
 > **基座最新能力变更日志（所有插件更新前必读）**：开发或更新任何插件前，请先阅读同步自基座的 **[contracts/host-changelog.md](contracts/host-changelog.md)**（按基座版本记录新增 `hostCapabilities`、RPC、声明式 UI 块与 `minHostVersion` 兼容速查表），并严格遵循 [contracts/plugin-visual-spec.md](contracts/plugin-visual-spec.md)（Direction A · 精密工业仪器视觉合同）与 [contracts/plugin-protocol.md](contracts/plugin-protocol.md)，严禁硬编码颜色、Emoji 假图标、毛玻璃假设或自建 WebView。详见 [AGENTS.md](AGENTS.md)。
 
-本仓库与 AI Bro 基座仓库（`AIBro`）完全物理拆分为独立平级仓库，零源码依赖。`contracts/` 是基座已发布版本的只读合同快照，由基座仓库显式运行 `node scripts/contracts.mjs publish ../AIBro-plugins` 写入；`scripts/test-plugin.sh` 与 `scripts/build-and-package.sh` 运行前自动执行 `scripts/lib/contract_tool.py check`，要求快照文档摘要完整、`minHostVersion` 不高于快照 `hostVersion`、握手 `protocolVersion` 与快照一致。插件私有共享代码（`local-usage` 用量模型、`ai-subscriptions` 的 Protobuf 与 `gen/`）由各插件自行维护。构建缓存与本地 Go 工具链统一写入 `.cache/`（缺少系统 Go 时运行一次 `scripts/setup.sh` 即可），本地联调直接在 AI Bro 基座插件中心热挂载 `plugins/<slug>/`。
+本仓库与 AI Bro 基座仓库（`AIBro`）完全物理拆分为独立平级仓库，零源码依赖。`contracts/` 是基座已发布版本的只读合同快照，由基座仓库显式运行 `node scripts/contracts.mjs publish ../AIBro-plugins` 写入；`scripts/test-plugin.sh` 与 `scripts/build-and-package.sh` 运行前自动执行 `scripts/lib/contract_tool.py check`，要求快照文档摘要完整、`minHostVersion` 不高于快照 `hostVersion`、握手 `protocolVersion` 与快照一致。插件私有共享代码（`local-usage` 用量模型、`ai-subscriptions` 的 Protobuf 与 `gen/`）由各插件自行维护。构建缓存与本地 Go 工具链统一写入 `.cache/`（缺少系统 Go 时运行一次 `scripts/setup.sh` 即可），开发联调使用独立的测试目录。
 
 ## 打包与发布
 
-所有官方插件采用**按插件独立的不可变 Release Tag 命名空间**（`<slug>-v<version>`，例如 `local-usage-v1.1.0`、`mac-monitor-v1.3.0`、`ai-subscriptions-v1.1.0`），互不抢占版本号；`registry.json` 仅在 GitHub Release 资产线上 SHA-256 校验通过后，经隔离临时 `git worktree` 原子合并单条索引并推送，彻底避免并发发布覆盖或出现 404 死链。
+每个插件使用独立且不可变的版本标签 `<slug>-v<version>`。先从 GitHub Release 回下载并校验文件大小、SHA-256、包结构与签名，再以最新的 `registry.json` 为基础更新目录。批量发布时，等所有目标包通过验证后将目录变更合为一次提交。
 
 ### 1. 本地测试、构建与预检（不修改 `registry.json`）
 

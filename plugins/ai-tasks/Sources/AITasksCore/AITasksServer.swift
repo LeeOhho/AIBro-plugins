@@ -239,8 +239,7 @@ public final class AITasksServer: @unchecked Sendable {
             let actionID = (params["actionId"] as? String) ?? (params["actionID"] as? String) ?? (params["id"] as? String) ?? ""
             let inMenu = actionID.hasPrefix("menu.filter:")
             let prefix = inMenu ? "menu.filter:" : "filter:"
-            if actionID.hasPrefix(prefix), let selected = TaskFilter(rawValue: String(actionID.dropFirst(prefix.count))),
-               !inMenu || selected != .analysis {
+            if actionID.hasPrefix(prefix), let selected = TaskFilter(rawValue: String(actionID.dropFirst(prefix.count))) {
                 stateLock.withLock {
                     if inMenu { menuFilter = selected } else { activeFilter = selected }
                 }

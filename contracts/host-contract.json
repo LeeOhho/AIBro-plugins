@@ -5,7 +5,7 @@
     "Host/Sources/AIBroDomain/PluginModels.swift",
     "Host/Resources/Info.plist"
   ],
-  "hostVersion": "3.3.1",
+  "hostVersion": "3.4.0",
   "pluginProtocol": {
     "version": 1,
     "maximumFrameBytes": 4194304,
@@ -18,6 +18,10 @@
       "ui.rings",
       "ui.compactList",
       "ui.form",
+      "ui.form.inlineFeedback",
+      "ui.instrument.columns",
+      "ui.metric.selection",
+      "ui.action.openInWindow",
       "ui.filePicker",
       "ui.visual",
       "ui.activityState",
@@ -27,6 +31,8 @@
       "ui.heatmap",
       "ui.mirrorTrace",
       "ui.linkedProbe",
+      "ui.linkedProbe.pointMetrics",
+      "host.removalProtection",
       "ui.instrument",
       "ui.webView",
       "ui.webView.surfaceContext",
@@ -53,6 +59,8 @@
     ],
     "methods": {
       "menuBarRender": "menubar.render",
+      "removalStatus": "plugin.removal.status",
+      "removalPause": "plugin.removal.pause",
       "pageRender": "page.render",
       "pageAction": "page.action",
       "popoverRender": "popover.render",
@@ -100,9 +108,9 @@
     }
   },
   "documents": {
-    "plugin-protocol.md": "4dd37ed5cfb9f194f1c17f0ab865775b3702a23f891370aa1f6c750c14adcc46",
-    "plugin-visual-spec.md": "47bb57dc8cd9e4513ffbf78a28c64cd242ff51919797052199d9fe31332b2edc",
+    "plugin-protocol.md": "19d38642aaf25e6f305161465c77a40fa6de6a91b3dd5517718aff812f4969be",
+    "plugin-visual-spec.md": "0da03a177b2e4419b60d2c46960165315c326835d1aca57ce77620fa7f788d64",
     "theme-spec.md": "18489924e64f8112d1e2da8f96d7cef5d6c7b3aa219045f37db4ab72cbe36f04",
-    "host-changelog.md": "3cd24af6206fb099044b5005d2425d3701556572b1543878d61d7ee9a81d1782"
+    "host-changelog.md": "2f8480e9607f904968a8b358c0dd03480733363608e998dcd7629ac1398d3e16"
   }
 }

@@ -22,7 +22,7 @@ func fullV304Caps() renderCapabilities {
 	}
 }
 
-func TestOptionAOneCardPerPeriodicAndUnifiedServices(t *testing.T) {
+func subscriptionFixtureState() store.State {
 	st := store.NewDefaultState()
 	st.Codex = store.CodexSnapshot{
 		PlanType:        "pro",
@@ -89,6 +89,11 @@ func TestOptionAOneCardPerPeriodicAndUnifiedServices(t *testing.T) {
 		},
 	}
 
+	return st
+}
+
+func TestOptionAOneCardPerPeriodicAndUnifiedServices(t *testing.T) {
+	st := subscriptionFixtureState()
 	opts := Options{EnableCodex: true, EnableLocalAutoDetect: true}
 	caps := fullV304Caps()
 

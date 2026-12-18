@@ -40,6 +40,16 @@
 
 ---
 
+## v3.4.0（2026-12-18）
+
+- 可选 `ui.metric.selection` 提供读数旁的查看对象选择器或内联详情。`ui.form.inlineFeedback` 支持点击候选即提交、原位修正和可撤销的移除操作，`ui.instrument.columns` 支持四列对账，`ui.action.openInWindow` 允许点击紧凑摘要后打开对应主窗。
+
+- 新增可选 `ui.linkedProbe.pointMetrics`。`points[].summaryMetrics` 与区间的 `summaryMetrics` 同结构，上限四项。点击时按所选时段展示，旧基座仍可读取区间汇总。
+- 新增 `host.removalProtection`。带自动执行能力的插件可声明 `plugin.removalProtection`，由宿主在卸载前查询 `plugin.removal.status`，有计划且用户确认停止才调用 `plugin.removal.pause`。恢复安装不自动恢复计划。
+
+- 协议仍为 v1，保留旧清单、方法、权限和持久化读写兼容。3.4 将用户可见的管理动作收敛为安装、更新和卸载。侧栏和 380pt 图标通道共用顺序。
+- 插件应把业务动作放在相应对象旁。不得依赖宿主提供常驻偏好、日志、来源配置或权限列表。默认返回有效结果，在操作受阻时给出当前任务所需的恢复动作。
+
 ## v3.3.1（2026-12-17）
 
 - 首次对外提供下述 3.3.0 开发版的 `host.schedule.live` 和 `plugin.scheduleTick`。请以握手返回的能力判断支持情况，旧版基座保留插件原有计时路径。
