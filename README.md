@@ -8,9 +8,28 @@ AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 
 ## 官方插件列表
 
+### AI Bro 3.4.3 配套版本
+
+先在「设置」中检查 [AI Bro 更新](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.3)，再到「插件管理」更新已安装的插件。下表列出[官方目录](registry.json)中的全部插件，ID 均以 `com.aibro.plugin.` 开头。
+
+| 插件 | ID 后缀 | 版本 | 最低基座版本 | 菜单栏功能 |
+| --- | --- | --- | --- | --- |
+| AI 用量 | `local-usage` | [1.6.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/local-usage-v1.6.2) | 2.2.0 | 按工具列出模型，点选或拖动柱图查看用量。支持 DSH 压缩记录，改进 WorkBuddy 和 Antigravity 历史读取 |
+| AI 订阅 | `ai-subscriptions` | [1.15.3](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-subscriptions-v1.15.3) | 2.2.0 | Factory 在一张卡内切换 Standard 和 Core，支持自动续期。订阅额度与 API 余额分开显示 |
+| AI 环境 | `mac-monitor` | [2.7.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/mac-monitor-v2.7.1) | 1.1.0 | 查看高占用应用的 CPU 和内存用量 |
+| AI 任务 | `ai-tasks` | [1.5.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-tasks-v1.5.0) | 1.3.1 | 按状态筛选，待处理项优先 |
+| 工作助手 | `attendance` | [2.7.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/attendance-v2.7.1) | 3.4.0 | 查看今日考勤、敲击分时图、亮屏、Wi-Fi 状态及近期记录。可直接打卡、补卡和撤销 |
+| 投资趋势 | `market-trends` | [1.3.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.3.0) | 3.4.0 | 查看分时、5 日和 30 日走势 |
+| 谷歌翻译 | `google-translate` | [1.6.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.6.0) | 3.4.0 | 选择方向，点击发送后才访问目标网页 |
+| 自定义触发 | `custom-triggers` | [1.4.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.4.1) | 3.4.0 | 查看今天最近一次触发的时间和结果 |
+
+AI 用量的全宽柱图和两级明细、Factory 卡片内切换需要基座提供对应能力。旧版基座沿用原有分组和选择方式。AI 任务、投资趋势和谷歌翻译沿用上一版。
+
+## 历史版本
+
 ### AI Bro 3.4.0 配套版本
 
-先更新 [AI Bro](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.0)，再打开「插件管理」安装或更新插件。可下载的版本以 [插件目录](registry.json) 为准。插件 ID 均以 `com.aibro.plugin.` 开头。
+[AI Bro 3.4.0 更新说明](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.0)
 
 | 插件 | ID 后缀 | 版本 | 最低基座版本 | 主要变化 |
 | --- | --- | --- | --- | --- |
@@ -24,8 +43,6 @@ AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 | 自定义触发 | `custom-triggers` | 1.4.0 | 3.4.0 | 手动、每天、工作日触发，兼容历史规则。敏感执行需确认，移除可撤销 |
 
 工作助手和自定义触发支持卸载前查询与暂停计划，恢复插件时保持暂停。插件通过 `contracts/` 的协议 v1 快照和宿主协作，构建不读取基座源码。
-
-## 历史版本
 
 ### AI Bro 3.3.1 配套更新
 
