@@ -49,6 +49,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private let updater: any EnvironmentUpdating
     private let displayPower: any DisplayPowerControlling
     private let aiStorage: any AIStorageGoverning
+    private let unloadModels: @Sendable ([String]) -> (unloadedCount:Int,failedNames:[String])
     private let autopilot: any AutopilotCoordinating
     private let customWriter: LineWriter?
     private let enableTimer: Bool
@@ -67,6 +68,7 @@ public final class MacMonitorServer: @unchecked Sendable {
     private var updatesExpanded = false
     private var aiStorageExpanded = false
     private var isUnloadingOllamaModels = false
+    private var failedModelUnload: String?
     private var isReclaimingOrphanMCPs = false
     private var latestSnapshot: MacSystemSnapshot
     private var latestSnapshotAt: Date = .distantPast
@@ -94,6 +96,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         updater: (any EnvironmentUpdating)? = nil,
         displayPower: (any DisplayPowerControlling)? = nil,
         aiStorage: (any AIStorageGoverning)? = nil,
+        unloadModels: @escaping @Sendable ([String]) -> (unloadedCount:Int,failedNames:[String]) = { ProcessAndMCPAnalyzer.unloadOllamaModels(modelNames:$0) },
         autopilot: (any AutopilotCoordinating)? = nil,
         writer: LineWriter? = nil,
         enableTimer: Bool = true,
@@ -105,7 +108,8 @@ public final class MacMonitorServer: @unchecked Sendable {
         self.optimizer = optimizer ?? SystemOptimizationCoordinator()
         self.updater = updater ?? EnvironmentUpdateCoordinator()
         self.displayPower = displayPower ?? LiveDisplayPowerController()
-        self.aiStorage = aiStorage ?? AIStorageGovernanceCoordinator()
+        self.unloadModels = unloadModels
+        self.aiStorage = aiStorage ?? AIStorageGovernanceCoordinator(buildCachesOnly:true)
         self.autopilot = autopilot ?? AutopilotCoordinator()
         self.customWriter = writer
         self.enableTimer = enableTimer
@@ -282,14 +286,6 @@ public final class MacMonitorServer: @unchecked Sendable {
                 workQueue.asyncAfter(deadline: .now() + 8.0) { [weak self] in
                     self?.runScheduledUpdateCheckIfDue(now: .now, forceInitialCheck: false)
                 }
-                // Deferred Tier-2 AI storage governance scan 2.5s after startup (cached 10 min, off telemetry path)
-                workQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                    self.aiStorage.refreshIfNeeded(now: .now, force: false) { [weak self] state in
-                        guard let self, !state.isScanning, !state.items.isEmpty, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                        self.requestUIInvalidate(target: "all")
-                    }
-                }
                 ensureTimerCadence(interval: opts.refreshSeconds)
             }
 
@@ -382,6 +378,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                     aiStorage: aiStorage.currentState(now: now),
                     autopilot: autopilot.currentState(smartKeepAwakeActive: dispStateForPopover.autoKeepAwakeActive),
                     isUnloadingOllamaModels: popUnloadingOllama,
+                    failedModelUnload: stateLock.withLock { failedModelUnload },
                     isReclaimingOrphanMCPs: popReclaimingMCP,
                     plan: visiblePlan(for: popPage, now: now),
                     now: now
@@ -396,7 +393,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 collector.triggerSlowCacheRefresh()
                 displayPower.invalidateTopologyCache()
             }
-            if enableTimer {
+            if enableTimer && stateLock.withLock({ mainEnvironmentPage == .storage }) {
                 aiStorage.refreshIfNeeded(now: now, force: forceRefresh) { [weak self] state in
                     guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     self.requestUIInvalidate(target: "all")
@@ -425,6 +422,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                     updatesExpanded: currentUpdatesExpanded(),
                     aiStorageExpanded: currentAIStorageExpanded(),
                     isUnloadingOllamaModels: unloadingOllama,
+                    failedModelUnload: stateLock.withLock { failedModelUnload },
                     isReclaimingOrphanMCPs: reclaimingMCP,
                     environmentPage: mainPage,
                     plan: visiblePlan(for: mainPage, now: now),
@@ -466,7 +464,7 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         if actionID.hasPrefix("pop-env-"), currentHostUICapabilities().supportsInstruments,
            let rawPage = EnvironmentPage(rawValue: String(actionID.dropFirst("pop-env-".count))) {
-            let page: EnvironmentPage = rawPage == .advanced ? .system : rawPage
+            let page: EnvironmentPage = [.advanced,.progress].contains(rawPage) ? .system : rawPage
             stateLock.withLock { popoverEnvironmentPage = page }
             triggerLazyScanForEnvironmentTab(page, now: now)
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
@@ -474,13 +472,39 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
         if actionID.hasPrefix("environment-"), currentHostUICapabilities().supportsInstruments,
            let rawPage = EnvironmentPage(rawValue: String(actionID.dropFirst("environment-".count))) {
-            let page: EnvironmentPage = rawPage == .advanced ? .system : rawPage
+            let page: EnvironmentPage = [.advanced,.progress].contains(rawPage) ? .system : rawPage
             stateLock.withLock { mainEnvironmentPage = page }
             triggerLazyScanForEnvironmentTab(page, now: now)
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
             return
         }
+        // The current product exposes only operations on an identified item.
+        // Old bulk, maintenance and diagnostic action IDs cannot be replayed.
+        if currentHostUICapabilities().supportsInstruments &&
+            !["unload-model","clean-build-cache","update-item"].contains(actionID) {
+            replyCurrentPageAndInvalidatePopover(reqID:reqID,now:now)
+            return
+        }
         switch actionID {
+        case "clean-build-cache":
+            guard let payload = params["payload"] as? [String:Any], payload["values"] is [String:Any],
+                  let id = payload["cache"] as? String,
+                  let item = aiStorage.currentState(now:now).items.first(where:{ $0.id == id }),
+                  BuildCacheCatalog.accepts(item), String(item.bytes) == payload["bytes"] as? String,
+                  item.itemCount == payload["count"] as? Int else {
+                sendResponse(id:reqID,result:["title":loc.text("AI 环境","AI Environment"),"blocks":[],
+                    "formError":loc.text("缓存已变化，请重新选择。","Cache changed. Select it again.")])
+                return
+            }
+            aiStorage.cleanItem(itemID:id, retention:.all, deleteMode:.permanent, now:now) { [weak self] state in
+                guard let self, state.isCleaningItemID == nil else { return }
+                self.collector.triggerSlowCacheRefresh()
+                self.workQueue.async { [weak self] in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.refreshAndPush(now:.now,forceProcesses:false,forceInvalidate:true)
+                }
+            }
+            replyCurrentPageAndInvalidatePopover(reqID:reqID,now:now)
         case "toggle-keep-awake":
             let result = displayPower.toggleKeepAwake(now: now)
             let snap = currentSnapshot()
@@ -526,37 +550,38 @@ public final class MacMonitorServer: @unchecked Sendable {
             }
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
 
-        case "unload-ollama-models":
-            let alreadyUnloading: Bool = stateLock.withLock {
-                if isUnloadingOllamaModels { return true }
+        case "unload-model","unload-ollama-models":
+            let models = currentSnapshot().localAIRuntimes
+                .first(where: { $0.id == "ollama" && $0.supportsModelUnload })?.loadedModels.map(\.name) ?? []
+            let targets: [String]
+            if actionID == "unload-model" {
+                guard let payload = params["payload"] as? [String:Any], payload["values"] is [String:Any],
+                      let name = payload["model"] as? String, models.contains(name) else {
+                    sendResponse(id:reqID,result:["title":loc.text("AI 环境","AI Environment"),"blocks":[],
+                        "formError":loc.text("模型状态已变化，请重新选择。","Model state changed. Select it again.")])
+                    return
+                }
+                targets = [name]
+            } else { targets = models }
+            let started = stateLock.withLock {
+                if isUnloadingOllamaModels || targets.isEmpty { return false }
                 isUnloadingOllamaModels = true
-                return false
+                failedModelUnload = nil
+                return true
             }
-            let loadedModelNames = (currentSnapshot().localAIRuntimes
-                .first(where: { $0.id == "ollama" })?
-                .loadedModels ?? [])
-                .map(\.name)
-            replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
-            guard !alreadyUnloading else { return }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            replyCurrentPageAndInvalidatePopover(reqID:reqID,now:now)
+            guard started else { return }
+            DispatchQueue.global(qos:.userInitiated).async { [weak self] in
                 guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                let outcome = ProcessAndMCPAnalyzer.unloadOllamaModels(modelNames: loadedModelNames)
+                let result = self.unloadModels(targets)
                 self.collector.triggerSlowCacheRefresh()
-                self.collector.triggerProcessRefreshAsync(minAgeSeconds: 0) { [weak self] in
-                    guard let self else { return }
-                    self.workQueue.async { [weak self] in
-                        guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
-                        self.stateLock.withLock { self.isUnloadingOllamaModels = false }
-                        let curLoc = self.currentLocale()
-                        self.sendLog(
-                            level: "info",
-                            message: curLoc.text(
-                                "已卸载 \(outcome.unloadedCount) 个 Ollama 常驻模型，释放统一内存/显存",
-                                "Unloaded \(outcome.unloadedCount) Ollama resident model(s) from Unified Memory"
-                            )
-                        )
-                        self.refreshAndPush(now: .now, forceProcesses: false, forceInvalidate: true)
+                self.workQueue.async { [weak self] in
+                    guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
+                    self.stateLock.withLock {
+                        self.isUnloadingOllamaModels = false
+                        self.failedModelUnload = result.failedNames.first
                     }
+                    self.refreshAndPush(now:.now,forceProcesses:true,forceInvalidate:true)
                 }
             }
 
@@ -966,6 +991,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 updatesExpanded: currentUpdatesExpanded(),
                 aiStorageExpanded: currentAIStorageExpanded(),
                 isUnloadingOllamaModels: unloadingOllama,
+                failedModelUnload: stateLock.withLock { failedModelUnload },
                 isReclaimingOrphanMCPs: reclaimingMCP,
                 environmentPage: mainPage,
                 plan: visiblePlan(for: mainPage, now: now),
@@ -1066,7 +1092,7 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         _ = updater.triggerCheck(
             now: now,
-            silentAutoUpdateAfterCheck: opts.silentAutoUpdate,
+            silentAutoUpdateAfterCheck: !currentHostUICapabilities().supportsInstruments && opts.silentAutoUpdate,
             onStateChange: { [weak self] _ in
                 self?.pushUpdateUIState(now: .now)
             },
@@ -1275,15 +1301,16 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
 
         displayPower.evaluateSafetyGuards(power: snap.power, thermal: snap.cpu.thermalState, now: now)
+        let allowLegacyAutomation = !currentHostUICapabilities().supportsInstruments && opts.autopilotEnabled
         autopilot.evaluateWorkloadKeepAwake(
             snapshot: snap,
-            autopilotEnabled: opts.autopilotEnabled,
+            autopilotEnabled: allowLegacyAutomation,
             displayPower: displayPower,
             now: now
         )
         autopilot.evaluateOrphanMCPPatrol(
             snapshot: snap,
-            autopilotEnabled: opts.autopilotEnabled,
+            autopilotEnabled: allowLegacyAutomation,
             now: now
         ) { [weak self] count, bytes in
             guard let self, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
@@ -1301,7 +1328,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             }
         }
         autopilot.evaluateDeferredSilentUpdates(
-            autopilotEnabled: opts.autopilotEnabled,
+            autopilotEnabled: allowLegacyAutomation,
             silentAutoUpdate: opts.silentAutoUpdate,
             updater: updater,
             now: now,
@@ -1660,6 +1687,12 @@ public final class MacMonitorServer: @unchecked Sendable {
         reconcile(Self.updateCheckScheduleID, every: updateCheckIntervalSeconds(for: opts)) {
             runScheduledUpdateCheckIfDue(now: now, forceInitialCheck: true)
         }
+        if currentHostUICapabilities().supportsInstruments {
+            if items.contains(where: { $0["id"] as? String == Self.aiStorageRescanScheduleID }) {
+                _ = sendRequest(method:"host.schedule.cancel",params:["id":Self.aiStorageRescanScheduleID])
+            }
+            return
+        }
         reconcile(Self.aiStorageRescanScheduleID, every: 1_800) {
             refreshStorage(now: now, manual: false)
         }
@@ -1673,6 +1706,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             "kind": "interval",
             "everySeconds": updateSecs,
         ])
+        guard !currentHostUICapabilities().supportsInstruments else { return }
         _ = sendRequest(method: "host.schedule.set", params: [
             "id": Self.aiStorageRescanScheduleID,
             "kind": "interval",
@@ -1711,6 +1745,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         case Self.updateCheckScheduleID:
             runScheduledUpdateCheckIfDue(now: now, forceInitialCheck: false)
         case Self.aiStorageRescanScheduleID:
+            guard !currentHostUICapabilities().supportsInstruments else { return }
             refreshStorage(now: now, manual: false)
             let snap = currentSnapshot()
             let opts = currentOptions()

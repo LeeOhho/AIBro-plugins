@@ -3,6 +3,7 @@ import Foundation
 // MARK: - Tier-2 AI Storage Governance Models (User-Decided Cleanup & Read-Only Bloat Advisories)
 
 public enum AIStorageItemCategory: String, Codable, Sendable, Equatable {
+    case buildCache
     case codexSessions
     case codexArchived
     case codexGeneratedImages
@@ -650,7 +651,7 @@ public enum AIStorageScanner {
         }
 
         switch item.category {
-        case .databaseBloat, .ollamaModel, .staleInstaller:
+        case .buildCache, .databaseBloat, .ollamaModel, .staleInstaller:
             return AIStorageCleanOutcome(succeeded: false, deleteMode: deleteMode)
 
         case .localModel, .coldProjectArtifact:
@@ -1404,6 +1405,9 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
     private let scanTTL: TimeInterval
     private let minItemBytes: UInt64
     private let minModelBytes: UInt64
+    private let buildCachesOnly: Bool
+    // Access only from the serial scan/cleanup queue. Paths never travel over RPC.
+    private var cachePlans: [String: BuildCacheCatalog.Plan] = [:]
 
     private var items: [AIStorageGovernanceItem] = []
     private var isScanning = false
@@ -1421,8 +1425,10 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
         ignoredStore: IgnoredItemsStore = IgnoredItemsStore(),
         scanTTL: TimeInterval = 600.0,
         minItemBytes: UInt64 = 20 * 1_048_576,
-        minModelBytes: UInt64 = 200 * 1_048_576
+        minModelBytes: UInt64 = 200 * 1_048_576,
+        buildCachesOnly: Bool = false
     ) {
+        self.buildCachesOnly = buildCachesOnly
         self.homeDirectory = homeDirectory ?? FileManager.default.homeDirectoryForCurrentUser
         self.runningAppsProvider = runningAppsProvider
         self.trashHandler = trashHandler
@@ -1488,6 +1494,28 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
         lock.withLock { isCancelled = true }
     }
 
+    private func scanItems() -> [AIStorageGovernanceItem] {
+        if buildCachesOnly {
+            var next: [String: BuildCacheCatalog.Plan] = [:]
+            var result = [AIStorageGovernanceItem]()
+            for cache in BuildCacheCatalog.allCases {
+                let plan = cache.plan(home:homeDirectory,now:.now) { self.lock.withLock { self.isCancelled } }
+                guard plan.totalBytes > 0 else { continue }
+                next[cache.id] = plan
+                result.append(cache.item(for:plan))
+            }
+            cachePlans = next
+            return result
+        }
+        return AIStorageScanner.scan(
+                homeDirectory: self.homeDirectory,
+                now: .now,
+                minItemBytes: self.minItemBytes,
+                minModelBytes: self.minModelBytes,
+                isCancelled: { [weak self] in self?.lock.withLock { self?.isCancelled ?? true } ?? true }
+            )
+    }
+
     public func refreshIfNeeded(
         now: Date = .now,
         force: Bool = false,
@@ -1506,13 +1534,7 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
 
         queue.async { [weak self] in
             guard let self else { return }
-            let scanned = AIStorageScanner.scan(
-                homeDirectory: self.homeDirectory,
-                now: .now,
-                minItemBytes: self.minItemBytes,
-                minModelBytes: self.minModelBytes,
-                isCancelled: { [weak self] in self?.lock.withLock { self?.isCancelled ?? true } ?? true }
-            )
+            let scanned = self.scanItems()
             let doneAt = Date.now
             let cancelled = self.lock.withLock { () -> Bool in
                 self.isScanning = false
@@ -1535,7 +1557,7 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
         onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void
     ) {
         let targetItem: AIStorageGovernanceItem? = lock.withLock {
-            guard !isCancelled, isCleaningItemID == nil else { return nil }
+            guard !isCancelled, !isScanning, isCleaningItemID == nil else { return nil }
             guard let found = items.first(where: { $0.id == itemID }), found.actionMode != .revealOnly else {
                 return nil
             }
@@ -1549,7 +1571,16 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
         queue.async { [weak self] in
             guard let self else { return }
             let running = self.runningAppsProvider.activeBundleIdentifiers()
-            let outcome = AIStorageScanner.executeClean(
+            let outcome: AIStorageCleanOutcome
+            if self.buildCachesOnly {
+                if let cache = BuildCacheCatalog.allCases.first(where: { $0.id == targetItem.id }),
+                   let plan = self.cachePlans[cache.id], cache.item(for:plan) == targetItem, deleteMode == .permanent {
+                    outcome = cache.clean(plan, home:self.homeDirectory, now:.now, running:running) {
+                        self.lock.withLock { self.isCancelled }
+                    }
+                } else { outcome = AIStorageCleanOutcome(succeeded:false) }
+            } else {
+                outcome = AIStorageScanner.executeClean(
                 item: targetItem,
                 homeDirectory: self.homeDirectory,
                 retention: retention,
@@ -1558,16 +1589,11 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
                 runningBundleIDs: running,
                 trashHandler: self.trashHandler,
                 ollamaModelRemover: self.ollamaModelRemover
-            )
+                )
+            }
 
             // Rescan immediately after cleanup so the displayed sizes stay 100% accurate
-            let refreshed = AIStorageScanner.scan(
-                homeDirectory: self.homeDirectory,
-                now: .now,
-                minItemBytes: self.minItemBytes,
-                minModelBytes: self.minModelBytes,
-                isCancelled: { [weak self] in self?.lock.withLock { self?.isCancelled ?? true } ?? true }
-            )
+            let refreshed = self.scanItems()
             let doneAt = Date.now
 
             let newNotice: AIStorageNotice
@@ -1580,6 +1606,14 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
                     tone: "warning",
                     expiresAt: doneAt.addingTimeInterval(10.0)
                 )
+            } else if self.buildCachesOnly {
+                let name = targetItem.titleZh
+                let bytes = MacMonitorPresenter.formatDiskBytes(outcome.reclaimedBytes)
+                let success = outcome.succeeded && outcome.removedItems > 0
+                let zh = success ? "已清理 \(name) · \(bytes)" : (outcome.removedItems > 0 ? "\(name) 部分清理 · \(bytes)" : "\(name) 缓存未清理，请重试")
+                let en = success ? "Cleaned \(name) · \(bytes)" : (outcome.removedItems > 0 ? "\(name) partially cleaned · \(bytes)" : "\(name) cache unchanged. Try again.")
+                newNotice = AIStorageNotice(titleZh:zh, titleEn:en, messageZh:"", messageEn:"",
+                    tone:success ? "success" : "warning", expiresAt:doneAt.addingTimeInterval(10))
             } else if outcome.removedItems > 0 {
                 let freed = MacMonitorPresenter.formatBytes(outcome.reclaimedBytes)
                 if deleteMode == .trash {

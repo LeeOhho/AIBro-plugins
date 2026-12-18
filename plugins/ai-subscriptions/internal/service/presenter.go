@@ -193,6 +193,11 @@ func (e *Engine) RenderPage() PageDocument {
 	if en && e.factorySwitchNoteEn != "" {
 		switchNote = e.factorySwitchNoteEn
 	}
+	if e.hostCapabilities["ui.metric.selection"] {
+		selected := e.expandedService
+		e.mu.RUnlock()
+		return simpleServices(st, opts, activity, selected, bannerCopy, false, en, e.now())
+	}
 	directory := e.showDirectory
 	scanCopy := cloneScanSessionForRender(e.scanSession)
 	e.mu.RUnlock()
@@ -2314,6 +2319,11 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	activity := e.snapshotActivityLocked()
 	popoverExpanded := e.snapshotPopoverExpandedLocked()
 	en := isEnglishLocale(e.locale)
+	if e.hostCapabilities["ui.metric.selection"] {
+		e.mu.RUnlock()
+		doc := simpleServices(st, opts, activity, "", nil, true, en, e.now())
+		return PopoverDocument{Title: doc.Title, BadgeTone: "neutral", Blocks: doc.Blocks}
+	}
 	factoryPinUntil := e.factoryPopoverPinUntil
 	var popBanner *statusBanner
 	if e.banner != nil && e.banner.ShowInPopover {

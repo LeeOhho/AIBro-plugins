@@ -106,6 +106,8 @@ public struct UsageTrendBucket: Equatable, Sendable {
     public var inputTokens: Int64
     public var outputTokens: Int64
     public var requests: Int64
+    var cacheRead: Int64 = 0
+    var cacheWrite: Int64 = 0
 
     public init(
         start: Date,
@@ -299,7 +301,26 @@ extension UsageDatabase {
 
     /// Compress the axis, never the accounting interval. The host allows at most
     /// 120 points. Labels and bucket boundaries follow the same local calendar.
-    private func lifetimeAxis(now: Date, calendar: Calendar, source: UsageSource?) throws
+    /// Full local calendar weeks begin on Monday. Clip both boundary weeks before assigning rollups.
+    private func weeklyAxis(from first: Date, through now: Date, calendar: Calendar) -> [UsageTrendBucket]? {
+        var iso = calendar
+        iso.firstWeekday = 2
+        let last = calendar.startOfDay(for: now)
+        var date = calendar.startOfDay(for: first)
+        var buckets: [UsageTrendBucket] = []
+        func label(_ d: Date) -> String { "\(iso.component(.month, from: d))/\(iso.component(.day, from: d))" }
+        while date <= last {
+            guard buckets.count < 120, let next = iso.dateInterval(of: .weekOfYear, for: date)?.end,
+                  next > date, let end = iso.date(byAdding: .day, value: -1, to: next) else { return nil }
+            let right = min(last, end)
+            let title = right == date ? label(date) : "\(label(date)) – \(label(right))"
+            buckets.append(UsageTrendBucket(start: date, label: label(date), tooltipPrefix: title))
+            date = next
+        }
+        return buckets.count >= 2 ? buckets : nil
+    }
+
+    private func lifetimeAxis(now: Date, calendar: Calendar, source: UsageSource?, useWeeks: Bool) throws
         -> (Calendar.Component, [UsageTrendBucket]) {
         let condition = " WHERE source<>?" + (source == nil ? "" : " AND source=?")
         let args = [UsageSource.cindy.rawValue] + (source.map { [$0.rawValue] } ?? [])
@@ -311,6 +332,8 @@ extension UsageDatabase {
         defer { sqlite3_finalize(statement) }
         guard sqlite3_step(statement) == SQLITE_ROW else { throw UsageReadError.storage }
         let first = sqlite3_column_type(statement, 0) == SQLITE_NULL ? now : min(now, Date(timeIntervalSince1970: sqlite3_column_double(statement, 0)))
+        if useWeeks, (calendar.dateComponents([.day], from: calendar.startOfDay(for: first), to: now).day ?? 0) >= 30,
+           let weeks = weeklyAxis(from: first, through: now, calendar: calendar) { return (.weekOfYear, weeks) }
         for unit in [Calendar.Component.day, .month, .year] {
             guard let start = calendar.dateInterval(of: unit, for: first)?.start,
                   let end = calendar.dateInterval(of: unit, for: now)?.start,
@@ -407,7 +430,7 @@ extension UsageDatabase {
         var trendUnit: Calendar.Component = .day
         switch window {
         case .allTime:
-            (trendUnit, buckets) = try lifetimeAxis(now: now, calendar: calendar, source: sourceFilter)
+            (trendUnit, buckets) = try lifetimeAxis(now: now, calendar: calendar, source: sourceFilter, useWeeks: probeDay != nil)
             dayStarts = buckets.map(\.start.timeIntervalSince1970)
             nextDayBoundary = now.timeIntervalSince1970 + 0.001
         case .hours24:
@@ -451,6 +474,12 @@ extension UsageDatabase {
                 buckets.append(UsageTrendBucket(start: day, label: label, tooltipPrefix: tip))
                 dayStarts.append(day.timeIntervalSince1970)
                 dayKeys.append(String(format: "%04d-%02d-%02d", y, m, d))
+            }
+            if window == .days90, probeDay != nil,
+               let weeks = weeklyAxis(from: bounds.start, through: now, calendar: calendar) {
+                buckets = weeks
+                dayStarts = weeks.map(\.start.timeIntervalSince1970)
+                trendUnit = .weekOfYear
             }
             nextDayBoundary = (calendar.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86_400)).timeIntervalSince1970
         }
@@ -551,6 +580,8 @@ extension UsageDatabase {
                 buckets[idx].inputTokens &+= posInput
                 buckets[idx].outputTokens &+= posOutput
                 buckets[idx].requests &+= max(0, count)
+                buckets[idx].cacheRead &+= max(0, cacheRead)
+                buckets[idx].cacheWrite &+= max(0, cacheWrite)
                 probe?.include(source: source, model: model, total: total, at: idx,
                                offset: bucketColumn - buckets[idx].start.timeIntervalSince1970)
             }

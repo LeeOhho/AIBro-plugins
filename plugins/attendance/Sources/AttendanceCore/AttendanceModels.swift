@@ -361,16 +361,16 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
     /// Settled work duration counted toward monthly totals and averages.
     /// Today stays live until midnight and settles automatically on the next calendar day.
     public var completedWorkMinutes: Int? {
-        isToday ? nil : record?.completedWorkMinutes
+        record?.completedWorkMinutes
     }
 
     public var effectiveWorkMinutes: Int? {
         isWorking ? liveWorkMinutes : completedWorkMinutes
     }
 
-    /// Today remains actively working once clocked in, even after subsequent punches update the latest punch time.
+    /// A shift is live only until the user explicitly clocks out.
     public var isWorking: Bool {
-        isToday && record?.clockInMinutes != nil
+        isToday && record?.clockInMinutes != nil && record?.clockOutMinutes == nil
     }
 
     public var hasLatestPunch: Bool {
@@ -672,8 +672,8 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var weekendCleanupVersion: Int
     /// Daily anonymous keyboard press totals (`"YYYY-MM-DD": count`).
     public var dailyKeystrokes: [String: Int]
-    public var keyboardCountingEnabled = true
-    public var needsKeyboardBaseline = false
+    public var keyboardCountingEnabled = false
+    public var needsKeyboardBaseline = true
     /// Last WindowServer counter checkpoint for crash/restart-safe delta accumulation.
     public var keyboardCheckpoint: KeyboardCounterCheckpoint?
     /// Local calendar date (`YYYY-MM-DD`) when this plugin was first installed/initialized.
@@ -765,7 +765,7 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         lastBackfillTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .lastBackfillTimestamp)
         backfillVersion = try c.decodeIfPresent(Int.self, forKey: .backfillVersion) ?? 1
         weekendCleanupVersion = try c.decodeIfPresent(Int.self, forKey: .weekendCleanupVersion) ?? 0
-        keyboardCountingEnabled = try c.decodeIfPresent(Bool.self, forKey: .keyboardCountingEnabled) ?? true
+        keyboardCountingEnabled = try c.decodeIfPresent(Bool.self, forKey: .keyboardCountingEnabled) ?? false
         needsKeyboardBaseline = try c.decodeIfPresent(Bool.self, forKey: .needsKeyboardBaseline) ?? !keyboardCountingEnabled
         dailyKeystrokes = try c.decodeIfPresent([String: Int].self, forKey: .dailyKeystrokes) ?? [:]
         keyboardCheckpoint = try c.decodeIfPresent(KeyboardCounterCheckpoint.self, forKey: .keyboardCheckpoint)
@@ -832,6 +832,9 @@ public struct StatusBanner: Equatable, Sendable {
 public enum AttendanceEditError: Error, Equatable, Sendable {
     case invalidDate(String)
     case futureDate(String)
+    case futureTime
+    case emptyTime
+    case couldNotSave
     case invalidClockIn(String)
     case invalidClockOut(String)
     case clockOutBeforeClockIn
@@ -844,6 +847,9 @@ public enum AttendanceEditError: Error, Equatable, Sendable {
                 "日期格式无效（\(raw)），请使用 YYYY-MM-DD（如 2026-12-07）。",
                 "Invalid date (\(raw)). Use YYYY-MM-DD (e.g. 2026-12-07)."
             )
+        case .futureTime: return locale.t("打卡时间不能晚于现在", "Time cannot be in the future")
+        case .emptyTime: return locale.t("请填写打卡时间", "Enter a punch time")
+        case .couldNotSave: return locale.t("未能保存，请重试", "Could not save. Try again.")
         case let .futureDate(raw):
             return locale.t(
                 "不支持补录未来日期（\(raw)）。",

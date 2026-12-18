@@ -42,14 +42,18 @@ import Testing
             #expect(points.last?["label"] as? String == "15:59")
             try capture(name+suffix, doc)
         }
-        let edit = MarketPresenter.pageDocument(state: state, options: options, sourceLabel: "Fixture", banner: nil, locale: loc, lastSyncAt: .now, instruments: true, editing: true)
-        try capture("market-manage"+suffix, edit)
-        let actions = try #require(page["headerActions"] as? [[String:Any]])
+        let blocks = try #require(page["blocks"] as? [[String:Any]])
+        let panel = try #require(blocks.first?["panel"] as? [String:Any])
+        let actions = try #require(panel["actions"] as? [[String:Any]])
+        #expect(actions.map { $0["id"] as? String } == ["chart-add"])
         let form = try #require(actions.first?["form"] as? [String:Any])
+        #expect(form["submitOnChoice"] as? Bool == true)
         let fields = try #require(form["fields"] as? [[String:Any]])
-        #expect(fields.first?["kind"] as? String == "multiChoice")
-        #expect(fields.first?["required"] as? Bool == true)
-        try capture("market-edit"+suffix, form)
+        #expect(fields.first?["kind"] as? String == "choice")
+        let choices = try #require(fields.first?["choices"] as? [[String:String]])
+        #expect(choices.compactMap { $0["value"] } == ["au9999","us_aapl","us_nvda","us_msft"])
+        #expect(page["headerActions"] == nil)
+        try capture("market-add"+suffix, form)
     }
 }
 
@@ -125,4 +129,30 @@ func closedMarketsDoNotOversleepOpening() throws {
     #expect(next(0, active: true) == 35)
     #expect(next(35, active: true) == 5)
     #expect(next(35, active: false) == 15)
+}
+
+@Test func directWatchlistSelectionAllowsBothGoldSymbolsAndAnEmptyListAcrossRestart() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = MarketStore()
+    #expect(store.configure(dataDirectory:dir.path) == nil)
+    let first = store.state.visibleCharts.map(\.id)
+    let next = first + ["au9999","us_nvda"]
+    #expect(!store.updateCharts(["unknown"], replacing:first))
+    #expect(!store.updateCharts(["spx","spx"], replacing:first))
+    #expect(store.updateCharts(next, replacing:first))
+    #expect(store.allTrackedInstruments.map(\.id) == next)
+    #expect(!store.updateCharts([], replacing:first))
+    #expect(store.updateCharts([], replacing:next))
+    let restored = MarketStore()
+    #expect(restored.configure(dataDirectory:dir.path) == nil)
+    #expect(restored.state.visibleCharts.isEmpty)
+    #expect(restored.allTrackedInstruments.isEmpty)
+    let page = MarketPresenter.pageDocument(state:restored.state, options:MarketOptions(), sourceLabel:"", banner:nil,
+                                           locale:.zhHans,lastSyncAt:nil,instruments:true)
+    let blocks = try #require(page["blocks"] as? [[String:Any]])
+    #expect(blocks.map { $0["id"] as? String } == ["chart-empty"])
+    try capture("market-empty",page)
+    #expect(restored.updateCharts(next, replacing:[]))
+    #expect(restored.state.visibleCharts.map(\.id) == next)
 }

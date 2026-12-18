@@ -154,6 +154,17 @@
 
 ---
 
+### 业务表单和对账（3.4.0）
+
+- `ui.form.inlineFeedback` 下，`form.submitOnChoice: true` 仅接受一个可见 `choice` 字段（1–36 个唯一值，无删除动作或条件提示）。点选一行即提交该项，不预选、不自动提交。字段可携带 `notice`（仅字段展示时的影响提示）、`submitWhenVisible`（可见时的提交标题）或 `overnightStartKey`（指向之前普通文本时间字段，仅当结束时间较早时标明次日）。不得把密码字段用于显隐或时间比较。表单动作参数错误时，`page.action` 返回的页面可带 `formError` 短句（上限 120 字，不能含输入值或凭据）。仅在确认未生效时使用。宿主保持表单并允许修改，传输中断或结果未知时不得自动重试。`form.removal` 可声明 `{id,title}` 作为可撤销的移除按钮。按下只发送该动作编号和原动作已有的对象标识 payload，不附带草稿、文件或表单字段。插件在结果旁提供撤销。
+- `ui.metric.selection` 下，`metrics.items[].choices` 可给出 2–64 个无表单、无文件选择、不跳转的动作，仅当前项使用 `primary`，其余为 `quiet`，标题为 1–256 UTF-8 字节。仅表示切换查看对象，不能触发外部登录切换。展示单个对象时省略。相同能力下可改用互斥的 `disclosure`，在卡片上展开或收起当前对象详情，只接受 `quiet` 且没有表单、文件选择、跳转的动作。
+- `ui.instrument.columns` 下，`rows` 的 `columnTitles` 为 4 个非空短标题，每项最多 64 UTF-8 字节。四列分别使用条目的 `title`、`subtitle`、`status`、`value`，条目自身的 `action` 可进入编辑。
+- `ui.action.openInWindow` 下，弹层里用户点按的 `quiet` 动作可用 `openInWindow: true` 将对应主窗带到前台。仅适用于无表单和无文件选择的动作，在处理成功后打开当前插件。不支持的宿主忽略此属性。
+
+### 卸载与自动计划（3.4.0）
+
+提供自动执行的插件可在清单和握手声明 `plugin.removalProtection`。用户点击卸载后，支持 `host.removalProtection` 的宿主对运行中的此类插件发送 `plugin.removal.status`（无参数），返回 JSON 布尔值表示当前是否有启用的自动计划。查询不得改写任何配置。若为真，宿主先询问用户，取消时不执行任何变更。确认后发送 `plugin.removal.pause`（无参数），插件先持久化暂停，再返回 `true`。处理失败、返回值无效或超时都保留安装，禁止把失败计作卸载成功。手动执行、恢复安装或重新启动均不得重新激活被暂停的计划。旧插件继续原有生命周期。
+
 ## 3. 声明式 UI Block 与菜单栏载荷契约（向后兼容，逐块容错解码）
 
 `PluginPageDocument.blocks`（上限 24 块）与 `PluginPopoverDocument.blocks`（上限 8 块）均采用逐元素容错解码（未知 `type` 自动跳过，不影响同页其他合法块）。
@@ -293,6 +304,8 @@
 - **380pt 弹层定量高度预算**：详见 [plugin-visual-spec.md §6.1](./plugin-visual-spec.md#61-380pt-弹层物理预算appkit-单层表面)。
 
 #### 3.3.4 联动时间轴（`ui.linkedProbe`，3.0.0 起）
+
+3.4.0 握手 `ui.linkedProbe.pointMetrics` 允许每个 `points[]` 另带 `summaryMetrics`，字段与探针总览相同（最多四项）。各时段独立汇总，禁止把区间百分比平均后当作时段百分比。`initialSelectionMode: "range"` 时进入页面先显示区间合计。
 
 插件仅在握手收到 `ui.linkedProbe` 时发送 `{"type":"linkedProbe","id":"activity","probe":{…}}`，否则继续发送原有图表和列表。适用于可按分类精确加总的非负整数序列。一个页面或弹层只安排一个主时间轴。字段如下。
 

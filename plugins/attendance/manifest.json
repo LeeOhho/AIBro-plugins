@@ -3,12 +3,12 @@
   "id": "com.aibro.plugin.attendance",
   "name": "工作助手",
   "nameEn": "Work Assistant",
-  "version": "2.6.0",
-  "minHostVersion": "1.2.4",
+  "version": "2.7.0",
+  "minHostVersion": "3.4.0",
   "category": "本机记录",
   "categoryEn": "Local records",
-  "summary": "记录上下班时间，查看出勤节律，管理匿名按键统计和 Wi-Fi 计划。",
-  "summaryEn": "Track attendance, review anonymous key counts and manage Wi-Fi schedules.",
+  "summary": "打卡、补卡和查看月报",
+  "summaryEn": "Clock in, fill missed days and review monthly reports",
   "icon": "briefcase",
   "replaces": [
     "com.aibro.plugin.wifi-schedule"
@@ -20,6 +20,7 @@
     "lifecycle": "resident"
   },
   "capabilities": [
+    "plugin.removalProtection",
     "companion",
     "ui.page",
     "ui.popover",
@@ -46,7 +47,7 @@
     },
     {
       "kind": "system.wifiSSID",
-      "reason": "通过 AI Bro 基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表，用于在司亮屏、一键补卡与定时断网范围匹配（仅在用户主动点击授权时由基座统一申请，绝不记录或上传地理位置）。"
+      "reason": "通过 AI Bro 基座只读读取当前连接的 Wi-Fi 名称与本机已保存 Wi-Fi 列表，用于在司亮屏、补卡与定时断网范围匹配（仅在用户主动点击授权时由基座统一申请，绝不记录或上传地理位置）。"
     },
     {
       "kind": "system.networkControl",

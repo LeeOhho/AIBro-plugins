@@ -81,6 +81,8 @@ struct UsageProbeData: Sendable {
     private func lifetimeRangeTitle(_ summary: UsageDashboardSummary, buckets: [UsageTrendBucket]) -> String {
         guard let first = buckets.first, let last = buckets.last else { return "" }
         switch summary.trendUnit {
+        case .weekOfYear:
+            return "\(dateToken(first.start, short: true)) – \(dateToken(summary.generatedAt, short: true))"
         case .year:
             return first.label == last.label ? first.label : "\(first.label) – \(last.label)"
         case .month:
@@ -121,7 +123,7 @@ struct UsageProbeData: Sendable {
             let id = "t\(Int(bucket.start.timeIntervalSince1970))"
             let label = hourly ? String(bucket.tooltipPrefix.prefix(5)) : bucket.label
             let tick = bucket.label
-            let usesRawPrefix = hourly || (lifetime && summary.trendUnit != .day)
+            let usesRawPrefix = hourly || summary.trendUnit == .weekOfYear || (lifetime && summary.trendUnit != .day)
             var interval = usesRawPrefix ? bucket.tooltipPrefix : dateToken(bucket.start, english: english)
             if hourly, (labels[bucket.label]?.count ?? 0) > 1 {
                 let minutes = calendar.timeZone.secondsFromGMT(for: bucket.start) / 60
@@ -133,7 +135,13 @@ struct UsageProbeData: Sendable {
             } else {
                 if hourly { point["samples"] = samples[index] }
                 if let value = previous[index] { point["previous"] = value }
-                if bucket.totalTokens > 0 { initial = id }
+                if bucket.totalTokens > 0 {
+                    initial = id
+                    let active = Set(values.compactMap { pair, counts in counts[index] > 0 ? pair.source : nil })
+                    point["summaryMetrics"] = metrics(tokens: UsageTokens(input: bucket.inputTokens,
+                        output: bucket.outputTokens, cacheRead: bucket.cacheRead, cacheWrite: bucket.cacheWrite),
+                        requests: bucket.requests, tools: active.count, english: english)
+                }
             }
             points.append(point)
         }
@@ -149,19 +157,16 @@ struct UsageProbeData: Sendable {
                     "title": text, "selected": window == summary.window]
         }
         let scale: String = switch summary.trendUnit {
+        case .weekOfYear: english ? "Week" : "周"
         case .year: english ? "Year" : "年份"
         case .month: english ? "Month" : "月份"
         case .hour: english ? "Hour" : "小时"
         default: english ? "Day" : "日期"
         }
-        let breakdownTitle: String = switch summary.trendUnit {
-        case .year: english ? "Yearly breakdown" : "年度构成"
-        case .month: english ? "Monthly breakdown" : "单月构成"
-        case .hour: english ? "Hourly breakdown" : "分时构成"
-        default: english ? "Daily breakdown" : "单日构成"
-        }
+        let breakdownTitle = english ? "Usage breakdown" : "用量构成"
         var data: [String: Any] = [
             "title": title, "groupID": hourly ? "hour" : summary.window.rawValue,
+            "initialSelectionMode": "range",
             "dataRevision": String(summary.dataRevision), "unit": "tokens",
             "scaleTitle": scale,
             "breakdownTitle": breakdownTitle,
@@ -177,98 +182,20 @@ struct UsageProbeData: Sendable {
                 ["id": entry.action, "title": dateToken(entry.date, english: english), "selected": entry.date == start]
             }
         }
-        let metrics = summaryMetrics(summary, english: english)
-        if !metrics.isEmpty {
-            data["summaryMetrics"] = metrics
-        }
+        data["summaryMetrics"] = metrics(tokens: summary.totalTokens, requests: summary.totalRequests,
+            tools: summary.tools.filter { $0.tokens.total > 0 }.count, english: english)
         return data
     }
 
-    /// Real, bounded KPI summary cards for Host v3.0.4+ `linkedProbe.summaryMetrics` (<= 4 items).
-    private func summaryMetrics(_ summary: UsageDashboardSummary, english: Bool) -> [[String: Any]] {
-        var out: [[String: Any]] = []
-        let reqs = summary.totalRequests
-        let toolCount = summary.tools.count
-        let modelCount = summary.models.count
-        let scopeSub = english
-            ? "\(toolCount) \(toolCount == 1 ? "tool" : "tools") · \(modelCount) \(modelCount == 1 ? "model" : "models")"
-            : "\(toolCount) 工具 · \(modelCount) 模型"
-        out.append([
-            "label": english ? "Requests" : "请求数",
-            "value": UsageDeclarativePresenter.formatInteger(reqs),
-            "subtitle": scopeSub,
-            "tone": "neutral"
-        ])
-
-        let cacheRate = summary.totalTokens.cacheHitRate
-        var cacheItem: [String: Any] = [
-            "label": english ? "Cache Hit" : "缓存命中",
-            "value": UsageDeclarativePresenter.formatPercent(cacheRate),
-            "tone": (cacheRate ?? 0) >= 0.70 ? "success" : "neutral"
+    private func metrics(tokens: UsageTokens, requests: Int64, tools: Int, english: Bool) -> [[String: Any]] {
+        let input = UsageDeclarativePresenter.formatCompactTokens(tokens.input)
+        let output = UsageDeclarativePresenter.formatCompactTokens(tokens.output)
+        return [
+            ["label": english ? "Requests" : "请求数", "value": UsageDeclarativePresenter.formatInteger(requests)],
+            ["label": english ? "Cache Hit" : "缓存命中", "value": UsageDeclarativePresenter.formatPercent(tokens.cacheHitRate)],
+            ["label": english ? "Active Tools" : "活跃工具", "value": String(tools)],
+            ["label": english ? "In / Out" : "输入 / 输出", "value": "\(input) / \(output)"]
         ]
-        if summary.totalTokens.cacheRead > 0 {
-            let readStr = UsageDeclarativePresenter.formatCompactTokens(summary.totalTokens.cacheRead)
-            cacheItem["subtitle"] = english ? "Read \(readStr)" : "读取 \(readStr)"
-        }
-        out.append(cacheItem)
-
-        if let speed = summary.overallSpeed, let tps = speed.tokensPerSecond, tps.isFinite, tps > 0 {
-            let rounded = UsageDeclarativePresenter.formatCompactTokens(max(1, Int64(tps.rounded())))
-            var speedItem: [String: Any] = [
-                "label": english ? "Decode" : "解码速度",
-                "value": rounded,
-                "unit": "tok/s",
-                "tone": "neutral"
-            ]
-            if let ttft = speed.averageTTFTSeconds, ttft.isFinite, ttft > 0 {
-                let sec = ttft >= 10.0 ? "\(Int(ttft.rounded()))" : String(format: "%.1f", ttft)
-                speedItem["subtitle"] = english ? "TTFT \(sec)s" : "首字 \(sec)s"
-            } else if speed.samples > 0 {
-                let countStr = UsageDeclarativePresenter.formatInteger(speed.samples)
-                speedItem["subtitle"] = english ? "\(countStr) timed" : "\(countStr) 次计时"
-            }
-            out.append(speedItem)
-        } else if let reasoning = summary.totalTokens.reasoning, reasoning > 0 {
-            let share = UsageDeclarativePresenter.formatShare(reasoning, of: summary.totalTokens.output)
-            out.append([
-                "label": english ? "Reasoning" : "推理输出",
-                "value": UsageDeclarativePresenter.formatCompactTokens(reasoning),
-                "subtitle": english ? "\(share) of output" : "占输出 \(share)",
-                "tone": "neutral"
-            ])
-        } else {
-            out.append([
-                "label": english ? "Active Tools" : "活跃工具",
-                "value": "\(toolCount)",
-                "subtitle": english ? "\(modelCount) models" : "\(modelCount) 个模型",
-                "tone": "neutral"
-            ])
-        }
-
-        let inTotal = max(0, summary.totalTokens.input)
-        let outTotal = max(0, summary.totalTokens.output)
-        let inStr = UsageDeclarativePresenter.formatCompactTokens(inTotal)
-        let outStr = UsageDeclarativePresenter.formatCompactTokens(outTotal)
-        var ioItem: [String: Any] = [
-            "label": english ? "In / Out" : "输入 / 输出",
-            "value": "\(inStr) / \(outStr)",
-            "tone": "neutral"
-        ]
-        if inTotal > 0, outTotal > 0 {
-            let ratio = Double(inTotal) / Double(outTotal)
-            let ratioStr = ratio >= 10 ? "\(Int(ratio.rounded())):1" : String(format: "%.1f:1", ratio)
-            ioItem["subtitle"] = english ? "Ratio \(ratioStr)" : "比例 \(ratioStr)"
-        } else if let delta = UsageDeclarativePresenter.formatPeriodDelta(
-            current: summary.totalTokens.total,
-            previous: summary.previousPeriodTotalTokens
-        ) {
-            ioItem["subtitle"] = english ? "vs prior \(delta)" : "较上期 \(delta)"
-        } else if let reasoning = summary.totalTokens.reasoning, reasoning > 0 {
-            let rStr = UsageDeclarativePresenter.formatCompactTokens(reasoning)
-            ioItem["subtitle"] = english ? "Reasoning \(rStr)" : "推理 \(rStr)"
-        }
-        out.append(ioItem)
-        return out
     }
 
     static func selectableDays(now: Date, calendar: Calendar) -> [(action: String, date: Date)] {

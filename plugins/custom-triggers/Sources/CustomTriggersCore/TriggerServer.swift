@@ -38,6 +38,7 @@ public final class TriggerServer: @unchecked Sendable {
     private var hostSupportsFilePicker = false
     private var instruments = false
     private var banner: TriggerStatusBanner?
+    private var removal: (CustomScriptTrigger, Int)?
     private var activeRuns: [String: ActiveScriptRunInfo] = [:]
     private var activeHandles: [String: any ScriptRunHandle] = [:]
     private var lastEventFireByScriptID: [String: Date] = [:]
@@ -219,7 +220,7 @@ public final class TriggerServer: @unchecked Sendable {
                 "protocolVersion": 1,
                 "pluginID": TriggerPresenter.pluginID,
                 "pluginVersion": TriggerPresenter.pluginVersion,
-                "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
+                "capabilities": ["companion", "ui.page", "ui.popover", "host.events", "plugin.removalProtection"],
             ])
 
             if let loadWarning {
@@ -271,6 +272,17 @@ public final class TriggerServer: @unchecked Sendable {
         case "page.action":
             handlePageAction(requestID: requestID, params: params, now: now)
 
+        case "plugin.removal.status":
+            let active = stateLock.withLock { store.hasActiveSchedules }
+            sendResponse(id: requestID, result: active)
+        case "plugin.removal.pause":
+            let saved = stateLock.withLock { store.pauseForRemoval(now: now) }
+            if saved {
+                armScheduleTimer(delaySeconds: nil)
+                syncEventMonitors()
+            }
+            sendResponse(id: requestID, result: saved)
+
         case "plugin.shutdown":
             beginShutdown()
 
@@ -288,6 +300,43 @@ public final class TriggerServer: @unchecked Sendable {
         let payload = params["payload"] as? [String: Any] ?? [:]
 
         switch actionID {
+        case "save-task", "remove-task", "undo-task":
+            let error: String? = stateLock.withLock {
+                let t = locale.t
+                let id = payload["scriptId"] as? String
+                if let id, activeRuns[id] != nil { return t("任务正在运行","Task is running") }
+                switch actionID {
+                case "remove-task":
+                    guard let id, let saved = store.removeTask(id:id) else { return t("未能删除","Could not delete") }
+                    removal = saved
+                    banner = TriggerStatusBanner(title:t("已删除触发任务","Trigger deleted"),message:"",tone:"success",
+                                                 actionID:"undo-task",actionTitle:t("撤销","Undo"))
+                case "undo-task":
+                    guard banner?.actionID == actionID, let removal, store.restoreTask(removal,now:now) else {
+                        return t("未能撤销","Could not undo")
+                    }
+                    self.removal = nil
+                    banner = nil
+                default:
+                    guard let values = payload["values"] as? [String:Any] else { return t("请选择操作","Choose an action") }
+                    let error = store.saveTask(id:id,path:values["scriptPath"] as? String,
+                        frequency:values["frequency"] as? String ?? "",time:values["time"] as? String ?? "",now:now,locale:locale)
+                    if error == nil { banner = nil; removal = nil }
+                    return error
+                }
+                return nil
+            }
+            if let error, actionID == "save-task" {
+                var doc = buildCurrentPageDocument(now:now)
+                doc["formError"] = error
+                sendResponse(id:requestID,result:doc)
+            } else {
+                if let error {
+                    stateLock.withLock { banner = TriggerStatusBanner(title:error,message:"",tone:"warning") }
+                }
+                rearmAndRespond(now:now,requestID:requestID)
+            }
+
         case "import-files":
             handleImportFiles(payload: payload, requestID: requestID, now: now)
 
@@ -297,6 +346,7 @@ public final class TriggerServer: @unchecked Sendable {
         case "set-schedule-enabled":
             stateLock.withLock {
                 guard let id = payload["scriptId"] as? String, let enabled = payload["enabled"] as? Bool,
+                      !enabled || !instruments || store.script(id:id)?.needsRunConsent != true || payload["values"] != nil,
                       store.setScheduleEnabled(id: id, enabled: enabled, now: now) else {
                     banner = TriggerStatusBanner(title: locale.t("未更改", "Not changed"),
                         message: locale.t("请检查当前触发条件后重试。", "Check the schedule and try again."), tone: "warning")
@@ -655,8 +705,12 @@ public final class TriggerServer: @unchecked Sendable {
 
     private func handleManualRun(scriptID: String, payload: [String: Any], requestID: Any?, now: Date) {
         let values = (payload["values"] as? [String: Any]) ?? payload
-        let requiresConfirmation = stateLock.withLock { store.script(id: scriptID)?.confirmBeforeRun == true }
-        if (requiresConfirmation || values["confirmed"] != nil) && !boolValue(values["confirmed"]) {
+        let permitted = stateLock.withLock {
+            guard let task = store.script(id:scriptID) else { return false }
+            if instruments { return !task.needsRunConsent || payload["values"] as? [String:Any] != nil }
+            return (!task.confirmBeforeRun && values["confirmed"] == nil) || boolValue(values["confirmed"])
+        }
+        if !permitted {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
             return
         }

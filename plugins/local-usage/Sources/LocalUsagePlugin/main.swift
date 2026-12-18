@@ -166,14 +166,8 @@ private actor LocalUsageCoordinator {
     private var hostCapabilities: Set<String> = []
     private var options = LocalUsageOptions()
     private var activeWindow: UsageDashboardWindow = .hours24
-    private var showsAnalysis = false
-    private struct SourcesView {
-        var expanded = false
-        var confirming = false
-    }
-    private var sourcesView: SourcesView?
     private var selectedDay: Date?
-    private var usesProbe: Bool { hostCapabilities.contains("ui.linkedProbe") && !showsAnalysis }
+    private var usesProbe: Bool { hostCapabilities.contains("ui.linkedProbe") }
     private var focusedTool: UsageSource?
     private var modelsExpanded = false
     private var toolsExpanded = false
@@ -343,10 +337,8 @@ private actor LocalUsageCoordinator {
             || (Calendar.current.dateComponents([.day], from: day, to: today).day ?? 90) >= 90 {
             selectedDay = nil
         }
-        // Menu bar popover always displays full-period overview telemetry (with local civil day for Today)
-        // so 7d/30d/all immediately show every active tool and model across the entire period.
-        // Main window retains the rotary linkedProbe timeline when active.
-        let timeline = !menu && usesProbe
+        // Both workspaces use one civil-day boundary. A menu bar reading never changes the selected day.
+        let timeline = usesProbe
         let probeDay = timeline ? (window == .hours24 ? selectedDay ?? today : today)
             : (menu && window == .hours24 ? today : nil)
         let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects, probeDay: probeDay)
@@ -930,7 +922,7 @@ private actor LocalUsageCoordinator {
                     supportsRowIndent: caps.supportsRowIndent,
                     scanState: scanState,
                     popoverExpanded: popoverToolsExpanded,
-                    supportsTimeline: false,
+                    supportsTimeline: usesProbe,
                     capabilities: caps
                 )
                 writer.writeResponse(id: id, result: doc)
@@ -1050,30 +1042,6 @@ private actor LocalUsageCoordinator {
         var windowChanged = false
         var popoverStateChanged = false
         switch actionID {
-        case "view.sources" where usesProbe && hostCapabilities.contains("ui.instrument"):
-            sourcesView = SourcesView()
-        case "sources.more" where sourcesView != nil:
-            sourcesView?.expanded.toggle()
-        case "sources.confirm" where sourcesView != nil:
-            sourcesView?.confirming = true
-        case "sources.cancel" where sourcesView != nil:
-            sourcesView?.confirming = false
-        case "sources.reindex" where sourcesView?.confirming == true && !isRefreshing:
-            sourcesView?.confirming = false
-            _ = try await monitor.reindex()
-            invalidateSummaryCache()
-            try await runManualRefresh(monitor: monitor, returningPageDocument: true)
-        case let id where sourcesView?.confirming == false && (id.hasPrefix("sources.on.") || id.hasPrefix("sources.off.")):
-            let key = String(id.dropFirst(id.hasPrefix("sources.on.") ? "sources.on.".count : "sources.off.".count))
-            if let source = UsageSource(rawValue: key) {
-                _ = try await monitor.setEnabled(id.hasPrefix("sources.on."), source: source)
-                invalidateSummaryCache()
-                await pushCurrentState(target: "popover")
-            }
-        case "view.analysis" where usesProbe, "view.timeline" where hostCapabilities.contains("ui.linkedProbe"):
-            sourcesView = nil
-            showsAnalysis = actionID == "view.analysis"
-            windowChanged = true
         case let id where id.hasPrefix("date.") && hostCapabilities.contains("ui.linkedProbe"):
             if let day = UsageDashboardSummary.selectedDay(actionID: id) {
                 selectedDay = Calendar.current.isDateInToday(day) ? nil : day
@@ -1083,7 +1051,7 @@ private actor LocalUsageCoordinator {
             }
         case "probe.day" where hostCapabilities.contains("ui.linkedProbe"),
              "window.24h", "window.7d", "window.30d", "window.90d", "window.all",
-             "menu.today", "menu.7d", "menu.30d", "menu.all":
+             "menu.today", "menu.7d", "menu.30d", "menu.90d", "menu.all":
             if actionID == "probe.day" || actionID == "menu.today" {
                 selectedDay = nil
             }
@@ -1149,14 +1117,10 @@ private actor LocalUsageCoordinator {
             includeProjects: !timeline && distributionMode == .projects && activeWindow != .allTime,
             menu: false
         )
-        if let sourcesView, timeline {
-            return UsageDeclarativePresenter.sourcePage(pageSummary, locale: locale, expanded: sourcesView.expanded,
-                                                        confirming: sourcesView.confirming)
-        }
         let caps = resolvedHostCapabilities()
         let needsHeatmap = !timeline && (activeWindow == .days30 || activeWindow == .days90)
         let heatmapDays = needsHeatmap ? await cachedHeatmap(monitor: monitor, source: focusedTool) : []
-        var doc = UsageDeclarativePresenter.pageDocument(
+        let doc = UsageDeclarativePresenter.pageDocument(
             summary: pageSummary,
             locale: locale,
             supportsBarsBlock: caps.supportsBarsBlock,
@@ -1168,10 +1132,6 @@ private actor LocalUsageCoordinator {
             heatmapDays: heatmapDays,
             capabilities: caps
         )
-        if !timeline && hostCapabilities.contains("ui.linkedProbe") {
-            doc["headerActions"] = [["id": "view.timeline", "title": locale.hasPrefix("en") ? "Timeline" : "时间轴",
-                                      "systemImage": "clock", "style": "quiet"]]
-        }
         return doc
     }
 }

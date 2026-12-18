@@ -332,6 +332,8 @@ public struct WifiScheduleRule: Codable, Equatable, Hashable, Sendable, Identifi
     public var id: String
     public var name: String
     public var enabled: Bool
+    /// A per-plan restriction never changes which networks count toward attendance.
+    public var networkName: String? = nil
     public var offTimeMinutes: Int?
     public var onTimeMinutes: Int?
     public var dayScope: RuleDayScope
@@ -988,6 +990,15 @@ public enum WifiScheduleEngine {
             calendar: calendar
         )
 
+        func match(_ event: ScheduledWifiEvent) -> AttendanceWifiMatchStatus {
+            guard event.action == .turnOff, let name = state.rules.first(where: { $0.id == event.ruleID })?.networkName else {
+                return wifiMatchStatus
+            }
+            guard hardware.locationAuthStatus == .authorized else { return .unavailable(authStatus: hardware.locationAuthStatus) }
+            guard !name.isEmpty, name == hardware.currentSSID else { return .notMatched(currentSSID: hardware.currentSSID) }
+            return .matched(ssid: name)
+        }
+
         var keysToMarkFired: [String] = []
         var freshDueEvents: [ScheduledWifiEvent] = []
         var missedOffToLog: [ScheduledWifiEvent] = []
@@ -1010,7 +1021,7 @@ public enum WifiScheduleEngine {
                 keysToMarkFired.append(event.key)
                 switch event.action {
                 case .turnOff:
-                    if age <= turnOnWakeRecoveryWindowSeconds && wifiMatchStatus.isAllowedForScheduledOff {
+                    if age <= turnOnWakeRecoveryWindowSeconds && match(event).isAllowedForScheduledOff {
                         missedOffToLog.append(event)
                     }
                 case .turnOn:
@@ -1026,10 +1037,18 @@ public enum WifiScheduleEngine {
         var actionToExecute: ScheduledWifiEvent?
         var actionSource: WifiLogSource = .scheduled
 
+        // Independent schedules at the same time may apply to different networks.
+        freshDueEvents.removeAll { event in
+            if event.action == .turnOff && !match(event).isAllowedForScheduledOff {
+                skippedByWifiFilter.append(event)
+                return true
+            }
+            return false
+        }
         if let latestFresh = freshDueEvents.last {
             if isAllowedByWifiFilter(
                 event: latestFresh,
-                wifiMatchStatus: wifiMatchStatus,
+                wifiMatchStatus: match(latestFresh),
                 state: state,
                 hardware: hardware,
                 now: now
@@ -1065,8 +1084,7 @@ public enum WifiScheduleEngine {
         if alertMode.warnsBeforeDisconnect,
            hardware.hasWifiInterface,
            hardware.isPowerOn,
-           wifiMatchStatus.isAllowedForScheduledOff,
-           let nextTurnOff {
+           let nextTurnOff, match(nextTurnOff).isAllowedForScheduledOff {
             let lead = nextTurnOff.scheduledAt.timeIntervalSince(now)
             if lead > 0 && lead <= preDisconnectWarningSeconds && state.warnedEventKeys[nextTurnOff.key] == nil {
                 warningEvent = nextTurnOff
@@ -1083,7 +1101,7 @@ public enum WifiScheduleEngine {
         return ScheduleTickOutcome(
             actionToExecute: actionToExecute,
             actionSource: actionSource,
-            wifiMatchStatus: wifiMatchStatus,
+            wifiMatchStatus: (actionToExecute ?? skippedByWifiFilter.first).map(match) ?? wifiMatchStatus,
             missedOffEventsToLog: missedOffToLog,
             skippedByWifiFilterEvents: skippedByWifiFilter,
             eventKeysToMarkFired: keysToMarkFired,

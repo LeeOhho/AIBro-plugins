@@ -2,7 +2,7 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.3.0"
+    public static let pluginVersion = "1.4.0"
 
     /// Maximum triggers per declarative `list` block (`33 × 3 = 99 <= 100` protocol row cap).
     public static let maxScriptsPerListBlock = 33
@@ -169,6 +169,9 @@ public enum TriggerPresenter {
         calendar: Calendar = .current,
         instruments: Bool = false
     ) -> [String: Any] {
+        if instruments {
+            return taskDocument(config,active:activeRuns,banner:nil,locale:locale,calendar:calendar,mini:true)
+        }
         var blocks: [[String: Any]] = []
 
         if config.scripts.isEmpty {
@@ -194,14 +197,6 @@ public enum TriggerPresenter {
 
         let pinnedScripts = config.scripts.filter(\.showInMenuBar)
         let displayPool = pinnedScripts.isEmpty ? config.scripts : pinnedScripts
-        if instruments {
-            // All active runs must stay stoppable, including unpinned automatic triggers.
-            let running = config.scripts.filter { activeRuns[$0.id] != nil }
-            let visible = running + displayPool.filter { activeRuns[$0.id] == nil }
-            let block = commandPanel(visible, activeRuns, config.globalPaused, hostSupportsFilePicker,
-                                     homeDirectory, locale, now, calendar, mini: true, snapshot:snapshot)
-            return ["title": locale.t("自定义触发", "Custom Triggers"), "blocks": [block]]
-        }
         let maxPopoverRows = 8
         let visibleScripts = Array(displayPool.prefix(maxPopoverRows))
 
@@ -323,6 +318,9 @@ public enum TriggerPresenter {
         calendar: Calendar = .current,
         instruments: Bool = false
     ) -> [String: Any] {
+        if instruments {
+            return taskDocument(config,active:activeRuns,banner:banner,locale:locale,calendar:calendar,mini:false)
+        }
         let hasScripts = !config.scripts.isEmpty
         let subtitle = instruments && hasScripts ? "" : buildPageSubtitle(
             config: config,
@@ -410,39 +408,6 @@ public enum TriggerPresenter {
                     "style": "destructive",
                 ])
             }
-            if instruments {
-                let toolbar = toolbarItems.filter { ($0["id"] as? String) == "toggle-pause" || ($0["id"] as? String) == "stop-all" }
-                let clear = toolbarItems.filter { $0["id"] as? String == "clear-logs" }
-                blocks.append(commandPanel(config.scripts, activeRuns, config.globalPaused, hostSupportsFilePicker,
-                                           homeDirectory, locale, now, calendar, mini: false))
-                if !config.logs.isEmpty {
-                    let entries: [[String: Any]] = config.logs.prefix(10).map { log in
-                        let row = logRow(log, locale: locale, calendar: calendar)
-                        var item: [String: Any] = ["id": log.id, "title": log.scriptName,
-                            "subtitle": TriggerTimeHelper.formatMonthDayClock(log.timestamp, calendar: calendar) + " · " + log.source.label(locale:locale),
-                            "tone": log.outcome == .succeeded ? "success" : (row["badgeTone"] as? String ?? "neutral")]
-                        item["status"] = row["value"]
-                        if log.outputSummary?.isEmpty == false || log.outputDetail?.isEmpty == false {
-                            item["action"] = ["id":"inspect-log-"+log.id,"title":locale.t("查看输出","View output"),
-                                              "style":"quiet","payload":["logId":log.id]] as [String:Any]
-                        }
-                        return item
-                    }
-                    blocks.append(["type": "instrument", "id": "recent", "panel": [
-                        "layout": "rows", "title": locale.t("最近记录", "Recent runs"), "items": entries, "actions":clear] as [String: Any]])
-                }
-                var footer = [[String:Any]]()
-                if hostSupportsFilePicker { footer.append(importFilesAction(locale: locale, style: "quiet")) }
-                if !footer.isEmpty || config.globalPaused {
-                    let note = config.globalPaused ? locale.t("自动触发已暂停，仍可手动运行。", "Automation paused. Manual runs remain available.")
-                        : locale.t("点按名称可更改触发条件。","Select a name to change its schedule.")
-                    blocks.append(["type": "instrument", "id": "commands-note", "panel": [
-                        "layout": "note", "title": note, "actions": footer] as [String: Any]])
-                }
-                let create = newTriggerAction(hostSupportsFilePicker: hostSupportsFilePicker, locale: locale, style: "primary", compactForm: instruments)
-                return ["title": locale.t("自定义触发", "Custom Triggers"), "headerActions": [create] + toolbar, "blocks": blocks]
-            }
-
             // 1. 3-column Bento KPI strip
             let pinnedCount = config.scripts.filter(\.showInMenuBar).count
             let enrolledCard: [String: Any] = [
@@ -1667,85 +1632,117 @@ public enum TriggerPresenter {
 }
 
 extension TriggerPresenter {
-    private static func commandPanel(_ scripts: [CustomScriptTrigger], _ active: [String: ActiveScriptRunInfo],
-                                     _ paused: Bool, _ picker: Bool, _ home: String, _ loc: TriggerLocale,
-                                     _ now: Date, _ calendar: Calendar, mini: Bool,
-                                     snapshot: TriggerScheduleSnapshot? = nil) -> [String: Any] {
-        let rows: [[String: Any]] = scripts.map { s in
-            let entry = popoverScriptRow(s, activeRun: active[s.id], globalPaused: paused, hostSupportsFilePicker: picker,
-                                         homeDirectory: home, locale: loc, now: now, calendar: calendar)
-            var item: [String: Any] = ["id": s.id, "title": s.displayName, "systemImage": s.symbolName]
-            var actions = [[String: Any]]()
-            if var run = entry["action"] as? [String: Any] {
-                if run["style"] as? String == "secondary" { run["style"] = "quiet" }
-                actions.append(run)
-            }
-            if active[s.id] != nil {
-                item["subtitle"] = loc.t("运行中","Running") + " · " + (entry["subtitle"] as? String ?? "")
-            } else if mini {
-                if s.schedule.kind == .manual {
-                    item["subtitle"] = s.targetKind.shortLabel(locale:loc)
-                } else if !s.schedule.enabled {
-                    item["subtitle"] = loc.t("自动触发已停用","Rule disabled")
-                } else if paused {
-                    item["subtitle"] = loc.t("自动触发已暂停","Automation paused")
-                } else if let next = snapshot?.nextByScriptID[s.id] {
-                    let day = TriggerTimeHelper.relativeDayLabel(for: next, now: now, locale: loc, calendar: calendar)
-                    let clock = TriggerTimeHelper.formatClockDate(next, calendar: calendar)
-                    item["subtitle"] = loc.t("下次 \(day) \(clock)", "Next \(day) \(clock)")
-                } else if s.schedule.kind == .fileWatch {
-                    item["subtitle"] = loc.t("文件变更时","On file change")
-                } else {
-                    item["subtitle"] = s.schedule.summary(locale:loc, homeDirectory:home, calendar:calendar)
+    private typealias Wire = [String:Any]
+
+    private static func taskEditor(_ entry:CustomScriptTrigger?, locale l:TriggerLocale) -> Wire {
+        let t = l.t
+        let title = entry == nil ? t("新建触发","New trigger") : t("修改触发","Edit trigger")
+        var choices = [
+            ["value":"manual","label":t("仅手动触发","Manual only")],
+            ["value":"daily","label":t("每天","Every day")],
+            ["value":"workdays","label":t("工作日","Weekdays")],
+        ]
+        if let schedule = entry?.schedule, ![.manual,.daily,.workdays].contains(schedule.kind) {
+            choices.append(["value":schedule.kind.rawValue,"label":t("保留原计划","Keep existing schedule")])
+        }
+        var fields = [Wire]()
+        if entry == nil || entry?.scriptPath.isEmpty == false {
+            fields.append(["key":"scriptPath","kind":"file","label":t("操作","Action"),
+                           "defaultValue":entry?.scriptPath ?? "","required":true])
+        }
+        fields.append(["key":"frequency","kind":"choice","label":t("触发条件","When"),
+                       "choices":choices,"defaultValue":entry?.schedule.kind.rawValue ?? "manual"])
+        var clock: Wire = ["key":"time","kind":"text","label":t("执行时间","Time"),
+                           "defaultValue":entry?.schedule.timeMinutes.map(TriggerTimeHelper.formatClockMinutes) ?? "09:15",
+                           "required":true,"visibleWhen":["frequency":["daily","workdays"]]]
+        if entry == nil || entry?.schedule.kind == .manual { clock["submitWhenVisible"] = t("保存并启用","Save and enable") }
+        if entry == nil || entry?.needsRunConsent == true || entry?.scriptPath.isEmpty == false {
+            clock["notice"] = t("定时运行脚本可能修改文件。","Scheduled scripts may modify files.")
+        }
+        fields.append(clock)
+        var form: Wire = ["title":title,"fields":fields,"submitTitle":t("保存","Save")]
+        var result: Wire = ["id":"save-task","title":entry == nil ? title : t("修改","Edit"),
+                            "systemImage":entry == nil ? "plus" : "pencil","style":entry == nil ? "primary" : "quiet"]
+        if let entry {
+            form["removal"] = ["id":"remove-task","title":t("删除","Delete")]
+            result["payload"] = ["scriptId":entry.id]
+            if entry.scriptPath.isEmpty { form["subtitle"] = entry.displayName }
+        }
+        result["form"] = form
+        return result
+    }
+
+    private static func taskDocument(_ config:CustomTriggersConfig,active:[String:ActiveScriptRunInfo],
+                                     banner:TriggerStatusBanner?,locale l:TriggerLocale,calendar:Calendar,mini:Bool) -> Wire {
+        let t = l.t
+        let create = taskEditor(nil,locale:l)
+        var doc: Wire = ["title": t("自定义触发","Custom Triggers")]
+        var blocks = [Wire]()
+        if let banner {
+            let action = ["id":banner.actionID ?? "dismiss-banner","title":banner.actionTitle ?? t("关闭","Close"),"style":"quiet"]
+            blocks.append(["type":"callout","id":"task-notice","title":banner.title,"message":banner.message,"tone":banner.tone,"action":action])
+        }
+        if config.scripts.isEmpty {
+            blocks.append(["type":"empty","id":"empty","title":t("还没有触发任务","No triggers yet"),"message":"","systemImage":"bolt","action":create])
+        } else {
+            var rows = [Wire]()
+            for task in config.scripts {
+                let name = task.displayName
+                let armed = !config.globalPaused && task.schedule.isArmed
+                var item: Wire = ["id":task.id,"title":name,"systemImage":task.symbolName]
+                var actions = [Wire]()
+                let rule = task.schedule
+                let clock = rule.timeMinutes.map(TriggerTimeHelper.formatClockMinutes) ?? "—"
+                let when: String = switch rule.kind {
+                case .manual: t("仅手动触发","Manual only")
+                case .daily: t("每天 ","Every day ") + clock
+                case .workdays: t("工作日 ","Weekdays ") + clock
+                default: rule.summary(locale:l,calendar:calendar)
                 }
-                if let outcome = s.lastOutcome {
-                    let status = outcome.shortStatus(exitCode:s.lastExitCode, durationSeconds:s.lastDurationSeconds, locale:loc)
-                    let stamp = s.lastRunAt.map { time in
-                        calendar.isDate(time, inSameDayAs:now) ? TriggerTimeHelper.formatClockDate(time, calendar:calendar)
-                            : TriggerTimeHelper.formatMonthDayClock(time, calendar:calendar)
+                item["subtitle"] = (armed || rule.kind == .manual ? "" : t("已暂停 · ","Paused · ")) + when
+                if active[task.id] != nil {
+                    item["subtitle"] = t("运行中","Running")
+                    actions.append(["id":"stop-"+task.id,"title":t("停止","Stop"),"systemImage":"stop.fill",
+                                    "style":"secondary","payload":["scriptId":task.id]])
+                } else {
+                    let failed = task.lastOutcome?.isError == true
+                    let run = failed ? t("重试","Retry") : t("运行","Run")
+                    var button: Wire = ["id":"run-"+task.id,"title":run,"systemImage":"play.fill","style":"secondary","payload":["scriptId":task.id]]
+                    if task.needsRunConsent {
+                        button["form"] = ["title":t("运行「\(name)」？","Run \(name)?"),
+                            "subtitle":t("此操作可能修改文件。","This action may change files."),"submitTitle":run,"fields":[Wire]()] as Wire
                     }
-                    item["detail"] = [loc.t("上次", "Last"), stamp, status].compactMap { $0 }.joined(separator:" · ")
-                    if outcome.isError { item["tone"] = "warning" }
+                    actions.append(button)
+                    if let outcome = task.lastOutcome, let date = task.lastRunAt {
+                        let stamp = TriggerTimeHelper.formatClockDate(date,calendar:calendar)
+                        let message = failed ? t("未完成","Not completed") :
+                            outcome == .succeeded ? t("已完成","Completed") : outcome.shortStatus(exitCode:task.lastExitCode,durationSeconds:task.lastDurationSeconds,locale:l)
+                        if !mini || failed { item["detail"] = stamp + " " + message }
+                        if failed { item["tone"] = "warning" }
+                    }
+                    if !mini {
+                        actions.append(taskEditor(task,locale:l))
+                        if rule.kind != .manual {
+                            item["isOn"] = armed
+                            var toggle: Wire = ["id":"set-schedule-enabled","title":t("定时","Schedule")+" "+name,
+                                "payload":["scriptId":task.id,"enabled":!armed] as Wire]
+                            if !armed && task.needsRunConsent {
+                                toggle["form"] = ["title":t("启用「\(name)」？","Enable \(name)?"),"subtitle":t("执行时可能修改文件。","Running this action may change files."),
+                                                  "submitTitle":t("启用","Enable"),"fields":[Wire]()] as Wire
+                            }
+                            item["toggle"] = toggle
+                        }
+                    }
                 }
-            } else if let issue = entry["badge"] as? String, s.lastOutcome?.isError == true {
-                item["subtitle"] = loc.t("上次","Last run · ") + issue
-            } else if paused && s.schedule.isArmed {
-                item["subtitle"] = loc.t("自动触发已暂停","Automation paused")
-            } else {
-                item["subtitle"] = s.schedule.summary(locale: loc, homeDirectory: home, calendar: calendar)
+                item["actions"] = actions
+                rows.append(item)
             }
-            if !mini {
-                var schedule = editScheduleAction(s, locale: loc, calendar: calendar, conditional:true)
-                schedule["title"] = loc.t("设置自动触发","Set schedule")
-                item["action"] = schedule
-                var edit = editScriptAction(s, hostSupportsFilePicker: picker, locale: loc)
-                edit["systemImage"] = "pencil"
-                actions.append(edit)
-                if s.schedule.kind == .manual {
-                    actions.append(schedule)
-                } else {
-                    item["isOn"] = s.schedule.isArmed
-                    item["toggle"] = ["id": "set-schedule-enabled", "title": loc.t("启用触发条件","Enable rule"),
-                                      "payload": ["scriptId": s.id, "enabled": !s.schedule.enabled] as [String: Any]] as [String: Any]
-                }
-            }
-            item["actions"] = actions
-            return item
+            var panel: Wire = ["layout":"commands","items":rows]
+            if mini { panel["actions"] = [create] }
+            else { doc["headerActions"] = [create] }
+            blocks.append(["type":"instrument","id":"commands","panel":panel])
         }
-        var panel: [String: Any] = ["layout": "commands", "items": rows]
-        if mini, let snapshot {
-            let runs = snapshot.todayRunCount
-            panel["title"] = active.isEmpty
-                ? loc.t("今日记录 \(runs) 次",runs == 1 ? "1 run today" : "\(runs) runs today")
-                : loc.t("\(active.count) 项运行中","\(active.count) running")
-            if snapshot.armedScheduleCount > 0 || paused {
-                let toggle: [String:Any] = ["id":"toggle-pause",
-                    "title":paused ? loc.t("恢复自动触发","Resume automation") : loc.t("暂停自动触发","Pause automation"),
-                    "style":"quiet","systemImage":paused ? "play.circle" : "pause.circle",
-                    "payload":["paused":!paused]]
-                panel["actions"] = [toggle]
-            }
-        }
-        return ["type": "instrument", "id": "commands", "panel": panel]
+        doc["blocks"] = blocks
+        return doc
     }
 }

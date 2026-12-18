@@ -52,7 +52,9 @@ public final class AttendanceServer: @unchecked Sendable {
     private var lastMenuBarSignature: String?
     private var pendingKeystrokePush = false
     private var banner: StatusBanner?
-    private var lastAutoFillUndo: [String: DailyAttendanceRecord?]?
+    private var lastAutoFillUndo: AttendanceStore.RecordChange?
+    private var lastRecordUndo: AttendanceStore.RecordChange?
+    private var deletedPlan: (WifiScheduleRule, Int)?
     private var recentlyAutoFilledDates: Set<String> = []
     private var lastQuickAddedCompanySSID: String?
     private var useHostClock = false
@@ -226,7 +228,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 "protocolVersion": 1,
                 "pluginID": AttendancePresenter.pluginID,
                 "pluginVersion": AttendancePresenter.pluginVersion,
-                "capabilities": ["companion", "ui.page", "ui.popover", "host.events"],
+                "capabilities": ["companion", "ui.page", "ui.popover", "host.events", "plugin.removalProtection"],
             ])
 
             // Read the hardware once, after acknowledging the handshake. The first
@@ -338,6 +340,10 @@ public final class AttendanceServer: @unchecked Sendable {
                     includeFallbackScreens: false
                 )
                 let wifiScope = currentWifiScopeLocked()
+                if hostCapabilities.instruments {
+                    return AttendancePresenter.workDocument(summary,store:store,wifi:wifiScope,page:.attendance,
+                        banner:banner,compact:true,locale:locale,now:now)
+                }
                 let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
                 return AttendancePresenter.popoverDocument(
                     summary: summary,
@@ -380,6 +386,16 @@ public final class AttendanceServer: @unchecked Sendable {
         case "page.action":
             handlePageAction(requestID: requestID, params: params, now: now)
 
+        case "plugin.removal.status":
+            let active = stateLock.withLock { store.hasActiveSchedules }
+            sendResponse(id: requestID, result: active)
+        case "plugin.removal.pause":
+            let saved = stateLock.withLock { store.pauseForRemoval(now: now) }
+            if saved {
+                syncWifiHostSchedule(now: now)
+            }
+            sendResponse(id: requestID, result: saved)
+
         case "plugin.shutdown":
             beginShutdown()
 
@@ -397,17 +413,42 @@ public final class AttendanceServer: @unchecked Sendable {
         if actionID.hasPrefix("work-tab-"), let target = WorkPage(rawValue:String(actionID.dropFirst(9))) {
             stateLock.withLock {
                 workPage = target
-                if target != .advanced { selectedMonth = YearMonth(date:now,calendar:store.calendar) }
+                if target != .month { selectedMonth = YearMonth(date:now,calendar:store.calendar) }
             }
             sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
             return
         }
+        if hostCapabilities.instruments {
+            switch actionID {
+            case "show-current-month":
+                stateLock.withLock { workPage = .month; selectedMonth = YearMonth(date:now,calendar:store.calendar) }
+                sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
+                return
+            case "save-plan", "plan-toggle", "remove-plan", "undo-plan":
+                handlePlan(actionID, payload: payload, requestID:requestID, now:now)
+                return
+            case "punch", "undo-record", "clear-day":
+                handleDay(actionID, payload:payload, requestID:requestID, now:now)
+                return
+            default:
+                if actionID.hasPrefix("edit-day-") {
+                    handleDay(actionID, payload:payload, requestID:requestID, now:now)
+                    return
+                }
+            }
+        }
         switch actionID {
         case "work-count-keys":
             if let enabled = payload["enabled"] as? Bool {
-                stateLock.withLock { store.setKeyCounting(enabled) }
-                if enabled, let baseline = keyboardProbe.currentReading() {
-                    stateLock.withLock { _ = store.recordKeyboardSample(baseline, at:now) }
+                let baseline = enabled ? keyboardProbe.currentReading() : nil
+                stateLock.withLock {
+                    if enabled && baseline == nil {
+                        banner = StatusBanner(title:locale.t("无法开启计数","Could not start counting"),message:"")
+                    } else {
+                        store.setKeyCounting(enabled)
+                        if let baseline { _ = store.recordKeyboardSample(baseline, at:now) }
+                        banner = nil
+                    }
                 }
             }
             pushUpdates(now: now, target: "popover")
@@ -506,35 +547,33 @@ public final class AttendanceServer: @unchecked Sendable {
                 } else {
                     month = selectedMonth
                 }
-                let res = store.autoFillMissingFromScreen(in: month, now: now)
+                guard let (res, change) = store.changeRecords({ store.autoFillMissingFromScreen(in: month,now:now) }) else {
+                    banner = StatusBanner(title:locale.t("补卡未保存，请重试","Could not save. Try again."),message:"")
+                    return (AutoFillResult(filledDays:0,filledClockIns:0,filledClockOuts:0,previousRecords:[:]),locale,month)
+                }
                 if res.filledDays > 0 {
-                    lastAutoFillUndo = res.previousRecords
+                    lastAutoFillUndo = change
+                    lastRecordUndo = nil
                     recentlyAutoFilledDates = Set(res.previousRecords.keys)
-                    let scopeHint = store.isOfficeWifiScoped
-                        ? locale.t("在司亮屏", "office screen time")
-                        : locale.t("有效亮屏", "active screen time")
+                    let days = res.filledDays
+                    let period = month.displayTitle(locale: locale)
                     banner = StatusBanner(
-                        title: locale.t("已完成一键补考勤", "Missing Attendance Filled"),
+                        title: locale.t("已补卡 \(days) 天", days == 1 ? "Filled 1 day" : "Filled \(days) days"),
                         message: locale.t(
-                            "已按首末\(scopeHint)补齐 \(res.filledDays) 个工作日空白考勤（仅含安装日起\(scopeHint) ≥15 分钟的工作日，已跳过周末、已清除日期与已有打卡）。",
-                            "Filled \(res.filledDays) workday(s) with ≥15m \(scopeHint) since install (weekends, cleared days & existing punches skipped)."
+                            "\(period) · 上班 \(res.filledClockIns) 次 · 下班 \(res.filledClockOuts) 次",
+                            "\(period) · In: \(res.filledClockIns) · Out: \(res.filledClockOuts)"
                         ),
                         tone: "success",
                         actionID: "undo-auto-fill",
                         actionTitle: locale.t("撤销", "Undo")
                     )
-                } else {
+                } else if banner?.actionID != "undo-auto-fill" {
+                    // A duplicate tap from a stale view must not discard the last successful undo.
                     lastAutoFillUndo = nil
-                    let sinceLabel = store.installedDateKey ?? AttendanceTime.dateKey(for: now, calendar: store.calendar)
-                    let scopeHint = store.isOfficeWifiScoped
-                        ? locale.t("在司亮屏", "office screen time")
-                        : locale.t("有效亮屏", "active screen time")
+                    recentlyAutoFilledDates = []
                     banner = StatusBanner(
-                        title: locale.t("无需补充", "Nothing to Fill"),
-                        message: locale.t(
-                            "自安装日（\(sinceLabel)）起，当前月份满足条件（\(scopeHint) ≥15 分钟）的工作日均已打卡（安装前、周末与已清除日期不参与补齐）。",
-                            "All eligible workdays (≥15m \(scopeHint)) since install (\(sinceLabel)) are already logged (pre-install, weekends & cleared days skipped)."
-                        ),
+                        title: locale.t("无需补卡", "Nothing to fill"),
+                        message: month.displayTitle(locale: locale),
                         tone: "neutral"
                     )
                 }
@@ -544,7 +583,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 sendLog(
                     level: "info",
                     message: loc.t(
-                        "一键补考勤（\(targetMonth.id)）：补齐 \(result.filledDays) 天（上班 \(result.filledClockIns) 项，下班 \(result.filledClockOuts) 项）",
+                        "补卡（\(targetMonth.id)）：补齐 \(result.filledDays) 天（上班 \(result.filledClockIns) 项，下班 \(result.filledClockOuts) 项）",
                         "Auto-filled \(targetMonth.id): \(result.filledDays) day(s) (\(result.filledClockIns) clock-in, \(result.filledClockOuts) clock-out)"
                     )
                 )
@@ -558,50 +597,46 @@ public final class AttendanceServer: @unchecked Sendable {
                     banner = nil
                     return (0, locale)
                 }
-                store.restoreRecords(snapshot)
+                guard store.undo(snapshot) else {
+                    banner = StatusBanner(title:locale.t("未能撤销","Could not undo"),message:"",
+                        actionID:"undo-auto-fill",actionTitle:locale.t("重试","Retry"))
+                    return (0,locale)
+                }
                 lastAutoFillUndo = nil
                 recentlyAutoFilledDates = []
                 banner = nil
                 return (snapshot.count, locale)
             }
             if restoredCount > 0 {
-                sendLog(level: "info", message: loc.t("已撤销一键补考勤（恢复 \(restoredCount) 天）", "Undid auto-fill (\(restoredCount) day(s) restored)"))
+                sendLog(level: "info", message: loc.t("已撤销补卡（恢复 \(restoredCount) 天）", "Undid auto-fill (\(restoredCount) day(s) restored)"))
                 pushUpdates(now: now, target: "all")
             }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
-        case "prev-month":
-            stateLock.withLock {
-                selectedMonth = selectedMonth.previous()
-                banner = nil
-                lastAutoFillUndo = nil
-                recentlyAutoFilledDates = []
-            }
-            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
-
-        case "next-month":
+        case "prev-month", "next-month", "current-month":
             let current = YearMonth(date: now, calendar: store.calendar)
             stateLock.withLock {
-                let candidate = selectedMonth.next()
-                selectedMonth = candidate <= current ? candidate : current
-                banner = nil
-                lastAutoFillUndo = nil
-                recentlyAutoFilledDates = []
-            }
-            sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
-
-        case "current-month":
-            stateLock.withLock {
-                selectedMonth = YearMonth(date: now, calendar: store.calendar)
-                banner = nil
-                lastAutoFillUndo = nil
-                recentlyAutoFilledDates = []
+                switch actionID {
+                case "prev-month": selectedMonth = selectedMonth.previous()
+                case "next-month":
+                    let next = selectedMonth.next()
+                    selectedMonth = next <= current ? next : current
+                default: selectedMonth = current
+                }
+                // Browsing a different month doesn't change records. Keep the original
+                // transaction and its period visible on both surfaces until it is undone.
+                if banner?.actionID != "undo-auto-fill" && banner?.actionID != "undo-record" {
+                    banner = nil
+                    lastAutoFillUndo = nil
+                    recentlyAutoFilledDates = []
+                }
             }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "dismiss-banner":
             stateLock.withLock {
                 banner = nil
+                lastRecordUndo = nil
                 lastAutoFillUndo = nil
                 recentlyAutoFilledDates = []
                 lastQuickAddedCompanySSID = nil
@@ -743,6 +778,158 @@ public final class AttendanceServer: @unchecked Sendable {
                 sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
             }
         }
+    }
+
+    private func handleDay(_ action: String, payload: [String:Any], requestID: Any?, now: Date) {
+        let values = payload["values"] as? [String:Any] ?? payload
+        let error: String? = stateLock.withLock {
+            syncCalendarRolloverLocked(now: now)
+            let t = locale.t
+            let saveError = t("未能保存，请重试","Could not save. Try again.")
+            let conflict = t("记录已变化，请重新打开","The record changed. Reopen it.")
+            if action == "undo-record" {
+                guard let change = lastRecordUndo, banner?.actionID == action else { return nil }
+                guard store.undo(change) else { return saveError }
+                banner = nil
+                lastRecordUndo = nil
+                return nil
+            }
+            let today = AttendanceTime.dateKey(for:now,calendar:store.calendar)
+            let date = payload["date"] as? String ?? (action == "punch" ? today : "")
+            let previous = store.records[date]
+            let change: AttendanceStore.RecordChange?
+            let message: String
+            if action == "punch" {
+                let key = store.activeOvernightShift(at:now)?.dateKey ?? today
+                guard date == key, previous?.clockOutMinutes == nil,
+                      (payload["clockOut"] as? Bool ?? (previous?.clockInMinutes != nil)) == (previous?.clockInMinutes != nil)
+                else { return nil }
+                guard let (outcome, saved) = store.changeRecords({ store.punch(now:now) }) else { return saveError }
+                guard outcome.kind != .unchanged else { return t("请在上班时间后打卡","Clock out after your start time") }
+                change = saved
+                message = previous?.clockInMinutes == nil ? t("已上班打卡","Clocked in") : t("已下班打卡","Clocked out")
+            } else {
+                guard let canonical = AttendanceTime.canonicalDateKey(date,calendar:store.calendar),
+                      canonical <= today, canonical == date,
+                      (payload["revision"] as? Double) == previous?.updatedAt else { return conflict }
+                let clear = action == "clear-day"
+                let start = (values["clockIn"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+                var stop = (values["clockOut"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+                if !clear, start.isEmpty && stop.isEmpty { return AttendanceEditError.emptyTime.localizedMessage(locale:locale) }
+                if let first = AttendanceTime.parseTimeMinutes(start,allowOvernight:false),
+                   let end = AttendanceTime.parseTimeMinutes(stop,allowOvernight:false), end < first {
+                    stop = AttendanceTime.formatFormMinutes(end+1440)
+                }
+                guard let (result, saved) = store.changeRecords({
+                    store.editDay(dateRaw:date,clockInRaw:start,clockOutRaw:stop,clearRecord:clear,now:now)
+                }) else { return saveError }
+                if case .failure(let reason) = result { return reason.localizedMessage(locale:locale) }
+                change = saved
+                message = clear ? t("已清除记录","Record cleared") : t("已保存记录","Record saved")
+            }
+            if let change {
+                lastRecordUndo = change
+                lastAutoFillUndo = nil
+                recentlyAutoFilledDates = []
+                banner = StatusBanner(title:message,message:"",tone:"success",actionID:"undo-record",actionTitle:t("撤销","Undo"))
+            }
+            return nil
+        }
+        respondToEdit(requestID:requestID, now:now, error:error, form:action.hasPrefix("edit-day-"))
+    }
+
+    private func respondToEdit(requestID:Any?, now:Date, error:String?, form:Bool) {
+        if let error, !form {
+            stateLock.withLock {
+                let retry = banner?.actionID?.hasPrefix("undo-") == true ? banner?.actionID : nil
+                banner = StatusBanner(title:error,message:"",actionID:retry,actionTitle:retry == nil ? nil : locale.t("撤销","Undo"))
+            }
+        }
+        var doc = buildCurrentPageDocument(now:now)
+        if form { doc["formError"] = error }
+        if error == nil { pushUpdates(now:now,target:"all") }
+        sendResponse(id:requestID,result:doc)
+    }
+
+    private func handlePlan(_ action:String, payload:[String:Any], requestID:Any?, now:Date) {
+        let values = payload["values"] as? [String:Any] ?? payload
+        let planID = payload["ruleId"] as? String
+        let enabling = action == "plan-toggle" && payload["enabled"] as? Bool == true
+        let requiresName = stateLock.withLock {
+            let rule = store.wifiSchedule.rules.first { $0.id == planID }
+            return (action == "save-plan" && rule?.isOnOnly != true) || (enabling && rule?.networkName != nil)
+        }
+        if requiresName {
+            refreshWifiStatus(requestAuthorization:true,force:true,includeSavedSSIDs:true,now:now)
+        }
+        let error: String? = stateLock.withLock {
+            let t = locale.t
+            let failure = t("计划未保存，请重试","Could not save the schedule. Try again.")
+            let rules = store.wifiSchedule.rules
+            let index = rules.firstIndex { $0.id == planID }
+            if let _ = planID, index == nil { return t("计划已变化，请重新打开","The schedule changed. Reopen it.") }
+            if requiresName, wifiHardwareStatus.locationAuthStatus != .authorized {
+                return t("需要允许读取工作网络","Allow access to the work network")
+            }
+            if action == "remove-plan" {
+                guard let index else { return failure }
+                var removed = rules[index]
+                removed.enabled = removed.enabled && !store.wifiSchedule.globalPaused
+                guard store.updatePlans({ $0.remove(at:index); return true }) else { return failure }
+                deletedPlan = (removed,index)
+                banner = StatusBanner(title:t("已删除计划","Schedule deleted"),message:"",tone:"success",
+                                      actionID:"undo-plan",actionTitle:t("撤销","Undo"))
+            } else if action == "undo-plan" {
+                guard banner?.actionID == "undo-plan", let (rule,position) = deletedPlan else { return nil }
+                var restored = rule
+                restored.updatedAt = now
+                guard !rules.contains(where:{ $0.id == rule.id }), store.updatePlans({ list in
+                    list.insert(restored, at:min(position,list.count)); return true
+                }) else { return failure }
+                deletedPlan = nil
+                banner = nil
+            } else if action == "plan-toggle" {
+                guard let index, let enabled = payload["enabled"] as? Bool, store.updatePlans({ list in
+                    list[index].enabled = enabled
+                    list[index].updatedAt = now
+                    return true
+                }) else { return failure }
+                banner = nil
+            } else {
+                var rule = index.map { rules[$0] } ?? WifiScheduleRule(name:"",offTimeMinutes:nil,onTimeMinutes:nil,createdAt:now,updatedAt:now)
+                if requiresName {
+                    guard let name = AttendanceWifiSSIDMatcher.normalize(values["networkName"] as? String) else {
+                        return t("请选择工作网络","Select a work network")
+                    }
+                    guard let off = ScheduleTime.parseClockMinutes(values["offTime"] as? String ?? "") else {
+                        return t("请填写断开时间","Enter the disconnect time")
+                    }
+                    rule.networkName = name
+                    rule.offTimeMinutes = off
+                }
+                if rule.onTimeMinutes != nil {
+                    guard let on = ScheduleTime.parseClockMinutes(values["onTime"] as? String ?? ""),
+                          rule.offTimeMinutes != on else { return t("请检查开启时间","Check the connection time") }
+                    rule.onTimeMinutes = on
+                }
+                guard let scope = RuleDayScope(rawValue:values["dayScope"] as? String ?? ""),
+                      scope == .workdays || scope == .everyDay || (index != nil && rule.dayScope == scope) else {
+                    return t("请选择重复范围","Choose when to repeat")
+                }
+                rule.dayScope = scope
+                rule.updatedAt = now
+                if index != nil { rule.enabled = rule.enabled && !store.wifiSchedule.globalPaused }
+                guard store.updatePlans({ list in
+                    if let index { list[index] = rule }
+                    else { list.append(rule) }
+                    return true
+                }) else { return failure }
+                banner = nil
+            }
+            return nil
+        }
+        if error == nil { syncWifiHostSchedule(now:now) }
+        respondToEdit(requestID:requestID,now:now,error:error,form:action=="save-plan")
     }
 
     private func handleEditAction(
@@ -908,7 +1095,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 banner = StatusBanner(
                     title: locale.t("已锁定公司 Wi-Fi：\(info.ssid)", "Locked Office Wi-Fi: \(info.ssid)"),
                     message: locale.t(
-                        "后续仅记录连接公司 Wi-Fi 期间的在司首末亮屏与一键补考勤，带电脑回家不再拉长到 23:59。",
+                        "后续仅记录连接公司 Wi-Fi 期间的在司首末亮屏与补卡，带电脑回家不再拉长到 23:59。",
                         "Only screen activity on office Wi-Fi counts toward office presence & auto-fill; home usage is excluded."
                     ),
                     tone: "success",
@@ -1017,8 +1204,8 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
             } else {
                 let scheduleDetail = store.wifiSchedule.respectCompanySSIDs
-                    ? locale.t("在司亮屏、一键补卡与定时断网均仅在名单内 Wi-Fi 生效。", "Office screen, auto-fill & Wi-Fi schedules all scope to listed Wi-Fi.")
-                    : locale.t("仅在司亮屏与一键补卡限定在名单内 Wi-Fi（定时断网仍全网生效）。", "Office screen & auto-fill scope to listed Wi-Fi (Wi-Fi schedules run on all networks).")
+                    ? locale.t("在司亮屏、补卡与定时断网均仅在名单内 Wi-Fi 生效。", "Office screen, auto-fill & Wi-Fi schedules all scope to listed Wi-Fi.")
+                    : locale.t("仅在司亮屏与补卡限定在名单内 Wi-Fi（定时断网仍全网生效）。", "Office screen & auto-fill scope to listed Wi-Fi (Wi-Fi schedules run on all networks).")
                 banner = StatusBanner(
                     title: locale.t("已保存公司 Wi-Fi 名单（\(next.count) 个）", "Office Wi-Fi List Saved (\(next.count))"),
                     message: scheduleDetail,
@@ -1581,8 +1768,8 @@ public final class AttendanceServer: @unchecked Sendable {
             sendNotify(
                 title: loc.t("即将自动关闭 Wi-Fi", "Wi-Fi Turning Off Soon"),
                 body: loc.t(
-                    "规则「\(warn.ruleName)」将在 1 分钟后（\(clock)）关闭本机 Wi-Fi，可在菜单栏延后 30 分钟或跳过今日。",
-                    "\(warn.ruleName) will turn off Wi-Fi at \(clock). Open the menu bar to snooze 30m or skip today."
+                    "将在 \(clock) 关闭本机 Wi-Fi。",
+                    "Wi-Fi will turn off at \(clock)."
                 ),
                 tone: "warning",
                 dedupeKey: "warn-\(warn.key)",
@@ -2310,7 +2497,7 @@ public final class AttendanceServer: @unchecked Sendable {
             let currentMonth = YearMonth(date: now, calendar: store.calendar)
             let summary = store.monthlySummary(for: selectedMonth, now: now, includeFallbackScreens: true)
             let wifiScope = currentWifiScopeLocked()
-            if hostCapabilities.instruments && workPage != .advanced {
+            if hostCapabilities.instruments {
                 return AttendancePresenter.workDocument(summary,store:store,wifi:wifiScope,page:workPage,
                     banner:banner,compact:false,locale:locale,now:now)
             }
@@ -2323,7 +2510,7 @@ public final class AttendanceServer: @unchecked Sendable {
             let heatmapDays: [HeatmapDayCell] = hostCapabilities.heatmap
                 ? store.heatmapDays(weeks: 16, now: now)
                 : []
-            var document = AttendancePresenter.pageDocument(
+            let document = AttendancePresenter.pageDocument(
                 summary: summary,
                 wifiScope: wifiScope,
                 workdays: store.workdays,
@@ -2343,10 +2530,6 @@ public final class AttendanceServer: @unchecked Sendable {
                 now: now,
                 calendar: store.calendar
             )
-            if hostCapabilities.instruments, var actions = document["headerActions"] as? [[String:Any]] {
-                actions.insert(["id":"work-tab-attendance","title":locale.t("返回","Back"),"style":"quiet"],at:0)
-                document["headerActions"] = actions
-            }
             return document
         }
     }
