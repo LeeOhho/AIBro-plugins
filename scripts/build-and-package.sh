@@ -225,7 +225,12 @@ package_plugin() {
     /usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --options runtime "${stage}/bin/${bin_name}"
     /usr/bin/codesign --verify --strict "${stage}/bin/${bin_name}"
 
-    COPYFILE_DISABLE=1 /usr/bin/tar -czf "${archive}" -C "${stage}" manifest.json "bin/${bin_name}"
+    local files=(manifest.json "bin/${bin_name}")
+    if [[ -f "${source_dir}/THIRD-PARTY-NOTICES.txt" && ! -L "${source_dir}/THIRD-PARTY-NOTICES.txt" ]]; then
+      cp "${source_dir}/THIRD-PARTY-NOTICES.txt" "${stage}/THIRD-PARTY-NOTICES.txt"
+      files+=(THIRD-PARTY-NOTICES.txt)
+    fi
+    COPYFILE_DISABLE=1 /usr/bin/tar -czf "${archive}" -C "${stage}" "${files[@]}"
   fi
   rm -rf "${stage}"
 

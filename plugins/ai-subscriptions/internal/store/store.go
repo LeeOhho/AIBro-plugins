@@ -59,7 +59,8 @@ const (
 
 // QuotaItem represents one normalized quota reading.
 type QuotaItem struct {
-	Pool      string  `json:"pool,omitempty"` // Factory Standard and Droid Core have independent windows
+	Scope     string  `json:"scope,omitempty"` // Optional request or model limit sharing a period with the base allowance.
+	Pool      string  `json:"pool,omitempty"`  // Factory Standard and Droid Core have independent windows
 	Unlimited bool    `json:"unlimited,omitempty"`
 	Kind      string  `json:"kind"`               // percent | money | points | quantity
 	Window    string  `json:"window,omitempty"`   // fiveHour | daily | sevenDay | monthly | overall
@@ -124,13 +125,17 @@ type CodexSnapshot struct {
 	PlanType          string    `json:"planType,omitempty"` // free | go | plus | pro | team | business | enterprise | edu
 	FiveHourPercent   *float64  `json:"fiveHourPercent,omitempty"`
 	SevenDayPercent   *float64  `json:"sevenDayPercent,omitempty"`
+	MonthlyPercent    *float64  `json:"monthlyPercent,omitempty"`
 	FiveHourResetAt   string    `json:"fiveHourResetAt,omitempty"`
 	SevenDayResetAt   string    `json:"sevenDayResetAt,omitempty"`
+	MonthlyResetAt    string    `json:"monthlyResetAt,omitempty"`
 	LastCheckedAt     string    `json:"lastCheckedAt,omitempty"`
 	HistoryFiveHour   []float64 `json:"historyFiveHour,omitempty"`
 	HistoryFiveHourAt []string  `json:"historyFiveHourAt,omitempty"`
 	HistorySevenDay   []float64 `json:"historySevenDay,omitempty"`
+	HistoryMonthly    []float64 `json:"historyMonthly,omitempty"`
 	HistorySevenDayAt []string  `json:"historySevenDayAt,omitempty"`
+	HistoryMonthlyAt  []string  `json:"historyMonthlyAt,omitempty"`
 }
 
 // LocalSubSnapshot stores a strictly read-only, non-secret quota snapshot detected from a local AI tool
@@ -601,7 +606,7 @@ func InferQuotaScopeFromURL(raw string) string {
 		host == "api.openkodo.dev",
 		host == "openkodo.dev",
 		host == "opencode.ai" && strings.HasPrefix(strings.ToLower(u.Path), "/zen/go"),
-		host == "api.minimax.chat", host == "api.minimaxi.chat",
+		host == "api.minimax.io", host == "api.minimax.chat", host == "api.minimaxi.chat",
 		host == "api.minimaxi.com", host == "api.minimax.cn", host == "api.minimaxi.cn",
 		strings.HasSuffix(host, ".minimax.chat"), strings.HasSuffix(host, ".minimaxi.chat"),
 		strings.HasSuffix(host, ".minimaxi.com"),

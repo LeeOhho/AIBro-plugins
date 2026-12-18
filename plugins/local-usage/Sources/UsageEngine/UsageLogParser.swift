@@ -3,14 +3,13 @@ import CryptoKit
 import Foundation
 
 enum UsageReadError: Error, LocalizedError {
-    case incompatible, unsafePath, storage, budget, compression, interrupted
+    case incompatible, unsafePath, storage, budget, interrupted
     var errorDescription: String? {
         switch self {
         case .incompatible: "记录格式不兼容，未计入无法核验的部分"
         case .unsafePath: "数据目录含链接或访问受限，未读取"
         case .storage: "本机统计未能保存，请重试"
         case .budget, .interrupted: "正在分批索引，统计尚不完整"
-        case .compression: "压缩 DSH 记录需要本机 zstd；安装后重新索引即可，不会读取正文估算 Token"
         }
     }
 }

@@ -75,9 +75,11 @@ type DroidAuthPayload struct {
 	ActiveOrgID  string
 	Email        string
 	UserID       string
+	Subject      string // WorkOS sub, independent of the optional Droid user object
 	OrgID        string
 	ClientID     string
 	Issuer       string
+	IssuedAt     time.Time
 	ExpiresAt    time.Time
 	Region       string // "global" | "eu"
 }
@@ -106,7 +108,15 @@ func (p *DroidAuthPayload) IsExpiredAt(now time.Time) bool {
 	if p == nil || p.ExpiresAt.IsZero() {
 		return false
 	}
-	return !p.ExpiresAt.After(now.Add(45 * time.Second))
+	return !p.ExpiresAt.After(now.Add(2 * time.Minute))
+}
+
+// SameSessionOwner guards a renewal against a concurrent login or org switch.
+// Droid's user.id and the WorkOS JWT subject need not be the same identifier.
+func (p *DroidAuthPayload) SameSessionOwner(other *DroidAuthPayload) bool {
+	return p != nil && other != nil && p.UserID != "" && p.UserID == other.UserID &&
+		p.OrgID == other.OrgID && p.ActiveOrgID == other.ActiveOrgID &&
+		(p.Subject == "" || other.Subject == "" || p.Subject == other.Subject)
 }
 
 // DecryptDroidAuthBlob decrypts Droid's AES-256-GCM auth.v2.loginkeychain blob strictly in memory.
@@ -170,10 +180,11 @@ func parseDroidAuthPlaintext(plaintext []byte) (*DroidAuthPayload, error) {
 		return nil, ErrFactoryAuthInvalid
 	}
 	var doc struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ActiveOrgID  string `json:"active_organization_id"`
-		Whoami       struct {
+		AccessToken    string `json:"access_token"`
+		RefreshToken   string `json:"refresh_token"`
+		ActiveOrgID    string `json:"active_organization_id"`
+		ActiveOrgCamel string `json:"activeOrganizationId"`
+		Whoami         struct {
 			InferenceRegion string `json:"inferenceRegion"`
 		} `json:"whoami"`
 		User struct {
@@ -198,13 +209,16 @@ func parseDroidAuthPlaintext(plaintext []byte) (*DroidAuthPayload, error) {
 		UserID:       strings.TrimSpace(doc.User.ID),
 		Region:       "global",
 	}
+	if out.ActiveOrgID == "" {
+		out.ActiveOrgID = strings.TrimSpace(doc.ActiveOrgCamel)
+	}
 	if strings.EqualFold(strings.TrimSpace(doc.Whoami.InferenceRegion), "eu") {
 		out.Region = "eu"
 	}
 
 	// Decode JWT payload claims (standard WorkOS JWT) for email, userId, orgId, clientId, iss, exp.
 	if segs := strings.Split(accessToken, "."); len(segs) == 3 {
-		if claimBytes, err := base64.RawURLEncoding.DecodeString(segs[1]); err == nil {
+		if claimBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(segs[1], "=")); err == nil {
 			var claims struct {
 				Sub           string `json:"sub"`
 				ID            string `json:"id"`
@@ -213,6 +227,7 @@ func parseDroidAuthPlaintext(plaintext []byte) (*DroidAuthPayload, error) {
 				ExternalOrgID string `json:"external_org_id"`
 				ClientID      string `json:"client_id"`
 				Iss           string `json:"iss"`
+				Iat           int64  `json:"iat"`
 				Exp           int64  `json:"exp"`
 			}
 			if json.Unmarshal(claimBytes, &claims) == nil {
@@ -224,6 +239,10 @@ func parseDroidAuthPlaintext(plaintext []byte) (*DroidAuthPayload, error) {
 				}
 				if out.UserID == "" {
 					out.UserID = strings.TrimSpace(claims.ID)
+				}
+				out.Subject = strings.TrimSpace(claims.Sub)
+				if claims.Iat > 0 {
+					out.IssuedAt = time.Unix(claims.Iat, 0).UTC()
 				}
 				out.ClientID = strings.TrimSpace(claims.ClientID)
 				out.Issuer = strings.TrimSpace(claims.Iss)
@@ -322,6 +341,9 @@ func UpdateAndReencryptDroidAuth(orig *DroidAuthPayload, newAccessToken, newRefr
 	if err != nil {
 		return nil, nil, err
 	}
+	if !orig.SameSessionOwner(updated) {
+		return nil, nil, ErrFactoryAuthInvalid
+	}
 	return blob, updated, nil
 }
 
@@ -331,7 +353,7 @@ func UpdateAndReencryptDroidAuth(orig *DroidAuthPayload, newAccessToken, newRefr
 // fresher on-disk blob without calling refresher.
 func RefreshLocalDroidAuthUnderLock(
 	env Env,
-	expectedUserID string,
+	expected *DroidAuthPayload,
 	key []byte,
 	now time.Time,
 	forceRefresh bool,
@@ -354,29 +376,29 @@ func RefreshLocalDroidAuthUnderLock(
 	}
 	livePayload, err := DecryptDroidAuthBlob(liveBlob, key)
 	if err != nil {
-		return nil, nil, false, "session_expired", err
+		return nil, nil, false, "snapshot_invalid", err
 	}
-	if expectedUserID != "" && livePayload.UserID != expectedUserID {
+	if !expected.SameSessionOwner(livePayload) {
 		return nil, nil, false, "account_switched", errors.New("active local account changed before refresh")
 	}
-	if !forceRefresh && !livePayload.IsExpiredAt(now) {
-		// Droid CLI already refreshed the live token!
+	// A 401 belongs to the token that was sent, never to a replacement
+	// obtained while we waited for Droid's locks.
+	changed := livePayload.AccessToken != expected.AccessToken || livePayload.RefreshToken != expected.RefreshToken
+	if (!forceRefresh && !livePayload.IsExpiredAt(now)) || (changed && (livePayload.ExpiresAt.IsZero() || livePayload.ExpiresAt.After(now))) {
 		return liveBlob, livePayload, false, "available", nil
 	}
-	if livePayload.RefreshToken == "" || livePayload.ClientID == "" {
-		return nil, nil, false, "session_expired", ErrFactoryAuthInvalid
-	}
-
 	newAccess, newRefresh, refStatus := refresher(livePayload)
 	if refStatus != "available" {
-		return nil, nil, false, refStatus, errors.New("token refresh failed: " + refStatus)
+		return liveBlob, livePayload, false, refStatus, errors.New("Factory renewal failed")
 	}
 	updatedBlob, updatedPayload, err := UpdateAndReencryptDroidAuth(livePayload, newAccess, newRefresh, key)
 	if err != nil {
 		return nil, nil, false, "unavailable", err
 	}
+	// Keep the rotated pair even on a local I/O error. The caller can
+	// still persist it to the host vault and repair this file later.
 	if err := atomicWriteAuthFile(factoryRoot, authPath, updatedBlob); err != nil {
-		return nil, nil, false, "unavailable", err
+		return updatedBlob, updatedPayload, true, "write_failed", err
 	}
 	return updatedBlob, updatedPayload, true, "available", nil
 }

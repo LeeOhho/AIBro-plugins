@@ -748,7 +748,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.7.0")
+        #expect(manifest["version"] as? String == "2.7.1")
         #expect(manifest["version"] as? String == AttendancePresenter.pluginVersion)
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
@@ -3379,11 +3379,11 @@ struct AttendanceCoreTests {
         let mainBlocks = try #require(mainPage["blocks"] as? [[String: Any]])
         #expect(mainBlocks.contains { ($0["type"] as? String) == "instrument" && ($0["id"] as? String) == "attendance-grid" })
 
-        // Current month, time and two direct actions fit into one panel.
+        // Direct attendance actions and daily measurements stay in the popover.
         server.handleMessageSync(["jsonrpc":"2.0","id":7,"method":"popover.render","params":[:]],now:now)
         let pop = try #require(recorder.response(for:7))
         let popBlocks = try #require(pop["blocks"] as? [[String:Any]])
-        #expect(popBlocks.compactMap { $0["id"] as? String } == ["time","quick-work"])
+        #expect(popBlocks.compactMap { $0["id"] as? String } == ["time","today-activity","quick-work","attendance-popover-recent"])
         #expect(!containsActionForm(in:pop))
         let header = try #require(popBlocks.first?["panel"] as? [String:Any])
         let actions = try #require(header["actions"] as? [[String:Any]])
@@ -3403,10 +3403,10 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "popover.render", "params": [:]], now: now)
         let popAfterTab = try #require(recorder.response(for: 9))
         let popAfterTabIDs = (popAfterTab["blocks"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
-        #expect(popAfterTabIDs == ["time","quick-work"])
+        #expect(popAfterTabIDs == ["time","today-activity","quick-work","attendance-popover-recent"])
         #expect(!popAfterTabIDs.contains("network-schedule"))
 
-        // Keyboard preferences never add a panel row.
+        // A paused counter has an explicit start action on the same panel.
         recorder.clear()
         server.handleMessageSync([
             "jsonrpc": "2.0", "id": 10, "method": "page.action",
@@ -3419,8 +3419,9 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 11, "method": "popover.render", "params": [:]], now: now)
         let popNoKeys = try #require(recorder.response(for: 11))
         let popNoKeysBlocks = try #require(popNoKeys["blocks"] as? [[String: Any]])
-        #expect(popNoKeysBlocks.compactMap { $0["id"] as? String } == ["time","quick-work"])
-        #expect(!String(describing:popNoKeys).contains("keystrokes"))
+        #expect(popNoKeysBlocks.compactMap { $0["id"] as? String } == ["time","today-activity","quick-work","attendance-popover-recent"])
+        #expect(String(describing:popNoKeys).contains("work-count-keys"))
+        #expect(String(describing:popNoKeys).contains("未开启"))
         server.handleMessageSync(["jsonrpc": "2.0", "id": 12, "method": "menubar.render", "params": [:]], now: now)
         let menuNoKeys = try #require(recorder.response(for: 12))
         let tooltipNoKeys = try #require(menuNoKeys["tooltip"] as? String)
@@ -3991,6 +3992,10 @@ func attendanceChangesFailClosed() throws {
     let failed = store.changeRecords { store.editDay(dateRaw:"2026-12-17",clockInRaw:"",clockOutRaw:"",clearRecord:true,now:now) }
     #expect(failed == nil)
     #expect(store.records == prior)
+    #expect(!store.setKeyCounting(true))
+    #expect(!store.countsKeys)
+    #expect(!store.saveOfficeNetworks(["Desk"],now:now))
+    #expect(store.companySSIDs.isEmpty)
 }
 
 @Test("3.4 定时断网限制在所选网络，卸载暂停持久化且不修改考勤范围")
@@ -4015,6 +4020,23 @@ func workSchedulesAreIsolatedAndStayPaused() throws {
     before.configure(dataDirectory:root.path,now:now)
     #expect(before.companySSIDs.isEmpty)
     let id = try #require(before.wifiSchedule.rules.first?.id)
+    let mini = request("popover.render")
+    #expect(String(describing:mini).contains("18:00"))
+    #expect(!String(describing:mini).contains("save-plan"))
+    #expect(!String(describing:mini).contains("lock-office-wifi"))
+    let wifiPage = request("page.action",["actionId":"work-tab-wifi"])
+    #expect(String(describing:wifiPage).contains("lock-office-wifi"))
+    let locked = request("page.action",["actionId":"lock-office-wifi","payload":["values":["companySSIDs":"Studio,A\nDesk"]]])
+    #expect(String(describing:locked).contains("unlock-office-wifi"))
+    let saved = AttendanceStore(calendar:cal)
+    saved.configure(dataDirectory:root.path,now:now)
+    #expect(saved.companySSIDs == ["Studio,A","Desk"])
+    #expect(saved.wifiSchedule.rules.first?.networkName == "Desk")
+    _ = request("page.action",["actionId":"unlock-office-wifi"])
+    let unlocked = AttendanceStore(calendar:cal)
+    unlocked.configure(dataDirectory:root.path,now:now)
+    #expect(unlocked.companySSIDs.isEmpty)
+    #expect(unlocked.wifiSchedule.rules.first?.enabled == true)
     func wouldDisconnect(_ ssid:String, allowed:Bool = true) -> Bool {
         let status = AttendanceWifiStatus(interfaceName:"en0",isPowerOn:true,currentSSID:ssid,locationAuthStatus:allowed ? .authorized : .notDetermined)
         return WifiScheduleEngine.evaluateTick(state:before.wifiSchedule,workdays:before.workdays,companySSIDs:[],

@@ -6,9 +6,13 @@ import Testing
     let now = Date(timeIntervalSince1970: 1_797_100_000)
     let rules = [TriggerSchedule(kind: .workdays, timeMinutes: 1110),TriggerSchedule(kind: .daily, timeMinutes: 555),TriggerSchedule()]
     let names = ["整理下载目录","打开常用项目","汇总本周记录"]
-    let scripts = rules.indices.map { i in
+    var scripts = rules.indices.map { i in
         CustomScriptTrigger(id: String(i), name: names[i], scriptPath: "/example/test.sh", confirmBeforeRun: true, schedule: rules[i])
     }
+    scripts[0].lastRunAt = now
+    scripts[0].lastOutcome = .succeeded
+    scripts[1].lastRunAt = Calendar.current.date(byAdding:.day,value:-1,to:now)
+    scripts[1].lastOutcome = .succeeded
     let logs = [0,1].map { i in TriggerExecutionLogEntry(timestamp: now, scriptID: String(i), scriptName: names[i], source: .manual, outcome: .succeeded) }
     let config = CustomTriggersConfig(scripts: scripts, firedSlots: ["0|day": now], logs: logs)
     let store = TriggerStore(initialConfig: config)
@@ -48,6 +52,9 @@ import Testing
         let rows = try #require(commands["items"] as? [[String:Any]])
         #expect((rows[0]["subtitle"] as? String)?.hasPrefix(locale.t("工作日","Weekdays")) == true)
         #expect((rows[0]["actions"] as? [[String:Any]])?.first?["form"] != nil)
+        #expect(rows[0]["detail"] as? String == TriggerTimeHelper.formatClockDate(now) + " " + locale.t("已完成","Completed"))
+        #expect(rows[1]["detail"] == nil && rows[2]["detail"] == nil)
+        #expect((list[1]["detail"] as? String)?.contains(TriggerTimeHelper.formatMonthDayClock(try #require(scripts[1].lastRunAt))) == true)
         #expect((commands["actions"] as? [[String:Any]])?.first?["id"] as? String == "save-task")
         try capture("trigger-mini"+suffix, mini)
     }

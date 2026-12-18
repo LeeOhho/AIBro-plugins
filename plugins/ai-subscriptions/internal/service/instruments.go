@@ -117,7 +117,7 @@ func inWindow(qs []store.QuotaItem, window string) (store.QuotaItem, bool) {
 		if q.Kind != store.QuotaKindPercent || windowID(q) != window {
 			continue
 		}
-		if !found || (!q.Unlimited && (best.Unlimited || q.Amount < best.Amount)) {
+		if !found || quotaBindsBefore(q, best) {
 			best, found = q, true
 		}
 	}
@@ -183,6 +183,30 @@ func accountPeriods(quotas []store.QuotaItem) []store.QuotaItem {
 
 func periodLabel(q store.QuotaItem, mini, en bool) string {
 	w := windowID(q)
+	switch q.Scope {
+	case "modelRequests":
+		if w == "overall" {
+			return tr(en, "模型次数", "Model req")
+		}
+		return windowShortLabelLocalized(w, en) + tr(en, " 模型", " model")
+	case "requests":
+		return windowShortLabelLocalized(w, en) + tr(en, " 次数", " req")
+	case "fable":
+		return tr(en, "Fable 周", "Fable 7D")
+	case "opus":
+		return tr(en, "Opus 周", "Opus 7D")
+	case "sonnet":
+		return tr(en, "Sonnet 周", "Sonnet 7D")
+	case "shared":
+		return tr(en, "月 · 共享", "Mo · Shared")
+	case "chat":
+		return tr(en, "月 · 聊天", "Mo · Chat")
+	case "credits":
+		return tr(en, "月 · 积分", "Mo · Credits")
+	case "premium":
+		return tr(en, "月 · 请求", "Mo · Req")
+	}
+
 	if !mini {
 		switch w {
 		case "fiveHour":
@@ -205,7 +229,7 @@ func periodLabel(q store.QuotaItem, mini, en bool) string {
 func apiPeriodReadout(readings []store.QuotaItem, en bool) (string, string, *float64) {
 	lead := 0
 	for i, q := range readings {
-		if !q.Unlimited && (readings[lead].Unlimited || q.Amount < readings[lead].Amount) {
+		if quotaBindsBefore(q, readings[lead]) {
 			lead = i
 		}
 	}
@@ -881,42 +905,30 @@ func subscriptionInstruments(
 				continue
 			}
 			hasVisibleFactory = true
-			pools := factoryPools(ls.Quotas, en)
-			if len(pools) > 0 {
-				card := factorySummaryWithMode(ls, true, mini, factoryView.FollowingActive, factoryView.ManualOverride, en)
-				isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
-				if isFocused {
-					card.Badge, card.BadgeTone = tr(en, "盯盘", "Pinned"), "accent"
-					marker := ""
-					if factoryView.FollowingActive {
-						marker = tr(en, "使用中", "Active")
-					} else if factoryView.ManualOverride {
-						marker = tr(en, "手动", "Manual")
-					}
-					if marker != "" && !mini && !strings.Contains(card.Detail, marker) {
-						detail := strings.Replace(card.Detail, "Droid Core ", "Core ", 1)
-						if detail != "" {
-							card.Detail = marker + " · " + detail
-						} else {
-							card.Detail = marker
-						}
+			card := factorySummaryWithMode(ls, true, mini, factoryView.FollowingActive, factoryView.ManualOverride, en)
+			isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
+			if isFocused {
+				card.Badge, card.BadgeTone = tr(en, "盯盘", "Pinned"), "accent"
+				marker := ""
+				if factoryView.FollowingActive {
+					marker = tr(en, "使用中", "Active")
+				} else if factoryView.ManualOverride {
+					marker = tr(en, "手动", "Manual")
+				}
+				if marker != "" && !mini && !strings.Contains(card.Detail, marker) {
+					detail := strings.Replace(card.Detail, "Droid Core ", "Core ", 1)
+					if detail != "" {
+						card.Detail = marker + " · " + detail
+					} else {
+						card.Detail = marker
 					}
 				}
-				decorateRingCardVisual(&card, ringCaps)
-				card.State = activity.factoryAccountState(factoryView.Selected.ID)
-				syncFactoryCoreRingForThreshold(&card, ls, st, en)
-				applyThresholdToPeriodicCard(&card, factoryCardLowestFraction(ls, en), isFocused, st, en)
-				periodicCards = append(periodicCards, card)
-				continue
 			}
-			if numeric := extractNumericQuotas(ls.Quotas); len(numeric) > 0 {
-				isFocused := st.Focus.Kind == "local" && st.Focus.LocalID == ls.ID
-				if mini {
-					popBalanceGroups = append(popBalanceGroups, []UIRowItem{localBalancePopoverRow(ls, numeric, isFocused, activity, en)})
-				} else {
-					balanceItems = append(balanceItems, localBalanceServiceItem(ls, numeric, isFocused, activity, en))
-				}
-			}
+			decorateRingCardVisual(&card, ringCaps)
+			card.State = activity.factoryAccountState(factoryView.Selected.ID)
+			syncFactoryCoreRingForThreshold(&card, ls, st, en)
+			applyThresholdToPeriodicCard(&card, factoryCardLowestFraction(ls, en), isFocused, st, en)
+			periodicCards = append(periodicCards, card)
 			continue
 		}
 
@@ -1170,6 +1182,7 @@ func accountDirectory(rows []UIRowItem, st store.State, opts Options, hints keyc
 		}
 		add("fiveHour", cx.FiveHourPercent, cx.FiveHourResetAt)
 		add("sevenDay", cx.SevenDayPercent, cx.SevenDayResetAt)
+		add("monthly", cx.MonthlyPercent, cx.MonthlyResetAt)
 	}
 	for _, s := range visibleLocalSubscriptions(st, opts, en) {
 		id := "dir-local-" + s.ID

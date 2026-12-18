@@ -2,7 +2,7 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.4.0"
+    public static let pluginVersion = "1.4.1"
 
     /// Maximum triggers per declarative `list` block (`33 × 3 = 99 <= 100` protocol row cap).
     public static let maxScriptsPerListBlock = 33
@@ -170,7 +170,7 @@ public enum TriggerPresenter {
         instruments: Bool = false
     ) -> [String: Any] {
         if instruments {
-            return taskDocument(config,active:activeRuns,banner:nil,locale:locale,calendar:calendar,mini:true)
+            return taskDocument(config,active:activeRuns,banner:nil,locale:locale,calendar:calendar,now:now,mini:true)
         }
         var blocks: [[String: Any]] = []
 
@@ -319,7 +319,7 @@ public enum TriggerPresenter {
         instruments: Bool = false
     ) -> [String: Any] {
         if instruments {
-            return taskDocument(config,active:activeRuns,banner:banner,locale:locale,calendar:calendar,mini:false)
+            return taskDocument(config,active:activeRuns,banner:banner,locale:locale,calendar:calendar,now:now,mini:false)
         }
         let hasScripts = !config.scripts.isEmpty
         let subtitle = instruments && hasScripts ? "" : buildPageSubtitle(
@@ -1673,7 +1673,7 @@ extension TriggerPresenter {
     }
 
     private static func taskDocument(_ config:CustomTriggersConfig,active:[String:ActiveScriptRunInfo],
-                                     banner:TriggerStatusBanner?,locale l:TriggerLocale,calendar:Calendar,mini:Bool) -> Wire {
+                                     banner:TriggerStatusBanner?,locale l:TriggerLocale,calendar:Calendar,now:Date,mini:Bool) -> Wire {
         let t = l.t
         let create = taskEditor(nil,locale:l)
         var doc: Wire = ["title": t("自定义触发","Custom Triggers")]
@@ -1714,10 +1714,12 @@ extension TriggerPresenter {
                     }
                     actions.append(button)
                     if let outcome = task.lastOutcome, let date = task.lastRunAt {
-                        let stamp = TriggerTimeHelper.formatClockDate(date,calendar:calendar)
+                        let today = calendar.isDate(date,inSameDayAs:now)
+                        let stamp = today ? TriggerTimeHelper.formatClockDate(date,calendar:calendar)
+                                          : TriggerTimeHelper.formatMonthDayClock(date,calendar:calendar)
                         let message = failed ? t("未完成","Not completed") :
                             outcome == .succeeded ? t("已完成","Completed") : outcome.shortStatus(exitCode:task.lastExitCode,durationSeconds:task.lastDurationSeconds,locale:l)
-                        if !mini || failed { item["detail"] = stamp + " " + message }
+                        if !mini || today || failed { item["detail"] = stamp + " " + message }
                         if failed { item["tone"] = "warning" }
                     }
                     if !mini {

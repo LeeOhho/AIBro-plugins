@@ -14,6 +14,7 @@ import (
 // All v2.8.0 visual enhancements are strictly gated behind these flags for seamless degradation
 // on v2.2.0–v2.7.3 hosts.
 type renderCapabilities struct {
+	metricTabs    bool
 	instrument    bool
 	rings         bool
 	visual        bool
@@ -24,6 +25,7 @@ type renderCapabilities struct {
 
 func (e *Engine) snapshotCapabilitiesLocked() renderCapabilities {
 	return renderCapabilities{
+		metricTabs:    e.hostCapabilities["ui.metric.tabs"],
 		instrument:    e.hostCapabilities["ui.instrument"],
 		rings:         e.hostCapabilities["ui.rings"],
 		visual:        e.hostCapabilities["ui.visual"],
@@ -266,18 +268,23 @@ func buildCodexTrendBlock(cx store.CodexSnapshot, caps renderCapabilities, en bo
 	currentVal := "—"
 	subtitle := ""
 
-	if len(cx.HistorySevenDay) >= 2 {
+	if cx.SevenDayPercent != nil && len(cx.HistorySevenDay) >= 2 {
 		primaryVals = fractionsToPercents(cx.HistorySevenDay)
 		primaryTimes = cx.HistorySevenDayAt
 		if cx.SevenDayPercent != nil {
 			currentVal = formatPercent(*cx.SevenDayPercent)
 		}
 		subtitle = tr(en, "7 天剩余走势", "7-day remaining trend")
-		if len(cx.HistoryFiveHour) == len(cx.HistorySevenDay) {
+		if cx.FiveHourPercent != nil && len(cx.HistoryFiveHour) == len(cx.HistorySevenDay) {
 			secondaryVals = fractionsToPercents(cx.HistoryFiveHour)
 			subtitle = tr(en, "实线 7 天 · 虚线 5 小时", "Solid 7D · Dashed 5H")
 		}
-	} else if len(cx.HistoryFiveHour) >= 2 {
+	} else if cx.MonthlyPercent != nil && len(cx.HistoryMonthly) >= 2 {
+		primaryVals = fractionsToPercents(cx.HistoryMonthly)
+		primaryTimes = cx.HistoryMonthlyAt
+		currentVal = formatPercent(*cx.MonthlyPercent)
+		subtitle = tr(en, "月剩余走势", "Monthly remaining trend")
+	} else if cx.FiveHourPercent != nil && len(cx.HistoryFiveHour) >= 2 {
 		primaryVals = fractionsToPercents(cx.HistoryFiveHour)
 		primaryTimes = cx.HistoryFiveHourAt
 		if cx.FiveHourPercent != nil {

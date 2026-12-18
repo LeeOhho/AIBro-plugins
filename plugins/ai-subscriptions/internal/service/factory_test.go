@@ -109,9 +109,10 @@ func (f *factoryFixture) engine(h hostrpc.HostClient) *Engine {
 
 func (f *factoryFixture) roundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Path == "/user_management/authenticate" && r.Method == http.MethodPost {
-		var req map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		rt := req["refresh_token"]
+		if err := r.ParseForm(); err != nil || r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("client_id") == "" || r.URL.RawQuery != "" {
+			f.t.Error("invalid WorkOS form")
+		}
+		rt := r.PostForm.Get("refresh_token")
 		f.mu.Lock()
 		f.calls["refresh:"+rt]++
 		revoked := f.revokedRTs[rt]
@@ -690,5 +691,52 @@ func TestFactoryModeAAutoFollowAndPopoverRetention(t *testing.T) {
 	}
 	if got := factoryCardLabel("Factory · longaccountone@example.com", false); got != "Factory · long…one" {
 		t.Fatalf("expected main-page abbreviated email handle, got %q", got)
+	}
+}
+
+func TestFactorySavedOrganizationAndRegionIsolation(t *testing.T) {
+	ctx := context.Background()
+	host := newFakeHost()
+	f := newFactoryFixture(t)
+	e := f.engine(host)
+	defer e.Stop()
+	e.SetFactoryEnv(localsubs.Env{HomeDir: t.TempDir(), Getenv: func(string) string { return "" }})
+	e.SetFactoryActiveReader(func() *store.FactoryActiveSession { return nil })
+	e.loadInitialState(ctx)
+	type wanted struct{ org, host string }
+	byToken := map[string]wanted{}
+	var ids []string
+	for i, org := range []string{"factory-a", "factory-b", ""} {
+		id := fmt.Sprintf("f-%d", i)
+		region, destination := "global", "api.factory.ai"
+		if i == 1 {
+			region, destination = "eu", "api.eu.factory.ai"
+		}
+		tok := makeFactoryTestJWT("user-"+id, "", "workos-claim", "client", f.clock.Add(time.Hour))
+		byToken[tok] = wanted{org, destination}
+		blob := makeEncryptedFactoryBlob(t, f.key, tok, "", org, region)
+		if err := host.SecretSet(ctx, store.FactoryAuthSnapVaultKey(id), base64.StdEncoding.EncodeToString(blob)); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+		e.state.Factory.Accounts = append(e.state.Factory.Accounts, store.FactoryAccount{ID: id, Identity: store.FactoryIdentity{UserID: "user-" + id, OrgID: org}, Region: region, HasLocalAuth: true})
+	}
+	e.factoryClient.Client = &http.Client{Transport: factoryTransportFunc(func(r *http.Request) (*http.Response, error) {
+		v, ok := byToken[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+		if !ok || r.URL.Host != v.host || r.URL.Path != "/api/billing/limits" || r.Header.Get("X-Factory-Org-Id") != v.org || r.Header.Get("X-Factory-Client") != "cli" {
+			t.Error("wrong saved session organization, client or region")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(factoryFixtureBody(20, 30, 0)))}, nil
+	})}
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Add(1)
+		go func() { defer wg.Done(); e.refreshFactoryAccount(ctx, id) }()
+	}
+	wg.Wait()
+	for _, a := range e.factoryCopy().Accounts {
+		if a.Status != "available" || len(a.Quotas) < 1 || a.Quotas[0].Amount != 80 {
+			t.Fatalf("missing reading: %s", a.Status)
+		}
 	}
 }

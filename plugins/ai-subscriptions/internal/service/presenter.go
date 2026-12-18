@@ -196,7 +196,7 @@ func (e *Engine) RenderPage() PageDocument {
 	if e.hostCapabilities["ui.metric.selection"] {
 		selected := e.expandedService
 		e.mu.RUnlock()
-		return simpleServices(st, opts, activity, selected, bannerCopy, false, en, e.now())
+		return caps.simpleServices(st, opts, activity, selected, bannerCopy, false, en, e.now())
 	}
 	directory := e.showDirectory
 	scanCopy := cloneScanSessionForRender(e.scanSession)
@@ -441,7 +441,7 @@ func explicitQuotaUnit(numeric []store.QuotaItem, supportsVisual bool, en bool) 
 func isCodexVisible(cx store.CodexSnapshot) bool {
 	return cx.Status == "available" &&
 		!codex.IsFreePlan(cx.PlanType) &&
-		(cx.FiveHourPercent != nil || cx.SevenDayPercent != nil)
+		(cx.FiveHourPercent != nil || cx.SevenDayPercent != nil || cx.MonthlyPercent != nil)
 }
 
 func isLocalSubVisible(ls store.LocalSubSnapshot) bool {
@@ -462,11 +462,15 @@ func buildCodexSmallCards(st store.State, caps renderCapabilities, compact bool,
 		primaryVal := "—"
 		if cx.SevenDayPercent != nil {
 			primaryVal = formatPercent(*cx.SevenDayPercent)
+		} else if cx.MonthlyPercent != nil {
+			primaryVal = formatPercent(*cx.MonthlyPercent)
 		} else if cx.FiveHourPercent != nil {
 			primaryVal = formatPercent(*cx.FiveHourPercent)
 		}
 		var detailParts []string
 		if r := formatResetClockLocalized(cx.SevenDayResetAt, en); r != "" {
+			detailParts = append(detailParts, r)
+		} else if r := formatResetClockLocalized(cx.MonthlyResetAt, en); r != "" {
 			detailParts = append(detailParts, r)
 		} else if r := formatResetClockLocalized(cx.FiveHourResetAt, en); r != "" {
 			detailParts = append(detailParts, r)
@@ -513,23 +517,35 @@ func buildCodexSmallCards(st store.State, caps renderCapabilities, compact bool,
 		}
 		out = append(out, item)
 	}
-	if cx.SevenDayPercent != nil {
-		f := floatPtr(*cx.SevenDayPercent / 100.0)
+	for _, a := range []struct {
+		percent           *float64
+		reset             string
+		history           []float64
+		id, label, detail string
+	}{
+		{cx.SevenDayPercent, cx.SevenDayResetAt, cx.HistorySevenDay, "7d", tr(en, "周", "7D"), tr(en, "7 天窗口", "7d window")},
+		{cx.MonthlyPercent, cx.MonthlyResetAt, cx.HistoryMonthly, "month", tr(en, "月", "Mo"), tr(en, "每月", "Monthly")},
+	} {
+		if a.percent == nil {
+			continue
+		}
+
+		f := floatPtr(*a.percent / 100.0)
 		var detailParts []string
 		if !compact && cx.MaskedEmail != "" {
 			detailParts = append(detailParts, cx.MaskedEmail)
 		}
-		if r := formatResetClockLocalized(cx.SevenDayResetAt, en); r != "" {
+		if r := formatResetClockLocalized(a.reset, en); r != "" {
 			detailParts = append(detailParts, r)
 		}
 		if len(detailParts) == 0 {
-			detailParts = append(detailParts, tr(en, "7 天窗口", "7d window"))
+			detailParts = append(detailParts, a.detail)
 		}
 		badge, badgeTone := codexCardBadge(isFocused, f, en)
 		item := UIMetricItem{
-			ID:        "card-codex-7d",
-			Label:     codexTitle + tr(en, " · 周", " · 7D"),
-			Value:     formatPercent(*cx.SevenDayPercent),
+			ID:        "card-codex-" + a.id,
+			Label:     codexTitle + " · " + a.label,
+			Value:     formatPercent(*a.percent),
 			Detail:    strings.Join(detailParts, " · "),
 			Progress:  f,
 			Visual:    quotaSegmentsVisual(caps),
@@ -538,8 +554,8 @@ func buildCodexSmallCards(st store.State, caps renderCapabilities, compact bool,
 			Badge:     badge,
 			BadgeTone: badgeTone,
 		}
-		if hasSparklineVariation(cx.HistorySevenDay) {
-			item.Sparkline = cx.HistorySevenDay
+		if hasSparklineVariation(a.history) {
+			item.Sparkline = a.history
 			item.Visual = nil
 		}
 		out = append(out, item)
@@ -678,7 +694,7 @@ func buildLocalSubCardRepresentation(
 			}
 			var wParts []string
 			for _, q := range periodic {
-				wParts = append(wParts, fmt.Sprintf("%s %s", windowShortLabelLocalized(q.Window, en), formatPercent(q.Amount)))
+				wParts = append(wParts, fmt.Sprintf("%s %s", periodLabel(q, true, en), formatPercent(q.Amount)))
 			}
 			return []UIMetricItem{{
 				ID:        "card-local-" + ls.ID,
@@ -704,8 +720,8 @@ func buildLocalSubCardRepresentation(
 				cBadge, cBadgeTone = badge, badgeTone
 			}
 			periodCards = append(periodCards, UIMetricItem{
-				ID:        fmt.Sprintf("lcard-%s-%s", ls.ID, emptyWindowID(q.Window)),
-				Label:     fmt.Sprintf("%s · %s", ls.Name, windowShortLabelLocalized(q.Window, en)),
+				ID:        fmt.Sprintf("lcard-%s-%s", ls.ID, quotaWindowID(q)),
+				Label:     fmt.Sprintf("%s · %s", ls.Name, periodLabel(q, true, en)),
 				Value:     formatPercent(q.Amount),
 				Detail:    wDetail,
 				Progress:  &fCopy,
@@ -809,6 +825,9 @@ func codexQuotaItems(cx store.CodexSnapshot) []store.QuotaItem {
 			ResetAt: cx.SevenDayResetAt,
 		})
 	}
+	if cx.MonthlyPercent != nil {
+		out = append(out, store.QuotaItem{Kind: store.QuotaKindPercent, Window: "monthly", Amount: *cx.MonthlyPercent, ResetAt: cx.MonthlyResetAt})
+	}
 	return out
 }
 
@@ -867,7 +886,7 @@ func buildProviderCardRepresentation(
 			}
 			var wParts []string
 			for _, q := range periodic {
-				wParts = append(wParts, fmt.Sprintf("%s %s", windowShortLabelLocalized(q.Window, en), formatPercent(q.Amount)))
+				wParts = append(wParts, fmt.Sprintf("%s %s", periodLabel(q, true, en), formatPercent(q.Amount)))
 			}
 			tone := uiToneForFraction(agg.Fraction)
 			if agg.HasAttention && tone != "critical" {
@@ -903,8 +922,8 @@ func buildProviderCardRepresentation(
 				cardBadge, cardBadgeTone = badge, badgeTone
 			}
 			periodCards = append(periodCards, UIMetricItem{
-				ID:        fmt.Sprintf("pcard-%s-%s", p.ID, emptyWindowID(q.Window)),
-				Label:     fmt.Sprintf("%s · %s", p.Name, windowShortLabelLocalized(q.Window, en)),
+				ID:        fmt.Sprintf("pcard-%s-%s", p.ID, quotaWindowID(q)),
+				Label:     fmt.Sprintf("%s · %s", p.Name, periodLabel(q, true, en)),
 				Value:     formatPercent(q.Amount),
 				Detail:    wDetail,
 				Progress:  &fCopy,
@@ -948,7 +967,7 @@ func buildProviderCardRepresentation(
 		}
 		item := UIMetricItem{
 			ID:        "card-provider-" + p.ID,
-			Label:     fmt.Sprintf("%s · %s", p.Name, windowShortLabelLocalized(q.Window, en)),
+			Label:     fmt.Sprintf("%s · %s", p.Name, periodLabel(q, true, en)),
 			Value:     formatPercent(q.Amount),
 			Detail:    detail,
 			Tone:      tone,
@@ -1336,7 +1355,7 @@ func buildCredentialSmallCard(p store.ProviderRecord, c store.CredentialRecord, 
 		if len(periodic) >= 2 && !supportsRings {
 			var wParts []string
 			for _, q := range periodic {
-				wParts = append(wParts, fmt.Sprintf("%s %s", windowShortLabelLocalized(q.Window, en), formatPercent(q.Amount)))
+				wParts = append(wParts, fmt.Sprintf("%s %s", periodLabel(q, true, en), formatPercent(q.Amount)))
 			}
 			detail = strings.Join(wParts, " · ")
 		}
@@ -1563,6 +1582,8 @@ func buildSubscriptionDirectoryRows(st store.State, opts Options, activity rende
 		val := "—"
 		if st.Codex.SevenDayPercent != nil {
 			val = formatPercent(*st.Codex.SevenDayPercent)
+		} else if st.Codex.MonthlyPercent != nil {
+			val = formatPercent(*st.Codex.MonthlyPercent)
 		} else if st.Codex.FiveHourPercent != nil {
 			val = formatPercent(*st.Codex.FiveHourPercent)
 		}
@@ -1937,7 +1958,9 @@ func renderSubscriptionEditPage(
 			// Clean full-width hero summary avoids stretching a lone small Bento card across 980pt.
 			heroVal := formatPercent(*primaryFrac * 100)
 			heroSub := tr(en, "7 天剩余额度", "7-day remaining quota")
-			if st.Codex.SevenDayPercent == nil && st.Codex.FiveHourPercent != nil {
+			if st.Codex.SevenDayPercent == nil && st.Codex.MonthlyPercent != nil {
+				heroSub = tr(en, "月剩余额度", "Monthly remaining quota")
+			} else if st.Codex.SevenDayPercent == nil && st.Codex.FiveHourPercent != nil {
 				heroSub = tr(en, "5 小时剩余额度", "5-hour remaining quota")
 			}
 			blocks = append(blocks, UIBlock{
@@ -1959,7 +1982,7 @@ func renderSubscriptionEditPage(
 				frac := floatPtr(q.Amount / 100.0)
 				r := UIRowItem{
 					ID:             "codex-win-" + q.Window,
-					Title:          factoryWindow(q.Window, en),
+					Title:          periodLabel(q, false, en),
 					Value:          formatPercent(q.Amount),
 					SecondaryValue: formatResetClockLocalized(q.ResetAt, en),
 					BadgeTone:      uiToneForFraction(frac),
@@ -2076,8 +2099,8 @@ func renderSubscriptionEditPage(
 			for _, q := range periodic {
 				frac := floatPtr(q.Amount / 100.0)
 				r := UIRowItem{
-					ID:             "local-win-" + emptyWindowID(q.Window),
-					Title:          factoryWindow(q.Window, en),
+					ID:             "local-win-" + quotaWindowID(q),
+					Title:          periodLabel(q, false, en),
 					Value:          formatPercent(q.Amount),
 					SecondaryValue: formatResetClockLocalized(q.ResetAt, en),
 					BadgeTone:      uiToneForFraction(frac),
@@ -2321,7 +2344,7 @@ func (e *Engine) RenderPopover() PopoverDocument {
 	en := isEnglishLocale(e.locale)
 	if e.hostCapabilities["ui.metric.selection"] {
 		e.mu.RUnlock()
-		doc := simpleServices(st, opts, activity, "", nil, true, en, e.now())
+		doc := caps.simpleServices(st, opts, activity, "", nil, true, en, e.now())
 		return PopoverDocument{Title: doc.Title, BadgeTone: "neutral", Blocks: doc.Blocks}
 	}
 	factoryPinUntil := e.factoryPopoverPinUntil
@@ -2647,7 +2670,9 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 
 	if st.Focus.Kind == "provider" || st.Focus.Kind == "credential" {
 		if p := resolveFocusedProvider(st); p != nil {
-			return renderProviderMenuBar(*p, en)
+			if agg := liveProviderQuota(*p, en); len(agg.CombinedQuotas) > 0 {
+				return renderProviderMenuBar(*p, agg, en)
+			}
 		}
 	}
 	fView := resolveFactoryView(st, opts, en)
@@ -2670,8 +2695,8 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 		return menuForSubscription(locals[0], fView.FollowingActive, en)
 	}
 	for _, p := range st.Providers {
-		if providerHasEnabledCredential(p) {
-			return renderProviderMenuBar(p, en)
+		if agg := liveProviderQuota(p, en); len(agg.CombinedQuotas) > 0 {
+			return renderProviderMenuBar(p, agg, en)
 		}
 	}
 
@@ -2689,40 +2714,33 @@ func (e *Engine) RenderMenuBar() MenuBarPayload {
 }
 
 func renderCodexMenuBar(cx store.CodexSnapshot, en bool) MenuBarPayload {
-	var weeklyFrac, fiveHourFrac *float64
-	if cx.SevenDayPercent != nil {
-		weeklyFrac = floatPtr(*cx.SevenDayPercent / 100.0)
-	}
-	if cx.FiveHourPercent != nil {
-		fiveHourFrac = floatPtr(*cx.FiveHourPercent / 100.0)
-	}
-	primaryFrac := weeklyFrac
-	if primaryFrac == nil {
-		primaryFrac = fiveHourFrac
-	}
-
+	primaryFrac := codexPrimaryFraction(cx)
+	var secondary *float64
 	codexName := codexDisplayName(cx.PlanType)
-	compact := "—"
-	standard := "Codex —"
-	detailed := codexName + " —"
-	tipBody := "—"
-	if cx.SevenDayPercent != nil {
-		compact = formatPercent(*cx.SevenDayPercent)
-		standard = fmt.Sprintf("Codex %s %s", tr(en, "周", "7D"), compact)
-		if cx.FiveHourPercent != nil {
-			tipBody = fmt.Sprintf("%s %s · 5H %s", tr(en, "周", "7D"), compact, formatPercent(*cx.FiveHourPercent))
-			detailed = codexName + " " + tipBody
-		} else {
-			tipBody = fmt.Sprintf("%s %s", tr(en, "周", "7D"), compact)
-			detailed = codexName + " " + tipBody
+	compact, standard, tipBody := "—", "Codex —", "—"
+	var parts []string
+	for _, w := range []struct {
+		percent *float64
+		label   string
+	}{
+		{cx.SevenDayPercent, tr(en, "周", "7D")}, {cx.MonthlyPercent, tr(en, "月", "Mo")}, {cx.FiveHourPercent, "5H"},
+	} {
+		if w.percent == nil {
+			continue
 		}
-	} else if cx.FiveHourPercent != nil {
-		compact = formatPercent(*cx.FiveHourPercent)
-		tipBody = "5H " + compact
-		standard = "Codex " + tipBody
-		detailed = codexName + " " + tipBody
+		value := formatPercent(*w.percent)
+		parts = append(parts, w.label+" "+value)
+		if len(parts) == 1 {
+			compact = value
+			standard = "Codex " + parts[0]
+		} else if len(parts) == 2 {
+			secondary = floatPtr(*w.percent / 100)
+		}
 	}
-
+	if len(parts) > 0 {
+		tipBody = strings.Join(parts, " · ")
+	}
+	detailed := codexName + " " + tipBody
 	return MenuBarPayload{
 		PluginID:               PluginID,
 		PluginName:             pluginTitle(en),
@@ -2731,7 +2749,7 @@ func renderCodexMenuBar(cx store.CodexSnapshot, en bool) MenuBarPayload {
 		StandardText:           standard,
 		DetailedText:           detailed,
 		GaugeFraction:          primaryFrac,
-		SecondaryGaugeFraction: fiveHourFrac,
+		SecondaryGaugeFraction: secondary,
 		Tone:                   menuBarToneForFraction(primaryFrac),
 		Tooltip:                fmt.Sprintf("%s · %s\n%s", pluginTitle(en), codexName, tipBody),
 		NeedsAttention:         primaryFrac != nil && *primaryFrac < 0.15,
@@ -2752,7 +2770,7 @@ func renderLocalSubMenuBar(ls store.LocalSubSnapshot, en bool) MenuBarPayload {
 	var secondaryFrac *float64
 	if primary != nil && primary.Kind == store.QuotaKindPercent && primary.Window != "fiveHour" {
 		for _, q := range ls.Quotas {
-			if q.Kind == store.QuotaKindPercent && q.Window == "fiveHour" {
+			if q.Kind == store.QuotaKindPercent && q.Window == "fiveHour" && q.Scope == "" && !q.Unlimited {
 				secondaryFrac = floatPtr(q.Amount / 100.0)
 				break
 			}
@@ -2812,7 +2830,7 @@ func (e *Engine) ComputeBadge() *BadgePayload {
 		}
 	}
 	for _, p := range st.Providers {
-		if agg := AggregateProvider(p); providerAlert(p, agg, threshold) {
+		if agg := liveProviderQuota(p, false); agg.Fraction != nil && *agg.Fraction < threshold {
 			issues++
 		}
 	}
@@ -2846,42 +2864,13 @@ func resolveFocusedProvider(st store.State) *store.ProviderRecord {
 	return &p
 }
 
-func renderProviderMenuBar(p store.ProviderRecord, en bool) MenuBarPayload {
-	agg := AggregateProviderLocalized(p, en)
+func renderProviderMenuBar(p store.ProviderRecord, agg ProviderAggregation, en bool) MenuBarPayload {
 	shortName := truncateRunes(p.Name, 10)
-
-	if len(p.Credentials) == 0 {
-		return MenuBarPayload{
-			PluginID:       PluginID,
-			PluginName:     pluginTitle(en),
-			Symbol:         "key.horizontal",
-			CompactText:    "—",
-			StandardText:   shortName + tr(en, " 无 Key", " No keys"),
-			DetailedText:   p.Name + tr(en, " 未添加 Key", " No keys"),
-			Tone:           "warning",
-			Tooltip:        fmt.Sprintf("%s · %s\n%s", pluginTitle(en), p.Name, tr(en, "未添加 Key", "No API keys")),
-			NeedsAttention: true,
-		}
-	}
-	if agg.EnabledCount == 0 {
-		return MenuBarPayload{
-			PluginID:       PluginID,
-			PluginName:     pluginTitle(en),
-			Symbol:         "key.horizontal",
-			CompactText:    tr(en, "停用", "Off"),
-			StandardText:   shortName + tr(en, " 停用", " Off"),
-			DetailedText:   p.Name + tr(en, " 已停用", " Disabled"),
-			Tone:           "warning",
-			Tooltip:        fmt.Sprintf("%s · %s\n%s", pluginTitle(en), p.Name, tr(en, fmt.Sprintf("%d 把 Key 已停用", len(p.Credentials)), fmt.Sprintf("%d keys disabled", len(p.Credentials)))),
-			NeedsAttention: true,
-		}
-	}
-
 	primary := mostConstrainedMetric(agg.CombinedQuotas)
 	var secondaryFrac *float64
 	if primary != nil && primary.Kind == store.QuotaKindPercent && primary.Window != "fiveHour" {
 		for _, q := range agg.CombinedQuotas {
-			if q.Kind == store.QuotaKindPercent && q.Window == "fiveHour" {
+			if q.Kind == store.QuotaKindPercent && q.Window == "fiveHour" && q.Scope == "" && !q.Unlimited {
 				secondaryFrac = floatPtr(q.Amount / 100.0)
 				break
 			}
@@ -2908,40 +2897,32 @@ func renderProviderMenuBar(p store.ProviderRecord, en bool) MenuBarPayload {
 		} else {
 			detailed = fmt.Sprintf("%s %s", p.Name, fullQuota)
 		}
-	} else if agg.HasAttention {
-		compact = "!"
 	}
-
+	// Only independent keys contribute separate amounts. Never repeat a
+	// shared wallet or expose credential errors in the status item.
 	tone := menuBarToneForFraction(agg.Fraction)
-	if agg.HasAttention && tone != "critical" {
-		tone = "warning"
-	}
-
-	var tipLines []string
-	if len(p.Credentials) >= 2 {
-		keyMeta := tr(en, fmt.Sprintf("%d 把 Key", len(p.Credentials)), fmt.Sprintf("%d keys", len(p.Credentials)))
+	tooltip := fmt.Sprintf("%s · %s\n%s", pluginTitle(en), p.Name, formatQuotaListLocalized(agg.CombinedQuotas, en))
+	if agg.EnabledCount > 1 {
 		if agg.IsSharedQuota {
-			keyMeta = tr(en, fmt.Sprintf("%d 把 Key · 共享额度", len(p.Credentials)), fmt.Sprintf("%d keys · shared", len(p.Credentials)))
-		}
-		tipLines = append(tipLines, fmt.Sprintf("%s · %s (%s)", pluginTitle(en), p.Name, keyMeta))
-		tipLines = append(tipLines, emptyFallback(agg.Summary, "—"))
-		for i, c := range p.Credentials {
-			if i >= 8 {
-				tipLines = append(tipLines, tr(en, fmt.Sprintf("…共 %d 把 Key", len(p.Credentials)), fmt.Sprintf("…%d keys total", len(p.Credentials))))
-				break
+			tooltip += tr(en, " · 共享", " · Shared")
+		} else {
+			shown := 0
+			for _, c := range p.Credentials {
+				if !c.Enabled {
+					continue
+				}
+				if shown == 8 {
+					tooltip += tr(en, fmt.Sprintf("\n…共 %d 把 Key", agg.EnabledCount), fmt.Sprintf("\n…%d keys total", agg.EnabledCount))
+					break
+				}
+				current := liveProviderQuota(store.ProviderRecord{Credentials: []store.CredentialRecord{c}}, en)
+				if len(current.CombinedQuotas) == 0 {
+					continue
+				}
+				tooltip += fmt.Sprintf("\n%s: %s", c.Label, current.Summary)
+				shown++
 			}
-			lineVal := formatQuotaListLocalized(c.Quotas, en)
-			if !c.Enabled {
-				lineVal = tr(en, "已停用", "Disabled")
-			} else if lineVal == "" {
-				lineVal = emptyFallback(c.ConnectionError, emptyFallback(c.QuotaError, "—"))
-			}
-			tipLines = append(tipLines, fmt.Sprintf("%s: %s", c.Label, lineVal))
 		}
-	} else {
-		c := p.Credentials[0]
-		tipLines = append(tipLines, fmt.Sprintf("%s · %s", pluginTitle(en), p.Name))
-		tipLines = append(tipLines, emptyFallback(formatQuotaListLocalized(c.Quotas, en), emptyFallback(c.ConnectionError, emptyFallback(c.QuotaError, "—"))))
 	}
 
 	return MenuBarPayload{
@@ -2954,8 +2935,8 @@ func renderProviderMenuBar(p store.ProviderRecord, en bool) MenuBarPayload {
 		GaugeFraction:          agg.Fraction,
 		SecondaryGaugeFraction: secondaryFrac,
 		Tone:                   tone,
-		Tooltip:                strings.Join(tipLines, "\n"),
-		NeedsAttention:         agg.HasAttention,
+		Tooltip:                tooltip,
+		NeedsAttention:         agg.Fraction != nil && *agg.Fraction < 0.15,
 	}
 }
 
@@ -2965,6 +2946,8 @@ func codexPrimaryFraction(cx store.CodexSnapshot) *float64 {
 	}
 	if cx.SevenDayPercent != nil {
 		return floatPtr(*cx.SevenDayPercent / 100.0)
+	} else if cx.MonthlyPercent != nil {
+		return floatPtr(*cx.MonthlyPercent / 100)
 	}
 	if cx.FiveHourPercent != nil {
 		return floatPtr(*cx.FiveHourPercent / 100.0)

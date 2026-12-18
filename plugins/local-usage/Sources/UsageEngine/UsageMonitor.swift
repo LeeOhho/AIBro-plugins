@@ -157,6 +157,7 @@ public actor UsageMonitor {
         forceDiscovery = !scheduled
         if historyRebuild == nil, !database.isRebuilding {
             try UsageStorageMigration.removeCandidate(database.url.appendingPathExtension("rebuild"))
+            try await reconcileWorkBuddyHistoryIfNeeded()
         }
 
         let overallDeadline = DispatchTime.now().uptimeNanoseconds + Self.totalCollectBudgetNanoseconds
@@ -303,7 +304,6 @@ public actor UsageMonitor {
                     if result.pending { outstanding.insert(file) } else { outstanding.remove(file) }
                     try database.observeCursor(usageCursorID(file, source: source), source: source, complete: !result.pending && !result.incomplete, changed: result.didRead, pending: result.pending)
                 } catch is CancellationError { throw CancellationError() }
-                catch UsageReadError.compression { throw UsageReadError.compression }
                 catch { incomplete = true; outstanding.remove(file); try database.observeCursor(usageCursorID(file, source: source), source: source, complete: false, changed: false) }
                 if position > 0 || ordered.count == 1 { rotation.offset = UInt64((index + 1) % ordered.count) }
             default:
@@ -350,6 +350,7 @@ public actor UsageMonitor {
                         + (source == .codex ? "canonical-v4-pages|cruise-v1|" : "")
                         + (source == .dsh ? "speed-v1|" : "")
                         + (source == .droid ? "droid-v3|" : "")
+                        + (source == .workbuddy ? "workbuddy-totals-v2|" : "")
                         + (codexReplay[file]?.fingerprint ?? "")
                 } catch {
                     incomplete = true

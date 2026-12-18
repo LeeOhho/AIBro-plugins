@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.14.0"
+	PluginVersion = "1.15.3"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -140,6 +141,7 @@ const (
 )
 
 type UIMetricItem struct {
+	Tabs               []UIAction   `json:"tabs,omitempty"`
 	Choices            []UIAction   `json:"choices,omitempty"`
 	Disclosure         *UIAction    `json:"disclosure,omitempty"`
 	ID                 string       `json:"id"`
@@ -273,7 +275,7 @@ func windowShortLabelLocalized(w string, en bool) string {
 	case "sevenDay":
 		return tr(en, "周", "7D")
 	case "monthly":
-		return tr(en, "月", "30D")
+		return tr(en, "月", "Mo")
 	default:
 		return tr(en, "总", "All")
 	}
@@ -292,7 +294,7 @@ func windowRemainingLabelLocalized(w string, en bool) string {
 	case "sevenDay":
 		return tr(en, "周", "7D")
 	case "monthly":
-		return tr(en, "月", "30D")
+		return tr(en, "月", "Mo")
 	default:
 		return tr(en, "余", "Left")
 	}
@@ -320,16 +322,23 @@ func extractPeriodicQuotas(items []store.QuotaItem) []store.QuotaItem {
 			out = append(out, q)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
+	sort.SliceStable(out, func(i, j int) bool {
+		if (out[i].Scope == "") != (out[j].Scope == "") {
+			return out[i].Scope == ""
+		}
 		return windowOrder(out[i].Window) < windowOrder(out[j].Window)
 	})
 	return out
 }
 
+func consumptionOnly(q store.QuotaItem) bool {
+	return q.Kind == store.QuotaKindQuantity && q.Unit == "已用 tok"
+}
+
 func extractNumericQuotas(items []store.QuotaItem) []store.QuotaItem {
 	var out []store.QuotaItem
 	for _, q := range items {
-		if q.Kind != store.QuotaKindPercent {
+		if q.Kind != store.QuotaKindPercent && !consumptionOnly(q) {
 			out = append(out, q)
 		}
 	}
@@ -350,8 +359,8 @@ func buildRingsForQuotasLocalized(prefix string, items []store.QuotaItem, en boo
 		frac := math.Max(0, math.Min(1, q.Amount/100.0))
 		fCopy := frac
 		rings = append(rings, UIRingItem{
-			ID:       prefix + "-" + emptyWindowID(q.Window),
-			Label:    windowShortLabelLocalized(q.Window, en),
+			ID:       prefix + "-" + quotaWindowID(q),
+			Label:    periodLabel(q, true, en),
 			Value:    formatPercent(q.Amount),
 			Fraction: frac,
 			Tone:     uiToneForFraction(&fCopy),
@@ -361,6 +370,13 @@ func buildRingsForQuotasLocalized(prefix string, items []store.QuotaItem, en boo
 	return rings
 }
 
+func quotaWindowID(q store.QuotaItem) string {
+	id := emptyWindowID(q.Window)
+	if q.Scope != "" {
+		id += "-" + q.Scope
+	}
+	return id
+}
 func emptyWindowID(w string) string {
 	if strings.TrimSpace(w) == "" {
 		return "overall"
@@ -414,7 +430,14 @@ func formatQuotaCompact(q store.QuotaItem) string {
 func formatQuotaCompactLocalized(q store.QuotaItem, en bool) string {
 	switch q.Kind {
 	case store.QuotaKindPercent:
-		return fmt.Sprintf("%s %s", windowRemainingLabelLocalized(q.Window, en), formatPercent(q.Amount))
+		label := windowRemainingLabelLocalized(q.Window, en)
+		if q.Scope != "" {
+			label = periodLabel(q, true, en)
+		}
+		if q.Unlimited {
+			return label + " ∞"
+		}
+		return fmt.Sprintf("%s %s", label, formatPercent(q.Amount))
 	case store.QuotaKindMoney:
 		cur := strings.ToUpper(strings.TrimSpace(q.Currency))
 		if cur == "USD" {
@@ -431,7 +454,13 @@ func formatQuotaCompactLocalized(q store.QuotaItem, en bool) string {
 		return formatCompactNumber(q.Amount) + tr(en, " 积分", " pts")
 	case store.QuotaKindQuantity:
 		if q.Unit != "" {
-			return formatCompactNumber(q.Amount) + " " + q.Unit
+			unit := q.Unit
+			if unit == "额度" {
+				unit = tr(en, "额度", "units")
+			} else if unit == "requests" {
+				unit = tr(en, "次", "requests")
+			}
+			return formatCompactNumber(q.Amount) + " " + unit
 		}
 		return formatCompactNumber(q.Amount)
 	default:
@@ -454,11 +483,22 @@ func formatQuotaListLocalized(items []store.QuotaItem, en bool) string {
 	return strings.Join(parts, " · ")
 }
 
+// A model-specific ceiling is not the account allowance. Use it as the
+// headline only when there is no unscoped reading.
+func quotaBindsBefore(a, b store.QuotaItem) bool {
+	if a.Unlimited != b.Unlimited {
+		return !a.Unlimited
+	}
+	if (a.Scope == "") != (b.Scope == "") {
+		return a.Scope == ""
+	}
+	return a.Amount < b.Amount
+}
 func mostConstrainedMetric(items []store.QuotaItem) *store.QuotaItem {
 	var bestPercent *store.QuotaItem
 	for i := range items {
 		if items[i].Kind == store.QuotaKindPercent {
-			if bestPercent == nil || items[i].Amount < bestPercent.Amount {
+			if bestPercent == nil || quotaBindsBefore(items[i], *bestPercent) {
 				cp := items[i]
 				bestPercent = &cp
 			}
@@ -476,7 +516,7 @@ func mostConstrainedMetric(items []store.QuotaItem) *store.QuotaItem {
 
 func fractionFromQuota(items []store.QuotaItem) *float64 {
 	m := mostConstrainedMetric(items)
-	if m == nil || m.Kind != store.QuotaKindPercent {
+	if m == nil || m.Kind != store.QuotaKindPercent || m.Unlimited {
 		return nil
 	}
 	return floatPtr(m.Amount / 100.0)
@@ -546,16 +586,24 @@ func formatResetClockLocalized(iso string, en bool) string {
 // and never treats missing readings as zero. Account-scoped providers (e.g. DeepSeek / OpenAI) share one
 // balance across keys instead of summing them.
 type ProviderAggregation struct {
-	Summary        string
-	Fraction       *float64
-	CombinedQuotas []store.QuotaItem
-	IsSharedQuota  bool
-	HasAttention   bool
-	ReadableCount  int
-	EnabledCount   int
+	Summary         string
+	Fraction        *float64
+	CombinedQuotas  []store.QuotaItem
+	IsSharedQuota   bool
+	UsesCachedQuota bool
+	HasAttention    bool
+	ReadableCount   int
+	EnabledCount    int
 }
 
 func resolveProviderQuotaShared(p store.ProviderRecord, withQuota []store.CredentialRecord) bool {
+	// A wallet embedded in a token response is never a per-key allowance,
+	// even if a provider used to expose independent, finite key balances.
+	for _, c := range withQuota {
+		if len(c.Quotas) == 1 && c.Quotas[0].Scope == store.QuotaScopeAccount {
+			return true
+		}
+	}
 	switch p.QuotaAggregation {
 	case store.QuotaAggShared:
 		return true
@@ -578,6 +626,23 @@ func resolveProviderQuotaShared(p store.ProviderRecord, withQuota []store.Creden
 	return hasAccount && !hasKey
 }
 
+// Only current measurements belong in the popover, menu icon and badge.
+// Keep the configured credential so incomplete pools cannot appear complete.
+func liveProviderQuota(p store.ProviderRecord, en bool) ProviderAggregation {
+	cloned := false
+	for i, c := range p.Credentials {
+		if len(c.Quotas) == 0 || (c.QuotaError == "" && c.ConnectionState != "failed" && !c.QuotaNotEntitled && !c.QuotaUnsupported) {
+			continue
+		}
+		if !cloned {
+			p.Credentials = slices.Clone(p.Credentials)
+			cloned = true
+		}
+		p.Credentials[i].Quotas = nil
+	}
+	return AggregateProviderLocalized(p, en)
+}
+
 func AggregateProvider(p store.ProviderRecord) ProviderAggregation {
 	return AggregateProviderLocalized(p, false)
 }
@@ -586,6 +651,10 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 	var enabled []store.CredentialRecord
 	for _, c := range p.Credentials {
 		if c.Enabled {
+			// Never show cached consumption from previous releases as a balance.
+			if slices.ContainsFunc(c.Quotas, consumptionOnly) {
+				c.Quotas = slices.DeleteFunc(slices.Clone(c.Quotas), consumptionOnly)
+			}
 			enabled = append(enabled, c)
 		}
 	}
@@ -599,6 +668,10 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		return agg
 	}
 
+	// A low limit or failed model invocation says nothing about quota freshness.
+	cached := func(c store.CredentialRecord) bool {
+		return c.QuotaError != "" || c.ConnectionState == "failed"
+	}
 	var withQuota []store.CredentialRecord
 	quotaFailed := false
 	allUnsupported := true
@@ -609,6 +682,7 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		}
 		if len(c.Quotas) > 0 {
 			withQuota = append(withQuota, c)
+			agg.UsesCachedQuota = agg.UsesCachedQuota || cached(c)
 		}
 		if c.QuotaError != "" && c.ConnectionState == "connected" && hasQuotaRoute(&c) {
 			quotaFailed = true
@@ -648,11 +722,23 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		return agg
 	}
 
+	// Never add a key allowance to its account wallet.
+	var accountScoped, keyScoped bool
+	for _, c := range withQuota {
+		accountScoped = accountScoped || c.QuotaScope == store.QuotaScopeAccount
+		keyScoped = keyScoped || c.QuotaScope == store.QuotaScopeKey
+	}
+	if accountScoped && keyScoped {
+		agg.Summary = tr(en, "口径不一致", "Mixed scopes")
+		return agg
+	}
+
 	// Account-scoped / explicitly shared providers: all keys share one account wallet,
 	// so NEVER sum balances across keys. Pick the freshest (tie-break: lowest) reading.
 	if resolveProviderQuotaShared(p, withQuota) {
 		rep := pickRepresentativeSharedCredential(withQuota)
 		agg.IsSharedQuota = true
+		agg.UsesCachedQuota = cached(rep)
 		agg.Summary = formatQuotaListLocalized(rep.Quotas, en)
 		agg.Fraction = fractionFromQuota(rep.Quotas)
 		agg.CombinedQuotas = append([]store.QuotaItem(nil), rep.Quotas...)
@@ -670,22 +756,23 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 
 	// Build identity maps to ensure compatible units across all enabled keys.
 	type metricIdentity struct {
-		kind     string
-		window   string
-		currency string
-		unit     string
+		scope, pool string
+		kind        string
+		window      string
+		currency    string
+		unit        string
 	}
 	var firstKeys []metricIdentity
-	maps := make([]map[metricIdentity]float64, 0, len(withQuota))
+	maps := make([]map[metricIdentity]store.QuotaItem, 0, len(withQuota))
 	for idx, c := range withQuota {
-		m := make(map[metricIdentity]float64, len(c.Quotas))
+		m := make(map[metricIdentity]store.QuotaItem, len(c.Quotas))
 		for _, q := range c.Quotas {
-			id := metricIdentity{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit}
+			id := metricIdentity{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit, scope: q.Scope, pool: q.Pool}
 			if _, dup := m[id]; dup {
 				agg.Summary = tr(en, "口径不一致", "Mixed units")
 				return agg
 			}
-			m[id] = q.Amount
+			m[id] = q
 		}
 		if idx == 0 {
 			for id := range m {
@@ -711,6 +798,12 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 		if a.kind != b.kind {
 			return a.kind < b.kind
 		}
+		if a.scope != b.scope {
+			return a.scope < b.scope
+		}
+		if a.pool != b.pool {
+			return a.pool < b.pool
+		}
 		if a.window != b.window {
 			return a.window < b.window
 		}
@@ -722,26 +815,23 @@ func AggregateProviderLocalized(p store.ProviderRecord, en bool) ProviderAggrega
 
 	combined := make([]store.QuotaItem, 0, len(firstKeys))
 	for _, id := range firstKeys {
-		var val float64
-		if id.kind == store.QuotaKindPercent {
-			val = math.Inf(1)
-			for _, m := range maps {
-				if m[id] < val {
-					val = m[id]
+		selected := maps[0][id]
+		for _, m := range maps[1:] {
+			other := m[id]
+			if id.kind == store.QuotaKindPercent {
+				if quotaBindsBefore(other, selected) {
+					selected = other
+				} else if selected.Amount == other.Amount && other.Unlimited == selected.Unlimited && selected.ResetAt != other.ResetAt {
+					selected.ResetAt = ""
+				}
+			} else {
+				selected.Amount += other.Amount
+				if selected.ResetAt != other.ResetAt {
+					selected.ResetAt = ""
 				}
 			}
-		} else {
-			for _, m := range maps {
-				val += m[id]
-			}
 		}
-		combined = append(combined, store.QuotaItem{
-			Kind:     id.kind,
-			Window:   id.window,
-			Currency: id.currency,
-			Unit:     id.unit,
-			Amount:   val,
-		})
+		combined = append(combined, selected)
 	}
 	agg.Summary = formatQuotaListLocalized(combined, en)
 	agg.Fraction = fractionFromQuota(combined)
@@ -794,20 +884,21 @@ func quotasLookSameAccount(a, b []store.QuotaItem) bool {
 		return false
 	}
 	type qKey struct {
-		kind     string
-		window   string
-		currency string
-		unit     string
+		scope, pool string
+		kind        string
+		window      string
+		currency    string
+		unit        string
 	}
 	am := make(map[qKey]float64, len(a))
 	for _, q := range a {
-		am[qKey{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit}] = q.Amount
+		am[qKey{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit, scope: q.Scope, pool: q.Pool}] = q.Amount
 	}
 	if len(am) != len(a) {
 		return false
 	}
 	for _, q := range b {
-		k := qKey{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit}
+		k := qKey{kind: q.Kind, window: q.Window, currency: q.Currency, unit: q.Unit, scope: q.Scope, pool: q.Pool}
 		av, ok := am[k]
 		if !ok {
 			return false

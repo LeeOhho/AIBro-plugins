@@ -60,6 +60,7 @@
     "ui.heatmap",
     "ui.mirrorTrace",
     "ui.linkedProbe",
+    "ui.linkedProbe.compactHierarchy",
     "ui.instrument",
     "ui.webView",
     "ui.webView.surfaceContext",
@@ -158,6 +159,7 @@
 
 - `ui.form.inlineFeedback` 下，`form.submitOnChoice: true` 仅接受一个可见 `choice` 字段（1–36 个唯一值，无删除动作或条件提示）。点选一行即提交该项，不预选、不自动提交。字段可携带 `notice`（仅字段展示时的影响提示）、`submitWhenVisible`（可见时的提交标题）或 `overnightStartKey`（指向之前普通文本时间字段，仅当结束时间较早时标明次日）。不得把密码字段用于显隐或时间比较。表单动作参数错误时，`page.action` 返回的页面可带 `formError` 短句（上限 120 字，不能含输入值或凭据）。仅在确认未生效时使用。宿主保持表单并允许修改，传输中断或结果未知时不得自动重试。`form.removal` 可声明 `{id,title}` 作为可撤销的移除按钮。按下只发送该动作编号和原动作已有的对象标识 payload，不附带草稿、文件或表单字段。插件在结果旁提供撤销。
 - `ui.metric.selection` 下，`metrics.items[].choices` 可给出 2–64 个无表单、无文件选择、不跳转的动作，仅当前项使用 `primary`，其余为 `quiet`，标题为 1–256 UTF-8 字节。仅表示切换查看对象，不能触发外部登录切换。展示单个对象时省略。相同能力下可改用互斥的 `disclosure`，在卡片上展开或收起当前对象详情，只接受 `quiet` 且没有表单、文件选择、跳转的动作。
+- `ui.metric.tabs` 下，`metrics.items[].tabs` 是同一对象两个视图的分段切换。恰好两项，标题不同、各 1–24 UTF-8 字节，一项 `primary` 表示当前视图，另一项 `quiet`。只允许无图标、无表单、无文件选择、不跳转的动作。同一动作可带不同 payload。可和 `choices` 并用，不能与 `disclosure` 同时提供。单一视图省略，切换后以插件返回的选中项和读数为准。缺少该能力时使用已有查看对象选择器。
 - `ui.instrument.columns` 下，`rows` 的 `columnTitles` 为 4 个非空短标题，每项最多 64 UTF-8 字节。四列分别使用条目的 `title`、`subtitle`、`status`、`value`，条目自身的 `action` 可进入编辑。
 - `ui.action.openInWindow` 下，弹层里用户点按的 `quiet` 动作可用 `openInWindow: true` 将对应主窗带到前台。仅适用于无表单和无文件选择的动作，在处理成功后打开当前插件。不支持的宿主忽略此属性。
 
@@ -316,6 +318,7 @@
 | `points` | 2 至 120 个按时间排序的点。各含唯一 `id`、表盘短值 `label`、轴刻度 `tick`、完整读数说明 `title`、整数 `value`。可选 `available: false` 标记尚未发生的点，值须为零且不可声明对照，界面显示破折号。可选 `previous` 表示同口径对照，缺测留空。可选 `samples` 包含 1 至 12 个按顺序排列的子区间值，须精确加总到 `value` |
 | `initialPointID?` | 只能引用本组已有点，缺省为最后一点 |
 | `initialSelectionMode?` | 可选 `"range" \| "point"`（`v3.2.0+`，缺省 `"point"`）。设为 `"range"` 时默认进入「区间总览态」：主读数展示区间合计、构成表按区间加总与占比展示、全部柱体常亮；用户点击柱体、转动表盘或点击「定位峰值」即切入单点下钻态，再次点击已选柱体或点「返回区间合计」切回总览态。无论总览态或单点态，构成表与展开子行均按当前展示值实时降序排列，当前为 0 的项自动折叠收起 |
+| `compactHierarchy?` | 布尔值，仅在收到 `ui.linkedProbe.compactHierarchy`（3.4.2 起）后可声明。为 `true` 时，弹层用第一维作组标题，列出该组下第二维的非零项，省略分组选择器。组值按行求和，子项取精确行列组合，组与子项占比均以当前区间或时点的总量为分母。子项占比通过悬停或读屏获取。主窗与未启用时保持分组选择器 |
 | `dimensions` | 两个维度，各含 `title` 和 0 至 64 个 `members`。成员含维度内唯一 `id`、`title`、可选 SF Symbol 名 `symbol` |
 | `series` | 最多 512 条。每条含从零开始的 `row`、`column` 成员索引及与时间点等长的 `values` 数组。每个组合只可出现一次。每列之和必须与对应时间点的值一致 |
 | `periods?`、`dates?` | 最多 6 个周期和 92 个按从早到晚排列的日期选项，每项含唯一 `id`、`title`、可选 `selected`。非空集合恰好一项选中。用户选择时走原有 `page.action`，只传该项 ID，不支持表单和文件选择器 |

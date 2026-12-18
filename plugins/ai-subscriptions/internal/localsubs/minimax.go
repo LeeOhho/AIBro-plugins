@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"aibro.plugins/ai-subscriptions/internal/reading"
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
@@ -85,16 +87,12 @@ func (p *MiniMaxProber) Probe(ctx context.Context, env Env) store.LocalSubSnapsh
 		}
 	}
 
-	if activeCredits, ok := fetchMiniMaxActiveCredits(ctx, client, site, tok, userID, now); ok && activeCredits > 0 {
-		quotas = append(quotas, store.QuotaItem{
-			Kind:   store.QuotaKindPoints,
-			Amount: activeCredits,
-		})
-	} else if fallbackCredits > 0 {
-		quotas = append(quotas, store.QuotaItem{
-			Kind:   store.QuotaKindPoints,
-			Amount: fallbackCredits,
-		})
+	credits, ok := fetchMiniMaxActiveCredits(ctx, client, site, tok, userID, now)
+	if !ok {
+		credits = fallbackCredits
+	}
+	if credits > 0 {
+		quotas = append(quotas, store.QuotaItem{Kind: store.QuotaKindPoints, Amount: credits})
 	}
 
 	if len(quotas) == 0 {
@@ -172,6 +170,8 @@ func loadMiniMaxLocalAccessToken(env Env) (token string, region string, ok bool)
 	}
 	return best.token, best.region, true
 }
+
+var errMembershipEndpointMissing = errors.New("membership endpoint missing")
 
 func minimaxSignedCall(
 	ctx context.Context,
@@ -290,6 +290,9 @@ func minimaxSignedCallOnce(
 		return nil, true, err
 	}
 	if status < 200 || status >= 300 {
+		if status == http.StatusNotFound {
+			return nil, false, errMembershipEndpointMissing
+		}
 		return nil, false, fmt.Errorf("minimax http %d", status)
 	}
 	var env map[string]any
@@ -360,57 +363,59 @@ func fetchMiniMaxMembership(
 	userID string,
 	now time.Time,
 ) (groupID string, hasPlan bool, planTier string, fallbackCredits float64) {
+	var hasCredits bool
 	readWorkspace := func(m map[string]any) {
-		if m == nil {
-			return
+		if groupID == "" {
+			groupID = firstNonEmptyString(m, "op_group_id")
 		}
-		if g, ok := m["op_group_id"].(string); ok && strings.TrimSpace(g) != "" {
-			groupID = strings.TrimSpace(g)
+		if m["has_token_plan"] == true {
+			hasPlan = true
 		}
-		if hp, ok := m["has_token_plan"].(bool); ok {
-			hasPlan = hp
+		if tier := firstNonEmptyString(m, "token_plan_tier"); tier != "" {
+			planTier = tier
 		}
-		if t, ok := m["token_plan_tier"].(string); ok && strings.TrimSpace(t) != "" {
-			planTier = strings.TrimSpace(t)
-		}
-		if sum, ok := m["op_credit_summary"].(map[string]any); ok {
-			if v, ok := parseFlexibleFloat(sum["total_remaining_amount"]); ok && v > 0 {
-				fallbackCredits = v
-			}
-		}
-		if fallbackCredits == 0 {
-			if v, ok := parseFlexibleFloat(m["opcredit_balance"]); ok && v > 0 {
-				fallbackCredits = v
-			}
+		summary, _ := m["op_credit_summary"].(map[string]any)
+		if credits, ok := reading.Number(summary["total_remaining_amount"]); ok && credits >= 0 {
+			fallbackCredits, hasCredits = credits, true
+		} else if n, ok := reading.Number(m["opcredit_balance"]); ok && n >= 0 && !hasCredits {
+			fallbackCredits = n
 		}
 	}
-
 	env, err := minimaxSignedCall(ctx, client, site, "/matrix/api/v1/user/get_user_extra_info", token, userID, map[string]any{}, nil, now)
+	query := map[string]any{}
 	if err == nil {
-		var workspaces []any
-		if list, ok := env["workspaces"].([]any); ok {
-			workspaces = list
-		} else if data, ok := env["data"].(map[string]any); ok {
-			if list, ok := data["workspaces"].([]any); ok {
-				workspaces = list
-			}
+		workspaces, _ := env["workspaces"].([]any)
+		if data, ok := env["data"].(map[string]any); ok && len(workspaces) == 0 {
+			workspaces, _ = data["workspaces"].([]any)
 		}
-		for _, rawW := range workspaces {
-			w, ok := rawW.(map[string]any)
-			if !ok {
-				continue
-			}
-			wt, ok := parseFlexibleFloat(w["workspace_type"])
-			if !ok || int(wt) != 0 {
+		for _, item := range workspaces {
+			w, _ := item.(map[string]any)
+			wt, ok := reading.Number(w["workspace_type"])
+			if !ok || wt != 0 {
 				continue
 			}
 			readWorkspace(w)
+			switch id := w["workspace_id"].(type) {
+			case float64:
+				if id >= 0 {
+					query["workspace_id"] = id
+				}
+			case string:
+				if strings.TrimSpace(id) != "" {
+					query["workspace_id"] = id
+				}
+			}
 			break
 		}
+		// Only ask about the matched personal workspace. Do not substitute
+		// a team, or repeat a complete signed lookup unnecessarily.
+		if len(query) == 0 || hasPlan && groupID != "" && planTier != "" {
+			return
+		}
+	} else if !errors.Is(err, errMembershipEndpointMissing) {
 		return
 	}
-
-	if mem, err2 := minimaxSignedCall(ctx, client, site, "/matrix/api/v1/commerce/get_membership_info", token, userID, map[string]any{}, nil, now); err2 == nil {
+	if mem, err2 := minimaxSignedCall(ctx, client, site, "/matrix/api/v1/commerce/get_membership_info", token, userID, query, nil, now); err2 == nil {
 		readWorkspace(mem)
 		if data, ok := mem["data"].(map[string]any); ok {
 			readWorkspace(data)
@@ -441,7 +446,10 @@ func fetchMiniMaxPlanRemains(
 			req.Header.Set("X-Group-Id", groupID)
 		}
 		status, body, err := doJSONRequest(ctx, client, req)
-		if err != nil || status < 200 || status >= 300 {
+		if err != nil || status == 401 || status == 403 || status == 429 || status >= 500 {
+			return nil
+		}
+		if status < 200 || status >= 300 {
 			continue
 		}
 		if items := parseMiniMaxPlanRemains(body); len(items) > 0 {
@@ -452,100 +460,11 @@ func fetchMiniMaxPlanRemains(
 }
 
 func parseMiniMaxPlanRemains(body []byte) []store.QuotaItem {
-	var raw struct {
-		BaseResp *struct {
-			StatusCode int `json:"status_code"`
-		} `json:"base_resp"`
-		ModelRemains []struct {
-			ModelName             string `json:"model_name"`
-			IntervalRemainPct     any    `json:"current_interval_remaining_percent"`
-			IntervalUsedPct       any    `json:"current_interval_used_percent"`
-			IntervalTotalPct      any    `json:"current_interval_total_percent"`
-			IntervalStatus        any    `json:"current_interval_status"`
-			StartTime             any    `json:"start_time"`
-			EndTime               any    `json:"end_time"`
-			WeeklyRemainPct       any    `json:"current_weekly_remaining_percent"`
-			WeeklyUsedPct         any    `json:"current_weekly_used_percent"`
-			WeeklyTotalPct        any    `json:"current_weekly_total_percent"`
-			WeeklyStatus          any    `json:"current_weekly_status"`
-			WeeklyStartTime       any    `json:"weekly_start_time"`
-			WeeklyEndTime         any    `json:"weekly_end_time"`
-		} `json:"model_remains"`
-	}
-	if json.Unmarshal(body, &raw) != nil || len(raw.ModelRemains) == 0 {
-		return nil
-	}
-	if raw.BaseResp != nil && raw.BaseResp.StatusCode != 0 {
-		return nil
-	}
-
-	seenWindow := make(map[string]bool)
 	var out []store.QuotaItem
-	for _, entry := range raw.ModelRemains {
-		// Prioritize general / text coding plan buckets (avoid duplicate video/audio aside rows).
-		nameLower := strings.ToLower(strings.TrimSpace(entry.ModelName))
-		if nameLower != "" && nameLower != "general" && !strings.Contains(nameLower, "minimax") && !strings.Contains(nameLower, "text") && len(raw.ModelRemains) > 1 {
-			continue
-		}
-
-		// 1. Short interval window (usually 5H)
-		if st, _ := parseFlexibleFloat(entry.IntervalStatus); int(st) != 3 {
-			if rem, ok := computeRemainingPercent(entry.IntervalRemainPct, entry.IntervalUsedPct, entry.IntervalTotalPct, int(st) == 2); ok {
-				win := "fiveHour"
-				startF, sok := parseFlexibleFloat(entry.StartTime)
-				endF, eok := parseFlexibleFloat(entry.EndTime)
-				if sok && eok && endF > startF {
-					diff := int64(endF - startF)
-					if endF > 1_000_000_000_000 {
-						diff /= 1000
-					}
-					win = windowFromSpanSeconds(diff)
-				}
-				if !seenWindow[win] {
-					seenWindow[win] = true
-					out = append(out, store.QuotaItem{
-						Kind:    store.QuotaKindPercent,
-						Window:  win,
-						Amount:  clampPercent(rem),
-						ResetAt: parseFlexibleTimeISO(entry.EndTime),
-					})
-				}
-			}
-		}
-
-		// 2. Weekly window
-		if st, _ := parseFlexibleFloat(entry.WeeklyStatus); int(st) != 3 {
-			if rem, ok := computeRemainingPercent(entry.WeeklyRemainPct, entry.WeeklyUsedPct, entry.WeeklyTotalPct, int(st) == 2); ok {
-				if !seenWindow["sevenDay"] {
-					seenWindow["sevenDay"] = true
-					out = append(out, store.QuotaItem{
-						Kind:    store.QuotaKindPercent,
-						Window:  "sevenDay",
-						Amount:  clampPercent(rem),
-						ResetAt: parseFlexibleTimeISO(entry.WeeklyEndTime),
-					})
-				}
-			}
-		}
+	for _, w := range reading.MiniMaxPlan(body) {
+		out = append(out, store.QuotaItem{Kind: store.QuotaKindPercent, Window: w.Window, Amount: w.Remaining, ResetAt: w.ResetAt})
 	}
 	return out
-}
-
-func computeRemainingPercent(remainRaw, usedRaw, totalRaw any, exhausted bool) (float64, bool) {
-	if exhausted {
-		return 0, true
-	}
-	if rem, ok := parseFlexibleFloat(remainRaw); ok {
-		return clampPercent(rem), true
-	}
-	if used, ok := parseFlexibleFloat(usedRaw); ok {
-		total := 100.0
-		if t, tok := parseFlexibleFloat(totalRaw); tok && t > 0 {
-			total = t
-		}
-		return clampPercent(100.0 - (used/total)*100.0), true
-	}
-	return 0, false
 }
 
 func fetchMiniMaxActiveCredits(
@@ -558,7 +477,7 @@ func fetchMiniMaxActiveCredits(
 ) (float64, bool) {
 	nowMs := now.UnixMilli()
 	var totalRem float64
-	var anyLive bool
+	seen := make(map[string]bool)
 
 	for page := 1; page <= 10; page++ {
 		env, err := minimaxSignedCall(
@@ -611,13 +530,19 @@ func fetchMiniMaxActiveCredits(
 			if rem > granted {
 				rem = granted
 			}
+			if id, ok := item["credit_id"].(string); ok && id != "" {
+				if seen[id] {
+					continue
+				}
+				seen[id] = true
+			}
 			totalRem += rem
-			anyLive = true
+
 		}
 		totalCount, _ := parseFlexibleFloat(container["total_count"])
 		if len(details) < 20 || (totalCount > 0 && float64(page*20) >= totalCount) {
-			break
+			return totalRem, true
 		}
 	}
-	return totalRem, anyLive
+	return 0, false
 }

@@ -35,14 +35,21 @@ public final class AttendanceStore {
     private(set) var observedHours = [Int?](repeating: nil, count: 24)
     var countsKeys: Bool { ledger.keyboardCountingEnabled }
 
-    func setKeyCounting(_ enabled: Bool) {
-        guard enabled != countsKeys else { return }
+    @discardableResult
+    func setKeyCounting(_ enabled: Bool) -> Bool {
+        guard enabled != countsKeys else { return true }
+        let previous = ledger
         ledger.keyboardCountingEnabled = enabled
         ledger.needsKeyboardBaseline = true
         ledger.keyboardCheckpoint = nil
+        let saved = saveNow()
+        // Never start on a failed opt-in. A requested stop takes effect immediately
+        // even if the preference has to be flushed again later.
+        if !saved && enabled { ledger = previous; return false }
+        if !saved { screenDirty = true }
         lastKeyboardSampleAt = nil
         hasInProcessKeyboardSample = false
-        saveNow()
+        return saved
     }
 
     func hours(on date: String) -> [Int?] {
@@ -368,7 +375,7 @@ public final class AttendanceStore {
             let decoded = try JSONDecoder().decode(AttendanceLedgerFile.self, from: data)
             ledger = decoded
             let retentionCutoff = now.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
-            ledger.companySSIDs = AttendanceWifiSSIDMatcher.parseList(decoded.companySSIDs.joined(separator: "\n"))
+            ledger.companySSIDs = AttendanceWifiSSIDMatcher.distinctNames(decoded.companySSIDs)
             let sanitizedWorkdays = ScheduleWeekdays.sanitize(decoded.workdays)
             ledger.workdays = sanitizedWorkdays.isEmpty ? ScheduleWeekdays.defaultWorkdays : sanitizedWorkdays
             pruneExpiredWifiRuntimeState(now: now)
@@ -485,6 +492,26 @@ public final class AttendanceStore {
             invalidateViewCaches()
             return false
         }
+        return true
+    }
+
+    // Keep a named disconnect rule scoped to its own network. An older unnamed rule
+    // which followed the office list must never expand to every network on unlock.
+    func saveOfficeNetworks(_ names: [String], now: Date) -> Bool {
+        let previous = ledger
+        guard names != previous.companySSIDs else { return true }
+        ledger.companySSIDs = names
+        if ledger.wifiSchedule.respectCompanySSIDs {
+            for i in ledger.wifiSchedule.rules.indices where ledger.wifiSchedule.rules[i].networkName == nil
+                  && !ledger.wifiSchedule.rules[i].isOnOnly {
+                if names.isEmpty { ledger.wifiSchedule.rules[i].enabled = false }
+                ledger.wifiSchedule.rules[i].updatedAt = now
+            }
+            ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys = [:]
+            ledger.wifiSchedule.pendingAllowedWifiDisconnectAt = nil
+        }
+        guard saveNow() else { ledger = previous; return false }
+        invalidateIntervalCache()
         return true
     }
 

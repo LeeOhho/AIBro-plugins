@@ -2,6 +2,7 @@ import AIBroDomain
 @testable import UsageEngine
 import Foundation
 import SQLite3
+import libzstd
 import XCTest
 
 final class UsageEnginePerformanceAndParityTests: XCTestCase {
@@ -78,6 +79,29 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertNil(points[1]["previous"])
         XCTAssertNil(points[13]["previous"])
         XCTAssertEqual(points[14]["available"] as? Bool, false)
+        let hierarchical = UsageHostCapabilities.resolve(
+            hostCapabilities: ["ui.linkedProbe", "ui.linkedProbe.compactHierarchy"], hostVersion: "3.4.2")
+        let legacyProbe = UsageHostCapabilities.resolve(hostCapabilities: ["ui.linkedProbe"], hostVersion: "3.4.2")
+        func lastProbe(_ document: [String: Any]) throws -> [String: Any] {
+            try XCTUnwrap((document["blocks"] as? [[String: Any]])?.last?["probe"] as? [String: Any])
+        }
+        let tree = try lastProbe(UsageDeclarativePresenter.popoverDocument(summary: summary, capabilities: hierarchical))
+        XCTAssertEqual(tree["compactHierarchy"] as? Bool, true)
+        XCTAssertEqual(tree["breakdownTitle"] as? String, "AGENT / 模型")
+        let flat = try lastProbe(UsageDeclarativePresenter.popoverDocument(summary: summary, capabilities: legacyProbe))
+        XCTAssertNil(flat["compactHierarchy"])
+        XCTAssertEqual(flat["breakdownTitle"] as? String, "用量构成")
+        let dimensions = try XCTUnwrap(tree["dimensions"] as? [[String: Any]])
+        let tools = try XCTUnwrap(dimensions[0]["members"] as? [[String: String]])
+        let models = try XCTUnwrap(dimensions[1]["members"] as? [[String: String]])
+        var amounts: [String: [String: Int64]] = [:]
+        for line in try XCTUnwrap(tree["series"] as? [[String: Any]]) {
+            let tool = try XCTUnwrap(tools[try XCTUnwrap(line["row"] as? Int)]["id"])
+            let model = try XCTUnwrap(models[try XCTUnwrap(line["column"] as? Int)]["title"])
+            let values = try XCTUnwrap(line["values"] as? [Int64])
+            amounts[tool, default: [:]][model] = values.reduce(0, +)
+        }
+        XCTAssertEqual(amounts, [UsageSource.codex.rawValue: ["one": 10], UsageSource.droid.rawValue: ["one": 4, "two": 3]])
         let scanning = UsageScanVisualState.scanning(progress: 0.16, currentSource: nil, completedSources: 0, totalSources: 30)
         let active = UsageDeclarativePresenter.pageDocument(summary: summary, scanState: scanning)
         let status = try XCTUnwrap((active["blocks"] as? [[String: Any]])?.first)
@@ -112,6 +136,13 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
             let payload = try XCTUnwrap(block["probe"] as? [String: Any])
             let compact = try XCTUnwrap((pop["blocks"] as? [[String: Any]])?.last?["probe"] as? [String: Any])
             XCTAssertEqual(payload as NSDictionary, compact as NSDictionary)
+            let page = try lastProbe(UsageDeclarativePresenter.pageDocument(summary: item, locale: "en", capabilities: hierarchical))
+            XCTAssertEqual(page as NSDictionary, payload as NSDictionary)
+            var nested = try lastProbe(UsageDeclarativePresenter.popoverDocument(summary: item, locale: "en", capabilities: hierarchical))
+            XCTAssertEqual(nested.removeValue(forKey: "compactHierarchy") as? Bool, true)
+            XCTAssertEqual(nested["breakdownTitle"] as? String, "AGENT / MODEL")
+            nested["breakdownTitle"] = payload["breakdownTitle"]
+            XCTAssertEqual(nested as NSDictionary, payload as NSDictionary)
             if window == .days90 { XCTAssertNil(payload["comparisonTitle"]) }
             let lines = try XCTUnwrap(payload["series"] as? [[String: Any]])
             for i in item.trendBuckets.indices {
@@ -1885,5 +1916,139 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertNil(modelRowsLegacy[0]["visual"], "Legacy host must not receive v2.8 wash visual override")
 
         await monitor.stopDiscovery()
+    }
+}
+
+
+extension UsageEnginePerformanceAndParityTests {
+    private func compressed(_ bytes: Data) throws -> Data {
+        var output = Data(count: ZSTD_compressBound(bytes.count))
+        let count = bytes.withUnsafeBytes { buffer in
+            output.withUnsafeMutableBytes { target in
+                ZSTD_compress(target.baseAddress, target.count, buffer.baseAddress, buffer.count, 1)
+            }
+        }
+        guard ZSTD_isError(count) == 0 else { throw UsageReadError.incompatible }
+        return output.prefix(count)
+    }
+
+    func testDSHCompressedHistoryIsLocalBoundedAndIndependentOfBrokenFiles() async throws {
+        let root = try makeTempRoot("compressed")
+        defer { try? FileManager.default.removeItem(at:root) }
+        let folder = root.appendingPathComponent(".dsh/sessions/good")
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        let file = folder.appendingPathComponent("session.jsonl.zstd")
+        let date = Int(Date.now.timeIntervalSince1970) - 60
+        let data = Data("""
+        {"type":"session","id":"fixture","timestamp":\(date)}
+        {"type":"assistant/message","seq":8,"timestamp":\(date),"data":{"usage":{"inputTokens":110,"outputTokens":23},"message":{"source":{"model":"test"}}}}
+        """.utf8)
+        let frame = try compressed(data)
+        try frame.write(to:file)
+        XCTAssertEqual(try UsageZstandard.decode(file),data)
+        let monitor = try UsageMonitor(storageURL:root.appendingPathComponent("d.db"),toolHome:root,environment:[:])
+        let one = try await monitor.collect()
+        XCTAssertEqual(one.records.filter { $0.source == .dsh }.map(\.tokens.total),[133])
+        XCTAssertFalse(one.sources.contains { $0.source == .dsh && $0.incomplete == true })
+        let bad = root.appendingPathComponent(".dsh/sessions/bad/session.jsonl.zstd")
+        try FileManager.default.createDirectory(at:bad.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try frame.dropLast().write(to:bad)
+        XCTAssertThrowsError(try UsageZstandard.decode(bad))
+        let partial = try await monitor.collect()
+        XCTAssertTrue(partial.sources.contains { $0.source == .dsh && $0.incomplete == true })
+        XCTAssertEqual(partial.records.filter { $0.source == .dsh }.map(\.tokens.total),[133])
+        try Data().write(to:bad)
+        XCTAssertThrowsError(try UsageZstandard.decode(bad))
+        // A concatenation can cross both the decoder's output buffer and the 32 MiB cap.
+        let plain = Data(repeating:0x61,count:1_048_576)
+        let repeated = try compressed(plain)
+        try (repeated + frame).write(to:bad)
+        XCTAssertEqual(try UsageZstandard.decode(bad),plain + data)
+        try Array(repeating:repeated,count:33).reduce(Data(),+).write(to:bad)
+        XCTAssertThrowsError(try UsageZstandard.decode(bad)) { error in
+            guard case UsageReadError.budget = error else { return XCTFail("expected a bounded decode") }
+        }
+    }
+
+    func testWorkBuddyReasoningMustReconcileWithTheReportedTotal() throws {
+        func output(_ o:Int, _ t:Int, _ total:Int?, _ second:Int? = nil) throws -> Int64? {
+            var usage: [String:Any] = ["inputTokens":100,"outputTokens":o,"reasoningTokens":t]
+            usage["totalTokens"] = total
+            var raw = [String:Any]()
+            raw["total_tokens"] = second
+            let object: [String:Any] = ["type":"function_call","id":"m","timestamp":Date.now.timeIntervalSince1970,
+                "providerData":["usage":usage,"rawUsage":raw]]
+            var cursor = UsageLogCursor()
+            return try UsageAdditionalLogs.decode(object,source:.workbuddy,cursor:&cursor).records.first?.tokens.output
+        }
+        XCTAssertEqual(try output(2,9,111,111),11)
+        XCTAssertEqual(try output(9,2,111),11)
+        XCTAssertEqual(try output(9,2,109),9)
+        XCTAssertEqual(try output(9,2,nil),9)
+        XCTAssertEqual(try output(9,2,111,109),9)
+        XCTAssertThrowsError(try output(2,9,nil))
+        XCTAssertThrowsError(try output(2,9,111,102))
+    }
+
+    func testWorkBuddyUpgradeVerifiesTheArchiveBeforeChangingOldTotals() async throws {
+        for missing in [false,true] {
+            let root = try makeTempRoot("sealed-workbuddy")
+            defer { try? FileManager.default.removeItem(at:root) }
+            let file = root.appendingPathComponent(".workbuddy/projects/test/history.jsonl")
+            try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            let url = root.appendingPathComponent("work.db")
+            let date = Int(Date.now.timeIntervalSince1970) - 36 * 86_400
+            func line(_ id:String, _ o:Int, _ total:Int) -> String {
+                #"{"type":"message","status":"completed","id":"\#(id)","timestamp":\#(date),"providerData":{"usage":{"inputTokens":100,"outputTokens":\#(o),"reasoningTokens":8,"totalTokens":\#(total)}}}"# + "\n"
+            }
+            // Seed a sealed event using the old decoder's inclusive output interpretation.
+            try Data(line("known",16,116).utf8).write(to:file)
+            do {
+                let before = try UsageMonitor(storageURL:url,toolHome:root,environment:[:])
+                _ = try await before.collect()
+            }
+            do {
+                let db = try UsageDatabase(url:url)
+                XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_archived_ids WHERE source='workbuddy'"),1)
+                try db.execute("DELETE FROM usage_settings WHERE id='workbuddy-totals-v2'")
+            }
+            let upgraded = try UsageMonitor(storageURL:url,toolHome:root,environment:[:])
+            _ = try await upgraded.setEnabled(false,source:.workbuddy)
+            if missing { try FileManager.default.removeItem(at:file) }
+            else { try Data((line("known",16,124)+line("lost",2,110)).utf8).write(to:file) }
+            _ = try await upgraded.collect()
+            let db = try UsageDatabase(url:url)
+            let total = "SELECT COALESCE(SUM(input+output),0) FROM usage_model_rollups WHERE source='workbuddy'"
+            XCTAssertEqual(try db.scalar(total),116)
+            _ = try await upgraded.setEnabled(true,source:.workbuddy)
+            for _ in 0..<2 {
+                let check = try await upgraded.collect()
+                XCTAssertTrue(check.pendingSources.isEmpty)
+                XCTAssertEqual(try db.scalar(total),missing ? 116 : 234)
+                XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_archived_ids WHERE source='workbuddy'"),missing ? 1 : 2)
+            }
+        }
+    }
+
+    func testCheckpointedAntiGravityCLIWithoutWALSidecarsIsReadable() async throws {
+        let root = try makeTempRoot("cli")
+        defer { try? FileManager.default.removeItem(at:root) }
+        let path = root.appendingPathComponent(".gemini/antigravity-cli/conversations")
+        try FileManager.default.createDirectory(at:path,withIntermediateDirectories:true)
+        let file = path.appendingPathComponent("closed #1.db")
+        let seed = root.appendingPathComponent("seed.db")
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(seed.path,&connection),SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(connection,"PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata(idx INTEGER,data BLOB); CREATE TABLE steps(idx INTEGER,metadata BLOB);",nil,nil,nil),SQLITE_OK)
+        XCTAssertEqual(sqlite3_wal_checkpoint_v2(connection,nil,SQLITE_CHECKPOINT_TRUNCATE,nil,nil),SQLITE_OK)
+        XCTAssertEqual(sqlite3_close(connection),SQLITE_OK)
+        // macOS may keep empty WAL companions on close. Only the checkpointed main file is the fixture.
+        try FileManager.default.copyItem(at:seed,to:file)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath:path.path),[file.lastPathComponent])
+        let monitor = try UsageMonitor(storageURL:root.appendingPathComponent("cli.db"),toolHome:root,environment:[:])
+        let scan = try await monitor.collect()
+        XCTAssertFalse(scan.sources.contains { $0.source == .antigravity && $0.incomplete == true })
+        XCTAssertTrue(scan.records.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath:path.path),[file.lastPathComponent])
     }
 }
