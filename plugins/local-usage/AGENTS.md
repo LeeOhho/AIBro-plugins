@@ -4,7 +4,8 @@
 
 - 权限 `filesystem.localUsageLogs` 在本机增量读取已支持来源的计量数据，不扫描任意项目。
 - 选项 `menuBarMetric` 默认 `"total"` 直接给出合计，保留已有显示选择。
-- 回归 `bothSurfacesShareTheSelectedPeriodWithoutSourceControls` 两个入口共享周期，不增加来源设置。当前弹层样本启用工具和模型的两级展示，旧版能力单独验证。
+- 回归 `bothSurfacesShareTheSelectedPeriodWithoutSourceControls` 两个入口共享周期，不增加来源设置。主窗、弹层均按协商能力声明两级构成，工具和模型直接展开。旧版缺少能力时两处都省略新字段。周期命令与联动图使用一致的 ID 顺序，历史单日不高亮今天。
+- 回归 `liveDayKeepsSharedModelsInTheirOwnToolAndLeavesFutureHoursEmpty` 共享同一模型的工具分别计量，缓存读取属于输入子集，未来时段不可伪造成零。
 - 回归 `weeksClipBothBoundariesWithoutLosingTotalsAndSelectedMetrics` 跨周边界截取后总量与选中指标可对账。
 - 回归 `fullPeriodPopoverShowsYesterdayCodexAlongsideTodayAndTrimsFutureHours` 不遗漏昨日来源，不填未来小时。
 - 回归 `testDSHCompressedHistoryIsLocalBoundedAndIndependentOfBrokenFiles` 坏压缩记录不能阻断其他可用计量。

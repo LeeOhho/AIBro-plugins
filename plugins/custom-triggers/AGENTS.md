@@ -5,7 +5,7 @@
 - 权限 `process.userScripts` 只执行用户选定的操作，不能扩大为任意后台任务。
 - 权限 `host.notifications` 由基座发出有用的执行结果。
 - 选项 `notifyMode` 默认 `"failuresOnly"` 正常完成保持安静。
-- 回归 `controlsPreserveSchedulesAndConfirmation` 调整控件不能改变原定计划和必要确认。
+- 回归 `controlsPreserveSchedulesAndConfirmation` 调整控件不能改变原定计划和必要确认。仅在有真实成功记录时标记完成。弹层略去往日成功状态，但保留需要处理的失败和必要运行确认。
 - 回归 `pauseAndManualConfigurationStayDistinctAndUnpinnedRunCanStop` 暂停与手动运行分别保留，未固定的执行也能停止。
 - 回归 `runningIsAStatusAndNotACommand` 执行中状态不能误作可再次执行的动作。
 

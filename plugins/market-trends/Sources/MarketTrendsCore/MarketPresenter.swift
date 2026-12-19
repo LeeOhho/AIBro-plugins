@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.3.2"
+    public static let pluginVersion = "1.4.0"
 
     // MARK: - Menu Bar Payload
 
@@ -692,8 +692,7 @@ public enum MarketPresenter {
         return CoreInstruments.xau
     }
 
-    /// Maps price direction cleanly onto Direction A semantic tones while keeping
-    /// `redUp` metric values in neutral dark ink (using signal orange-red `accent` for gains and Swiss green `success` for drops).
+    /// Price direction follows the saved market convention even with a blue interface accent.
     public static func semanticTone(
         changePercent: Double?,
         convention: PriceColorConvention
@@ -702,7 +701,7 @@ public enum MarketPresenter {
         if abs(changePercent) < 0.005 { return "neutral" }
         switch convention {
         case .redUp:
-            return changePercent > 0 ? "accent" : "success"
+            return changePercent > 0 ? "critical" : "success"
         case .greenUp:
             return changePercent > 0 ? "success" : "critical"
         }
@@ -927,7 +926,7 @@ extension MarketPresenter {
                     item["detail"] = loc.t("缓存","Cached") + " · " + stamp.string(from:q.fetchedAt)
                 } else {
                     let time = formatQuoteMonthDayTime(q.quoteTimeText) ?? stamp.string(from:q.fetchedAt)
-                    item["detail"] = delayed == .closed ? loc.t("非交易时段","Off hours") + " · " + time : time
+                    item["detail"] = time
                 }
             } else if let trend, price != nil {
                 item["detail"] = loc.t("曲线末值","Last sample") + " · " + stamp.string(from:trend.fetchedAt)
@@ -962,10 +961,13 @@ extension MarketPresenter {
                 }
                 points.append(point)
             }
+            if !points.isEmpty && delayed == .closed && !isCached {
+                item["status"] = loc.t("非交易时段","Off hours")
+            }
             item["points"] = points
             return item
         }
-        var panel: [String: Any] = ["layout": "series", "items": lines]
+        var panel: [String: Any] = ["layout": "series", "items": lines, "title": loc.t("自选行情","Watchlist")]
         var blocks = initial
         var doc: [String: Any] = ["title": loc.t("投资趋势", "Market Trends")]
         if let undo {
@@ -992,7 +994,6 @@ extension MarketPresenter {
             if compact {
                 blocks.append(rangeActionBar(selected: range, locale: loc, id: "market-popover-range"))
             } else {
-                panel["title"] = loc.t("自选行情","Watchlist")
                 panel["choices"] = rangeActionBar(selected: range, locale: loc, id: "ranges")["items"]
             }
             let failures = symbols.filter { missed.contains($0.id) }

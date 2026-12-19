@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.google-translate",
   "name": "谷歌翻译",
   "nameEn": "Google Translate",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "minHostVersion": "3.4.0",
   "category": "受控网页",
   "categoryEn": "Isolated web app",
@@ -47,7 +47,7 @@
       "https://translate.google.com.hk"
     ],
     "popoverWidth": 380,
-    "popoverHeight": 356,
+    "popoverHeight": 367,
     "userAgent": "desktop",
     "showsToolbar": false,
     "allowPin": false,

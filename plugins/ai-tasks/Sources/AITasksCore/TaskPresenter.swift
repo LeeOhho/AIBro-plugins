@@ -104,7 +104,7 @@ struct TaskRenderFingerprint: Equatable, Sendable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.5.2"
+    static let pluginVersion = "1.6.0"
 
     private static let shortToolCodes: [String: String] = [
         "AntiGravity": "AG",
@@ -1019,7 +1019,8 @@ extension TaskPresenter {
             let target = selection == kind ? TaskFilter.all : kind
             var counter: [String: Any] = [
                 "id": kind.rawValue, "title": label, "systemImage": symbol, "value": String(matching.count),
-                "tone": kind == .attention && !matching.isEmpty ? "warning" : "neutral", "selected": selection == kind,
+                "tone": matching.isEmpty ? "neutral" : (kind == .attention ? "warning" : (kind == .running ? "success" : "neutral")),
+                "selected": selection == kind,
             ]
             if !matching.isEmpty {
                 counter["action"] = ["id": prefix + target.rawValue, "title": target == .all ? t("全部", "All") : label, "style": "quiet"]
@@ -1035,11 +1036,12 @@ extension TaskPresenter {
                     "title": String(name.prefix(110)), "status": status, "value": duration(task.elapsedSeconds),
                     "tone": phase == .running ? "success" : (phase == .done ? "neutral" : badgeTone(phase)),
                 ]
-                if name != task.toolName { item["subtitle"] = task.toolName }
                 if phase == .attention {
                     item["detail"] = t("在 \(task.toolName) 确认", "Confirm in \(task.toolName)")
                 } else if phase == .failed {
                     item["detail"] = t("在 \(task.toolName) 查看出错原因", "Check \(task.toolName) for the error")
+                } else if name != task.toolName {
+                    item["subtitle"] = task.toolName
                 }
                 if !mini { item["samples"] = snapshot.activity[task.id] }
                 rows.append(item)

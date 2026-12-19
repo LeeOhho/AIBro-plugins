@@ -41,7 +41,7 @@ public struct MonitorOptions: Sendable, Equatable {
 public enum MacMonitorPresenter {
     public static let pluginID = "com.aibro.plugin.mac-monitor"
     public static let pluginName = "AI 环境"
-    public static let pluginVersion = "2.7.3"
+    public static let pluginVersion = "2.8.0"
 
     internal static func formatISO8601(_ date: Date) -> String {
         date.formatted(.iso8601)
@@ -195,6 +195,14 @@ public enum MacMonitorPresenter {
     /// Maps top app/process names to crisp monochrome SF Symbols (macOS 14+ built-in symbols only).
     public static func processSymbol(for appName: String) -> String {
         let lower = appName.lowercased()
+        // Exact names precede "code" and system-process fallbacks.
+        switch lower {
+        case "windowserver": return "display"
+        case "xcode": return "chevron.left.forwardslash.chevron.right"
+        case "codex": return "terminal"
+        case "finder": return "folder"
+        default: break
+        }
         if lower.contains("cursor") || lower.contains("antigravity") || lower.contains("windsurf")
             || lower.contains("zed") || lower.contains("xcode") || lower.contains("code")
             || lower.contains("idea") || lower.contains("pycharm") || lower.contains("webstorm")

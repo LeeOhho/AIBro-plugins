@@ -6,7 +6,7 @@
 
 AI Bro 自 `v2.2.0` 起将视觉主题彻底插件化：
 
-- **内置保底基线（不可卸载）**：基座永久内置 **3 套** Direction A 精密工业默认主题——`com.aibro.theme.warm-light`（暖白）、`com.aibro.theme.warm-dark`（暖炭）、`com.aibro.theme.pure-light`（纯白），保证零网络、冷启动或误删主题目录时永不失效。
+- **内置保底基线（不可卸载）**：基座永久内置 **3 套** 原生主题，新安装默认纯白，包括——`com.aibro.theme.warm-light`（暖白）、`com.aibro.theme.warm-dark`（暖炭）、`com.aibro.theme.pure-light`（纯白），保证零网络、冷启动或误删主题目录时永不失效。
 - **深度声明式换肤（零可执行代码）**：已安装与市场主题包可完整覆盖语义配色、表面材质（哑光 / macOS 原生 `NSVisualEffectView` 毛玻璃 / 轻颗粒 / 本地纹理图）、字体族、圆角与阴影，并自动同步驱动主窗口、菜单栏弹层、所有声明式插件与 `webApp` 沙箱网页微应用（通过实时注入 `--aibro-*` CSS 变量）。
 - **严禁代码执行**：主题包只允许声明式 JSON（`theme.json`）与静态纹理图片（`.png` / `.jpg` / `.jpeg` / `.webp`），严禁包含任何脚本、二进制、符号链接或路径穿越条目。
 - **体积与对比度门禁**：

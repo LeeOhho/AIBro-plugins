@@ -407,13 +407,10 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 		n := min(12, len(cards))
 		if mini {
 			layoutPopoverCards(cards[:n])
-		} else if n == 4 {
-			// Two equal pairs keep related windows together instead of a 3+1 grid.
-			n = 2
 		}
 		title := ""
-		if !mini && i == 0 {
-			title = tr(en, "周期额度", "Periodic quotas")
+		if i == 0 {
+			title = tr(en, "剩余额度", "Remaining quota")
 		}
 		doc.Blocks = append(doc.Blocks, UIBlock{Type: "metrics", ID: fmt.Sprintf("periods-%d", i), Title: title, Style: "bento", Items: cards[:n]})
 		cards = cards[n:]

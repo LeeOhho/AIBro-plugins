@@ -271,6 +271,9 @@ func TestSimpleSubscriptionDocuments(t *testing.T) {
 			if len(page.Blocks) != 2 || page.Blocks[0].Type != "metrics" || page.Blocks[1].ID != "balances-0" {
 				t.Fatal("expected periods and balances")
 			}
+			if page.Blocks[0].Title != tr(en, "剩余额度", "Remaining quota") {
+				t.Fatalf("missing remaining quota heading, mini=%v en=%v", mini, en)
+			}
 			cards := subscriptionCards(page)
 			if len(cards) != 3 || cards[0].Label != "Factory" {
 				t.Fatal("expected one Factory, Codex and openkodo")

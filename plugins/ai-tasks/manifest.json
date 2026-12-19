@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-tasks",
   "name": "AI 任务",
   "nameEn": "AI Tasks",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "minHostVersion": "1.3.1",
   "category": "本机状态",
   "categoryEn": "Local activity",

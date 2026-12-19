@@ -123,7 +123,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.6.4"
+    public static let pluginVersion = "1.7.0"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -829,17 +829,17 @@ public enum UsageDeclarativePresenter {
 
     // MARK: - Period controls
 
-    private static func menuPeriods(_ summary: UsageDashboardSummary, locale: String) -> [String: Any] {
-        let periods: [(UsageDashboardWindow, String, String)] = [
-            (.hours24, "menu.today", t("今天", "Today", locale: locale)),
-            (.days7, "menu.7d", t("7 天", "7 days", locale: locale)),
-            (.days30, "menu.30d", t("30 天", "30 days", locale: locale)),
-            (.days90, "menu.90d", t("90 天", "90 days", locale: locale)),
-            (.allTime, "menu.all", t("全部", "All time", locale: locale))
+    private static func menuPeriods(_ summary: UsageDashboardSummary, locale: String, linked: Bool = false) -> [String: Any] {
+        let periods: [(UsageDashboardWindow, String)] = [
+            (.hours24, t("今天", "Today", locale: locale)),
+            (.days7, t("7 天", "7 days", locale: locale)),
+            (.days30, t("30 天", "30 days", locale: locale)),
+            (.days90, t("90 天", "90 days", locale: locale)),
+            (.allTime, t("全部", "All time", locale: locale))
         ]
         let historical = summary.probe?.hourly == true && summary.trendBuckets.first?.start != summary.probe?.calendar.startOfDay(for: summary.generatedAt)
-        let items = periods.map { window, id, label in
-            ["id": id, "title": label, "style": !historical && summary.window == window ? "primary" : "quiet"]
+        let items = periods.map { window, label in
+            ["id": linked ? window.probeActionID : window.menuActionID, "title": label, "style": !historical && summary.window == window ? "primary" : "quiet"]
         }
         return ["type": "actions", "id": "pop-window-actions", "items": items]
     }
@@ -1412,7 +1412,9 @@ public enum UsageDeclarativePresenter {
     ) -> [String: Any] {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
-        if let probe = summary.probe { return timeline(probe, summary, locale, compact: false) }
+        if let probe = summary.probe {
+            return timeline(probe, summary, locale, compact: false, hierarchy: capabilities.supportsCompactHierarchy)
+        }
         var effectiveCaps = capabilities
         effectiveCaps.supportsBarsBlock = supportsBarsBlock && capabilities.supportsBarsBlock
 
@@ -1455,19 +1457,19 @@ public enum UsageDeclarativePresenter {
 
     private static func timeline(
         _ probe: UsageProbeData, _ summary: UsageDashboardSummary,
-        _ locale: String, compact: Bool, hierarchy: Bool = false
+        _ locale: String, compact: Bool, hierarchy: Bool
     ) -> [String: Any] {
         var blocks: [[String: Any]] = []
-        if compact { blocks.append(menuPeriods(summary, locale: locale)) }
+        if compact { blocks.append(menuPeriods(summary, locale: locale, linked: hierarchy)) }
         // Source health spans all history. It cannot qualify a particular time range.
         if summary.totalTokens.total == 0 && !summary.pendingSources.isEmpty {
             blocks.append(["type": "callout", "id": "loading", "tone": "neutral", "message": "",
                            "title": t("正在读取用量…", "Reading usage…", locale: locale)])
         }
         var payload = probe.payload(summary, locale: locale)
-        if compact && hierarchy {
+        if hierarchy {
             payload["compactHierarchy"] = true
-            payload["breakdownTitle"] = t("AGENT / 模型", "AGENT / MODEL", locale: locale)
+            if compact { payload["breakdownTitle"] = t("AGENT / 模型", "AGENT / MODEL", locale: locale) }
         }
         blocks.append(["type": "linkedProbe", "id": "usage-timeline", "probe": payload])
         var document: [String: Any] = ["title": t("AI 用量", "AI Usage", locale: locale), "blocks": blocks]
@@ -2137,4 +2139,9 @@ public enum UsageDeclarativePresenter {
             return card
         }
     }
+}
+
+extension UsageDashboardWindow {
+    var probeActionID: String { self == .hours24 ? "probe.day" : "window.\(rawValue)" }
+    fileprivate var menuActionID: String { self == .hours24 ? "menu.today" : "menu.\(rawValue)" }
 }

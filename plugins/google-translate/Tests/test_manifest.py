@@ -40,6 +40,7 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(MANIFEST["capabilities"], ["ui.webView"])
         self.assertEqual([p["kind"] for p in MANIFEST["permissions"]], ["ui.webView"])
         self.assertEqual(WEB["popoverWidth"], 380)
+        self.assertEqual(WEB["popoverHeight"], 367)
 
     def test_css_is_current(self):
         subprocess.run([sys.executable, str(ROOT / "scripts/sync_css.py"), "--check"], check=True)

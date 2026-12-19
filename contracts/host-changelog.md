@@ -35,12 +35,20 @@
 | 事件型插件动态浮起、通知/顶栏直达、空闲隐身与受控聚焦 | `host.surface.promote` / `host.notify.route` / `host.menubar.hideWhenIdle` / `host.app.activate`（权限 `system.appFocus`）+ `PluginMenuBarPayload.activityLevel` / `hideWhenIdle` + `host.notify.target` | `v3.1.0` | 协议仍为 v1；旧宿主忽略新增可选字段，未广播 `host.app.activate` 时不得调用聚焦 RPC |
 | 权限全量收归基座、`ui.linkedProbe` 区间总览态与声明式图表渲染精修 | `host.permissions`（`host.permissions.status` / `request`）、`host.keychain.importOnce`（`system.keychainImport`）、`host.privilegedHelper`（`system.privilegedHelper`）、`PluginUILinkedProbe.initialSelectionMode`（`"range" \| "point"`） | `v3.2.0` | 协议仍为 v1；插件禁止直连 macOS 钥匙串/管理员提权；旧宿主忽略 `initialSelectionMode` 按单点态展示 |
 | 权限中心统一托管钥匙串一键同步、`plugin.vaultUpdated`、Wi-Fi 实时同步与 App 管理引导 | `host.keychain.managedInSettings`、`plugin.vaultUpdated`、`host.permissions.status`（`managedInSettings` / `profiles`）、`host.keychain.importOnce`（`profile: "all"` / `profiles`） | `v3.2.1` | 协议仍为 v1，零破坏性变更；旧插件可继续使用原有单项 RPC，新插件可直接移除导入按钮并监听 `plugin.vaultUpdated` |
+| 紧凑三列读数 | `ui.instrument.threeColumns` | `v3.5.0` | 未声明时沿用列表或原四列 |
 | 弹层两级构成 | `ui.linkedProbe.compactHierarchy` | `v3.4.2` | 省略 `compactHierarchy`，保留两维选择器 |
 | 读数卡双项切换 | `ui.metric.tabs` | `v3.4.1` | 缺少该能力时沿用查看对象选择器 |
 | 进程内动态定时、到期唤醒与独立预热 | `host.schedule.live`、`plugin.scheduleTick` | `v3.3.1` | 协议 v1，按能力协商，缺省保留原计时器 |
 | 非阻塞通知权限申请与插件管理详情页去噪 | 基座通知横幅非阻塞调度与插件详情页移除底层工程字段 | `v3.2.2` | 协议仍为 v1，零破坏性变更，所有插件零改动受益 |
 
 ---
+
+## v3.5.0（2026-12-19）
+
+- 可选 `form.destructiveSubmit` 仅适用于有影响说明的无字段确认。宿主以警示色标明执行按钮，无默认回车提交。旧宿主忽略样式提示，仍显示原确认单。
+- 可选 `ui.instrument.threeColumns` 允许 `rows` 的 `columnTitles` 带三项，分别展示对象与两项读数。保留四列对账表，旧宿主仅发送原有列表。
+- 现有 `ui.linkedProbe.compactHierarchy` 声明同时适用于主窗和弹层。两处直接展开两级，按组合定位峰值。未声明时保留原协议行为。
+- 内置主题、导航、表面、周期额度与设备读数由基座统一呈现。旧文档的周期、进度和每日工时沿用原始数据。无新增权限、RPC 或存储。
 
 ## v3.4.5（2026-12-19）
 

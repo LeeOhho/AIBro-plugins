@@ -283,7 +283,8 @@ final class MockCollector: TelemetryCollecting, @unchecked Sendable {
     }
 }
 
-func makeFixtureSnapshot(now: Date = .now, runtimes: [LocalAIRuntimeSnapshot] = []) -> MacSystemSnapshot {
+func makeFixtureSnapshot(now: Date = .now, runtimes: [LocalAIRuntimeSnapshot] = [],
+                         processes: [ProcessSnapshot]? = nil, history: TelemetryHistorySnapshot? = nil) -> MacSystemSnapshot {
     MacSystemSnapshot(
         timestamp: now,
         hardware: HardwareSnapshot(modelName: "Mac mini", chipName: "Apple M6", osVersion: "macOS 27.0.1", refreshRateHz: 120, uptimeSeconds: 90_000),
@@ -338,14 +339,14 @@ func makeFixtureSnapshot(now: Date = .now, runtimes: [LocalAIRuntimeSnapshot] = 
         bluetoothDevices: [
             BluetoothDeviceSnapshot(name: "Mi DMMS2", typeLabel: "鼠标", batteryPercent: 82, batteryDetail: nil, rssi: -55),
         ],
-        topProcesses: [
+        topProcesses: processes ?? [
             ProcessSnapshot(pid: 101, ppid: 1, state: "S", name: "WindowServer", cpuPercent: 18.2, memoryPercent: 3.1, rssBytes: 536_870_912),
         ],
         processCollectedAt: now,
         processAlerts: [],
         zombieCount: 0,
         zombieParents: [],
-        history: TelemetryHistorySnapshot(
+        history: history ?? TelemetryHistorySnapshot(
             netRx: [0.10, 0.45, 0.80, 0.62],
             netTx: [0.05, 0.12, 0.18, 0.14],
             cpu: [0.15, 0.20, 0.30, 0.24],
@@ -538,7 +539,8 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.7.3")
+    #expect(obj["version"] as? String == "2.8.0")
+    #expect(obj["version"] as? String == MacMonitorPresenter.pluginVersion)
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")

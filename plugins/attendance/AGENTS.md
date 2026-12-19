@@ -8,6 +8,7 @@
 - 权限 `system.privilegedHelper` 常规切换受限时由基座按需处理已授权动作。
 - 权限 `host.notifications` 断网前由基座提醒，给用户干预机会。
 - 选项 `disconnectAlert` 默认 `"warnAndNotify"` 让计划断网前有机会延后。
+- 回归 `calendarIsSundayFirstAndKeysDoNotRecoverPausedCounts` 当日四项读数同源。格内时长使用已记录或正在计时的实际工时，不把亮屏、缺卡或未来日期当成已工作。分时敲击紧随当日读数。键盘页只从实测分时值标峰值，跨日、刚启动或只有日累计时不得补造柱子。
 - 回归 `directFillActions` 日历、菜单栏和月报按当前月份显示补卡数，双语入口直接执行并提供撤销。
 - 回归 `attendanceChangesFailClosed` 写入失败保留原记录，撤销不能覆盖后续人工修改。
 - 回归 `oneClickAutoFillAndUndo` 跳过周末、已有手工记录和不可补的日期，撤销仅回退本次补卡。
@@ -26,3 +27,4 @@
 - 回归 `wifiCommandDrainsLongOutputAndStopsOnTimeoutOrOverflow` 同时排空命令输出与错误，限时限量。部分读数不能作为电源状态。测试仅用无副作用的替身命令。
 
 - 打包回归 `scripts/lib/verify_runtime.py` 验证未知及缺失的操作标识返回 `-32602`。无效操作不能被当作打卡或日程已保存。
+- 近期考勤只给已结算的行使用绿色勾。未打卡和缺卡保持各自状态，避免将记录误读成已结算。
