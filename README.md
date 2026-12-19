@@ -6,23 +6,34 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。七
 
 [AI 订阅开发手册](docs/ai-subscriptions.md) 按服务列出套餐、额度单位、重置规则、接口字段、显示取舍与回归案例。
 
-## AI Bro 3.5.0 适配说明
+## 官方插件列表
 
-主窗和菜单栏的 AI 用量都按工具展开模型。AI 订阅逐行显示周期额度，工作助手的日历直接显示每天的工时。AI 环境对齐设备读数，清理缓存须明确点击确认。其余插件调整见 [变更记录](CHANGELOG.md)。可安装的版本以[官方目录](registry.json)为准。
+### AI Bro 3.5.0 配套版本
 
-## AI Bro 3.4.5 适配说明
+建议搭配 [AI Bro 3.5.0](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.5.0) 使用。打开「插件管理」，点插件旁的「安装」或「更新」。
+
+[官方目录](registry.json)包含以下八个插件，ID 前缀为 `com.aibro.plugin.`。各版改动见[变更记录](CHANGELOG.md)。
+
+| 插件 | ID 后缀 | 版本 | 最低基座版本 | 功能与改进 |
+| --- | --- | --- | --- | --- |
+| AI 用量 | `local-usage` | [1.7.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/local-usage-v1.7.0) | 2.2.0 | 按工具展开模型，点击主窗中的条目定位用量高峰。 |
+| AI 订阅 | `ai-subscriptions` | [1.16.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-subscriptions-v1.16.0) | 2.2.0 | 按服务排列剩余额度，直接比较各个周期。 |
+| AI 环境 | `mac-monitor` | [2.8.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/mac-monitor-v2.8.0) | 1.1.0 | 用数字和小环查看内存与磁盘，按列比较高占用应用。 |
+| AI 任务 | `ai-tasks` | [1.6.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-tasks-v1.6.0) | 1.3.1 | 在任务下方直接查看待确认或出错时的处理位置。 |
+| 工作助手 | `attendance` | [2.8.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/attendance-v2.8.0) | 3.4.0 | 在菜单栏查看今日敲击和亮屏时间，在主窗逐日查看工时。 |
+| 投资趋势 | `market-trends` | [1.4.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.4.0) | 3.4.0 | 自选行情区分报价时间和休市状态，光标沿用涨跌配色。 |
+| 谷歌翻译 | `google-translate` | [1.6.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.6.1) | 3.4.0 | 在菜单栏查看原文和译文，点「发送至 Google」才送译。 |
+| 自定义触发 | `custom-triggers` | [1.5.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.5.0) | 3.4.0 | 区分执行成功、失败和暂无记录，保留运行确认与停止操作。 |
+
+## 历史版本
+
+### AI Bro 3.4.5 配套版本
+
+[AI Bro 3.4.5 更新说明](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.5)
 
 - 在 AI 订阅的「添加服务」中点击「从本机导入」，先离线查找和去重。点某一行的「导入」才查询所选服务，其他候选不会发送。
 - AI 用量在菜单栏按工具列出模型，切换时段后忽略上一次请求的结果。工作助手在保存失败时恢复原记录，定时切换 Wi-Fi 后核对实际状态。
 - 安装或更新后，插件使用与侧栏相同的顺序。早期基座按已有能力显示，仍可手动添加服务。
-
-## 官方插件列表
-
-### AI Bro 3.4.5 配套版本
-
-AI Bro 会在后台检查更新。也可以[下载 AI Bro 3.4.5](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.5)。已安装的插件有新版时，在「插件管理」点「更新」。
-
-[官方目录](registry.json)包含以下八个插件，ID 前缀为 `com.aibro.plugin.`。本次更新七个原生插件，谷歌翻译继续使用 1.6.0。
 
 | 插件 | ID 后缀 | 版本 | 最低基座版本 | 功能与改进 |
 | --- | --- | --- | --- | --- |
@@ -34,8 +45,6 @@ AI Bro 会在后台检查更新。也可以[下载 AI Bro 3.4.5](https://github.
 | 投资趋势 | `market-trends` | [1.3.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.3.2) | 3.4.0 | 查看分时、5 日和 30 日走势。修复旧报价覆盖新数据、移除后标的再次出现的问题 |
 | 谷歌翻译 | `google-translate` | [1.6.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.6.0) | 3.4.0 | 选择方向，点击发送后才访问目标网页 |
 | 自定义触发 | `custom-triggers` | [1.4.3](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.4.3) | 3.4.0 | 查看最近一次触发的时间和结果。避免重复执行，显示前过滤敏感输出 |
-
-## 历史版本
 
 ### AI Bro 3.4.3 配套版本
 
