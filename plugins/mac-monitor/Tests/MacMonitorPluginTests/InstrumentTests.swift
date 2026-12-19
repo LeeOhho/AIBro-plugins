@@ -14,7 +14,19 @@ func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
         loadedModels: [.init(name: "Qwen 3 · 8B", sizeBytes: 5_200_000_000, vramBytes: 3_100_000_000)],
         supportsModelUnload: true
     )
-    let snap = makeFixtureSnapshot(runtimes: [runtime])
+    let samples = TelemetryHistorySnapshot(
+        netRx: [0.11,0.15,0.17,0.36,0.27,0.25,0.24,0.19,0.22,0.24,0.65,0.80,0.42,0.37,0.46,0.62],
+        netTx: [0.03,0.06,0.04,0.12,0.10,0.13,0.12,0.08,0.10,0.11,0.17,0.14,0.10,0.12,0.11,0.14],
+        cpu: [0.13,0.16,0.24,0.19,0.17,0.26,0.47,0.31,0.24,0.18,0.25,0.21,0.17,0.19,0.31,0.24],
+        gpu: [0.05,0.07,0.09,0.08,0.14,0.11,0.07,0.08,0.08,0.09,0.07,0.10,0.12,0.13,0.10,0.08],
+        diskRead:[0.20,0.65,0.40,0.30],diskWrite:[0.05,0.15,0.10,0.08],powerWatts:[0.18,0.22,0.20,0.19])
+    let apps = [("WindowServer",512,18.2),("Google Chrome",1249,12.7),("Xcode",986,6.1),
+                ("Codex",724,4.2),("Finder",146,1.5),("Mail",51,0.8)]
+    let processes = apps.enumerated().map { index, app in
+        ProcessSnapshot(pid:Int32(101+index),ppid:1,state:"S",name:app.0,cpuPercent:app.2,
+                        memoryPercent:Double(app.1)/163.84,rssBytes:UInt64(app.1)*1_048_576)
+    }
+    let snap = makeFixtureSnapshot(runtimes:[runtime], processes:processes, history:samples)
     let versions = [("Codex CLI", "0.128.0"), ("Claude Code", "2.1.8"), ("Node.js", "24.0.0"), ("Python", "3.13.7"), ("Homebrew", "5.0.2")]
     var tools = versions.map {
         EnvironmentSoftwareItem(id: $0.0.lowercased().replacingOccurrences(of: " ", with: "-"), name: $0.0, kind: .cli, sourceLabel: "CLI", installedVersion: $0.1)
@@ -48,8 +60,8 @@ func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
     }
     let storage = AIStorageGovernanceUIState(items: cleanable, lastScannedAt: .now, ignoredCount: 2)
     let caps = HostUICapabilities.from(
-        hostCapabilities: ["ui.instrument", "ui.form", "ui.bars", "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.mirrorTrace", "ui.activityState"],
-        hostVersion: "3.0.4"
+        hostCapabilities: ["ui.instrument", "ui.form", "ui.bars", "ui.chartStyles", "ui.chartRawScale", "ui.composition", "ui.mirrorTrace", "ui.activityState", "ui.instrument.threeColumns"],
+        hostVersion: "3.5.0"
     )
     #expect(caps.supportsInstruments)
     #expect(!HostUICapabilities.from(hostCapabilities: [], hostVersion: "3.0.1").supportsInstruments)
@@ -86,17 +98,42 @@ func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
                     #expect(meters.allSatisfy { ($0["detail"] as? String)?.isEmpty == false })
                     #expect(meters.count == 6)
                     let expectedIDs = compact ? ["pm-cpu","pm-gpu","pm-mem","pm-disk","pm-net","pm-power"]
-                        : ["m-net","m-cpu","m-gpu","m-mem","m-disk","m-power"]
+                        : ["m-cpu","m-gpu","m-mem","m-disk","m-net","m-power"]
                     #expect(meters.compactMap { $0["id"] as? String } == expectedIDs)
+                    for index in [2, 3] {
+                        let visual = try #require(meters[index]["visual"] as? Wire)
+                        #expect(visual["form"] as? String == "ring")
+                        #expect(meters[index]["progress"] != nil)
+                    }
+                    #expect(meters[2]["badge"] != nil)
+                    #expect(meters[5]["progress"] == nil)
                     if compact {
                         let expected = ["env-pop-tabs","machine","pop-metrics"] + (snap.topProcesses.isEmpty ? [] : ["pop-processes"])
                         #expect(ids == expected)
-                        let rows = blocks.first { $0["id"] as? String == "pop-processes" }?["rows"] as? [Wire] ?? []
-                        #expect(rows.compactMap { $0["title"] as? String } == snap.topProcesses.prefix(5).map(\.name))
-                        #expect(rows.allSatisfy { $0["value"] != nil && $0["secondaryValue"] != nil && $0["action"] == nil })
                     } else {
                         #expect(ids.contains("page-memory-composition"))
                         #expect(ids.contains("page-processes") == !snap.topProcesses.isEmpty)
+                    }
+                    if !snap.topProcesses.isEmpty {
+                        let key = compact ? "pop-processes" : "page-processes"
+                        let table = try #require(blocks.first { $0["id"] as? String == key }?["panel"] as? Wire)
+                        #expect(table["columnTitles"] as? [String] == [locale.text("高占用应用","Top Apps"), locale.text("内存","Memory"), "CPU"])
+                        let rows = try items(key)
+                        #expect(rows.count == 5)
+                        #expect(rows.compactMap { $0["systemImage"] as? String } ==
+                            ["display","globe","chevron.left.forwardslash.chevron.right","terminal","folder"])
+                        #expect(rows.compactMap { $0["title"] as? String } == snap.topProcesses.prefix(5).map(\.name))
+                        #expect(rows.allSatisfy { $0["value"] != nil && $0["status"] != nil && $0["action"] == nil })
+                        let old = HostUICapabilities.from(hostCapabilities: ["ui.instrument","ui.chartStyles"], hostVersion: "3.4.5")
+                        let legacy = compact
+                            ? MacMonitorPresenter.popoverDocument(snapshot:snap,options:MonitorOptions(),locale:locale,
+                                updates:updates,hostCapabilities:old,environmentPage:page,aiStorage:storage)
+                            : MacMonitorPresenter.pageDocument(snapshot:snap,options:MonitorOptions(),hostCapabilities:old,
+                                locale:locale,updates:updates,aiStorage:storage,environmentPage:page)
+                        let legacyBlocks = try #require(legacy["blocks"] as? [Wire])
+                        let list = try #require(legacyBlocks.first { $0["id"] as? String == key }?["rows"] as? [Wire])
+                        #expect(list.compactMap { $0["title"] as? String } == snap.topProcesses.prefix(5).map(\.name))
+                        #expect(list.allSatisfy { $0["value"] != nil && $0["secondaryValue"] != nil && $0["action"] == nil })
                     }
                 } else if page == .tools {
                     let rows = try items("tools")
@@ -105,6 +142,8 @@ func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
                     let updates = try #require(rows[0]["actions"] as? [Wire])
                     #expect(updates.count == 1)
                     #expect(updates[0]["id"] as? String == "update-item")
+                    #expect(updates[0]["style"] as? String == "primary")
+                    #expect(rows.compactMap { $0["systemImage"] as? String } == ["sun.max.fill","terminal","cube","curlybraces","chevron.left.forwardslash.chevron.right"])
                     #expect(updates[0]["payload"] as? String == "claude-code")
                     #expect(rows[1]["actions"] == nil)
                     let models = try items("models")
@@ -115,13 +154,24 @@ func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
                     try capture("env-release"+suffix,form)
                 } else {
                     let volumes = try items("volumes")
-                    #expect(volumes.first?["value"] as? String == "\(MacMonitorPresenter.formatDiskBytes(snap.disks[0].usedBytes)) / \(MacMonitorPresenter.formatDiskBytes(snap.disks[0].totalBytes))")
+                    let volume = try #require(volumes.first)
+                    let disk = snap.disks[0]
+                    let free = MacMonitorPresenter.formatDiskBytes(disk.availableBytes)
+                    let used = MacMonitorPresenter.formatDiskBytes(disk.usedBytes)
+                    let total = MacMonitorPresenter.formatDiskBytes(disk.totalBytes)
+                    #expect(volume["value"] as? String == locale.text("\(free) 可用", "\(free) free"))
+                    #expect(volume["subtitle"] as? String == locale.text("\(used) 已用", "\(used) used"))
+                    #expect(volume["badge"] as? String == locale.text("共 \(total)", "Total \(total)"))
+                    #expect(volume["progress"] as? NSDecimalNumber == TelemetryAlgorithms.quantizeNumberForJSON(disk.usedFraction, decimals:3))
                     let caches = try items("build-caches")
                     #expect(caches.count == cleanable.count)
+                    #expect(caches.first?["detail"] as? String == MacMonitorPresenter.formatDiskBytes(cleanable[0].bytes))
+                    #expect(caches.first?["subtitle"] == nil)
                     let action = try #require((caches.first?["actions"] as? [Wire])?.first)
                     #expect(action["id"] as? String == "clean-build-cache")
                     let form = try #require(action["form"] as? Wire)
                     #expect((form["fields"] as? [Wire])?.isEmpty == true)
+                    #expect(form["destructiveSubmit"] as? Bool == true)
                     #expect((form["title"] as? String)?.contains("Codex") == true)
                     #expect((form["subtitle"] as? String)?.contains(MacMonitorPresenter.formatDiskBytes(cleanable[0].bytes)) == true)
                     try capture("env-clean"+suffix,form)

@@ -153,8 +153,7 @@ struct UsageProbeData: Sendable {
             case .allTime: text = english ? "All" : "全部"
             default: text = english ? "\(days)d" : "\(days) 天"
             }
-            return ["id": window == .hours24 ? "probe.day" : "window.\(window.rawValue)",
-                    "title": text, "selected": window == summary.window]
+            return ["id": window.probeActionID, "title": text, "selected": window == summary.window]
         }
         let scale: String = switch summary.trendUnit {
         case .weekOfYear: english ? "Week" : "周"

@@ -36,10 +36,14 @@ import Testing
             let panel = try #require(blocks.first { $0["id"] as? String == "market-series" }?["panel"] as? [String: Any])
             let rows = try #require(panel["items"] as? [[String: Any]])
             #expect(rows.count == state.visibleCharts.count)
+            #expect(panel["title"] as? String == loc.t("自选行情", "Watchlist"))
+            #expect(rows.first?["detail"] as? String == "15:59")
+            #expect(rows.first?["tone"] as? String == "critical")
             let points = try #require(rows.first?["points"] as? [[String: Any]])
             #expect(points.count == limit)
             #expect(points.first?["label"] as? String == "09:30")
             #expect(points.last?["label"] as? String == "15:59")
+            #expect(points.last?["tone"] as? String == "critical")
             try capture(name+suffix, doc)
         }
         let blocks = try #require(page["blocks"] as? [[String:Any]])
@@ -155,4 +159,13 @@ func closedMarketsDoNotOversleepOpening() throws {
     try capture("market-empty",page)
     #expect(restored.updateCharts(next, replacing:[]))
     #expect(restored.state.visibleCharts.map(\.id) == next)
+}
+
+@Test func priceDirectionNeverUsesTheInterfaceAccent() {
+    for convention in [PriceColorConvention.redUp, .greenUp] {
+        #expect(MarketPresenter.semanticTone(changePercent: nil, convention: convention) == "neutral")
+        #expect(MarketPresenter.semanticTone(changePercent: 0, convention: convention) == "neutral")
+        #expect(MarketPresenter.semanticTone(changePercent: 0.4, convention: convention) == (convention == .redUp ? "critical" : "success"))
+        #expect(MarketPresenter.semanticTone(changePercent: -1, convention: convention) == (convention == .redUp ? "success" : "critical"))
+    }
 }

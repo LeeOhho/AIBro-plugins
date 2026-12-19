@@ -173,7 +173,13 @@ func TestPushDeduplicationAndScanPageOnlyCoalescing(t *testing.T) {
 	ctx := context.Background()
 	host := newFakeHost()
 	eng := NewEngine(host, nil, nil)
-	eng.EnsureLoaded(ctx)
+	// EnsureLoaded returns as soon as state is ready. Finish the independent
+	// startup push before measuring which surfaces a scan invalidates.
+	eng.loadInitialState(ctx)
+	defer eng.Stop()
+	if !eng.loadedFlag.Load() {
+		t.Fatal("initial state was not loaded")
+	}
 
 	// Identical consecutive pushLiveUpdates calls must push MenuBar and Badge only ONCE.
 	eng.pushLiveUpdates()
@@ -232,7 +238,6 @@ func TestPushDeduplicationAndScanPageOnlyCoalescing(t *testing.T) {
 			t.Fatalf("expected scan probe progress to invalidate page only, got %q", tgt)
 		}
 	}
-	eng.Stop()
 }
 
 func TestActivityStateEmittedWhenSupportedAndOmittedOnOlderHosts(t *testing.T) {

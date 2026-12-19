@@ -4,7 +4,7 @@
 
 - 权限 `process.aiSessions` 识别相关进程与会话的必要元数据，避免读取无关输入。
 - 回归 `menuAndPanelUseSameTaskNames` 菜单栏和主窗对同一任务用同一名称。
-- 回归 `sessionInstrumentsRespectSelectionAndLifetime` 切换与结束后不沿用旧会话读数。
+- 回归 `sessionInstrumentsRespectSelectionAndLifetime` 切换与结束后不沿用旧会话读数。待确认和错误信息已带工具名，只展示一行可执行提示。状态样本沿用同一会话，弹层不添加波形。
 - 回归 `backgroundAttentionBadgeFollowsSessionWithoutPageRefresh` 需要关注时直接更新菜单栏。
 
 - 回归 `taskMetadataExcludesPayloadsAndInvalidClocks` 先筛候选，识别只保留必要标志。不得缓存命令行、提示词或完整路径；拒绝格式损坏和溢出的时长。

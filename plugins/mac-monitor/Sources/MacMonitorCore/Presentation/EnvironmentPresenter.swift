@@ -58,14 +58,18 @@ extension MacMonitorPresenter {
 
     private static func systemBlocks(_ ctx: EnvironmentRenderContext) -> [Wire] {
         let t = ctx.locale.text, snap = ctx.snapshot
-        let summary = [snap.hardware.chipName,
+        let facts = [snap.hardware.chipName,
                        snap.memory.totalBytes > 0 ? formatBytes(snap.memory.totalBytes) : "",
                        snap.hardware.osVersion,
                        snap.hardware.uptimeSeconds > 0
                            ? t("已运行 ", "Up ") + localizedUptime(snap.hardware.uptimeSeconds, ctx.locale) : ""]
-            .filter { !$0.isEmpty }.joined(separator: " · ")
-        let composition = ctx.capabilities.supportsComposition && !ctx.compact
+            .filter { !$0.isEmpty }
+        var composition = ctx.capabilities.supportsComposition && !ctx.compact
             ? memoryCompositionBlock(snapshot:snap, locale:ctx.locale) : nil
+        if composition != nil {
+            composition?["totalText"] = formatBytes(snap.memory.totalBytes)
+            composition?["title"] = t("统一内存构成", "Memory")
+        }
         let cards = buildPrimaryTelemetryCards(snapshot:snap, caps:ctx.capabilities, locale:ctx.locale,
                                                hasMemoryComposition:composition != nil)
         var meters: [String:Wire] = [:]
@@ -77,6 +81,14 @@ extension MacMonitorPresenter {
         let cores = snap.cpu.logicalCores
         meters["m-cpu"]?["detail"] = t("\(cores) 核 · 负载 ", "\(cores) cores · Load ") + String(format:"%.2f",snap.cpu.load1)
         meters["m-mem"]?["detail"] = "\(formatBytes(snap.memory.usedBytes)) / \(formatBytes(snap.memory.totalBytes))"
+        if snap.memory.totalBytes > 0 {
+            let pressure = localizedPressure(snap.memory.pressureLevel, ctx.locale)
+            meters["m-mem"]?["badge"] = t("压力\(pressure)", pressure)
+        } else {
+            meters["m-mem"]?["value"] = "—"
+            meters["m-mem"]?["progress"] = nil
+            meters["m-mem"]?["detail"] = nil
+        }
         if let disk = snap.disks.first {
             meters["m-disk"]?["detail"] = t("共 ", "Total ") + formatDiskBytes(disk.totalBytes)
         }
@@ -87,34 +99,69 @@ extension MacMonitorPresenter {
             power["unit"] = reading.unit
         }
         let thermal = localizedThermal(snap.cpu.thermalState, ctx.locale)
-        let fan = snap.sensors.fans.first.map { t("风扇 ","Fan ") + "\($0.speedPercent)% · " } ?? ""
+        var thermalDetails = [t("温控", "Thermal ") + thermal]
         if let reading = snap.sensors.fans.first {
             power["badge"] = formatRPM(reading.actualRPM) + " RPM"
-            if reading.maxRPM > 0 {
-                power["progress"] = reading.speedFraction
-                power["visual"] = ["form":"segments", "segments":30] as Wire
-            }
+            let percent = reading.maxRPM > 0 ? " \(reading.speedPercent)%" : ""
+            thermalDetails.insert(t("风扇", "Fan") + percent, at: 0)
         }
-        power["detail"] = fan + t("温控", "Thermal ") + thermal
+        power["detail"] = thermalDetails.joined(separator: "\n")
         power["tone"] = snap.cpu.thermalState == .nominal ? "neutral" : snap.cpu.thermalState.tone
         meters["m-power"] = power
-        let keys = ctx.compact ? ["cpu","gpu","mem","disk","net","power"] : ["net","cpu","gpu","mem","disk","power"]
-        let items = keys.compactMap { key -> Wire? in
+        let sensors = [("cpu", "series1"), ("gpu", "series5"), ("mem", "series5"),
+                       ("disk", "series3"), ("net", "series2"), ("power", "series4")]
+        let items = sensors.compactMap { key, series -> Wire? in
             guard var card = meters["m-" + key] else { return nil }
+            var visual: Wire = ["series": series]
+            if key == "mem" || key == "disk" {
+                visual["form"] = card["progress"] == nil ? "readout" : "ring"
+                visual["dialStyle"] = "ring360"
+                visual["showTicks"] = false
+            } else if key == "power" {
+                visual["form"] = "readout"
+            } else {
+                visual["showGrid"] = false
+                if key == "net" { visual["secondarySeries"] = "series1" }
+            }
+            card["visual"] = visual
             if ctx.compact {
                 card["id"] = "pm-" + key
             }
             return card
         }
-        var blocks: [Wire] = summary.isEmpty ? [] : [note("machine",summary)]
+        var blocks: [Wire] = []
+        if let first = facts.first {
+            if ctx.capabilities.supportsThreeColumns {
+                var body: Wire = ["layout":"note", "title":first]
+                if !ctx.compact { body["systemImage"] = "laptopcomputer" }
+                if facts.count > 1 { body["subtitle"] = "·  " + facts.dropFirst().joined(separator: "  ·  ") }
+                blocks.append(["type":"instrument","id":"machine","panel":body])
+            } else {
+                blocks.append(note("machine", facts.joined(separator: " · ")))
+            }
+        }
         blocks.append(["type":"metrics","id":ctx.compact ? "pop-metrics" : "page-metrics", "style":"bento","items":items])
         if let composition { blocks.append(composition) }
-        let rows: [Wire] = snap.topProcesses.prefix(5).map { proc in
-            ["id":stableProcessRowID(prefix:"proc",proc:proc), "title":proc.name, "symbol":processSymbol(for:proc.name),
-             "secondaryValue":"CPU  " + String(format:"%.1f%%", proc.cpuPercent), "value":formatBytes(proc.rssBytes)]
-        }
-        if !rows.isEmpty {
-            blocks.append(["type":"list","layout":"compact","id":ctx.compact ? "pop-processes" : "page-processes","title":t("高占用应用","Top Apps"),"rows":rows])
+        let processes = snap.topProcesses.prefix(5)
+        if !processes.isEmpty {
+            let id = ctx.compact ? "pop-processes" : "page-processes"
+            let title = t("高占用应用", "Top Apps")
+            let columns = ctx.capabilities.supportsThreeColumns
+            let rows: [Wire] = processes.map { proc in
+                let cpu = String(format:"%.1f%%", proc.cpuPercent)
+                let memory = formatBytes(proc.rssBytes)
+                var item: Wire = ["id":stableProcessRowID(prefix:"proc",proc:proc), "title":proc.name]
+                item[columns ? "systemImage" : "symbol"] = processSymbol(for:proc.name)
+                item["value"] = columns ? cpu : memory
+                item[columns ? "status" : "secondaryValue"] = columns ? memory : "CPU  " + cpu
+                return item
+            }
+            if columns {
+                let body: Wire = ["layout":"rows", "columnTitles":[title, t("内存","Memory"), "CPU"], "items":rows]
+                blocks.append(["type":"instrument", "id":id, "panel":body])
+            } else {
+                blocks.append(["type":"list","layout":"compact","id":id,"title":title,"rows":rows])
+            }
         }
         return blocks
     }
@@ -132,7 +179,13 @@ extension MacMonitorPresenter {
                item.status.isPendingUpdate || item.canRetryOrUpdate || item.status == .updating {
                 version += " → " + latest
             }
-            let icon = item.kind == .cli ? "terminal" : "app"
+            let icon = switch item.name.lowercased() {
+            case "claude", "claude code": "sun.max.fill"
+            case "homebrew": "cube"
+            case "node", "node.js": "curlybraces"
+            case "python", "python3": "chevron.left.forwardslash.chevron.right"
+            default: item.kind == .cli ? "terminal" : "app"
+            }
             var row: Wire = ["id":"tool-" + item.id, "title":item.name, "subtitle":version, "systemImage":icon]
             switch item.status {
             case .updating: row["status"] = t("更新中…","Updating…")
@@ -142,7 +195,7 @@ extension MacMonitorPresenter {
             default: break
             }
             if item.canRetryOrUpdate && !ctx.updates.isBusy {
-                row["actions"] = [["id":"update-item","payload":item.id,"title":t("更新","Update")]]
+                row["actions"] = [["id":"update-item","payload":item.id,"title":t("更新","Update"),"style":"primary"]]
             }
             return row
         }
@@ -150,7 +203,7 @@ extension MacMonitorPresenter {
             let title = ctx.updates.isBusy || ctx.updates.lastCheckedAt == nil
                 ? t("正在检查工具…","Checking tools…") : t("未发现工具","No tools found")
             blocks.append(note("tools",title))
-        } else { blocks.append(panel("tools","commands","",tools)) }
+        } else { blocks.append(panel("tools","commands",t("AI 工具与 CLI", "AI tools and CLI"),tools)) }
         if let runtime = ctx.snapshot.localAIRuntimes.first(where: { $0.id == "ollama" && $0.supportsModelUnload }) {
             let models: [Wire] = runtime.loadedModels.prefix(128).enumerated().map { index, model in
                 let amount = model.vramBytes > 0 ? formatBytes(model.vramBytes) : ""
@@ -171,7 +224,7 @@ extension MacMonitorPresenter {
                 }
                 return row
             }
-            if !models.isEmpty { blocks.append(panel("models","commands",t("本地模型","Local models"),models)) }
+            if !models.isEmpty { blocks.append(panel("models","commands",t("本地模型与运行时","Local models and runtimes"),models)) }
         }
         return blocks
     }
@@ -180,11 +233,15 @@ extension MacMonitorPresenter {
         let t = ctx.locale.text
         var blocks = [Wire]()
         let volumes: [Wire] = ctx.snapshot.disks.prefix(32).map { vol in
-            ["id":"volume-\(vol.mountPath)","title":vol.name,
-             "subtitle":t("可用 \(formatDiskBytes(vol.availableBytes))","\(formatDiskBytes(vol.availableBytes)) free"),
-             "value":"\(formatDiskBytes(vol.usedBytes)) / \(formatDiskBytes(vol.totalBytes))",
-             "progress":TelemetryAlgorithms.quantizeNumberForJSON(vol.usedFraction, decimals:3),
-             "tone":vol.isCriticalLowSpace ? "critical" : (vol.isWarningLowSpace ? "warning":"neutral")]
+            let free = formatDiskBytesWithUnit(vol.availableBytes)
+            let used = formatDiskBytes(vol.usedBytes)
+            let total = formatDiskBytes(vol.totalBytes)
+            return ["id":"volume-\(vol.mountPath)", "title":vol.name, "systemImage":"internaldrive",
+                    "value":t("\(free.value) 可用", "\(free.value) free"),
+                    "unit":t("\(free.unit) 可用", "\(free.unit) free"),
+                    "subtitle":t("\(used) 已用", "\(used) used"), "badge": t("共 \(total)", "Total \(total)"),
+                    "progress":TelemetryAlgorithms.quantizeNumberForJSON(vol.usedFraction, decimals:3),
+                    "tone":vol.isCriticalLowSpace ? "critical" : (vol.isWarningLowSpace ? "warning":"neutral")]
         }
         if !volumes.isEmpty { blocks.append(panel("volumes","storage","",volumes)) }
         if let feedback = ctx.storage.activeNotice(now:ctx.now) {
@@ -197,12 +254,12 @@ extension MacMonitorPresenter {
             let form: Wire = [
                 "title":t("清理 \(name) 的构建缓存？","Clean \(name) build cache?"),
                 "subtitle":t("将删除 \(amount) 缓存。下次构建可能会慢一些。","Removes \(amount) of cache. The next build may take longer."),
-                "submitTitle":title, "fields":[]
+                "submitTitle":title, "fields":[], "destructiveSubmit":true
             ]
             let action: Wire = ["id":"clean-build-cache","title":title, "form":form,
                                 "payload":["cache":item.id, "bytes":String(item.bytes), "count":item.itemCount,
                                            "confirmation":item.cacheConfirmationID ?? ""]]
-            var row: Wire = ["id":item.id,"title":name,"systemImage":"folder","subtitle":amount]
+            var row: Wire = ["id":item.id,"title":name,"systemImage":"folder","detail":amount]
             if ctx.storage.isCleaningItemID == item.id { row["status"] = t("正在清理…","Cleaning…") }
             else if ctx.storage.isCleaningItemID == nil && !ctx.storage.isScanning { row["actions"] = [action] }
             return row

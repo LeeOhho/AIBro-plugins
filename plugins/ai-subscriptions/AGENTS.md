@@ -39,3 +39,4 @@
 - 打包回归 `scripts/lib/verify_runtime.py` 验证未知及缺失的操作标识返回 `-32602`。旧动作不能清掉当前导入反馈或改变账号。
 
 - 回归 `internal/service.TestRejectedActionPreservesBannerAndDoesNotEchoPayload` 新旧布局都要拒绝未知或畸形请求，保留正在显示的反馈。
+- 回归 `internal/service.TestPushDeduplicationAndScanPageOnlyCoalescing` 初始数据可用时，首次全局刷新可能尚未完成。采集扫描刷新范围前须等待首次推送完成，不能放宽仅刷新主窗的要求。

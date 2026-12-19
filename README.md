@@ -2,9 +2,13 @@
 
 AI Bro 的独立官方插件仓库与商店索引。
 
-AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。七款原生插件通过 JSON-RPC 2.0 标准输入输出与基座通信。谷歌翻译是由基座托管的 `webApp`，没有独立子进程，打开选区只带入草稿，点「发送」才翻译。插件不保存明文密钥，不开对外监听端口。
+AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。七款原生插件通过 JSON-RPC 2.0 标准输入输出与基座通信。谷歌翻译是由基座托管的 `webApp`，没有独立子进程，打开选区只带入草稿，点「发送至 Google」才翻译。插件不保存明文密钥，不开对外监听端口。
 
 [AI 订阅开发手册](docs/ai-subscriptions.md) 按服务列出套餐、额度单位、重置规则、接口字段、显示取舍与回归案例。
+
+## AI Bro 3.5.0 适配说明
+
+主窗和菜单栏的 AI 用量都按工具展开模型。AI 订阅逐行显示周期额度，工作助手的日历直接显示每天的工时。AI 环境对齐设备读数，清理缓存须明确点击确认。其余插件调整见 [变更记录](CHANGELOG.md)。可安装的版本以[官方目录](registry.json)为准。
 
 ## AI Bro 3.4.5 适配说明
 
@@ -139,7 +143,7 @@ contracts/        AI Bro 基座已发布合同快照（host-changelog.md、host-
 scripts/          构建、发布、索引与合同校验工具
 ```
 
-> **基座最新能力变更日志（所有插件更新前必读）**：开发或更新任何插件前，请先阅读同步自基座的 **[contracts/host-changelog.md](contracts/host-changelog.md)**（按基座版本记录新增 `hostCapabilities`、RPC、声明式 UI 块与 `minHostVersion` 兼容速查表），并严格遵循 [contracts/plugin-visual-spec.md](contracts/plugin-visual-spec.md)（Direction A · 精密工业仪器视觉合同）与 [contracts/plugin-protocol.md](contracts/plugin-protocol.md)，严禁硬编码颜色、Emoji 假图标、毛玻璃假设或自建 WebView。详见 [AGENTS.md](AGENTS.md)。
+> **基座最新能力变更日志（所有插件更新前必读）**：开发或更新任何插件前，请先阅读同步自基座的 **[contracts/host-changelog.md](contracts/host-changelog.md)**（按基座版本记录新增 `hostCapabilities`、RPC、声明式 UI 块与 `minHostVersion` 兼容速查表），并严格遵循 [contracts/plugin-visual-spec.md](contracts/plugin-visual-spec.md)（原生界面视觉合同）与 [contracts/plugin-protocol.md](contracts/plugin-protocol.md)，严禁硬编码颜色、Emoji 假图标、毛玻璃假设或自建 WebView。详见 [AGENTS.md](AGENTS.md)。
 
 本仓库与 AI Bro 基座仓库（`AIBro`）完全物理拆分为独立平级仓库，零源码依赖。`contracts/` 是基座已发布版本的只读合同快照，由基座仓库显式运行 `node scripts/contracts.mjs publish ../AIBro-plugins` 写入；`scripts/test-plugin.sh` 与 `scripts/build-and-package.sh` 运行前自动执行 `scripts/lib/contract_tool.py check`，要求快照文档摘要完整、`minHostVersion` 不高于快照 `hostVersion`、握手 `protocolVersion` 与快照一致。插件私有共享代码（`local-usage` 用量模型、`ai-subscriptions` 的 Protobuf 与 `gen/`）由各插件自行维护。构建缓存与本地 Go 工具链统一写入 `.cache/`（缺少系统 Go 时运行一次 `scripts/setup.sh` 即可），开发联调使用独立的测试目录。
 

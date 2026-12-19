@@ -68,7 +68,9 @@ import Testing
     _ = try store.addWifiRule(nameRaw:"",offTimeRaw:"18:45",onTimeRaw:"",dayScopeRaw:"workdays",
                               customWeekdaysRaw:"",enabled:true,now:now).get()
     _ = store.toggleWifiGlobalPaused(now:now)
-    let office = AttendanceWifiScopeState.unrestricted
+    let office = AttendanceWifiScopeState(companySSIDs:[],hardware:.init(
+        interfaceName:"en0", isPowerOn:true, currentSSID:"Studio Wi-Fi", savedSSIDs:["Studio Wi-Fi","Home"],
+        locationAuthStatus:.authorized))
     let summary = store.monthlySummary(for:YearMonth(date:now,calendar:cal),now:now)
     #expect(summary.today.keystrokes == 8_036)
     #expect(summary.totalKeystrokes == 38_441)
@@ -95,6 +97,21 @@ import Testing
                 #expect(fill["title"] as? String == loc.t("补卡 (3)","Fill (3)"))
                 #expect(fill["form"] == nil)
             }
+            if name == "work-keyboard" {
+                #expect(blocks.compactMap { $0["id"] as? String } == ["key-summary","keystrokes"])
+                let summaryPanel = try #require(blocks.first?["panel"] as? [String:Any])
+                let values = try #require(summaryPanel["items"] as? [[String:Any]])
+                #expect(values.compactMap { $0["value"] as? String } == ["8,036","1,540",AttendanceTime.formatCount(summary.totalKeystrokes)])
+                #expect(values.compactMap { $0["title"] as? String }.contains(loc.t("峰值 · 12 时","Peak · 12:00")))
+                let bars = try #require((blocks.last?["panel"] as? [String:Any])?["items"] as? [[String:Any]])
+                #expect(bars.count == 24)
+                #expect(bars[0]["value"] == nil)
+                #expect(bars[10]["value"] as? String == "324")
+                #expect(bars[12]["selected"] as? Bool == true)
+                #expect(bars[17]["selected"] as? Bool == false)
+                #expect(bars[23]["value"] == nil)
+                #expect((summaryPanel["actions"] as? [[String:Any]])?.first?["id"] as? String == "work-count-keys")
+            }
             if name == "work-mini" {
                 let panel = try #require(blocks.first { $0["id"] as? String == "quick-work" }?["panel"] as? [String:Any])
                 let rows = try #require(panel["items"] as? [[String:Any]])
@@ -111,16 +128,19 @@ import Testing
                 #expect(stats[0]["value"] as? String == AttendanceTime.formatCount(try #require(summary.today.keystrokes)))
                 #expect(stats[1]["value"] as? String == "6h 42m")
                 #expect(stats[1]["subtitle"] as? String == loc.t("首 09:12 · 末 16:57","09:12 – 16:57"))
-                let recorded = try #require(blocks.dropLast().last)
+                let recorded = try #require(blocks.last)
                 #expect(recorded["id"] as? String == "attendance-popover-recent")
                 let previous = try #require(recorded["rows"] as? [[String:Any]])
                 #expect(previous.count == 2)
+                #expect(previous.compactMap { $0["symbol"] as? String } == ["checkmark.circle","exclamationmark.circle"])
+                #expect(previous.compactMap { $0["badgeTone"] as? String } == ["success","warning"])
                 #expect((previous[0]["subtitle"] as? String)?.contains("9,118") == true)
                 #expect((previous[1]["subtitle"] as? String)?.contains("4,286") == true)
                 #expect(previous.first?["id"] as? String == "day-2026-12-16")
                 #expect(previous[1]["secondaryValue"] as? String == loc.t("末卡 18:38","Out 18:38"))
                 #expect(previous.allSatisfy { $0["action"] == nil })
-                let chart = try #require(blocks.last)
+                #expect(blocks.compactMap { $0["id"] as? String } == ["time","today-activity","hourly-keys","quick-work","attendance-popover-recent"])
+                let chart = try #require(blocks.first { $0["id"] as? String == "hourly-keys" })
                 #expect(chart["id"] as? String == "hourly-keys")
                 #expect(chart["type"] as? String == "bars")
                 let bars = try #require(chart["items"] as? [[String:Any]])
@@ -141,6 +161,7 @@ import Testing
                 #expect((rows.first?["title"] as? String)?.contains("18:45") == true)
                 #expect(!String(describing:doc).contains("toggle-pause"))
                 #expect(String(describing:doc).contains("lock-office-wifi"))
+                #expect(String(describing:doc).contains("Studio Wi-Fi"))
                 #expect(blocks.last?["id"] as? String == "wifi-office")
             }
             if name == "work-month" {
@@ -149,10 +170,18 @@ import Testing
                 #expect(!String(describing:doc).contains("work-tab-advanced"))
             }
             if name == "work" {
+                let heading = try #require(blocks.first?["panel"] as? [String:Any])
+                let readings = try #require(heading["items"] as? [[String:Any]])
+                #expect(readings.compactMap { $0["id"] as? String } == ["today","avg","keys","screen"])
+                #expect(readings.last?["value"] as? String == "6h 42m")
                 let panel = try #require(blocks[1]["panel"] as? [String:Any])
                 let items = try #require(panel["items"] as? [[String:Any]])
                 #expect(items.count == 112)
                 #expect(items[109]["value"] as? String == "8h 24m")
+                #expect(items[109]["value"] as? String == readings.first?["value"] as? String)
+                #expect(items[109]["progress"] as? Double == 0.8)
+                #expect(items.suffix(2).allSatisfy { $0["value"] == nil && $0["action"] == nil })
+                #expect(items.filter { $0["status"] != nil }.allSatisfy { $0["value"] == nil })
                 #expect(items.filter { $0["status"] != nil }.count == 3)
             }
         }
@@ -164,6 +193,8 @@ import Testing
     #expect(String(describing:armed).contains("定时断开 Wi-Fi"))
     #expect(!String(describing:armed).contains("plan-toggle"))
     try capture("work-armed-mini",armed)
+    try capture("work-armed", AttendancePresenter.workDocument(summary,store:store,wifi:office,page:.attendance,
+        banner:nil,compact:false,locale:.zhHans,now:now))
     let initial = store.records
     let (_, change) = try #require(store.changeRecords { store.autoFillMissingFromScreen(in:summary.month,now:now) })
     #expect(store.monthlySummary(for:summary.month,now:now).completedDays == 9)
@@ -247,8 +278,9 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
         let blocks = try #require(document["blocks"] as? [[String:Any]])
         let panel = try #require(blocks.first { $0["id"] as? String == "time" }?["panel"] as? [String:Any])
         let readings = try #require(panel["items"] as? [[String:Any]])
-        #expect(readings.last?["value"] as? String == "9.0")
-        #expect(readings.last?["subtitle"] as? String == "已结算 1 天")
+        let average = try #require(readings.first { $0["id"] as? String == "avg" })
+        #expect(average["value"] as? String == "9.0")
+        #expect(average["subtitle"] as? String == "已结算 1 天")
         if mini {
             #expect(blocks.first?["id"] as? String == "time")
         }
@@ -319,6 +351,13 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     _ = store.recordKeyboardSample(.init(totalKeyUpCount:5_000,bootTimeSeconds:1),at:day)
     _ = store.recordKeyboardSample(.init(totalKeyUpCount:5_000,bootTimeSeconds:1),at:day.addingTimeInterval(5))
     #expect(bars(day.addingTimeInterval(5)) == nil)
+    func keyboard(_ date:Date) -> [[String:Any]] {
+        let summary = store.monthlySummary(for:YearMonth(date:date,calendar:cal),now:date)
+        let doc = AttendancePresenter.workDocument(summary,store:store,wifi:.unrestricted,
+                                                     page:.keyboard,banner:nil,compact:false,locale:.zhHans,now:date)
+        return (doc["blocks"] as? [[String:Any]])?.compactMap { $0["panel"] as? [String:Any] } ?? []
+    }
+    #expect(!keyboard(day.addingTimeInterval(5)).contains { $0["layout"] as? String == "histogram" })
     let later = day.addingTimeInterval(3600)
     _ = store.recordKeyboardSample(.init(totalKeyUpCount:5_540,bootTimeSeconds:1),at:later)
     _ = store.recordKeyboardSample(.init(totalKeyUpCount:5_560,bootTimeSeconds:1),at:later.addingTimeInterval(5))
@@ -327,7 +366,12 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     #expect(values[10]["valueText"] as? String == "0 次")
     #expect(values[11]["valueText"] as? String == "20 次")
     #expect(values[12]["value"] == nil)
+    let histogram = try #require(keyboard(later.addingTimeInterval(5)).last?["items"] as? [[String:Any]])
+    #expect(histogram[9]["value"] == nil)
+    #expect(histogram[10]["value"] as? String == "0")
+    #expect(histogram[11]["value"] as? String == "20")
     #expect(bars(day.addingTimeInterval(86400)) == nil)
+    #expect(!keyboard(day.addingTimeInterval(86400)).contains { $0["layout"] as? String == "histogram" })
     store.setKeyCounting(false)
     #expect(bars(later.addingTimeInterval(10)) == nil)
 }

@@ -6,6 +6,6 @@
 - 回归 `test_draft_and_destinations` 两种语言的初始请求均不含正文，来源和语言方向必须明确。
 - 回归 `test_explicit_text_round_trip` 送译时换行、中文、符号只进入一个 text 参数，不能改写目的地。
 - 回归 `test_css_is_current` 声明与分模块样式一致且受体积和语法约束。
-- 回归 `test_manifest_only` 保持 380pt 弹层、零可执行文件、无额外权限。
+- 回归 `test_manifest_only` 保持 380pt 宽、367pt 有效内容区的弹层、零可执行文件、无额外权限。
 
 - 回归 `test_styles_reject_external_resources_and_invalid_structure` 打包前拒绝会加载外部资源的样式、空字节与错配括号，保留引号内的合法文本。

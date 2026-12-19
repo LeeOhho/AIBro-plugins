@@ -2,7 +2,7 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.4.3"
+    public static let pluginVersion = "1.5.0"
 
     /// Maximum triggers per declarative `list` block (`33 × 3 = 99 <= 100` protocol row cap).
     public static let maxScriptsPerListBlock = 33
@@ -1719,8 +1719,11 @@ extension TriggerPresenter {
                                           : TriggerTimeHelper.formatMonthDayClock(date,calendar:calendar)
                         let message = failed ? t("未完成","Not completed") :
                             outcome == .succeeded ? t("已完成","Completed") : outcome.shortStatus(exitCode:task.lastExitCode,durationSeconds:task.lastDurationSeconds,locale:l)
-                        if !mini || today || failed { item["detail"] = stamp + " " + message }
-                        if failed { item["tone"] = "warning" }
+                        if !mini || today || failed {
+                            item["detail"] = stamp + " " + message
+                            if failed { item["tone"] = "warning" }
+                            else if outcome == .succeeded { item["tone"] = "success" }
+                        }
                     }
                     if !mini {
                         actions.append(taskEditor(task,locale:l))

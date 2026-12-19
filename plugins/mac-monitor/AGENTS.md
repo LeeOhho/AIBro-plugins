@@ -8,7 +8,7 @@
 - 权限 `host.notifications` 由基座报告需要干预的设备异常。
 - 选项 `silentAutoUpdate` 默认 `false` 后台安装需要用户意愿。
 - 选项 `menuBarMetric` 默认 `"network"` 直接提供网络读数，保留原有选择。
-- 回归 `usesMeasuredValuesAndSeparatesReviewFromCleanup` 仅展示真实读数，检查与清理必须分开。
+- 回归 `usesMeasuredValuesAndSeparatesReviewFromCleanup` 仅展示真实读数，检查与清理必须分开。工具图标、更新动作和清理前显示的容量两端一致。
 - 回归 `buildCacheConfirmationIsScopedAndFresh` 过期确认不能删除扫描后变化的文件。
 - 回归 `optimizationCoordinatorFailsClosed` 状态检查失败时停止有副作用的优化。
 - 回归 `powerMenuBarMetricRendering` 电源读数遵守菜单栏显示口径。
@@ -29,3 +29,5 @@
 - 打包回归 `scripts/lib/verify_runtime.py` 验证未知及缺失的操作标识返回 `-32602`。退役命令不能触发刷新、清理或优化。旧标签仍可定位到系统页。
 
 - 回归 `retiredActionsAndStaleConfirmationsCannotRun` 对退役命令明确返回拒绝，页面仍能读取，过期的释放请求不执行。
+- `usesMeasuredValuesAndSeparatesReviewFromCleanup` 校验两端读数顺序和小环，风扇无已知上限时不显示百分比。只向声明 `ui.instrument.threeColumns` 的基座返回三列表格。
+- 高占用应用先按进程全名匹配图标，再按类别匹配。用 Xcode 和 Codex 覆盖两者都含 code 的情况。

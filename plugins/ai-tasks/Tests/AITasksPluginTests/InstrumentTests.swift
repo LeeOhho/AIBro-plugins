@@ -39,6 +39,8 @@ import Testing
             let sessions = try #require(rows["items"] as? [[String:Any]])
             let effective = filter == .waiting ? TaskFilter.all : filter
             #expect(sessions.count == phases.filter { effective.matches($0) }.count)
+            #expect(sessions.allSatisfy { $0["detail"] == nil || $0["subtitle"] == nil })
+            #expect(counters[1]["tone"] as? String == "success")
             #expect(sessions.allSatisfy { ($0["value"] as? String)?.contains(":") == true })
             #expect(sessions.allSatisfy { $0["milestones"] == nil && $0["samples"] == nil && $0["action"] == nil })
             #expect(!String(describing: document).contains("filter:analysis"))
@@ -57,6 +59,7 @@ import Testing
             let list = try #require(blocks[1]["panel"] as? [String: Any])
             let sessions = try #require(list["items"] as? [[String: Any]])
             #expect(sessions.count == phases.filter { filter.matches($0) }.count)
+            #expect(sessions.allSatisfy { $0["detail"] == nil || $0["subtitle"] == nil })
             #expect(sessions.allSatisfy { ($0["samples"] as? [Double])?.count == 66 && $0["action"] == nil })
             #expect(blocks.count == 2)
             #expect((list["actions"] as? [[String:String]])?.first?["id"] == "filter:all")

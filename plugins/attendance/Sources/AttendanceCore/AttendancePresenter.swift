@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.7.3"
+    public static let pluginVersion = "2.8.0"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")
@@ -2546,8 +2546,8 @@ public enum AttendancePresenter {
             badgeTone = "accent"
         } else if day.completedWorkMinutes != nil {
             symbol = "checkmark.circle"
-            badge = nil // Quiet completed state per Direction A spec
-            badgeTone = "neutral"
+            badge = nil
+            badgeTone = compactPopover ? "success" : "neutral"
         } else if let rec = day.record, !rec.isEmpty {
             symbol = "exclamationmark.circle"
             badge = rec.clockInMinutes == nil ? locale.t("缺上班", "No In") : locale.t("缺下班", "No Out")
@@ -3400,12 +3400,13 @@ extension AttendancePresenter {
         }
         var payload: Wire = ["date":day.dateKey]
         if let stamp = day.record?.updatedAt { payload["revision"] = stamp }
-        return ["id":"edit-day-" + day.dateKey, "title":t("修改","Edit"),
+        let title = day.record?.isEmpty == false ? t("修改","Edit") : t("填写","Add")
+        return ["id":"edit-day-" + day.dateKey, "title":title,
                 "style":"quiet", "form":form, "payload":payload]
     }
 
     private static func dailyActivity(_ summary: MonthlyAttendanceSummary, store: AttendanceStore,
-                                      wifi: AttendanceWifiScopeState, locale l: AttendanceLocale) -> Wire {
+                                      wifi: AttendanceWifiScopeState, locale l: AttendanceLocale) -> (items: [Wire], actions: [Wire]) {
         let t = l.t
         let today = summary.today
         let calendar = store.calendar
@@ -3420,7 +3421,7 @@ extension AttendancePresenter {
             screen["subtitle"] = t("未连公司 Wi-Fi", "Outside office")
         }
         var keys: Wire = ["id":"keys","title":t("今日敲击","Keystrokes today"),"value":"—"]
-        var panel: Wire = ["layout":"readings"]
+        var actions = [Wire]()
         if store.countsKeys {
             if let count = today.keystrokes {
                 keys["value"] = AttendanceTime.formatCount(count)
@@ -3432,11 +3433,10 @@ extension AttendancePresenter {
             }
         } else {
             keys["value"] = t("未开启","Off")
-            panel["actions"] = [["id":"work-count-keys", "title":t("开启敲击计数","Start counting keystrokes"),
+            actions = [["id":"work-count-keys", "title":t("开启敲击计数","Start counting keystrokes"),
                                  "style":"secondary", "payload":["enabled":true]]]
         }
-        panel["items"] = [keys, screen]
-        return ["type":"instrument","id":"today-activity","panel":panel]
+        return ([keys, screen], actions)
     }
 
     private static func wifiOverview(store: AttendanceStore, wifi: AttendanceWifiScopeState,
@@ -3577,20 +3577,21 @@ extension AttendancePresenter {
                 actions.append(["id":"punch","title":label,"style":"primary","systemImage":"clock",
                                 "payload":["date":overnight?.dateKey ?? today.dateKey, "clockOut":active]])
             }
-            add("readings","time",stats,actions:actions)
+            let activity = dailyActivity(summary, store: store, wifi: wifi, locale: l)
+            add("readings","time",compact ? stats : stats + activity.items,actions:actions)
             if compact {
                 let count = summary.completedDays
                 let month: Wire = ["id":"month","title":t("本月已结算","Settled this month"),"systemImage":"calendar",
                     "subtitle":t("\(count) 天",count == 1 ? "1 day" : "\(count) days"),
                     "value":AttendanceTime.formatDuration(minutes:summary.totalWorkMinutes),
                     "action":["id":"show-current-month","title":t("月报","Monthly"),"style":"quiet","openInWindow":true]]
-                blocks.append(dailyActivity(summary,store:store,wifi:wifi,locale:l))
+                add("readings", "today-activity", activity.items, actions: activity.actions)
+                if let hourly = hourlyActivity(on:today.dateKey,store:store,locale:l) { blocks.append(hourly) }
                 var links = [Wire]()
                 if let wifiRow = wifiOverview(store:store,wifi:wifi,locale:l,now:now) { links.append(wifiRow) }
                 links.append(month)
                 add("rows","quick-work",links)
                 if let recent = recentWork(summary,store:store,locale:l,now:now) { blocks.append(recent) }
-                if let hourly = hourlyActivity(on:today.dateKey,store:store,locale:l) { blocks.append(hourly) }
             } else {
                 let cells = days.map { day, missing -> Wire in
                     let d = calendar.dateComponents([.year,.month,.day], from:day.date)
@@ -3614,9 +3615,10 @@ extension AttendancePresenter {
                         row["status"] = t("可补卡","Can fill")
                         row["subtitle"] = (row["subtitle"] as? String ?? "") + t(" · 可补卡"," · Can fill")
                     }
-                    if let minutes = activeNight ? overnight?.liveWorkMinutes : day.effectiveWorkMinutes, minutes > 0 {
-                        row["value"] = AttendanceTime.formatDuration(minutes:minutes)
-                        row["progress"] = minutes < 460 ? 0.09 : minutes < 496 ? 0.39 : minutes < 536 ? 0.68 : 1
+                    if !missing, let minutes = activeNight ? overnight?.liveWorkMinutes : day.effectiveWorkMinutes, minutes >= 0 {
+                        row["value"] = AttendanceTime.formatDuration(minutes: minutes)
+                        // Five intensity levels use the same measured work time as the day detail.
+                        row["progress"] = Double(min(5, max(0, minutes - 280) / 68 + 1)) / 5
                     }
                     row["action"] = dayEditor(day,l)
                     return row
@@ -3653,7 +3655,8 @@ extension AttendancePresenter {
                 let eligible = store.canFill(day,now:now)
                 let duration = minutes.map { AttendanceTime.formatDuration(minutes:$0) } ?? "—"
                 return ["id":day.dateKey,"title":name,"subtitle":start,"status":stop,
-                        "value":eligible ? t("可补卡","Can fill") : duration, "tone":eligible ? "accent" : "neutral",
+                        "value":eligible ? t("可补卡","Can fill") : duration,
+                        "tone":eligible ? "accent" : (day.isWorking || night ? "success" : "neutral"),
                         "action":dayEditor(day,l)]
             }
             if dates.isEmpty {
@@ -3663,14 +3666,14 @@ extension AttendancePresenter {
             }
         } else if effectivePage == .keyboard {
             let hours = store.hours(on:today.dateKey)
-            let maxCount = max(1,hours.compactMap { $0 }.max() ?? 0)
-            let current = calendar.component(.hour,from:now)
+            let maxCount = hours.compactMap { $0 }.max() ?? 0
+            let peakHour = maxCount > 0 ? hours.firstIndex(of: maxCount) : nil
             let readings = hours.enumerated().map { hour, count -> Wire in
                 let key = String(format:"%02d",hour)
-                var item: Wire = ["id":key,"title":key,"selected":current == hour]
+                var item: Wire = ["id":key,"title":key,"selected":peakHour == hour]
                 if let count {
                     item["value"] = AttendanceTime.formatCount(count)
-                    item["progress"] = Double(count)/Double(maxCount)
+                    item["progress"] = Double(count)/Double(max(1,maxCount))
                 }
                 return item
             }
@@ -3679,8 +3682,23 @@ extension AttendancePresenter {
             let toggle: Wire = ["id":"work-count-keys","title":label,"style":store.countsKeys ? "secondary" : "primary",
                                 "payload":["enabled":!store.countsKeys]]
             if store.countsKeys {
-                add("histogram","keystrokes",readings,title:t("今日键盘敲击","Keystrokes today"),
-                    detail:total.map { t("\($0) 次",$0) } ?? "—",actions:[toggle])
+                func statistic(_ id: String, title: String, value: String?) -> Wire {
+                    var row: Wire = ["id":id, "title":title, "value":value ?? "—"]
+                    if value != nil && l != .en { row["unit"] = "次" }
+                    return row
+                }
+                var stats = [statistic("today",title:t("今日键盘敲击","Keystrokes today"),value:total)]
+                // A stored day total alone cannot tell us at which hour it peaked.
+                if let peakHour {
+                    let stamp = String(format:"%02d",peakHour)
+                    stats.append(statistic("peak",title:t("峰值 · \(stamp) 时","Peak · \(stamp):00"),
+                                           value:AttendanceTime.formatCount(maxCount)))
+                }
+                if summary.keystrokeDays > 0 {
+                    stats.append(statistic("month",title:t("本月累计","This month"),value:AttendanceTime.formatCount(summary.totalKeystrokes)))
+                }
+                add("readings","key-summary",stats,actions:[toggle])
+                if peakHour != nil { add("histogram","keystrokes",readings) }
             } else {
                 add("rows","keys-idle",[["id":"keys","title":t("键盘计数未开启","Keyboard count is off"),"systemImage":"keyboard",
                     "subtitle":t("只统计次数，不记录按键内容。","Only counts are saved, never keystrokes."),"actions":[toggle]]])

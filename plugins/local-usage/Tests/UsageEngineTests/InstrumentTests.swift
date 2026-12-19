@@ -64,7 +64,11 @@ import AIBroDomain
         let popProbe = try #require(blocks.last?["probe"] as? [String:Any])
         #expect(popProbe["compactHierarchy"] as? Bool == true)
         #expect(popProbe["breakdownTitle"] as? String == (lang == "en" ? "AGENT / MODEL" : "AGENT / 模型"))
-        #expect(probe["compactHierarchy"] == nil)
+        #expect(probe["compactHierarchy"] as? Bool == true)
+        #expect(probe["breakdownTitle"] as? String == (lang == "en" ? "Usage breakdown" : "用量构成"))
+        let olderPage = UsageDeclarativePresenter.pageDocument(summary: summary, locale: lang, capabilities: older)
+        let oldMain = try #require((olderPage["blocks"] as? [[String:Any]])?.last?["probe"] as? [String:Any])
+        #expect(oldMain["compactHierarchy"] == nil)
         let values = try #require((popProbe["points"] as? [[String:Any]])?.compactMap { $0["value"] as? Int64 })
         #expect(values.reduce(0,+) == summary.totalTokens.total)
         // A source failure outside this period must not change either document or any reading.
@@ -77,6 +81,8 @@ import AIBroDomain
         #expect(!String(describing:legacy).contains(lang == "en" ? "Last 24h" : "近 24 小时"))
         let periods = try #require(blocks.first?["items"] as? [[String:String]])
         #expect(periods.map { $0["title"] } == (lang == "en" ? ["Today","7 days","30 days","90 days","All time"] : ["今天","7 天","30 天","90 天","全部"]))
+        let menuOptions = try #require(popProbe["periods"] as? [[String:Any]])
+        #expect(menuOptions.compactMap { $0["id"] as? String } == periods.compactMap { $0["id"] })
         #expect(periods.allSatisfy { $0["style"] == "quiet" }) // A historical day is not today's window.
         let probePeriods = try #require(probe["periods"] as? [[String: Any]])
         #expect((probePeriods.first?["title"] as? String) == (lang == "en" ? "Today" : "今天"))
@@ -114,6 +120,52 @@ import AIBroDomain
         #expect(partial.incompleteSources.isEmpty)
         let recovered = UsageDeclarativePresenter.pageDocument(summary:partial,locale:lang,capabilities:caps)
         #expect(!String(describing: recovered).contains("coverage"))
+    }
+}
+
+@Test func liveDayKeepsSharedModelsInTheirOwnToolAndLeavesFutureHoursEmpty() throws {
+    let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
+        .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories:true)
+    defer { try? FileManager.default.removeItem(at:root) }
+    var calendar = Calendar(identifier:.gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT:8*3600)!
+    let start = calendar.date(from:DateComponents(year:2026,month:12,day:17))!
+    let now = start.addingTimeInterval(16*3600 + 45*60)
+    let db = try UsageDatabase(url:root.appendingPathComponent("day.db"),clock:{ now })
+    let tools = [("codex","gpt-6.3-astra",123), ("codex","gpt-5.4",54),
+                 ("antigravity","gemini-4-neon",61), ("antigravity","gemini-4-carbon",25),
+                 ("opencode","gpt-5.4",13)]
+    let rates = [12,31,64,42,26,19,65,23,0,0,74,129,86,24,36,84,42,28,0,0,0,7,11,22,31,54,42,35,27,19,21,12]
+    var expected = Int64(0)
+    for (step,rate) in rates.enumerated() where rate > 0 {
+        for (i,item) in tools.enumerated() where (step + 2*i) % 4 != 0 {
+            let stamp = start.timeIntervalSince1970 + Double((36+step)*900)
+            let base = item.2 * rate
+            try db.execute("INSERT INTO usage_model_rollups VALUES(?,?,?,?,?,?,0,0,1,1)",
+                [item.0,String(stamp),item.1,String(29*base),String(base),String(25*base)])
+            expected += Int64(30*base)
+        }
+    }
+    let day = try db.dashboardSummary(window:.hours24,now:now,calendar:calendar,probeDay:start)
+    #expect(day.totalTokens.total == expected)
+    let caps = UsageHostCapabilities.resolve(
+        hostCapabilities:["ui.instrument","ui.linkedProbe","ui.linkedProbe.compactHierarchy"],hostVersion:"3.5.0")
+    for lang in ["zh-Hans","en"] {
+        for compact in [false,true] {
+            let doc = compact ? UsageDeclarativePresenter.popoverDocument(summary:day,locale:lang,capabilities:caps)
+                              : UsageDeclarativePresenter.pageDocument(summary:day,locale:lang,capabilities:caps)
+            let blocks = try #require(doc["blocks"] as? [[String:Any]])
+            let probe = try #require(blocks.last?["probe"] as? [String:Any])
+            let points = try #require(probe["points"] as? [[String:Any]])
+            let pairs = try #require(probe["series"] as? [[String:Any]])
+            #expect(points.count == 24)
+            #expect(points[17...].allSatisfy { $0["available"] as? Bool == false })
+            #expect(points.compactMap { $0["value"] as? Int64 }.reduce(0,+) == expected)
+            #expect(pairs.count == tools.count)
+            #expect(probe["compactHierarchy"] as? Bool == true)
+            try capture("usage-today" + (compact ? "-mini" : "") + (lang == "en" ? "-en" : ""), doc)
+        }
     }
 }
 

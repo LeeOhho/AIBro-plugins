@@ -9,7 +9,7 @@
 所有官方与第三方插件在接入 AI Bro 基座时，必须遵循以下 5 条原则：
 
 1. **以基座视觉规范为唯一权威（Host-First Design Language）**
-   - 插件只输出结构化声明式 JSON（`PluginPageDocument`、`PluginPopoverDocument`、`PluginMenuBarPayload`），所有视觉渲染完全交给基座 `AIBroDesignSystem`（默认 Direction A 实体哑光阳极表面 + `v2.2.0+` 深度主题包支持毛玻璃、字体族、圆角与阴影覆盖；国际信号橙默认主色、8 档整数级字阶、270°/360° 表盘与自适应 LED 电平条）。详尽视觉大方向原则、组件映射与验收清单见 [plugin-visual-spec.md](./plugin-visual-spec.md)。
+   - 插件只输出声明式 JSON（`PluginPageDocument`、`PluginPopoverDocument`、`PluginMenuBarPayload`）。由 `AIBroDesignSystem` 提供语义颜色、8 档字阶、分组列表、数值与图表。新装默认纯白和蓝色强调，保留已有主题选择。详见 [插件视觉规范](./plugin-visual-spec.md)。
    - 优先使用独立 Bento 模组卡（`metrics style="bento"`）、内联多核 VU 微柱图（`miniBars`）/ 示波趋势线（`sparkline`）与单行紧凑列表（`list layout="compact"`），确保菜单栏 `380pt` 弹层一屏直读、主页面层次清晰。
    - 严禁硬编码颜色、严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建原生视觉或假定浅/深色背景；若插件需将外部 HTTPS 工具网页作为菜单栏/侧栏微应用承载，必须通过基座受控的 `manifest.webApp` 或声明式 `type: "webView"` 块并声明 `ui.webView` 权限（见 §3.5）。
 2. **插件使用宿主提供的语言**
@@ -158,10 +158,12 @@
 ### 业务表单和对账（3.4.0）
 
 - `ui.form.alternative` 下，空白录入表单可声明 `form.alternative`（`{id,title}`，分别为 1–256、1–80 UTF-8 字节）。只能与普通文本或密码输入共用，不与 `removal`、`submitOnChoice` 并用。用户显式点击才触发，关闭表单并只发动作编号，不传原动作参数、字段或文件。有草稿时不切换。未声明该能力的宿主保留原表单。AI 订阅用于「从本机导入」，本地读取与后续逐项授权导入分离。
+- 3.5 起，`form.destructiveSubmit: true` 可标识清理等有损确认。要求 `fields: []`、非空影响说明 `subtitle` 与明确的 `submitTitle`，不能与 `removal`、`alternative`、`submitOnChoice: true` 组合。仅影响提交按钮强调色和键盘默认动作，不能代替服务端对象校验和授权。旧宿主仍须显示相同的确认内容。
 - `ui.form.inlineFeedback` 下，`form.submitOnChoice: true` 仅接受一个可见 `choice` 字段（1–36 个唯一值，无删除动作或条件提示）。点选一行即提交该项，不预选、不自动提交。字段可携带 `notice`（仅字段展示时的影响提示）、`submitWhenVisible`（可见时的提交标题）或 `overnightStartKey`（指向之前普通文本时间字段，仅当结束时间较早时标明次日）。不得把密码字段用于显隐或时间比较。表单动作参数错误时，`page.action` 返回的页面可带 `formError` 短句（上限 120 字，不能含输入值或凭据）。仅在确认未生效时使用。宿主保持表单并允许修改，传输中断或结果未知时不得自动重试。`form.removal` 可声明 `{id,title}` 作为可撤销的移除按钮。按下只发送该动作编号和原动作已有的对象标识 payload，不附带草稿、文件或表单字段。插件在结果旁提供撤销。
 - `ui.metric.selection` 下，`metrics.items[].choices` 可给出 2–64 个无表单、无文件选择、不跳转的动作，仅当前项使用 `primary`，其余为 `quiet`，标题为 1–256 UTF-8 字节。仅表示切换查看对象，不能触发外部登录切换。展示单个对象时省略。相同能力下可改用互斥的 `disclosure`，在卡片上展开或收起当前对象详情，只接受 `quiet` 且没有表单、文件选择、跳转的动作。
 - `ui.metric.tabs` 下，`metrics.items[].tabs` 是同一对象两个视图的分段切换。恰好两项，标题不同、各 1–24 UTF-8 字节，一项 `primary` 表示当前视图，另一项 `quiet`。只允许无图标、无表单、无文件选择、不跳转的动作。同一动作可带不同 payload。可和 `choices` 并用，不能与 `disclosure` 同时提供。单一视图省略，切换后以插件返回的选中项和读数为准。缺少该能力时使用已有查看对象选择器。
 - `ui.instrument.columns` 下，`rows` 的 `columnTitles` 为 4 个非空短标题，每项最多 64 UTF-8 字节。四列分别使用条目的 `title`、`subtitle`、`status`、`value`，条目自身的 `action` 可进入编辑。
+- `ui.instrument.threeColumns` 下，`rows` 的 `columnTitles` 也可为 3 个非空短标题，每项最多 64 UTF-8 字节。按顺序使用 `title`、`status`、`value`，可用 `systemImage` 标识对象。缺少此能力沿用列表，四列格式不变。
 - `ui.action.openInWindow` 下，弹层里用户点按的 `quiet` 动作可用 `openInWindow: true` 将对应主窗带到前台。仅适用于无表单和无文件选择的动作，在处理成功后打开当前插件。不支持的宿主忽略此属性。
 
 ### 卸载与自动计划（3.4.0）
@@ -186,7 +188,7 @@
 | `secondaryGaugeFraction` | `Double?` | 否 | 次级微表盘比例（自动 clamp 至 `0...1`，双环微表盘时生效） |
 | `tone` | `PluginMenuBarTone` | 否 | 状态栏语义色，缺省 `"neutral"`（合法枚举见下表） |
 | `tooltip` | `String?` | 否 | 顶栏悬浮提示文本（多插件串联时自动合并展示），缺省 `""` |
-| `needsAttention` | `Bool?` | 否 | 是否在状态栏图标右上角叠加信号橙提醒点，缺省 `false`；`v3.1.0+` 中 `needsAttention: true` 自动等价触发 `activityLevel == "urgent"` |
+| `needsAttention` | `Bool?` | 否 | 是否在状态栏图标右上角叠加提醒点，缺省 `false`；`v3.1.0+` 中 `needsAttention: true` 自动等价触发 `activityLevel == "urgent"` |
 | `activityLevel` | `"idle" \| "active" \| "urgent"` | 否 | `v3.1.0+` 事件型活跃度（能力 `host.surface.promote`）：`"urgent"` 需人工介入、优先浮起并附提醒点；`"active"` 进行中、按需临时浮起；`"idle"`（或缺省）空闲，回归用户原位置 / 折叠回「更多插件」。宿主统一做防抖、滞后回落与最多同时浮起 2 个限制，绝不改写用户 Top 3 常用设置 |
 | `hideWhenIdle` | `Bool?` | 否 | `v3.1.0+` 顶栏空闲隐身建议（能力 `host.menubar.hideWhenIdle`）：为 `true` 时建议宿主在 `activityLevel == "idle"` 期间于系统顶栏 0 像素隐身、一旦进入 `active`/`urgent` 立即显现；用户可在菜单栏工作台对任意插件显式覆盖该开关 |
 
@@ -288,7 +290,7 @@
 | 取值 | 基座原生呈现 | Reduce Motion 降级 |
 |---|---|---|
 | 省略 / `"idle"` | 保持默认静态图标与布局（零开销） | 一致 |
-| `"running"` | 在图标槽 / 标题前导位渲染原生 `CALayer` 柔和旋转弧（默认信号橙或沿用项 `tone`），视图离屏或隐藏时自动停止渲染，零后台能耗 | 自动停转，降级为静态 3/4 精密弧 + 中心点 |
+| `"running"` | 在图标槽 / 标题前导位渲染原生 `CALayer` 柔和旋转弧（默认主题色或沿用项 `tone`），视图离屏或隐藏时自动停止渲染，零后台能耗 | 自动停转，降级为静态 3/4 精密弧 + 中心点 |
 | `"done"` | 在同一位置切换为瑞士仪器绿（`success`）圆环勾选确认态，并随 `running → done` 触发单次轻阻尼定格过渡 | 即时切换，无缩放动画 |
 
 > 向后兼容：协议版本仍为 `1`；插件可检查 `hostCapabilities.contains("ui.activityState")` 判断宿主是否支持原生动效；旧宿主自动忽略未知的 `state` 键；未知字符串或错误 JSON 类型解码为 `nil`（不丢弃块）。
@@ -301,7 +303,7 @@
 - `type: "composition"`（`ui.composition`，v2.8+）：堆叠构成条（`{ id, title?, subtitle?, totalText?, segments: [{ id, label, value, valueText?, detail?, tone?, series? }], visual? }`，最多 12 段），内置分段条与图例双向悬停联动高亮。
 - `type: "heatmap"`（`ui.heatmap`，v2.8+）：单色 4 阶活动热力矩阵（`{ id, title?, subtitle?, summary?, cells: [{ id, label?, date?, value, valueText?, level? }], columns?, rows?, visual? }`，最多 371 格 / 53 周），窄弹层自动裁保最近周数，内置 0-RPC 格子悬停探针。
 - `type: "callout"` / `"actions"` / `"empty"`：语义提醒条、操作按钮栏（当 `actions` 含唯一 `primary` 与同排 `quiet` 且无图标/表单/文件选择时自动渲染为单选分段轨）与标准空态。
-- `PluginUIAction.form`：基座统一 Direction A 原生表单（支持 `text` / `secret`（内置密码显隐切换与关闭自动清空）/ `multiline` / `toggle` / `choice` / `file`（含原生 `NSOpenPanel` 文件浏览按钮，需宿主广播 `ui.filePicker`），最多 12 字段）。
+- `PluginUIAction.form`：基座统一原生表单（支持 `text` / `secret`（内置密码显隐切换与关闭自动清空）/ `multiline` / `toggle` / `choice` / `file`（含原生 `NSOpenPanel` 文件浏览按钮，需宿主广播 `ui.filePicker`），最多 12 字段）。
 - `PluginUIAction.filePicker`：用户显式点击按钮时由宿主直接调起原生 `NSOpenPanel`（`{ title, prompt?, allowsMultipleSelection?, canChooseDirectories?, allowedExtensions? }`，需宿主广播 `ui.filePicker`），零 RPC 超时风险；用户选定后宿主将 `payload.paths: [String]` 透传至 `page.action`（取消则不发送）。
 - `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行，适配窄窗口多按钮对齐。
 - 弹层的宽度、高度和滚动边界见[380pt 弹层预算](./plugin-visual-spec.md#popover-budget)。
@@ -319,7 +321,7 @@
 | `points` | 2 至 120 个按时间排序的点。各含唯一 `id`、表盘短值 `label`、轴刻度 `tick`、完整读数说明 `title`、整数 `value`。可选 `available: false` 标记尚未发生的点，值须为零且不可声明对照，界面显示破折号。可选 `previous` 表示同口径对照，缺测留空。可选 `samples` 包含 1 至 12 个按顺序排列的子区间值，须精确加总到 `value` |
 | `initialPointID?` | 只能引用本组已有点，缺省为最后一点 |
 | `initialSelectionMode?` | 可选 `"range" \| "point"`（`v3.2.0+`，缺省 `"point"`）。设为 `"range"` 时默认进入「区间总览态」：主读数展示区间合计、构成表按区间加总与占比展示、全部柱体常亮；用户点击柱体、转动表盘或点击「定位峰值」即切入单点下钻态，再次点击已选柱体或点「返回区间合计」切回总览态。无论总览态或单点态，构成表与展开子行均按当前展示值实时降序排列，当前为 0 的项自动折叠收起 |
-| `compactHierarchy?` | 布尔值，仅在收到 `ui.linkedProbe.compactHierarchy`（3.4.2 起）后可声明。为 `true` 时，弹层用第一维作组标题，列出该组下第二维的非零项，省略分组选择器。组值按行求和，子项取精确行列组合，组与子项占比均以当前区间或时点的总量为分母。子项占比通过悬停或读屏获取。主窗与未启用时保持分组选择器 |
+| `compactHierarchy?` | 布尔值，仅在收到 `ui.linkedProbe.compactHierarchy`（3.4.2 起）后可声明。为 `true` 时，弹层及 3.5.0 起的主窗用第一维作组标题，列出该组下第二维的非零项，省略分组选择器。组值按行求和，子项取精确行列组合，组与子项占比均以当前区间或时点的总量为分母。子项占比通过悬停或读屏获取。旧主窗和未启用时保持分组选择器。弹层的周期动作与 `periods` 使用相同 ID 顺序时，历史日期可保留未选中任何预设的分段控件，仍可一键回到今天 |
 | `dimensions` | 两个维度，各含 `title` 和 0 至 64 个 `members`。成员含维度内唯一 `id`、`title`、可选 SF Symbol 名 `symbol` |
 | `series` | 最多 512 条。每条含从零开始的 `row`、`column` 成员索引及与时间点等长的 `values` 数组。每个组合只可出现一次。每列之和必须与对应时间点的值一致 |
 | `periods?`、`dates?` | 最多 6 个周期和 92 个按从早到晚排列的日期选项，每项含唯一 `id`、`title`、可选 `selected`。非空集合恰好一项选中。用户选择时走原有 `page.action`，只传该项 ID，不支持表单和文件选择器 |
@@ -453,7 +455,7 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
    - 宿主在 `WKUIDelegate` 的 `requestMediaCapturePermissionFor` 回调中对音频（麦克风）与视频（摄像头）统一返回 `.deny`（零弹窗打扰、零系统麦克风 TCC 申请）；
    - 因此，网页微应用（如谷歌翻译）可在 `injectCSS` 中放心隐藏依赖 `getUserMedia` 的语音输入/摄像头入口，避免留出无反馈的死按钮。
 3. **网络不可达 / 超时原生兜底页**：
-   - 主文档请求默认超时 `15` 秒；发生超时、断网、无法解析域名或 HTTPS 证书校验失败时，宿主自动以匹配当前主题的 **Direction A 原生错误兜底卡片** 替代系统白屏，提供简要诊断原因、`重试 (⌘R)` 主键帽与 `在浏览器打开` 按钮。
+   - 主文档请求默认超时 `15` 秒；发生超时、断网、无法解析域名或 HTTPS 证书校验失败时，宿主自动以匹配当前主题的 **原生错误提示** 替代系统白屏，提供简要诊断原因、`重试 (⌘R)` 主键帽与 `在浏览器打开` 按钮。
 
 #### 强安全边界（内核不可协商）
 
@@ -469,5 +471,5 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 - [ ] 无任何硬编码颜色或 Emoji 假图标，原生界面全部使用声明式语义字段与 SF Symbols；若使用网页微应用，仅通过 `manifest.webApp` 或 `type: "webView"` 接入并声明 `ui.webView` 权限与最小 HTTPS `allowedOrigins` 白名单。
 - [ ] 已完整响应 `plugin.handshake.locale` 与 `plugin.localeChanged`，`manifest.json` / `registry.json` 含 `nameEn` / `summaryEn` / `titleEn`。
 - [ ] 文案已精简：无重复选项含义的副标题、无营销长句、无重复信息徽章。
-- [ ] 已逐项核对 [plugin-visual-spec.md](./plugin-visual-spec.md)（Direction A 精密工业仪器视觉规范）：单卡有色语义 ≤ 2 种、每页 `primary` 按钮 ≤ 1 个、纯数值卡自动居中不填伪造进度、`optionsSchema` 遵循零配置优先（≤ 2 项，无刷新秒数或重复默认项）。
+- [ ] 已逐项核对 [plugin-visual-spec.md](./plugin-visual-spec.md)（主窗及菜单栏视觉规范）：单卡有色语义 ≤ 2 种、每页 `primary` 按钮 ≤ 1 个、纯数值卡自动居中不填伪造进度、`optionsSchema` 遵循零配置优先（≤ 2 项，无刷新秒数或重复默认项）。
 - [ ] 零明文凭据落盘，权限描述精准克制，停用/退出可立即退出整个进程组。
