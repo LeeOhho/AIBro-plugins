@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -208,22 +207,13 @@ func validateEncryptedAuthBlob(blob []byte) error {
 }
 
 func readAuthFileBytes(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, ErrFactoryAuthMissing
-		}
-		return nil, err
+	data, _, err := readStableFile(path, maxAuthBlobBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrFactoryAuthMissing
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() || info.Size() < minAuthBlobBytes || info.Size() > maxAuthBlobBytes {
+	if errors.Is(err, errUnstableConfig) {
 		return nil, ErrFactoryAuthInvalid
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxAuthBlobBytes+1))
 	if err != nil {
 		return nil, err
 	}

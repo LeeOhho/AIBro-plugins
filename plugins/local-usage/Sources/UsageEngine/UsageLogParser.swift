@@ -49,6 +49,9 @@ struct UsageLogCursor: Codable, Sendable {
     var offset: UInt64 = 0
     var signature = ""
     var modified: Double = 0
+    // nil for cursors written before change detection covered same-size edits.
+    var scannedSize: UInt64?
+    var fileChange: String?
     var session = ""
     var model = "未标注模型"
     var totals = UsageTokens(reasoning: 0)
@@ -69,6 +72,7 @@ struct UsageLogCursor: Codable, Sendable {
     var replaySkip: Int?
     var tokenPosition: Int?
     var ledgerIdentity: String?
+    var zcodeSpeedThrough: Int64?
     var ledgerSize: UInt64?
     var counterEpoch: Int?
     var skippingLine: Bool?
@@ -89,8 +93,6 @@ struct UsageLogCursor: Codable, Sendable {
 }
 
 enum UsageLogParser {
-    private static let wholeSeconds = Date.ISO8601FormatStyle()
-    private static let fractionalSeconds = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     static func count(_ values: [String: Any], _ key: String, optional: Bool = false) throws -> Int64 {
         guard let value = values[key], !(value is NSNull) else {
             if optional { return 0 }
@@ -103,16 +105,14 @@ enum UsageLogParser {
     }
 
     static func date(_ value: Any?) throws -> Date {
-        if let string = value as? String {
-            if let fast = parseISO8601Fast(string) { return fast }
-            let format = string.contains(".") ? fractionalSeconds : wholeSeconds
-            if let date = try? format.parse(string) { return date }
+        guard let string = value as? String, let date = parseISO8601Fast(string) else {
+            throw UsageReadError.incompatible
         }
-        throw UsageReadError.incompatible
+        return date
     }
 
-    /// Fast zero-allocation RFC3339 / ISO-8601 UTC & offset timestamp parser.
-    /// Matches Foundation ISO8601FormatStyle precision; returns nil to fall back on uncommon forms.
+    /// Consume the whole timestamp. A lenient fallback could silently move an invalid
+    /// day into the next month, or accept a timestamp followed by garbage.
     static func parseISO8601Fast(_ string: String) -> Date? {
         string.utf8.withContiguousStorageIfAvailable { buf -> Date? in
             let n = buf.count

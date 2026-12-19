@@ -1197,7 +1197,59 @@ extension UsageDatabase {
     }
 }
 
+/// Revisions increase within a database. An invalidation separates outstanding reads
+/// from the next collection, including when the selected day changed without a write.
+package struct UsageDashboardReadState {
+    package private(set) var epoch: Int64 = 0
+    package private(set) var revision: Int64?
+    package private(set) var checkedAt: Date = .distantPast
+
+    package init() {}
+
+    package mutating func invalidate() {
+        epoch &+= 1
+        revision = nil
+        checkedAt = .distantPast
+    }
+
+    package mutating func accept(_ value: Int64, epoch request: Int64, now: Date = .now) -> Bool {
+        guard request == epoch, value >= (revision ?? 0) else { return false }
+        revision = value
+        checkedAt = now
+        return true
+    }
+
+    package func canPublish(_ summary: UsageDashboardSummary, window: UsageDashboardWindow) -> Bool {
+        summary.window == window && summary.sourceFilter == nil && revision == summary.dataRevision
+    }
+}
+
+package struct UsageHeatmapSnapshot: Sendable {
+    package let days: [UsageHeatmapDay]
+    package let revision: Int64
+}
+
+extension UsageDatabase {
+    /// Keep the data and its revision on one SQLite snapshot, even during collection.
+    func heatmapSnapshot(days: Int, source: UsageSource?, now: Date) throws -> UsageHeatmapSnapshot {
+        try execute("BEGIN")
+        do {
+            let revision = try currentDataRevision()
+            let values = try dailyHeatmap(days: days, sourceFilter: source, now: now)
+            try execute("COMMIT")
+            return UsageHeatmapSnapshot(days: values, revision: revision)
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+}
+
 extension UsageMonitor {
+    package func heatmapSnapshot(days: Int, source: UsageSource?, now: Date) throws -> UsageHeatmapSnapshot {
+        try database.heatmapSnapshot(days: days, source: source, now: now)
+    }
+
     /// Returns a fast pre-aggregated rolling dashboard summary (default 24h) for declarative plugin UI rendering.
     public func dashboardSummary(
         window: UsageDashboardWindow = .hours24,
@@ -1252,7 +1304,7 @@ public actor UsageDashboardReader {
                 now: now,
                 probeDay: probeDay
             )
-            try? database.execute("COMMIT")
+            try database.execute("COMMIT")
             return summary
         } catch {
             try? database.execute("ROLLBACK")
@@ -1265,14 +1317,10 @@ public actor UsageDashboardReader {
         source: UsageSource? = nil,
         now: Date = Date()
     ) throws -> [UsageHeatmapDay] {
-        try database.execute("BEGIN")
-        do {
-            let heatmap = try database.dailyHeatmap(days: days, sourceFilter: source, now: now)
-            try? database.execute("COMMIT")
-            return heatmap
-        } catch {
-            try? database.execute("ROLLBACK")
-            throw error
-        }
+        try heatmapSnapshot(days: days, source: source, now: now).days
+    }
+
+    package func heatmapSnapshot(days: Int, source: UsageSource?, now: Date) throws -> UsageHeatmapSnapshot {
+        try database.heatmapSnapshot(days: days, source: source, now: now)
     }
 }

@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.custom-triggers",
   "name": "自定义触发",
   "nameEn": "Custom Triggers",
-  "version": "1.4.1",
+  "version": "1.4.3",
   "minHostVersion": "3.4.0",
   "category": "本地执行",
   "categoryEn": "Local actions",
@@ -40,7 +40,8 @@
   "permissions": [
     {
       "kind": "process.userScripts",
-      "reason": "仅在手动触发或命中已配置的定时/唤醒/启动/文件变更条件时执行你主动添加的脚本、.app 应用、命令、网址或快捷指令，不修改或删除原文件。"
+      "reason": "按你设置的条件或手动运行指定操作。移除触发记录会保留原文件。运行脚本或命令可能更改文件。",
+      "reasonEn": "Run the actions you choose, manually or when your conditions are met. Removing a trigger keeps the original file. Running scripts or commands may change files."
     },
     {
       "kind": "host.notifications",

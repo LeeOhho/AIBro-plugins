@@ -10,6 +10,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	gatewayv1 "aibro.plugins/ai-subscriptions/gen/aibro/gateway/v1"
 	"aibro.plugins/ai-subscriptions/internal/config"
@@ -314,11 +315,13 @@ func isOfficialMiniMax(baseURL *url.URL) bool {
 
 func parseOpenKodoQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 	root, err := decodeQuotaObject(body)
-	if err != nil || isQuotaErrorEnvelope(root) {
+	if err != nil || reading.ErrorEnvelope(root) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	fields := quotaPayloadFields(root)
-
+	if reading.ErrorEnvelope(fields) {
+		return nil, probeError{code: "invalid_quota_response"}
+	}
 	var metrics []*gatewayv1.QuotaMetric
 	add := func(w gatewayv1.QuotaWindow, scope string, total, used, left any, reset string) {
 		remaining, ok := reading.Remaining(total, used, left)
@@ -357,7 +360,7 @@ func parseOpenKodoQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 }
 
 func deepSeekBalance(row map[string]any) (quotaNumber, bool) {
-	if isQuotaErrorEnvelope(row) {
+	if reading.ErrorEnvelope(row) {
 		return quotaNumber{}, false
 	}
 	if n, ok := firstQuotaNumber(row, "total_balance", "balance", "available_balance", "remaining_balance"); ok {
@@ -380,11 +383,11 @@ func deepSeekBalance(row map[string]any) (quotaNumber, bool) {
 
 func parseDeepSeekQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 	root, err := decodeQuotaObject(body)
-	if err != nil || isQuotaErrorEnvelope(root) {
+	if err != nil || reading.ErrorEnvelope(root) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	fields := quotaPayloadFields(root)
-	if isQuotaErrorEnvelope(fields) {
+	if reading.ErrorEnvelope(fields) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	for _, candidate := range []any{root["balance_infos"], fields["balance_infos"]} {
@@ -428,12 +431,12 @@ func parseDeepSeekQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 
 func parseOpenAIOfficialQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 	root, err := decodeQuotaObject(body)
-	if err != nil || isQuotaErrorEnvelope(root) {
+	if err != nil || reading.ErrorEnvelope(root) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	fields := quotaPayloadFields(root)
 	amount, ok := firstQuotaNumber(fields, "total_available", "available", "balance")
-	if !ok || amount.value < 0 || isQuotaErrorEnvelope(fields) {
+	if !ok || amount.value < 0 || reading.ErrorEnvelope(fields) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	return []*gatewayv1.QuotaMetric{measuredQuotaMetric(amount, fields, "USD", "额度")}, nil
@@ -472,18 +475,18 @@ func parseNewAPIQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 }
 func newAPIQuota(body []byte, account bool) ([]*gatewayv1.QuotaMetric, error) {
 	root, err := decodeQuotaObject(body)
-	if err != nil || isQuotaErrorEnvelope(root) {
+	if err != nil || reading.ErrorEnvelope(root) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	fields := quotaPayloadFields(root)
-	if isQuotaErrorEnvelope(fields) {
+	if reading.ErrorEnvelope(fields) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	if flag := fields["unlimited_quota"]; flag != nil && flag != false {
 		// New API may expose the account wallet only when the key is
 		// permitted to read it. The unlimited token's own zero is a sentinel.
 		wallet, ok := fields["user_quota"].(map[string]any)
-		if flag != true || !ok || isQuotaErrorEnvelope(wallet) {
+		if flag != true || !ok || reading.ErrorEnvelope(wallet) {
 			return nil, probeError{code: "invalid_quota_response"}
 		}
 		n, ok := firstQuotaNumber(wallet, "total_available")
@@ -517,11 +520,11 @@ func newAPIQuota(body []byte, account bool) ([]*gatewayv1.QuotaMetric, error) {
 
 func parseSub2APIQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 	root, err := decodeQuotaObject(body)
-	if err != nil || isQuotaErrorEnvelope(root) {
+	if err != nil || reading.ErrorEnvelope(root) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	fields := quotaPayloadFields(root)
-	if isQuotaErrorEnvelope(fields) {
+	if reading.ErrorEnvelope(fields) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	if fields["object"] == "token_usage" || fields["unlimited_quota"] != nil {
@@ -608,6 +611,9 @@ func parseSub2APIQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 }
 
 func decodeQuotaObject(body []byte) (map[string]any, error) {
+	if !utf8.Valid(body) || !json.Valid(body) {
+		return nil, probeError{code: "invalid_quota_response"}
+	}
 	decoder := json.NewDecoder(strings.NewReader(string(body)))
 	decoder.UseNumber()
 	var root any
@@ -619,22 +625,6 @@ func decodeQuotaObject(body []byte) (map[string]any, error) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	return object, nil
-}
-
-func isQuotaErrorEnvelope(root map[string]any) bool {
-	if value, exists := root["error"]; exists && value != nil && value != false && value != "" {
-		return true
-	}
-	if code, ok := reading.Number(root["code"]); ok && (code >= 400 || code < 0) {
-		return true
-	}
-	for _, key := range []string{"success", "ok", "code", "isValid", "is_valid"} {
-		if value, exists := root[key]; exists && value == false {
-			return true
-		}
-	}
-	status := strings.ToLower(firstQuotaString(root, "status", "state"))
-	return status == "error" || status == "failed" || status == "failure"
 }
 
 func quotaPayloadFields(root map[string]any) map[string]any {
@@ -692,8 +682,8 @@ func parseQuotaNumber(raw any) (quotaNumber, bool) {
 	default:
 		return quotaNumber{}, false
 	}
-	value, err := strconv.ParseFloat(text, 64)
-	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || math.Abs(value) > maximumQuotaMagnitude {
+	value, ok := reading.Number(json.Number(text))
+	if !ok || math.Abs(value) > maximumQuotaMagnitude {
 		return quotaNumber{}, false
 	}
 	return quotaNumber{value: value, decimal: strconv.FormatFloat(value, 'f', -1, 64)}, true

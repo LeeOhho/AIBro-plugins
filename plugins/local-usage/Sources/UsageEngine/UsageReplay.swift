@@ -18,6 +18,7 @@ struct UsageReplayToken {
 }
 struct UsageReplayCache {
     var fingerprint = ""
+    var observedSize: UInt64 = 0
     var offset: UInt64 = 0
     var boundary = ""
     var tokens: [UsageReplayToken] = []
@@ -331,7 +332,8 @@ extension UsageMonitor {
             try handle.seek(toOffset: offset - length)
             return usageHashData(try handle.read(upToCount: Int(length)) ?? Data())
         }
-        if cache.offset > 0, try (cache.offset > size || cache.fingerprint.split(separator: "|").first != fingerprint.split(separator: "|").first ||
+        let replaced = cache.fingerprint != fingerprint && cache.observedSize >= size
+        if cache.offset > 0, try (replaced || cache.offset > size || cache.fingerprint.split(separator: "|").first != fingerprint.split(separator: "|").first ||
             boundary(cache.offset) != cache.boundary) { cache = UsageReplayCache() }
         try handle.seek(toOffset: cache.offset)
         var pending = Data(), result = cache.tokens
@@ -376,6 +378,8 @@ extension UsageMonitor {
             cache.offset += UInt64(start)
             guard pending.count <= 8 * 1_024 * 1_024 else { throw UsageReadError.budget }
         }
+        guard try usageFingerprint(file) == fingerprint else { return nil }
+        cache.observedSize = size
         cache.fingerprint = fingerprint; cache.tokens = result; cache.boundary = try boundary(cache.offset)
         replayIndexes[file] = cache
         return cache.offset == size ? result : nil

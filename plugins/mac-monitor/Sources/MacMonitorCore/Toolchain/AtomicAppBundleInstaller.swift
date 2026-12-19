@@ -143,33 +143,19 @@ public enum BoundedHTTPSClient {
         return URLSession(configuration: config, delegate: sharedNoRedirectDelegate, delegateQueue: nil)
     }()
 
-    /// Validates that a URL is strictly HTTPS targeting a public external host (never loopback/LAN/link-local).
+    /// These feeds use HTTPS DNS names. Do not resolve IP literals, local aliases or userinfo.
     public static func isSafeExternalHTTPSURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !rawHost.isEmpty else {
-            return false
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+              let host = url.host?.lowercased(), host.utf8.count <= 253,
+              !host.hasSuffix(".local"), !host.hasSuffix(".localhost"),
+              !host.hasSuffix(".internal"), !host.hasSuffix(".home.arpa") else { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, let suffix = labels.last, suffix.contains(where: \.isLetter),
+              !suffix.hasPrefix("0x") else { return false }
+        return labels.allSatisfy { label in
+            (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-" &&
+                label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
         }
-        let host = rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
-            ? String(rawHost.dropFirst().dropLast())
-            : rawHost
-        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
-            return false
-        }
-        if host == "::1" || host == "::" || host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
-            return false
-        }
-        // Reject IPv4 loopback, link-local, RFC1918 private networks, and 0.0.0.0
-        let octets = host.split(separator: ".").compactMap { Int($0) }
-        if octets.count == 4 && octets.allSatisfy({ (0...255).contains($0) }) {
-            let a = octets[0]
-            let b = octets[1]
-            if a == 0 || a == 10 || a == 127 { return false }
-            if a == 169 && b == 254 { return false }
-            if a == 172 && (16...31).contains(b) { return false }
-            if a == 192 && b == 168 { return false }
-        }
-        return true
     }
 
     public static func fetchData(urlString: String, timeoutSeconds: TimeInterval = 8.0) -> Data? {
@@ -273,7 +259,6 @@ public enum BoundedHTTPSClient {
             let size = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
             guard size > 0, size <= maxArchiveBytes else { return }
             do {
-                try? FileManager.default.removeItem(at: destinationURL)
                 try FileManager.default.moveItem(at: tempURL, to: destinationURL)
                 box.ok = true
             } catch {
@@ -341,118 +326,114 @@ public enum AtomicAppBundleInstaller {
         return EnvironmentUpdateAlgorithms.parseCodesignTeamIdentifier(res.stderrText + "\n" + res.stdoutText)
     }
 
-    /// Atomically swaps `stagedAppURL` into `targetAppURL` with automatic rollback on failure,
-    /// enforcing bundle-ID match, optional codesign + signing TeamIdentifier match, same-volume staging,
-    /// and user-writability (zero root prompts).
+    struct BundleSnapshot: Equatable {
+        let device: UInt64
+        let inode: UInt64
+        let version: String
+        let info: Data
+    }
+
+    static func snapshot(at app: URL, expectedID: String) -> BundleSnapshot? {
+        let fm = FileManager.default
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        let url = contents.appendingPathComponent("Info.plist")
+        guard !expectedID.isEmpty, app.pathExtension.lowercased() == "app",
+              let root = try? fm.attributesOfItem(atPath: app.path),
+              root[.type] as? FileAttributeType == .typeDirectory,
+              let device = root[.systemNumber] as? NSNumber,
+              let inode = root[.systemFileNumber] as? NSNumber,
+              (try? fm.attributesOfItem(atPath: contents.path)[.type] as? FileAttributeType) == .typeDirectory,
+              let attrs = try? fm.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = attrs[.size] as? NSNumber, size.intValue <= 4 * 1_024 * 1_024,
+              let data = try? Data(contentsOf: url),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let id = plist["CFBundleIdentifier"] as? String, id.lowercased() == expectedID.lowercased(),
+              let version = EnvironmentUpdateAlgorithms.measuredVersion(
+                (plist["CFBundleShortVersionString"] as? String) ?? (plist["CFBundleVersion"] as? String)
+              ) else { return nil }
+        return BundleSnapshot(device: device.uint64Value, inode: inode.uint64Value, version: version, info: data)
+    }
+
+    /// Verify the exact same-volume copy that will be exchanged. No delete-then-restore window.
     public static func atomicReplaceApp(
         stagedAppURL: URL,
         targetAppURL: URL,
         expectedBundleID: String,
         verifyCodesign: Bool = true,
         teamIdentifierProvider: ((URL) -> String?)? = nil,
-        digestVerified: Bool = false
+        digestVerified: Bool = false,
+        currentVersion: String? = nil,
+        targetVersion: String? = nil,
+        finalPreflight: (() -> InstallResult?)? = nil
     ) -> InstallResult {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: stagedAppURL.path),
-              fm.fileExists(atPath: targetAppURL.path) else {
-            return .failed("目标应用路径不存在")
+        let parent = targetAppURL.deletingLastPathComponent()
+        guard let original = snapshot(at: targetAppURL, expectedID: expectedBundleID),
+              currentVersion.map({ EnvironmentUpdateAlgorithms.normalizeVersion($0) == original.version }) ?? true
+        else { return .failed("软件已变化，请重新检查") }
+        guard let source = snapshot(at: stagedAppURL, expectedID: expectedBundleID) else {
+            return .failed("安装包 Bundle ID 不匹配，已中止替换")
         }
-        guard fm.isWritableFile(atPath: targetAppURL.path),
-              fm.isWritableFile(atPath: targetAppURL.deletingLastPathComponent().path) else {
+        guard EnvironmentUpdateAlgorithms.verifiedUpgrade(from: original.version,
+                target: targetVersion ?? source.version, measured: source.version) != nil else {
+            return .failed("未能确认新版本")
+        }
+        guard fm.isWritableFile(atPath: targetAppURL.path), fm.isWritableFile(atPath: parent.path) else {
             return .failed("应用目录无写入权限")
         }
 
-        // Verify CFBundleIdentifier matches exactly so a mismatched package can never overwrite the wrong app
-        let infoPlistURL = stagedAppURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
-        guard let plistData = try? Data(contentsOf: infoPlistURL),
-              let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
-              let stagedID = (plist["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              stagedID.lowercased() == expectedBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
-            return .failed("安装包 Bundle ID 不匹配，已中止替换")
+        let workspace = parent.appendingPathComponent(".aibro-update-\(UUID().uuidString)", isDirectory: true)
+        let next = workspace.appendingPathComponent(targetAppURL.lastPathComponent, isDirectory: true)
+        let denied = "缺少 macOS「App 管理」权限：请在「系统设置 → 隐私与安全性 → App 管理」中开启 AI Bro 后重试"
+        var ownsWorkspace = false
+        defer { if ownsWorkspace { try? fm.removeItem(at: workspace) } }
+        do {
+            try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            ownsWorkspace = true
+            try fm.copyItem(at: stagedAppURL, to: next)
+        } catch {
+            return .failed(isAppManagementPermissionDenied(error, targetAppURL: targetAppURL)
+                ? denied : "无法准备临时应用副本，已取消替换")
         }
-
-        if verifyCodesign {
-            guard BoundedCommandRunner.run(
-                executable: "/usr/bin/codesign",
-                arguments: ["--verify", "--deep", "--strict", stagedAppURL.path],
-                timeoutSeconds: 20.0
-            ) != nil else {
-                return .failed("代码签名校验失败，已中止替换")
-            }
+        guard let prepared = snapshot(at: next, expectedID: expectedBundleID), prepared.info == source.info else {
+            return .failed("软件已变化，请重新检查")
         }
-
-        // Supply-chain guard: if the currently installed app has a Developer TeamIdentifier,
-        // the replacement app MUST be signed by the exact same TeamIdentifier.
+        if verifyCodesign, BoundedCommandRunner.run(
+            executable: "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", next.path],
+            timeoutSeconds: 20
+        ) == nil { return .failed("代码签名校验失败，已中止替换") }
         if verifyCodesign || teamIdentifierProvider != nil {
             let reader = teamIdentifierProvider ?? readCodesignTeamIdentifier(appURL:)
-            if let existingTeam = reader(targetAppURL), !existingTeam.isEmpty {
-                let stagedTeam = reader(stagedAppURL)
-                guard stagedTeam == existingTeam else {
-                    return .failed("开发者签名主体不匹配，已中止替换")
-                }
-            } else if !digestVerified {
-                // No Team ID means the installed app is ad-hoc or unsigned, so
-                // `codesign --verify` alone proves nothing: any self-signed bundle
-                // passes it. Without a publisher identity we require a pinned
-                // checksum AND a Gatekeeper-approved (notarized) bundle.
-                guard notarizationPassed(stagedAppURL) else {
-                    return .failed("无法验证发布方：安装包未通过 Gatekeeper 校验且缺少校验和，已中止替换")
-                }
+            if let team = reader(targetAppURL), !team.isEmpty {
+                guard reader(next) == team else { return .failed("开发者签名主体不匹配，已中止替换") }
+            } else if !digestVerified && !notarizationPassed(next) {
+                return .failed("无法验证发布方：安装包未通过 Gatekeeper 校验且缺少校验和，已中止替换")
             }
         }
+        if let blocked = finalPreflight?() { return blocked }
+        guard snapshot(at: targetAppURL, expectedID: expectedBundleID) == original,
+              snapshot(at: next, expectedID: expectedBundleID) == prepared else {
+            return .failed("软件已变化，请重新检查")
+        }
 
-        let parentDir = targetAppURL.deletingLastPathComponent()
-        let token = UUID().uuidString
-        let stagedInParentURL = parentDir.appendingPathComponent(".\(targetAppURL.lastPathComponent).aibro-new-\(token)")
-        let backupURL = parentDir.appendingPathComponent(".\(targetAppURL.lastPathComponent).aibro-backup-\(token)")
-
-        // Stage the complete new bundle on the SAME filesystem before touching `targetAppURL`
-        // so the swap itself is two instant POSIX renames with zero half-copied app window.
-        do {
-            try fm.copyItem(at: stagedAppURL, to: stagedInParentURL)
-        } catch {
-            try? fm.removeItem(at: stagedInParentURL)
-            if isAppManagementPermissionDenied(error, targetAppURL: targetAppURL) {
-                return .failed("缺少 macOS「App 管理」权限：请在「系统设置 → 隐私与安全性 → App 管理」中开启 AI Bro 后重试")
+        func exchange() -> Bool {
+            renamex_np(next.path, targetAppURL.path, UInt32(RENAME_SWAP)) == 0
+        }
+        guard exchange() else {
+            return .failed(errno == EPERM || errno == EACCES ? denied : "无法替换应用")
+        }
+        // In doubt, retain the old bundle in the private workspace. Never delete an unknown replacement.
+        ownsWorkspace = false
+        let visible = snapshot(at: targetAppURL, expectedID: expectedBundleID)
+        let previous = snapshot(at: next, expectedID: expectedBundleID)
+        guard visible == prepared, previous == original else {
+            if visible == prepared, exchange(), snapshot(at: next, expectedID: expectedBundleID) == prepared {
+                ownsWorkspace = true
             }
-            return .failed("无法准备临时应用副本，已取消替换")
+            return .failed("软件已变化，请重新检查")
         }
-
-        do {
-            try fm.moveItem(at: targetAppURL, to: backupURL)
-        } catch {
-            try? fm.removeItem(at: stagedInParentURL)
-            if isAppManagementPermissionDenied(error, targetAppURL: targetAppURL) {
-                return .failed("缺少 macOS「App 管理」权限：请在「系统设置 → 隐私与安全性 → App 管理」中开启 AI Bro 后重试")
-            }
-            return .failed("无法备份现有应用，已取消替换")
-        }
-
-        do {
-            try fm.moveItem(at: stagedInParentURL, to: targetAppURL)
-        } catch {
-            // Instant rollback on rename failure
-            try? fm.removeItem(at: stagedInParentURL)
-            try? fm.removeItem(at: targetAppURL)
-            try? fm.moveItem(at: backupURL, to: targetAppURL)
-            if isAppManagementPermissionDenied(error, targetAppURL: targetAppURL) {
-                return .failed("缺少 macOS「App 管理」权限：请在「系统设置 → 隐私与安全性 → App 管理」中开启 AI Bro 后重试")
-            }
-            return .failed("写入新版本失败，已自动回滚")
-        }
-
-        // Quarantine is only cleared when the bundle is provably ours: either it
-        // passed Gatekeeper (notarized), or a pinned checksum was verified. An
-        // ad-hoc bundle with neither must keep its quarantine flag so macOS still
-        // gates its first launch.
-        if digestVerified || notarizationPassed(targetAppURL) {
-            _ = BoundedCommandRunner.run(
-                executable: "/usr/bin/xattr",
-                arguments: ["-dr", "com.apple.quarantine", targetAppURL.path],
-                timeoutSeconds: 5.0
-            )
-        }
-        try? fm.removeItem(at: backupURL)
+        ownsWorkspace = true
         return .installed
     }
 
@@ -501,19 +482,26 @@ public enum AtomicAppBundleInstaller {
         appName: String,
         silent: Bool,
         runningBundleIDsProvider: any RunningAppBundleProviding,
+        currentVersion: String? = nil,
+        targetVersion: String? = nil,
         cancellation: CommandCancellation? = nil
     ) -> InstallResult {
         let lowerBundleID = expectedBundleID.lowercased()
-        let isRunning = (runningBundleIDsProvider.activeBundleIdentifiers() ?? []).contains(lowerBundleID)
-        if isRunning {
-            if silent {
-                // Silent auto-update NEVER interrupts a running AI app.
-                return .deferredRunning
+        guard let initial = runningBundleIDsProvider.activeBundleIdentifiers() else {
+            return silent ? .deferredRunning : .failed("无法确认应用已退出")
+        }
+        if silent && initial.contains(lowerBundleID) { return .deferredRunning }
+        guard cancellation?.isCancelled != true,
+              let original = snapshot(at: targetAppURL, expectedID: expectedBundleID) else {
+            return .failed("软件已变化，请重新检查")
+        }
+        func preflight() -> InstallResult? {
+            guard cancellation?.isCancelled != true,
+                  snapshot(at: targetAppURL, expectedID: expectedBundleID) == original else {
+                return .failed("软件已变化，请重新检查")
             }
-            // Manual 1-click update: politely ask running app processes to exit; NEVER SIGKILL unsaved work.
-            if !politelyTerminateApp(atPath: targetAppURL.path, waitSeconds: 3.5) {
-                return .failed("请先退出 \(appName) 后重试")
-            }
+            return ensureNotRunning(id: lowerBundleID, path: targetAppURL.path, name: appName,
+                                    silent: silent, provider: runningBundleIDsProvider)
         }
 
         let fm = FileManager.default
@@ -554,7 +542,7 @@ public enum AtomicAppBundleInstaller {
             try? fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
             guard BoundedCommandRunner.run(
                 executable: "/usr/bin/hdiutil",
-                arguments: ["attach", "-nobrowse", "-readonly", "-noverify", "-mountpoint", mountDir.path, archiveFile.path],
+                arguments: ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, archiveFile.path],
                 timeoutSeconds: 30.0,
                 cancellation: cancellation
             ) != nil else {
@@ -575,7 +563,10 @@ public enum AtomicAppBundleInstaller {
                 targetAppURL: targetAppURL,
                 expectedBundleID: expectedBundleID,
                 verifyCodesign: true,
-                digestVerified: digestVerified
+                digestVerified: digestVerified,
+                currentVersion: currentVersion,
+                targetVersion: targetVersion,
+                finalPreflight: preflight
             )
         } else {
             let extractDir = stagingDir.appendingPathComponent("extract", isDirectory: true)
@@ -596,7 +587,10 @@ public enum AtomicAppBundleInstaller {
                 targetAppURL: targetAppURL,
                 expectedBundleID: expectedBundleID,
                 verifyCodesign: true,
-                digestVerified: digestVerified
+                digestVerified: digestVerified,
+                currentVersion: currentVersion,
+                targetVersion: targetVersion,
+                finalPreflight: preflight
             )
         }
     }
@@ -621,44 +615,49 @@ public enum AtomicAppBundleInstaller {
         return nil
     }
 
-    /// Sends polite `SIGTERM` ONLY to processes whose executable path resides inside `appPath + "/"`.
-    /// Never uses `SIGKILL` so unsaved work is never lost.
-    public static func politelyTerminateApp(atPath appPath: String, waitSeconds: TimeInterval) -> Bool {
-        let prefix = appPath.hasSuffix("/") ? appPath : appPath + "/"
-        func matchingPIDs() -> [pid_t] {
-            guard let output = BoundedCommandRunner.runText(
-                executable: "/bin/ps",
-                arguments: ["-Aeo", "pid=,comm="],
-                timeoutSeconds: 2.0
-            ) else {
-                return []
-            }
-            var pids: [pid_t] = []
-            for raw in output.split(whereSeparator: \.isNewline) {
-                let trimmed = raw.trimmingCharacters(in: .whitespaces)
-                let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
-                guard parts.count == 2,
-                      let pid = Int32(parts[0]),
-                      pid > 0 else { continue }
-                let comm = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if comm.hasPrefix(prefix) {
-                    pids.append(pid)
-                }
-            }
-            return pids
+    static func ensureNotRunning(id: String, path: String, name: String, silent: Bool,
+                                 provider: any RunningAppBundleProviding) -> InstallResult? {
+        guard let running = provider.activeBundleIdentifiers() else {
+            return silent ? .deferredRunning : .failed("无法确认应用已退出")
         }
+        guard running.contains(id.lowercased()) else { return nil }
+        if silent { return .deferredRunning }
+        guard politelyTerminateApp(atPath: path, waitSeconds: 3.5),
+              provider.activeBundleIdentifiers()?.contains(id.lowercased()) == false else {
+            return .failed("请先退出 \(name) 后重试")
+        }
+        return nil
+    }
 
-        let initial = matchingPIDs()
+    /// Recheck the executable before sending SIGTERM. An unreadable process list cannot prove exit.
+    public static func politelyTerminateApp(atPath appPath: String, waitSeconds: TimeInterval) -> Bool {
+        guard appPath.hasPrefix("/"), appPath.hasSuffix(".app") else { return false }
+        let prefix = appPath + "/"
+        func matchingPIDs() -> [pid_t]? {
+            guard let output = BoundedCommandRunner.runText(
+                executable: "/bin/ps", arguments: ["-Aeo", "pid=,comm="], timeoutSeconds: 2.0
+            ), !output.isEmpty else { return nil }
+            return output.split(whereSeparator: \.isNewline).compactMap { row in
+                let parts = row.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                guard parts.count == 2, let pid = Int32(parts[0]), pid > 1,
+                      parts[1].trimmingCharacters(in: .whitespaces).hasPrefix(prefix) else { return nil }
+                return pid
+            }
+        }
+        guard let initial = matchingPIDs() else { return false }
         if initial.isEmpty { return true }
         for pid in initial {
-            _ = Darwin.kill(pid, SIGTERM)
+            var path = [CChar](repeating: 0, count: 4096)
+            let n = path.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress!, UInt32($0.count)) }
+            guard n > 0, String(decoding: path.prefix(Int(n)).map { UInt8(bitPattern: $0) }, as: UTF8.self).hasPrefix(prefix),
+                  Darwin.kill(pid, SIGTERM) == 0 else { return false }
         }
-        let deadline = Date.now.addingTimeInterval(waitSeconds)
-        while Date.now < deadline {
+        let deadline = DispatchTime.now() + waitSeconds
+        repeat {
             Thread.sleep(forTimeInterval: 0.25)
-            if matchingPIDs().isEmpty { return true }
-        }
-        return matchingPIDs().isEmpty
+            guard let remaining = matchingPIDs() else { return false }
+            if remaining.isEmpty { return true }
+        } while DispatchTime.now() < deadline
+        return false
     }
 }
-

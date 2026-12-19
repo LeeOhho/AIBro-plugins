@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -66,7 +65,7 @@ func loadClaudeCredentials(env Env) (string, bool) {
 		return "", false
 	}
 	path := filepath.Join(home, ".claude", ".credentials.json")
-	raw, err := os.ReadFile(path)
+	raw, err := readLocalConfig(path)
 	if err != nil {
 		return "", false
 	}
@@ -169,7 +168,7 @@ func loadKimiCredentials(env Env) (string, bool) {
 	}
 	now := env.now()
 	for _, p := range paths {
-		raw, err := os.ReadFile(p)
+		raw, err := readLocalConfig(p)
 		if err != nil {
 			continue
 		}
@@ -321,7 +320,7 @@ func loadCopilotOAuthToken(env Env) (string, bool) {
 		return "", false
 	}
 	for _, name := range []string{"apps.json", "hosts.json"} {
-		raw, err := os.ReadFile(filepath.Join(home, ".config", "github-copilot", name))
+		raw, err := readLocalConfig(filepath.Join(home, ".config", "github-copilot", name))
 		if err != nil {
 			continue
 		}
@@ -430,7 +429,7 @@ func ProbeCodexAuthJSON(ctx context.Context, env Env, endpointOverride string) (
 	if home == "" {
 		return nil, ""
 	}
-	raw, err := os.ReadFile(filepath.Join(home, ".codex", "auth.json"))
+	raw, err := readLocalConfig(filepath.Join(home, ".codex", "auth.json"))
 	if err != nil {
 		return nil, ""
 	}

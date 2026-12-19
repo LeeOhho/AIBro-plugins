@@ -43,13 +43,14 @@ type FactoryAccount struct {
 }
 
 type FactoryState struct {
-	ViewedPool        string                `json:"viewedPool,omitempty"`        // Display only. Empty selects Standard when available.
-	SchemaVersion     int                   `json:"schemaVersion,omitempty"`     // 2 = v1.9.0 pure login-snapshot mode
-	AutoImportedLocal bool                  `json:"autoImportedLocal,omitempty"` // true once local ~/.factory login was auto-imported
-	Selected          string                `json:"selected,omitempty"`
-	FollowMode        string                `json:"followMode,omitempty"` // "" (auto-follow active local account) | "manual"
-	Accounts          []FactoryAccount      `json:"accounts,omitempty"`
-	LocalActive       *FactoryActiveSession `json:"-"` // ephemeral live detection from local metadata / decrypted blob identity
+	LegacyCleanupPending bool                  `json:"legacyCleanupPending,omitempty"`
+	ViewedPool           string                `json:"viewedPool,omitempty"`        // Display only. Empty selects Standard when available.
+	SchemaVersion        int                   `json:"schemaVersion,omitempty"`     // 2 = v1.9.0 pure login-snapshot mode
+	AutoImportedLocal    bool                  `json:"autoImportedLocal,omitempty"` // true once local ~/.factory login was auto-imported
+	Selected             string                `json:"selected,omitempty"`
+	FollowMode           string                `json:"followMode,omitempty"` // "" (auto-follow active local account) | "manual"
+	Accounts             []FactoryAccount      `json:"accounts,omitempty"`
+	LocalActive          *FactoryActiveSession `json:"-"` // ephemeral live detection from local metadata / decrypted blob identity
 }
 
 func (s FactoryState) Index(id string) int {

@@ -28,7 +28,7 @@ final class Rows {
 
 func reference(_ lo: Date, _ hi: Date, _ categories: [String]) throws -> Rows {
     let rows = Rows(), store = try OSLogStore.local()
-    let entries = try store.getEntries(at: store.position(date: lo), matching: NSPredicate(format: "category IN %@", categories))
+    let entries = try store.getEntries(at: store.position(date: lo.addingTimeInterval(-1)), matching: NSPredicate(format: "category IN %@", categories))
     for case let row as OSLogEntryLog in entries {
         if row.date > hi { break }
         if row.date >= lo { rows.add(row.date, row.process, row.category, row.formatString, row.composedMessage) }
@@ -45,7 +45,7 @@ func compare(_ lo: Date, _ hi: Date, _ categories: [String]) throws -> Rows {
     }
     try require(complete, "indexed read incomplete")
     try require(baseline.count == candidate.count && baseline.digest.finalize() == candidate.digest.finalize(),
-                "rows differ from the public reference")
+                "rows differ from the public reference (public=\(baseline.count), indexed=\(candidate.count), exact=\(lo == hi))")
     return candidate
 }
 
@@ -56,7 +56,14 @@ func verify() throws {
     }
     let category = "ArchiveTest" + UUID().uuidString, start = Date().addingTimeInterval(-1)
     Logger(subsystem: "com.aibro.test.attendance.archive", category: category).notice("attendance reader test")
-    let end = Date(), sample = try compare(start, end, [category])
+    // Logging is asynchronous. Establish that the public store contains the synthetic
+    // notice before the one-shot comparison. Never retry a mismatching indexed read.
+    let end = Date(), deadline = DispatchTime.now() + .seconds(10)
+    while try reference(start, end, [category]).count == 0 {
+        try require(DispatchTime.now() < deadline, "fresh test row missing in public store")
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    let sample = try compare(start, end, [category])
     guard sample.count == 1, let date = sample.first else { throw VerificationError(message: "fresh test row missing") }
     try require(try compare(date, date, [category]).count == 1, "inclusive date boundary missed")
     var visited = 0

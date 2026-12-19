@@ -136,3 +136,44 @@ func TestStdioClientRoundTripSecretsAndStorage(t *testing.T) {
 		t.Fatalf("ScheduleCancel failed: %v", err)
 	}
 }
+
+func TestIncompleteVaultOrStorageResponseIsNotSuccess(t *testing.T) {
+	for _, tc := range []struct{ method, raw string }{
+		{"host.storage.get", `{}`}, {"host.storage.get", `{"exists":true,"value":null}`},
+		{"host.secrets.get", `{"exists":true}`}, {"host.secrets.get", `{}`},
+		{"host.storage.set", `{"ok":false}`}, {"host.secrets.set", `{}`},
+		{"host.storage.delete", `null`}, {"host.secrets.delete", `{"ok":false}`},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			out := &syncBuffer{}
+			c := NewStdioClient(out)
+			defer c.Close()
+			errs := make(chan error, 1)
+			go func() {
+				ctx := context.Background()
+				var err error
+				switch tc.method {
+				case "host.storage.get":
+					var v map[string]any
+					_, err = c.StorageGet(ctx, "state", &v)
+				case "host.secrets.get":
+					_, _, err = c.SecretGet(ctx, "account")
+				case "host.storage.set":
+					err = c.StorageSet(ctx, "state", 42)
+				case "host.secrets.set":
+					err = c.SecretSet(ctx, "account", "fixture")
+				case "host.storage.delete":
+					err = c.StorageDelete(ctx, "state")
+				case "host.secrets.delete":
+					err = c.SecretDelete(ctx, "account")
+				}
+				errs <- err
+			}()
+			req := waitForRequest(t, out, tc.method)
+			c.HandleResponse(req.ID, json.RawMessage(tc.raw), nil)
+			if <-errs == nil {
+				t.Fatal("malformed acknowledgement not detected")
+			}
+		})
+	}
+}

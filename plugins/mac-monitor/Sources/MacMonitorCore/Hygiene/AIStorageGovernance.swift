@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // MARK: - Tier-2 AI Storage Governance Models (User-Decided Cleanup & Read-Only Bloat Advisories)
@@ -79,6 +80,7 @@ public struct AIStorageGovernanceItem: Codable, Sendable, Equatable, Identifiabl
     public let newestModifiedAt: Date?
     public let modelIdentifier: String?
     public var isDuplicateModel: Bool
+    var cacheConfirmationID: String?
 
     public init(
         id: String,
@@ -1008,7 +1010,7 @@ public enum AIStorageScanner {
             var current = startDir.standardizedFileURL
             while SafeDirectorySweeper.isStrictlyInside(current, base: canonicalRoot) {
                 if let remaining = try? fm.contentsOfDirectory(atPath: current.path), remaining.isEmpty {
-                    try? fm.removeItem(at: current)
+                    guard Darwin.rmdir(current.path) == 0 else { break }
                 } else {
                     break
                 }
@@ -1356,6 +1358,7 @@ public protocol AIStorageGoverning: AnyObject, Sendable {
     )
     func cleanItem(
         itemID: String,
+        confirmationID: String?,
         retention: AIStorageRetentionPolicy,
         deleteMode: AIStorageDeleteMode,
         now: Date,
@@ -1551,6 +1554,7 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
 
     public func cleanItem(
         itemID: String,
+        confirmationID: String? = nil,
         retention: AIStorageRetentionPolicy,
         deleteMode: AIStorageDeleteMode,
         now: Date = .now,
@@ -1561,6 +1565,7 @@ public final class AIStorageGovernanceCoordinator: AIStorageGoverning, @unchecke
             guard let found = items.first(where: { $0.id == itemID }), found.actionMode != .revealOnly else {
                 return nil
             }
+            if buildCachesOnly && (confirmationID == nil || confirmationID != found.cacheConfirmationID) { return nil }
             isCleaningItemID = itemID
             notice = nil
             return found

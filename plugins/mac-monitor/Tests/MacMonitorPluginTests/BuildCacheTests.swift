@@ -59,3 +59,36 @@ func buildCacheNeverFollowsAncestorRedirects() throws {
     #expect(BuildCacheCatalog.codex.plan(home:home,now:.now,cancelled:{false}).targets.isEmpty)
     #expect(fm.fileExists(atPath:target.path))
 }
+
+@Test("同路径替换、等长改写和目录深处变化都必须使旧清理计划失效")
+func cachePlanRequiresUnchangedIdentity() throws {
+    let fm = FileManager.default
+    let home = try makeIsolatedTempDir("cache-identity").resolvingSymlinksInPath()
+    defer { try? fm.removeItem(at: home) }
+    let root = home.appendingPathComponent("Library/Developer/Xcode/DerivedData/ModuleCache.noindex")
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    let leaf = root.appendingPathComponent("same.pcm")
+    let date = Date.now.addingTimeInterval(-20 * 86400)
+    func replace(_ byte: UInt8, atomic: Bool) throws {
+        try Data(repeating: byte, count: 8192).write(to: leaf, options: atomic ? .atomic : [])
+        try fm.setAttributes([.modificationDate: date], ofItemAtPath: leaf.path)
+    }
+    try replace(1, atomic: true)
+    let cache = BuildCacheCatalog.xcode
+    let first = cache.plan(home: home, now: .now, cancelled: { false })
+    try #require(first.targets.count == 1)
+    try replace(2, atomic: true)
+    #expect(!cache.clean(first, home: home, now: .now, running: [], cancelled: { false }).succeeded)
+    try replace(3, atomic: true)
+    let second = cache.plan(home: home, now: .now, cancelled: { false })
+    try replace(4, atomic: false)
+    #expect(SafeDirectorySweeper.execute(plan: second).removedCount == 0)
+    let unit = home.appendingPathComponent("old")
+    let nested = unit.appendingPathComponent("deep/files/keep")
+    try fm.createDirectory(at: nested.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data([0, 1]).write(to: nested)
+    let tree = SafeDirectorySweeper.Plan(targets: [.init(url: unit, baseDirectory: home, bytes: 2)])
+    try Data([2, 3]).write(to: nested)
+    #expect(SafeDirectorySweeper.execute(plan: tree).removedCount == 0)
+    #expect(fm.fileExists(atPath: nested.path))
+}

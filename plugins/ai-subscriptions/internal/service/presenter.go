@@ -194,6 +194,11 @@ func (e *Engine) RenderPage() PageDocument {
 		switchNote = e.factorySwitchNoteEn
 	}
 	if e.hostCapabilities["ui.metric.selection"] {
+		if caps.localImport && e.scanSession != nil && e.scanSession.perKey && e.now().Before(e.scanSession.ExpiresAt) {
+			page := localServicePicker(cloneScanSessionForRender(e.scanSession), bannerCopy, en)
+			e.mu.RUnlock()
+			return page
+		}
 		selected := e.expandedService
 		e.mu.RUnlock()
 		return caps.simpleServices(st, opts, activity, selected, bannerCopy, false, en, e.now())

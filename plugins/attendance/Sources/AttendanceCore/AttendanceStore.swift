@@ -25,6 +25,12 @@ public final class AttendanceStore {
 
     public let calendar: Calendar
     private var fileURL: URL?
+    private var writesBlocked = false
+    private var wifiRecoveryBlocked = false
+    private var pendingWifiKeys = [String: Date]()
+    private var pendingWifiURL: URL? {
+        fileURL?.deletingLastPathComponent().appendingPathComponent("wifi-pending.v1.json")
+    }
     private var ledger = AttendanceLedgerFile()
     private var lastLiveSampleAt: Date?
     private var lastLiveSampleWasOn = false
@@ -187,6 +193,9 @@ public final class AttendanceStore {
     /// Configures persistence under the host-assigned plugin `dataDirectory` and loads existing data.
     @discardableResult
     public func configure(dataDirectory: String?, now: Date = .now) -> String? {
+        pendingWifiKeys.removeAll()
+        writesBlocked = false
+        wifiRecoveryBlocked = false
         guard let dataDirectory, !dataDirectory.isEmpty else {
             fileURL = nil
             ensureInstalledDateInitialized(now: now)
@@ -197,6 +206,21 @@ public final class AttendanceStore {
         var notes: [String] = []
         if let loadNote = loadIfPresent(now: now) {
             notes.append(loadNote)
+        }
+        if writesBlocked { return notes.first }
+        if let pendingWifiURL, FileManager.default.fileExists(atPath: pendingWifiURL.path) {
+            do {
+                let keys = try JSONDecoder().decode([String: Date].self, from: Data(contentsOf: pendingWifiURL))
+                pendingWifiKeys = keys
+                ledger.wifiSchedule.firedEventKeys.merge(keys, uniquingKeysWith: max)
+                pruneExpiredWifiRuntimeState(now: now)
+                if !saveNow() { screenDirty = true }
+            } catch {
+                // A partially recorded switch must not be replayed.
+                // Keep the original journal and the user's plan untouched. Attendance still works.
+                wifiRecoveryBlocked = true
+                notes.append("无法确认上次 Wi-Fi 计划的执行状态。")
+            }
         }
         ensureInstalledDateInitialized(now: now)
         if let preInstallNote = runPreInstallCleanupIfNeeded() {
@@ -279,10 +303,11 @@ public final class AttendanceStore {
             decoder.dateDecodingStrategy = .iso8601
             let legacy = try decoder.decode(LegacyWifiScheduleFile.self, from: data)
 
+            let before = ledger
             let hadExistingCompanySSIDs = !ledger.companySSIDs.isEmpty
             var importedRuleCount = 0
-            let existingRuleIDs = Set(ledger.wifiSchedule.rules.map(\.id))
-            for rule in legacy.rules where !existingRuleIDs.contains(rule.id) {
+            var existingRuleIDs = Set(ledger.wifiSchedule.rules.map(\.id))
+            for rule in legacy.rules where existingRuleIDs.insert(rule.id).inserted {
                 ledger.wifiSchedule.rules.append(rule)
                 importedRuleCount += 1
             }
@@ -312,7 +337,7 @@ public final class AttendanceStore {
                 ledger.wifiSchedule.respectCompanySSIDs = false
             }
 
-            ledger.wifiSchedule.globalPaused = legacy.globalPaused
+            ledger.wifiSchedule.globalPaused = ledger.wifiSchedule.globalPaused || legacy.globalPaused
             if ledger.wifiSchedule.skippedDateKey == nil {
                 ledger.wifiSchedule.skippedDateKey = legacy.skippedDateKey
             }
@@ -343,7 +368,11 @@ public final class AttendanceStore {
 
             pruneExpiredWifiRuntimeState(now: now)
             ledger.migratedWifiScheduleVersion = Self.currentWifiScheduleMigrationVersion
-            saveNow()
+            guard saveNow() else {
+                ledger = before
+                invalidateIntervalCache()
+                return "定时计划未保存，将在下次启动时重试。"
+            }
 
             var parts: [String] = []
             if importedRuleCount > 0 { parts.append("\(importedRuleCount) 条定时规则") }
@@ -354,9 +383,7 @@ public final class AttendanceStore {
             }
             return nil
         } catch {
-            ledger.migratedWifiScheduleVersion = Self.currentWifiScheduleMigrationVersion
-            saveNow()
-            return "读取旧版定时断网配置失败（已跳过迁移）：\(error.localizedDescription)"
+            return "旧版定时计划未读入，将在下次启动时重试。"
         }
     }
 
@@ -373,6 +400,13 @@ public final class AttendanceStore {
         do {
             let data = try Data(contentsOf: fileURL)
             let decoded = try JSONDecoder().decode(AttendanceLedgerFile.self, from: data)
+            guard decoded.schemaVersion == 1,
+                  Set(decoded.wifiSchedule.rules.map(\.id)).count == decoded.wifiSchedule.rules.count else {
+                writesBlocked = true
+                ledger = AttendanceLedgerFile()
+                invalidateIntervalCache()
+                return "考勤文件暂不能读取，原文件已保留。"
+            }
             ledger = decoded
             let retentionCutoff = now.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
             ledger.companySSIDs = AttendanceWifiSSIDMatcher.distinctNames(decoded.companySSIDs)
@@ -439,7 +473,8 @@ public final class AttendanceStore {
             if preserved {
                 return "读取历史考勤数据失败，原文件已备份为 \(backupURL.lastPathComponent)，已初始化空账本：\(error.localizedDescription)"
             }
-            return "读取历史考勤数据失败，且无法备份原文件，已初始化空账本：\(error.localizedDescription)"
+            writesBlocked = true
+            return "考勤文件无法备份，原文件已保留。"
         }
     }
 
@@ -456,31 +491,43 @@ public final class AttendanceStore {
         fileprivate var previous: [String: DailyAttendanceRecord?]
         fileprivate var excluded: Set<String>
         fileprivate var after: [String: DailyAttendanceRecord?]
+        fileprivate var excludedAfter: Set<String>
         var count: Int { previous.count }
     }
 
-    func changeRecords<T>(_ body: () -> T) -> (T, RecordChange?)? {
-        precondition(batchSaveDepth == 0)
+    // Old host actions can still arrive after a plugin update. Do not let an uncommitted
+    // edit survive in memory and get written by an unrelated sample or later edit.
+    func savedEdit<T>(_ body: () -> T) -> T? {
+        guard batchSaveDepth == 0, !writesBlocked else { return nil }
         let before = ledger, writes = diskWriteCount
         let result = performBatch(body)
+        if fileURL != nil && diskWriteCount == writes && before != ledger {
+            ledger = before
+            invalidateViewCaches()
+            invalidateIntervalCache()
+            return nil
+        }
+        return result
+    }
+
+    func changeRecords<T>(_ body: () -> T) -> (T, RecordChange?)? {
+        let before = ledger
+        guard let result = savedEdit(body) else { return nil }
         let changed = Set(before.records.keys).union(ledger.records.keys)
             .filter { before.records[$0] != ledger.records[$0] }
             .union(before.autoFillExcludedDates.symmetricDifference(ledger.autoFillExcludedDates))
         guard !changed.isEmpty else { return (result, nil) }
-        if fileURL != nil && diskWriteCount == writes {
-            ledger = before
-            invalidateViewCaches()
-            return nil
-        }
         return (result, RecordChange(
             previous: Dictionary(uniqueKeysWithValues: changed.map { ($0, before.records[$0]) }),
             excluded: before.autoFillExcludedDates.intersection(changed),
-            after: Dictionary(uniqueKeysWithValues: changed.map { ($0, ledger.records[$0]) })
+            after: Dictionary(uniqueKeysWithValues: changed.map { ($0, ledger.records[$0]) }),
+            excludedAfter: ledger.autoFillExcludedDates.intersection(changed)
         ))
     }
 
     func undo(_ change: RecordChange) -> Bool {
-        guard change.after.allSatisfy({ ledger.records[$0.key] == $0.value }) else { return false }
+        guard change.after.allSatisfy({ ledger.records[$0.key] == $0.value }),
+              ledger.autoFillExcludedDates.intersection(change.after.keys) == change.excludedAfter else { return false }
         let before = ledger
         for (key, value) in change.previous {
             ledger.records[key] = value
@@ -548,9 +595,29 @@ public final class AttendanceStore {
         return true
     }
 
+    // Reserve only the due slots before touching hardware. A crash between
+    // switching and committing the normal batched ledger must not replay them.
+    func reserveWifiSwitch(_ keys: [String], at now: Date) -> Bool {
+        guard !writesBlocked, !wifiRecoveryBlocked, !keys.isEmpty else { return false }
+        guard let fileURL, let pendingWifiURL else { return true }
+        do {
+            // The URL may still cache resource values from a failed write.
+            let files = FileManager.default
+            let info = try files.attributesOfItem(atPath: fileURL.path)
+            guard info[.type] as? FileAttributeType == .typeRegular,
+                  files.isWritableFile(atPath: fileURL.path) else { return false }
+            var next = pendingWifiKeys
+            for key in keys { next[key] = now }
+            try JSONEncoder().encode(next).write(to: pendingWifiURL, options: .atomic)
+            pendingWifiKeys = next
+            return true
+        } catch { return false }
+    }
+
     @discardableResult
     public func saveNow() -> Bool {
         invalidateViewCaches()
+        guard !writesBlocked else { return false }
         if batchSaveDepth > 0 {
             pendingBatchSave = true
             return true
@@ -577,10 +644,15 @@ public final class AttendanceStore {
             try data.write(to: fileURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
             diskWriteCount += 1
+            if !pendingWifiKeys.isEmpty, let pendingWifiURL {
+                try? FileManager.default.removeItem(at: pendingWifiURL)
+                pendingWifiKeys.removeAll()
+            }
             screenDirty = false
             lastScreenSaveAt = .now
             return true
         } catch {
+            if !pendingWifiKeys.isEmpty { screenDirty = true }
             return false
         }
     }

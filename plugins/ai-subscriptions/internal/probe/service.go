@@ -189,13 +189,13 @@ func (service *Service) readModels(ctx context.Context, source config.Source) ([
 			var typed probeError
 			if errors.As(err, &typed) && (typed.code == "authentication_failed" || typed.code == "request_rejected") {
 				if fallbackBody, fallbackErr := service.getJSON(ctx, &target, bearerQuotaSource(source)); fallbackErr == nil {
-					return parseModels(fallbackBody, config.ProtocolOpenAI)
+					return parseModels(fallbackBody, config.ProtocolOpenAI, source.APIKey)
 				}
 			}
 		}
 		return nil, err
 	}
-	return parseModels(body, source.Protocol)
+	return parseModels(body, source.Protocol, source.APIKey)
 }
 
 func (service *Service) readOpenCodeGoQuota(
@@ -285,14 +285,17 @@ func (service *Service) getJSONWithStatus(
 	return body, response.StatusCode, nil
 }
 
-func parseModels(body []byte, protocol config.Protocol) ([]string, error) {
-	if !utf8.Valid(body) {
+func parseModels(body []byte, protocol config.Protocol, apiKey string) ([]string, error) {
+	if !utf8.Valid(body) || !json.Valid(body) {
 		return nil, probeError{code: "invalid_response"}
 	}
 	var root any
 	decoder := json.NewDecoder(strings.NewReader(string(body)))
 	decoder.UseNumber()
 	if err := decoder.Decode(&root); err != nil {
+		return nil, probeError{code: "invalid_response"}
+	}
+	if obj, ok := root.(map[string]any); ok && reading.ErrorEnvelope(obj) {
 		return nil, probeError{code: "invalid_response"}
 	}
 	items := modelItems(root)
@@ -310,7 +313,7 @@ func parseModels(body []byte, protocol config.Protocol) ([]string, error) {
 		// It must represent the complete validated response, not a truncated list.
 		// Keep names within the same bound as config.SourceFromProto;
 		// getJSON bounds the complete catalog response to 2 MiB.
-		if len(name) > 4<<10 || strings.ContainsAny(name, "\x00\r\n") {
+		if apiKey != "" && strings.Contains(name, apiKey) || len(name) > 4<<10 || strings.ContainsAny(name, "\x00\r\n") {
 			return nil, probeError{code: "invalid_response"}
 		}
 		if _, exists := seen[name]; exists {
@@ -362,7 +365,7 @@ func modelName(value any) string {
 
 func parseOpenCodeGoQuota(body []byte) ([]*gatewayv1.QuotaMetric, error) {
 	root, err := decodeQuotaObject(body)
-	if err != nil || isQuotaErrorEnvelope(root) {
+	if err != nil || reading.ErrorEnvelope(root) {
 		return nil, probeError{code: "invalid_quota_response"}
 	}
 	usage, _ := root["usage"].(map[string]any)

@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.3.0"
+    public static let pluginVersion = "1.3.2"
 
     // MARK: - Menu Bar Payload
 
@@ -19,7 +19,7 @@ public enum MarketPresenter {
         }
         let pinned = resolvePinnedInstrument(state: state, options: options)
         let target = state.visibleCharts.first { $0.id == pinned.id } ?? state.visibleCharts[0]
-        let quote = state.cachedQuotes[target.id]
+        let quote = state.cachedQuotes[target.id].flatMap { $0.price.isFinite && $0.price > 0 ? $0 : nil }
         let shortName = target.shortName(locale: locale)
 
         let compact: String
@@ -32,7 +32,7 @@ public enum MarketPresenter {
             let pctText = quote.changePercent.map { formatPercent($0, compact: true) } ?? ""
             compact = pctText.isEmpty ? priceText : "\(shortName) \(pctText)"
             standard = pctText.isEmpty ? "\(shortName) \(priceText)" : "\(shortName) \(priceText) \(pctText)"
-            detailed = buildMenuBarDetailed(target: target, quote: quote, state: state, locale: locale)
+            detailed = buildMenuBarDetailed(target: target, quote: quote, state: state, locale: locale, missed: missed)
             tone = menuBarTone(changePercent: quote.changePercent, convention: options.colorConvention)
         } else {
             compact = "\(shortName) —"
@@ -41,7 +41,7 @@ public enum MarketPresenter {
             tone = "neutral"
         }
 
-        let tooltip = buildTooltip(state: state, locale: locale, now: now)
+        let tooltip = buildTooltip(state: state, locale: locale, missed: missed)
         let failed = missed.contains(target.id)
         let cached = quote != nil ? locale.t("缓存", "Cached") : locale.t("暂无报价", "No quote")
 
@@ -53,7 +53,7 @@ public enum MarketPresenter {
             "standardText": failed ? shortName + " " + cached : standard,
             "detailedText": failed ? shortName + " " + cached : detailed,
             "tone": failed ? "neutral" : tone,
-            "tooltip": failed ? locale.t("本次刷新未取得报价", "Quote refresh failed") + "\n" + tooltip : tooltip,
+            "tooltip": tooltip,
             "needsAttention": false,
         ]
     }
@@ -62,18 +62,19 @@ public enum MarketPresenter {
         target: MarketInstrument,
         quote: MarketQuote,
         state: PersistedMarketState,
-        locale: MarketLocale
+        locale: MarketLocale,
+        missed: Set<String>
     ) -> String {
         let shortName = target.shortName(locale: locale)
         let priceText = formatPrice(quote.price, market: target.market, compact: false)
         let pctText = quote.changePercent.map { formatPercent($0, compact: false) } ?? ""
         let base = pctText.isEmpty ? "\(shortName) \(priceText)" : "\(shortName) \(priceText) \(pctText)"
 
-        if target.id == "au9999", let xau = state.cachedQuotes["xau"] {
+        if target.id == "au9999", !missed.contains("xau"), let xau = state.cachedQuotes["xau"] {
             let xauPrice = formatPrice(xau.price, market: .goldGlobal, compact: true)
             return "\(base) · XAU \(xauPrice)"
         }
-        if target.id == "xau", let au = state.cachedQuotes["au9999"] {
+        if target.id == "xau", !missed.contains("au9999"), let au = state.cachedQuotes["au9999"] {
             let auPrice = formatPrice(au.price, market: .goldCN, compact: true)
             return "\(base) · AU9999 \(auPrice)"
         }
@@ -83,24 +84,24 @@ public enum MarketPresenter {
     private static func buildTooltip(
         state: PersistedMarketState,
         locale: MarketLocale,
-        now: Date
+        missed: Set<String>
     ) -> String {
-        var lines: [String] = []
-        let activeGold = state.goldMode == .xau ? CoreInstruments.xau : CoreInstruments.au9999
-        let ordered = [activeGold] + CoreInstruments.allIndices + Array(state.watchlist.prefix(3))
-        for inst in ordered {
+        // Quotes can come from different sessions. Redrawing is never a new observation.
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "MM-dd HH:mm"
+        return state.visibleCharts.map { inst in
             let name = inst.shortName(locale: locale)
-            if let q = state.cachedQuotes[inst.id] {
-                let p = formatPrice(q.price, market: inst.market, compact: false)
-                let c = q.changePercent.map { formatPercent($0, compact: false) } ?? "—"
-                lines.append("\(name)：\(p) (\(c))")
-            } else {
-                lines.append("\(name)：—")
+            guard let q = state.cachedQuotes[inst.id], q.price.isFinite, q.price > 0 else {
+                return "\(name) —"
             }
-        }
-        let stamp = formatTimeHHMMSS(now)
-        lines.append(locale.t("更新于 \(stamp)", "Updated \(stamp)"))
-        return lines.joined(separator: "\n")
+            let price = formatPrice(q.price, market: inst.market, compact: false)
+            let change = q.changePercent.map { " (\(formatPercent($0, compact: false)))" } ?? ""
+            let time = missed.contains(inst.id)
+                ? locale.t("缓存", "Cached") + " · " + stamp.string(from: q.fetchedAt)
+                : formatQuoteMonthDayTime(q.quoteTimeText) ?? stamp.string(from: q.fetchedAt)
+            return "\(name) \(price)\(change) · \(time)"
+        }.joined(separator: "\n")
     }
 
     // MARK: - 380pt Menu Bar Popover Document

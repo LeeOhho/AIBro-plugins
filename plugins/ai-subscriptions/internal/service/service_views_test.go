@@ -177,15 +177,18 @@ func TestFourWindowsNeedFullWidthAwayFromFirstPosition(t *testing.T) {
 	st.Factory = store.FactoryState{}
 	q := &st.Providers[0].Credentials[0].Quotas
 	*q = append(*q, store.QuotaItem{Kind: store.QuotaKindPercent, Window: "daily", Unlimited: true})
-	doc := tabHost.simpleServices(st, DefaultOptions(), renderActivity{}, "", nil, true, false, now)
-	writeServiceFixture(t, "quota-four-mini", doc)
-	writeServiceFixture(t, "quota-four", tabHost.simpleServices(st, DefaultOptions(), renderActivity{}, "", nil, false, false, now))
-	if doc.Blocks[0].Type != "metrics" {
-		t.Fatal("a freshly observed unlimited window must not prompt a cached quota warning")
-	}
-	cards := subscriptionCards(doc)
-	if len(cards) != 2 || cards[1].Label != "openkodo" || cards[1].Span == nil || *cards[1].Span != 2 || len(cards[1].Rings) != 4 || cards[1].Rings[1].Label != "日" || cards[1].Rings[1].Value != "∞" {
-		t.Fatalf("four periods require a full row: %#v", cards)
+	for _, en := range []bool{false, true} {
+		suffix := tr(en, "", "-en")
+		doc := tabHost.simpleServices(st, DefaultOptions(), renderActivity{}, "", nil, true, en, now)
+		writeServiceFixture(t, "quota-four-mini"+suffix, doc)
+		writeServiceFixture(t, "quota-four"+suffix, tabHost.simpleServices(st, DefaultOptions(), renderActivity{}, "", nil, false, en, now))
+		if doc.Blocks[0].Type != "metrics" {
+			t.Fatal("a freshly observed unlimited window must not prompt a cached quota warning")
+		}
+		cards := subscriptionCards(doc)
+		if len(cards) != 2 || cards[1].Label != "openkodo" || cards[1].Span == nil || *cards[1].Span != 2 || len(cards[1].Rings) != 4 || cards[1].Rings[1].Label != tr(en, "日", "1D") || cards[1].Rings[1].Value != "∞" {
+			t.Fatalf("four periods require a full row: %#v", cards)
+		}
 	}
 }
 
@@ -517,42 +520,46 @@ func TestFactoryOnlyPoolAndCompatiblePicker(t *testing.T) {
 }
 
 func TestViewFactoryAccountWithoutLoginSwitch(t *testing.T) {
-	h := newFakeHost()
-	e := NewEngine(h, nil, nil)
-	e.ApplyHostCapabilities([]string{"ui.metric.selection", "ui.metric.tabs"})
-	e.loadedFlag.Store(true)
-	e.state = subscriptionFixtureState()
-	e.now = func() time.Time { return time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC) }
-	e.factoryActiveReader = nil
-	ctx := context.Background()
-	payload := mustJSON(t, actionPayload{AccountID: "fa-2"})
-	e.HandleAction(ctx, "factory.switchLocal", payload)
-	if e.state.Factory.Selected != "fa-1" {
-		t.Fatal("retired action changed account")
-	}
-	page := e.HandleAction(ctx, "factory.select", payload)
-	if e.state.Factory.Selected != "fa-2" || len(h.secrets) > 0 {
-		t.Fatal("account selection affected login or failed")
-	}
-	popover := e.RenderPopover()
-	writeServiceFixture(t, "quota-switched", page)
-	writeServiceFixture(t, "quota-switched-mini", popover)
-	for _, blocks := range [][]UIBlock{page.Blocks, popover.Blocks} {
-		cards := blocks[0].Items.([]UIMetricItem)
-		found := false
-		for _, card := range cards {
-			if card.Label == "Factory Core" {
-				t.Fatal("previous account's Core windows survived the switch")
-			}
-			if card.Label == "Factory Standard" {
-				found = true
-				if len(card.Tabs) != 0 || len(card.Rings) != 1 || card.Rings[0].Value != "100%" || card.Rings[0].Label != "5H" || len(card.Choices) != 2 || card.Choices[1].Style != "primary" {
-					t.Fatal("account views diverged")
+	for _, locale := range []string{"zh-Hans", "en"} {
+		suffix := tr(locale == "en", "", "-en")
+		h := newFakeHost()
+		e := NewEngine(h, nil, nil)
+		e.SetLocale(locale)
+		e.ApplyHostCapabilities([]string{"ui.metric.selection", "ui.metric.tabs"})
+		e.loadedFlag.Store(true)
+		e.state = subscriptionFixtureState()
+		e.now = func() time.Time { return time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC) }
+		e.factoryActiveReader = nil
+		ctx := context.Background()
+		payload := mustJSON(t, actionPayload{AccountID: "fa-2"})
+		e.HandleAction(ctx, "factory.switchLocal", payload)
+		if e.state.Factory.Selected != "fa-1" {
+			t.Fatal("retired action changed account")
+		}
+		page := e.HandleAction(ctx, "factory.select", payload)
+		if e.state.Factory.Selected != "fa-2" || len(h.secrets) > 0 {
+			t.Fatal("account selection affected login or failed")
+		}
+		popover := e.RenderPopover()
+		writeServiceFixture(t, "quota-switched"+suffix, page)
+		writeServiceFixture(t, "quota-switched-mini"+suffix, popover)
+		for _, blocks := range [][]UIBlock{page.Blocks, popover.Blocks} {
+			cards := blocks[0].Items.([]UIMetricItem)
+			found := false
+			for _, card := range cards {
+				if card.Label == "Factory Core" {
+					t.Fatal("previous account's Core windows survived the switch")
+				}
+				if card.Label == "Factory Standard" {
+					found = true
+					if len(card.Tabs) != 0 || len(card.Rings) != 1 || card.Rings[0].Value != "100%" || card.Rings[0].Label != "5H" || len(card.Choices) != 2 || card.Choices[1].Style != "primary" {
+						t.Fatal("account views diverged")
+					}
 				}
 			}
-		}
-		if !found {
-			t.Fatal("missing Factory card")
+			if !found {
+				t.Fatal("missing Factory card")
+			}
 		}
 	}
 }

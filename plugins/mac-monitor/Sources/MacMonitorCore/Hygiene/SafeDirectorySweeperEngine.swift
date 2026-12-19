@@ -876,8 +876,40 @@ extension SafeDirectorySweeper {
                   remaining.isEmpty else {
                 continue
             }
-            try? fm.removeItem(at: canonicalDir)
+            _ = Darwin.rmdir(canonicalDir.path)
         }
+    }
+
+    /// Process-local comparison only. Include inode and nanosecond change time, so restoring
+    /// a file's size and mtime cannot make a replacement pass a previous confirmation.
+    static func identity(of url: URL, cancelled: (() -> Bool)? = nil) -> Int? {
+        var pending = [url.path]
+        var count = 0
+        var hasher = Hasher()
+        while let path = pending.popLast() {
+            count += 1
+            var info = stat()
+            guard count <= maxScanEntriesPerRoot, cancelled?() != true,
+                  lstat(path, &info) == 0 else { return nil }
+            hasher.combine(path)
+            hasher.combine(info.st_dev)
+            hasher.combine(info.st_ino)
+            hasher.combine(info.st_size)
+            hasher.combine(info.st_mode)
+            hasher.combine(info.st_mtimespec.tv_sec)
+            hasher.combine(info.st_mtimespec.tv_nsec)
+            hasher.combine(info.st_ctimespec.tv_sec)
+            hasher.combine(info.st_ctimespec.tv_nsec)
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR:
+                guard let entries = try? FileManager.default.contentsOfDirectory(atPath: path),
+                      entries.count + count + pending.count <= maxScanEntriesPerRoot else { return nil }
+                pending.append(contentsOf: entries.sorted().map { (path as NSString).appendingPathComponent($0) })
+            case S_IFREG: break
+            default: return nil
+            }
+        }
+        return hasher.finalize()
     }
 
     internal static func verifiedCanonicalDirectory(_ url: URL) -> URL? {

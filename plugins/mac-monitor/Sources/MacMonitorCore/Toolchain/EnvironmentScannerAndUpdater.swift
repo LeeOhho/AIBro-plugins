@@ -36,7 +36,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
         let searchDirs = CLIPathResolver.enrichedSearchDirectories(homeDirectory: homeDirectory)
         let pathEnv = searchDirs.joined(separator: ":")
         let brewPath = CLIPathResolver.findExecutable("brew", in: searchDirs)
-        let runningBundleIDs = runningAppsProvider.activeBundleIdentifiers() ?? []
+        let runningBundleIDs = runningAppsProvider.activeBundleIdentifiers()
 
         onProgress(0.15, "扫描已安装 AI 应用…")
         let installedBrewCasks = fetchInstalledBrewCasks(brewPath: brewPath, pathEnv: pathEnv)
@@ -112,7 +112,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
 
     private func scanInstalledAIApps(
         installedBrewCasks: Set<String>,
-        runningBundleIDs: Set<String>
+        runningBundleIDs: Set<String>?
     ) -> [EnvironmentSoftwareItem] {
         let appDirs = [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
@@ -152,11 +152,10 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
                 let dedupeKey = (bid ?? appURL.lastPathComponent).lowercased()
                 guard seenBundleIDs.insert(dedupeKey).inserted else { continue }
 
-                let rawVer = (plist["CFBundleShortVersionString"] as? String)
-                    ?? (plist["CFBundleVersion"] as? String)
-                    ?? "0.0.0"
-                let installedVer = EnvironmentUpdateAlgorithms.normalizeVersion(rawVer)
-                let isRunning = bid.map { runningBundleIDs.contains($0.lowercased()) } ?? false
+                guard let bid, let installedVer = AtomicAppBundleInstaller.snapshot(
+                    at: appURL, expectedID: bid
+                )?.version else { continue }
+                let isRunning = runningBundleIDs?.contains(bid.lowercased()) ?? true
                 let sparkleFeed = plist["SUFeedURL"] as? String
 
                 discovered.append(DiscoveredApp(
@@ -323,7 +322,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             timeoutSeconds: 10.0,
             extraEnvironment: env,
             cancellation: cancellation
-        ), !lsRes.timedOut else {
+        ), !lsRes.timedOut, lsRes.exitCode == 0 else {
             return []
         }
         let packages = EnvironmentUpdateAlgorithms.parseNpmGlobalListJSON(lsRes.stdout)
@@ -366,18 +365,10 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             timeoutSeconds: 8.0,
             extraEnvironment: env,
             cancellation: cancellation
-        ), !lsRes.timedOut,
-              let arr = try? JSONSerialization.jsonObject(with: lsRes.stdout) as? [[String: Any]],
-              let first = arr.first,
-              let deps = first["dependencies"] as? [String: Any] else {
-            return []
-        }
-
-        let pairs: [(String, String)] = deps.compactMap { pkg, rawVal in
-            guard let meta = rawVal as? [String: Any],
-                  let verRaw = meta["version"] as? String else { return nil }
-            return (pkg, EnvironmentUpdateAlgorithms.normalizeVersion(verRaw))
-        }
+        ), !lsRes.timedOut, lsRes.exitCode == 0 else { return [] }
+        // Never send private package names to the public registry.
+        let pairs = EnvironmentUpdateAlgorithms.parseNpmGlobalListJSON(lsRes.stdout)
+            .filter { EnvironmentUpdateAlgorithms.isCuratedAICLI($0.package) }
         guard !pairs.isEmpty else { return [] }
 
         let collector = LockedItemsBox()
@@ -416,7 +407,13 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
         let pkgURL = homeDirectory
             .appendingPathComponent(".bun/install/global/package.json", isDirectory: false)
         guard let data = try? Data(contentsOf: pkgURL) else { return [] }
-        let packages = EnvironmentUpdateAlgorithms.parseBunGlobalPackageJSON(data)
+        // The dependency range (for example ^1.0.0) is not an installed version.
+        let packages = EnvironmentUpdateAlgorithms.parseBunGlobalPackageJSON(data).compactMap { pkg, _ -> (String, String)? in
+            guard EnvironmentUpdateAlgorithms.isCuratedAICLI(pkg),
+                  let version = EnvironmentUpdateAlgorithms.installedBunVersion(package: pkg, home: homeDirectory)
+            else { return nil }
+            return (pkg, version)
+        }
         guard !packages.isEmpty else { return [] }
 
         let collector = LockedItemsBox()
@@ -463,6 +460,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             return []
         }
         let tools = EnvironmentUpdateAlgorithms.parseUvToolList(String(decoding: data, as: UTF8.self))
+            .filter { EnvironmentUpdateAlgorithms.isCuratedAICLI($0.package) }
         guard !tools.isEmpty else { return [] }
 
         let collector = LockedItemsBox()
@@ -504,6 +502,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
             return []
         }
         let tools = EnvironmentUpdateAlgorithms.parsePipxListJSON(data)
+            .filter { EnvironmentUpdateAlgorithms.isCuratedAICLI($0.package) }
         guard !tools.isEmpty else { return [] }
 
         let collector = LockedItemsBox()
@@ -613,7 +612,7 @@ public struct LiveEnvironmentScanner: EnvironmentScanning {
                     timeoutSeconds: 4.0,
                     extraEnvironment: ["PATH": pathEnv],
                     cancellation: self.cancellation
-                ), !verRes.timedOut,
+                ), !verRes.timedOut, verRes.exitCode == 0,
                       let installedVer = EnvironmentUpdateAlgorithms.extractVersionToken(from: verRes.stdoutText) else {
                     return
                 }
@@ -690,36 +689,62 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
     }
 
     public func verifyInstalledVersion(for item: EnvironmentSoftwareItem) -> String? {
-        if item.kind == .aiApp, let installPath = item.installPath {
-            let infoURL = URL(fileURLWithPath: installPath).appendingPathComponent("Contents/Info.plist", isDirectory: false)
-            guard let data = try? Data(contentsOf: infoURL),
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                  let raw = (plist["CFBundleShortVersionString"] as? String) ?? (plist["CFBundleVersion"] as? String) else {
-                return nil
-            }
-            let ver = EnvironmentUpdateAlgorithms.normalizeVersion(raw)
-            return ver.isEmpty ? nil : ver
+        typealias Algorithms = EnvironmentUpdateAlgorithms
+        guard cancellation?.isCancelled != true else { return nil }
+        if item.kind == .aiApp {
+            guard let path = item.installPath, let id = item.bundleIdentifier else { return nil }
+            return AtomicAppBundleInstaller.snapshot(at: URL(fileURLWithPath: path), expectedID: id)?.version
         }
-        if case let .standaloneCLI(executablePath, _, extraPathDir) = item.updateSource {
-            let searchDirs = CLIPathResolver.enrichedSearchDirectories(homeDirectory: homeDirectory)
-            let pathEnv = extraPathDir.map { "\($0):\(searchDirs.joined(separator: ":"))" } ?? searchDirs.joined(separator: ":")
-            if let res = BoundedCommandRunner.runWithResult(
-                executable: executablePath,
-                arguments: ["--version"],
-                timeoutSeconds: 4.0,
-                extraEnvironment: ["PATH": pathEnv],
-                cancellation: cancellation
-            ), !res.timedOut {
-                return EnvironmentUpdateAlgorithms.extractVersionToken(from: res.stdoutText)
-            }
+        let dirs = CLIPathResolver.enrichedSearchDirectories(homeDirectory: homeDirectory)
+        func read(_ path: String, _ arguments: [String], prefix: String? = nil) -> Data? {
+            var env = ["PATH": ([prefix].compactMap { $0 } + dirs).joined(separator: ":")]
+            env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+            return BoundedCommandRunner.run(executable: path, arguments: arguments, timeoutSeconds: 10,
+                                            extraEnvironment: env, cancellation: cancellation)
         }
-        return nil
+        let version: String?
+        switch item.updateSource {
+        case let .homebrewFormula(name):
+            guard let brew = CLIPathResolver.findExecutable("brew", in: dirs),
+                  let data = read(brew, ["list", "--formula", "--versions", name]) else { return nil }
+            version = Algorithms.parseHomebrewFormulaVersions(String(decoding: data, as: UTF8.self))
+                .first { $0.name == name }?.version
+        case let .npmGlobal(package, executable, bin), let .pnpmGlobal(package, executable, bin):
+            guard let data = read(executable, ["ls", "-g", "--depth=0", "--json"], prefix: bin) else { return nil }
+            version = Algorithms.parseNpmGlobalListJSON(data).first { $0.package == package }?.version
+        case let .bunGlobal(package, _, _):
+            version = Algorithms.installedBunVersion(package: package, home: homeDirectory)
+        case let .pipxTool(package, executable):
+            guard let data = read(executable, ["list", "--json"]) else { return nil }
+            version = Algorithms.parsePipxListJSON(data).first { $0.package == package }?.version
+        case let .uvTool(package, executable):
+            guard let data = read(executable, ["tool", "list"]) else { return nil }
+            version = Algorithms.parseUvToolList(String(decoding: data, as: UTF8.self))
+                .first { $0.package == package }?.version
+        case let .cargoCrate(crate, executable):
+            guard let data = read(executable, ["install", "--list"]) else { return nil }
+            version = Algorithms.parseCargoInstallList(String(decoding: data, as: UTF8.self))
+                .first { $0.crate == crate }?.version
+        case let .standaloneCLI(path, _, extra):
+            guard let spec = AIEcosystemCatalog.standaloneCLIs.first(where: { $0.name == item.name }),
+                  let data = read(path, spec.versionArgs, prefix: extra) else { return nil }
+            version = Algorithms.extractVersionToken(from: String(decoding: data, as: UTF8.self))
+        case .checkOnly, .directArchive, .homebrewCask:
+            return nil
+        }
+        return Algorithms.measuredVersion(version)
     }
 
     public func update(item: EnvironmentSoftwareItem, silent: Bool) -> AtomicAppBundleInstaller.InstallResult {
         let searchDirs = CLIPathResolver.enrichedSearchDirectories(homeDirectory: homeDirectory)
         let pathEnv = searchDirs.joined(separator: ":")
 
+        guard let target = EnvironmentUpdateAlgorithms.measuredVersion(item.latestVersion),
+              let installed = EnvironmentUpdateAlgorithms.measuredVersion(item.installedVersion),
+              EnvironmentUpdateAlgorithms.isUpdateAvailable(installed: installed, candidate: target),
+              verifyInstalledVersion(for: item) == installed else {
+            return .failed("软件已变化，请重新检查")
+        }
         switch item.updateSource {
         case let .directArchive(url, sha256, sha512Base64):
             guard let installPath = item.installPath,
@@ -735,25 +760,20 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
                 appName: item.name,
                 silent: silent,
                 runningBundleIDsProvider: runningAppsProvider,
+                currentVersion: item.installedVersion,
+                targetVersion: item.latestVersion,
                 cancellation: cancellation
             )
 
         case let .homebrewCask(token):
-            let isRunning = item.bundleIdentifier.map {
-                (runningAppsProvider.activeBundleIdentifiers() ?? []).contains($0.lowercased())
-            } ?? false
-            if isRunning {
-                if silent {
-                    return .deferredRunning
-                }
-                if let installPath = item.installPath,
-                   !AtomicAppBundleInstaller.politelyTerminateApp(atPath: installPath, waitSeconds: 3.5) {
-                    return .failed("请先退出 \(item.name) 后重试")
-                }
-            }
             guard let brewPath = CLIPathResolver.findExecutable("brew", in: searchDirs) else {
                 return .failed("未找到 Homebrew")
             }
+            guard let id = item.bundleIdentifier, let path = item.installPath else {
+                return .failed("缺少应用路径或 Bundle ID")
+            }
+            if let blocked = AtomicAppBundleInstaller.ensureNotRunning(id: id, path: path, name: item.name,
+                silent: silent, provider: runningAppsProvider) { return blocked }
             let ok = BoundedCommandRunner.run(
                 executable: brewPath,
                 arguments: ["upgrade", "--cask", token],
@@ -777,7 +797,7 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
             return ok ? .installed : .failed("brew upgrade 失败")
 
         case let .npmGlobal(package, npmExecutable, binDir):
-            let targetSpec = item.latestVersion.map { "\(package)@\($0)" } ?? "\(package)@latest"
+            let targetSpec = "\(package)@\(target)"
             let ok = BoundedCommandRunner.run(
                 executable: npmExecutable,
                 arguments: ["install", "-g", targetSpec],
@@ -788,7 +808,7 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
             return ok ? .installed : .failed("npm 更新失败")
 
         case let .pnpmGlobal(package, pnpmExecutable, binDir):
-            let targetSpec = item.latestVersion.map { "\(package)@\($0)" } ?? "\(package)@latest"
+            let targetSpec = "\(package)@\(target)"
             let ok = BoundedCommandRunner.run(
                 executable: pnpmExecutable,
                 arguments: ["add", "-g", targetSpec],
@@ -799,7 +819,7 @@ public struct LiveEnvironmentItemUpdater: EnvironmentItemUpdating {
             return ok ? .installed : .failed("pnpm 更新失败")
 
         case let .bunGlobal(package, bunExecutable, binDir):
-            let targetSpec = item.latestVersion.map { "\(package)@\($0)" } ?? "\(package)@latest"
+            let targetSpec = "\(package)@\(target)"
             let ok = BoundedCommandRunner.run(
                 executable: bunExecutable,
                 arguments: ["add", "-g", targetSpec],

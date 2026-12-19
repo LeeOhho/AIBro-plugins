@@ -202,9 +202,7 @@ func NewDefaultState() State {
 // NewID generates a random 16-byte lowercase hex identifier safe for vault/storage keys.
 func NewID() string {
 	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return "id0000000000000000"
-	}
+	rand.Read(buf[:]) // Go 1.27 fills the entire slice or stops. Never reuse a fallback ID.
 	return hex.EncodeToString(buf[:])
 }
 
@@ -235,6 +233,9 @@ func LoadState(ctx context.Context, host hostrpc.HostClient) (State, error) {
 		st.Factory = loadedFactory
 	} else {
 		st.Factory = FactoryState{SchemaVersion: FactorySchemaVersionV2}
+	}
+	if err := st.validateIdentity(); err != nil {
+		return st, err
 	}
 	if st.SchemaVersion == 0 {
 		st.SchemaVersion = 1
@@ -277,7 +278,7 @@ func LoadProviderSecrets(ctx context.Context, host hostrpc.HostClient, providerI
 	if err != nil {
 		return nil, err
 	}
-	if !exists || strings.TrimSpace(raw) == "" {
+	if !exists {
 		return map[string]string{}, nil
 	}
 	var out map[string]string
@@ -285,7 +286,7 @@ func LoadProviderSecrets(ctx context.Context, host hostrpc.HostClient, providerI
 		return nil, err
 	}
 	if out == nil {
-		out = map[string]string{}
+		return nil, errors.New("invalid provider vault record")
 	}
 	return out, nil
 }
@@ -657,4 +658,47 @@ func NextKeyNumber(creds []CredentialRecord) int {
 		}
 	}
 	return maxNum + 1
+}
+
+// Storage with unknown semantics or ambiguous ownership must stay untouched.
+// The same uniqueness check covers active services and records awaiting undo.
+func (s State) validateIdentity() error {
+	if s.SchemaVersion < 0 || s.SchemaVersion > 1 || s.Factory.SchemaVersion < 0 || s.Factory.SchemaVersion > FactorySchemaVersionV2 {
+		return errors.New("unsupported subscription state version")
+	}
+	providers, credentials, receipts, accounts := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	unique := func(set map[string]bool, id string) bool {
+		if id == "" || strings.TrimSpace(id) != id || set[id] {
+			return false
+		}
+		set[id] = true
+		return true
+	}
+	validProvider := func(p ProviderRecord) bool {
+		if !unique(providers, p.ID) {
+			return false
+		}
+		for _, c := range p.Credentials {
+			if !unique(credentials, c.ID) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, p := range s.Providers {
+		if !validProvider(p) {
+			return errors.New("ambiguous provider identity")
+		}
+	}
+	for _, r := range s.RemovedServices {
+		if !validProvider(r.Provider) || !unique(receipts, r.Receipt) || r.ExpiresAt.IsZero() {
+			return errors.New("ambiguous removal record")
+		}
+	}
+	for _, a := range s.Factory.Accounts {
+		if !unique(accounts, a.ID) {
+			return errors.New("ambiguous Factory identity")
+		}
+	}
+	return nil
 }

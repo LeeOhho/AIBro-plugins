@@ -15,25 +15,44 @@ import (
 const serviceUndoDuration = 30 * time.Second
 
 // On a host with inline account choice, do not accept the retired account mutation,
-// diagnostics, API scan, launch or third-party login actions from a stale document.
-func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPayload) PageDocument {
+// diagnostics, legacy live-probing scan, launch or login actions from a stale document.
+func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPayload) (PageDocument, error) {
 	en := e.isEnglish()
 	rejection := tr(en, "暂时无法保存，请重试。", "Could not save. Try again.")
 	if !e.loadedFlag.Load() || e.host == nil {
-		return PageDocument{Title: pluginTitle(en), FormError: rejection, Blocks: []UIBlock{}}
+		return PageDocument{Title: pluginTitle(en), FormError: rejection, Blocks: []UIBlock{}}, nil
 	}
 	if !e.serviceMu.TryLock() {
-		return PageDocument{Title: pluginTitle(en), FormError: tr(en, "正在处理，请稍后重试。", "Busy. Please try again."), Blocks: []UIBlock{}}
+		return PageDocument{Title: pluginTitle(en), FormError: tr(en, "正在处理，请稍后重试。", "Busy. Please try again."), Blocks: []UIBlock{}}, nil
 	}
 	defer e.serviceMu.Unlock()
-	e.setBanner(nil)
 	var failed bool
 	switch id {
+	case "service.discover", "service.import", "service.back":
+		e.mu.RLock()
+		available := e.snapshotCapabilitiesLocked().localImport
+		e.mu.RUnlock()
+		if !available {
+			return e.RenderPage(), nil
+		}
+		e.setBanner(nil)
+		switch id {
+		case "service.discover":
+			e.collectLocalAPIs(ctx, true)
+		case "service.back":
+			e.handleScanClose()
+		case "service.import":
+			if msg := e.importSelectedService(ctx, p.CandidateID, en); msg != "" {
+				e.setBanner(&statusBanner{Title: msg, Tone: "warning"})
+			}
+		}
 	case "service.add":
-		if msg := e.addService(ctx, p.Values, en); msg != "" {
-			return PageDocument{Title: pluginTitle(en), FormError: msg, Blocks: []UIBlock{}}
+		e.setBanner(nil)
+		if msg := e.addService(ctx, p.Values, en, false); msg != "" {
+			return PageDocument{Title: pluginTitle(en), FormError: msg, Blocks: []UIBlock{}}, nil
 		}
 	case "service.detail":
+		e.setBanner(nil)
 		e.mu.Lock()
 		if e.expandedService == p.ProviderID {
 			e.expandedService = ""
@@ -42,12 +61,16 @@ func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPay
 		}
 		e.mu.Unlock()
 	case "service.remove":
+		e.setBanner(nil)
 		failed = !e.removeService(ctx, p.ProviderID)
 	case "service.undo":
+		e.setBanner(nil)
 		failed = !e.undoService(ctx, p.Receipt)
 	case "factory.pool":
+		e.setBanner(nil)
 		failed = !e.viewFactoryPool(ctx, p.AccountID, p.Pool, en)
 	case "factory.select":
+		e.setBanner(nil)
 		// This branch calls only the account-view selection handler. No bind, login, logout or CLI writes.
 		e.mu.RLock()
 		choices := resolveFactoryView(e.state, e.options, en).Accounts
@@ -59,13 +82,13 @@ func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPay
 			}
 		}
 	default:
-		return e.RenderPage()
+		return PageDocument{}, ErrInvalidAction
 	}
 	if failed {
 		e.setBanner(&statusBanner{Title: rejection, Tone: "warning"})
 	}
 	e.pushAfterSyncPageAction()
-	return e.RenderPage()
+	return e.RenderPage(), nil
 }
 
 // Select a cached view only. A delayed action must not change another account
@@ -102,7 +125,7 @@ func (e *Engine) commitServicesLocked(ctx context.Context, next store.State) boo
 	return true
 }
 
-func (e *Engine) addService(ctx context.Context, data map[string]any, en bool) string {
+func (e *Engine) addService(ctx context.Context, data map[string]any, en, fromConfig bool) string {
 	base, protocol, err := store.NormalizeBaseURL(stringField(data, "baseURL"))
 	if err != nil {
 		return tr(en, "请检查 URL。", "Check the URL.")
@@ -117,7 +140,9 @@ func (e *Engine) addService(ctx context.Context, data map[string]any, en bool) s
 		return tr(en, "请检查 Key。", "Check the key.")
 	}
 	model, err := store.ValidateOptionalModel(stringField(data, "selectedModel"))
-	if err != nil || model == "" || len(model) > 512 {
+	if fromConfig && (err != nil || len(model) > 512) {
+		model = ""
+	} else if err != nil || (!fromConfig && model == "") || len(model) > 512 {
 		return tr(en, "请检查模型名称。", "Check the model name.")
 	}
 	key := keys[0]
@@ -176,7 +201,11 @@ func (e *Engine) addService(ctx context.Context, data map[string]any, en bool) s
 		return tr(en, "连接失败，请检查 URL 和 Key。", "Connection failed. Check the URL and key.")
 	}
 	if names := response.GetModels(); len(names) > 0 && !slices.Contains(names, model) {
-		return tr(en, "服务未提供此模型。", "Model not listed by this service.")
+		if !fromConfig {
+			return tr(en, "服务未提供此模型。", "Model not listed by this service.")
+		}
+		// Local configuration can refer to an old alias. No model is needed to read a balance.
+		model = ""
 	}
 	nowISO := e.now().UTC().Format(time.RFC3339)
 	c := store.CredentialRecord{ID: id, Label: fmt.Sprintf("Key %d", store.NextKeyNumber(provider.Credentials)), MaskedHint: store.MaskAPIKey(key),
@@ -247,6 +276,9 @@ func (e *Engine) removeService(ctx context.Context, id string) bool {
 	next.RemovedServices = append(next.RemovedServices, removed)
 	saved := e.commitServicesLocked(ctx, next)
 	if saved {
+		for _, c := range removed.Provider.Credentials {
+			e.retireProbeLocked(c.ID)
+		}
 		e.expandedService = ""
 	}
 	e.mu.Unlock()

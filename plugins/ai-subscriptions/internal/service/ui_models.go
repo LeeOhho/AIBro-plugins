@@ -16,7 +16,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.15.3"
+	PluginVersion = "1.15.5"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -69,11 +69,17 @@ type UIFormField struct {
 	Choices      []OptionChoice `json:"choices,omitempty"`
 }
 
+type UIFormAlternative struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
 type UIFormSpec struct {
-	Title       string        `json:"title"`
-	Subtitle    string        `json:"subtitle,omitempty"`
-	SubmitTitle string        `json:"submitTitle"`
-	Fields      []UIFormField `json:"fields"`
+	Alternative *UIFormAlternative `json:"alternative,omitempty"`
+	Title       string             `json:"title"`
+	Subtitle    string             `json:"subtitle,omitempty"`
+	SubmitTitle string             `json:"submitTitle"`
+	Fields      []UIFormField      `json:"fields"`
 }
 
 type UIAction struct {

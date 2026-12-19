@@ -11,6 +11,14 @@
 3. **[contracts/plugin-protocol.md](contracts/plugin-protocol.md)** — **JSON-RPC 2.0 over stdio 通信协议与声明式块契约**
 4. **[contracts/host-contract.json](contracts/host-contract.json)** — **基座锁定合同快照（只读，由基座仓库 `node scripts/contracts.mjs publish ../AIBro-plugins` 写入，严禁手改）**
 
+## 每次开发都执行
+
+- 先读 [开发与验收](docs/development.md) 和 `plugins/<slug>/AGENTS.md`。每个活跃插件都有自己的职责、权限、配置默认值与必跑回归。新增插件从第一版就提供这些内容和可执行的行为测试。
+- 明确用户真正要看的事实和动作。当天信息在弹层直接可见，主窗承接历史与必要操作。安装即用，避免新增配置、解释页、后台轮询和权限。新增入口、外发、依赖或权限先说明用户价值、风险和更简单的选择，由人决定产品边界。
+- 每个真实缺陷先复现旧实现，再修复并核对相邻路径。保留会拦住旧错误的测试，在所属插件补充行为规则及原因。未复现的部分说明证据缺口。改名一起改引用，退役时复核原因与替代覆盖。不得削弱断言、删规则或跳过测试换取通过。
+- 实现者执行自动检查并处理失败。日常用 `scripts/test-plugin.sh <slug>`，共享工具、合同、跨插件变更及整体验收用 `scripts/test-plugin.sh --all`。打包自动重跑相同检查，Go 增加竞争检测。只编译、零测试、缺关键用例、检查过程中输入变化都不能交付。
+- 在 [变更记录](CHANGELOG.md) 登记变更及对应风险。区分本地、干净环境、包校验、基座实际交互和线上可用性。没有取得证据的阶段明确标注。未经授权不写线上。
+
 ## 视觉统一铁律（面向所有后续插件）
 
 - **彻底服从基座 Direction A（Braun / Leica / TE Field 精密工业仪器）视觉系统**：实体哑光阳极表面、4–6pt 机加工倒角、国际信号橙单主色、12 刻度环形表盘、16 格分段 LED 条与 `1.5pt` 切削 VU 柱阵；禁止毛玻璃、圆体字、紫蓝 AI 渐变。
@@ -26,5 +34,5 @@
 - 构建前 `scripts/lib/contract_tool.py check` 校验：快照文档摘要完整、`manifest.json` 的 `minHostVersion` 不高于快照 `hostVersion`、握手 `protocolVersion` 与快照一致。
 - 插件私有代码完全由插件自己拥有：`local-usage` 的 `Sources/AIBroDomain/`（用量模型）与 `ai-subscriptions` 的 `proto/`、`gen/`（宿主探测通道 Protobuf）都在插件内维护，不再由基座同步写入。
 - 构建缓存与本地 Go 工具链统一写入 `.cache/`（`scripts/setup.sh` 可在缺少系统 Go 时安装固定版本 Go 到 `.cache/toolchains/`），不在插件目录下生成 `.build/`。
-- 本地预检：`scripts/test-plugin.sh <slug>...|--all`、`scripts/build-and-package.sh <slug>|--all`；本地联调可直接在 AI Bro 基座「插件中心 → 本地目录热挂载」指向 `plugins/<slug>/`。
+- 本地预检使用 `scripts/test-plugin.sh <slug>...|--all` 与 `scripts/build-and-package.sh <slug>|--all`。联调使用脱敏的声明文档或插件包，在隔离开发环境验收。正式插件管理只提供安装、更新和卸载。
 - 发布流程见 [README.md](README.md)。

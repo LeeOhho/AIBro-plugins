@@ -27,7 +27,7 @@ private struct LogFileWorkItem: Sendable {
     var partial: UsagePartialLog?
     var companion: String
     var replaySkip: Int?
-    var size: UInt64
+    var version: UsageFileVersion
 }
 
 private struct LogFileWorkResult: Sendable {
@@ -181,7 +181,7 @@ public actor UsageMonitor {
             catch let error as UsageReadError { status.message = error.localizedDescription; status.incomplete = true }
             catch { status.message = "读取受阻，统计可能不完整；请检查工具数据目录权限后重试"; status.incomplete = true }
             // Freeze the correction boundary while its isolated historical rebuild is running.
-            if status.pending != true, !historySources.contains(source) { try database.sealHistory(source: source) }
+            if status.pending != true, status.incomplete != true, !historySources.contains(source) { try database.sealHistory(source: source) }
             // A page action can disable a source while the collector is suspended.
             if try database.read(UsageSourceStatus.self, table: "usage_config", id: source.rawValue)?.enabled == false { return false }
             status.lastCheckedAt = .now
@@ -231,6 +231,15 @@ public actor UsageMonitor {
         try await advanceHistoryRebuild()
         try database.maintain()
         return try snapshot()
+    }
+
+    private func logLayer(_ file: URL, source: UsageSource) throws -> String {
+        try companionFingerprint(file, source: source)
+            + (source == .codex ? "canonical-v4-pages|cruise-v1|" : "")
+            + (source == .dsh ? "speed-v1|" : "")
+            + (source == .droid ? "droid-v3|" : "")
+            + (source == .workbuddy ? "workbuddy-totals-v2|" : "")
+            + (codexReplay[file]?.fingerprint ?? "")
     }
 
     private func collectSource(_ source: UsageSource, deadline: UInt64) async throws -> UsageCollectionState {
@@ -345,20 +354,16 @@ public actor UsageMonitor {
                 let cursor = try database.readCursor(key) ?? UsageLogCursor()
                 let partial = partialLogs.removeValue(forKey: key)
                 let companion: String
+                let version: UsageFileVersion
                 do {
-                    companion = try companionFingerprint(file, source: source)
-                        + (source == .codex ? "canonical-v4-pages|cruise-v1|" : "")
-                        + (source == .dsh ? "speed-v1|" : "")
-                        + (source == .droid ? "droid-v3|" : "")
-                        + (source == .workbuddy ? "workbuddy-totals-v2|" : "")
-                        + (codexReplay[file]?.fingerprint ?? "")
+                    version = try UsageFileVersion(file)
+                    companion = try logLayer(file, source: source)
                 } catch {
                     incomplete = true
                     outstanding.remove(file)
                     try database.observeCursor(key, source: source, complete: false, changed: false)
                     continue
                 }
-                let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.uint64Value ?? 0
                 readyItems.append(LogFileWorkItem(
                     file: file,
                     key: key,
@@ -366,7 +371,7 @@ public actor UsageMonitor {
                     partial: partial,
                     companion: companion,
                     replaySkip: codexReplay[file]?.skip,
-                    size: size
+                    version: version
                 ))
             }
 
@@ -426,12 +431,26 @@ public actor UsageMonitor {
                     }
                 }
 
+                try Task.checkCancellation()
+                // An actor turn while reading can disable the source. Ignore these late results.
+                if try database.read(UsageSourceStatus.self, table: "usage_config", id: source.rawValue)?.enabled == false {
+                    return UsageCollectionState(message: "")
+                }
                 var batchCommits: [UsageCommitItem] = []
                 batchCommits.reserveCapacity(waveResults.count)
                 var nonCommitObs: [(String, Bool, Bool, Bool)] = []
                 var requeued: [LogFileWorkItem] = []
 
                 for (pos, res) in waveResults.enumerated() {
+                    let input = wave[pos]
+                    if !res.failed && ((try? UsageFileVersion(input.file)) != input.version ||
+                        (try? logLayer(input.file, source: source)) != input.companion) {
+                        // A writer appended, rotated or corrected the file during the read.
+                        // Leave the previous totals and cursor together until a stable retry.
+                        outstanding.insert(res.file)
+                        replayChangedFiles[source, default: []].insert(res.file)
+                        continue
+                    }
                     if let partial = res.partial {
                         if partialLogs.count >= 64,
                            let idle = partialLogs.first(where: { $0.value.waitingForAppend })?.key {
@@ -459,7 +478,7 @@ public actor UsageMonitor {
                         commitItem.observeChanged = res.didRead
                         commitItem.observePending = res.pending
                         batchCommits.append(commitItem)
-                        // If a giant file hit its checkpoint (64 MiB / 8,000 records) and we still have
+                        // If a file hit the configured checkpoint and we still have
                         // budget left in this slice, immediately re-queue it to keep draining!
                         if res.pending && DispatchTime.now().uptimeNanoseconds < deadline {
                             var nextItem = wave[pos]
@@ -508,28 +527,33 @@ public actor UsageMonitor {
         let key = item.key
         do {
             try UsageDatabase.checkPath(file)
-            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-            let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-            let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            let signature = "\(attributes[.systemNumber] ?? 0)-\(attributes[.systemFileNumber] ?? 0)"
+            let version = item.version
+            let size = version.size, modified = version.modified, signature = version.identity
             var cursor = item.cursor
             let companion = item.companion
 
-            if cursor.signature == signature, cursor.offset == size, cursor.modified == modified, cursor.layer == companion {
+            let changed = cursor.modified != modified || (cursor.fileChange != nil && cursor.fileChange != version.change)
+            if cursor.signature == signature, cursor.offset == size, !changed, cursor.layer == companion {
                 return LogFileWorkResult(file: file, key: key, incomplete: cursor.incomplete, pending: false, didRead: false)
             }
 
             let handle = try UsageDatabase.inputHandle(file, pathChecked: true)
             defer { try? handle.close() }
+            guard try UsageFileVersion(handle) == version else {
+                return LogFileWorkResult(file: file, key: key, pending: true)
+            }
             func boundary(at offset: UInt64) throws -> String {
                 let length = min(offset, 256)
                 try handle.seek(toOffset: offset - length)
                 return usageHashData(try handle.read(upToCount: Int(length)) ?? Data())
             }
 
-            if cursor.offset > 0, try (cursor.signature != signature || size < cursor.offset ||
-                boundary(at: cursor.offset) != cursor.boundaryHash || cursor.layer != companion) {
+            var partial = item.partial
+            let editedInPlace = changed && size <= (cursor.scannedSize ?? cursor.offset)
+            if try (editedInPlace || cursor.signature != signature || size < cursor.offset ||
+                    cursor.layer != companion || (cursor.offset > 0 && boundary(at: cursor.offset) != cursor.boundaryHash)) {
                 cursor = UsageLogCursor()
+                partial = nil
             }
             if cursor.offset == 0 {
                 cursor.generation = UUID().uuidString
@@ -540,7 +564,6 @@ public actor UsageMonitor {
             cursor.signature = signature
             cursor.layer = companion
 
-            var partial = item.partial
             if let saved = partial, try (saved.start != cursor.offset || saved.signature != signature || saved.layer != companion ||
                 saved.readOffset > size || boundary(at: saved.readOffset) != saved.boundary) {
                 partial = nil
@@ -612,6 +635,8 @@ public actor UsageMonitor {
             }
             cursor.boundaryHash = try boundary(at: cursor.offset)
             cursor.modified = modified
+            cursor.scannedSize = size
+            cursor.fileChange = version.change
             let readEnd = partial?.readOffset ?? cursor.offset
             let finished = readEnd >= size
             if source == .droid, finished {

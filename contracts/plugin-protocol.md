@@ -1,6 +1,6 @@
 # AI Bro 插件协议与基座 UI 遵循规范（v1）
 
-本规范定义 AI Bro 宿主基座与独立插件之间的通信协议（JSON-RPC 2.0 over stdio），以及**基座对所有插件开发的强制性 UI 设计语言、双语、文案与安全要求**。插件必须同时严格遵守同步至本目录的 [AI Bro 插件统一视觉规范（Direction A · 精密工业仪器）](./plugin-visual-spec.md)；完整基座视觉令牌与排版规则见 [AI Bro 基座统一 UI 设计语言](../design/DESIGN.md)。
+本规范定义 AI Bro 基座与可执行插件的 JSON-RPC 2.0 标准输入输出协议、网页微应用的声明式清单、双语文案与安全边界。显示规则见同目录的[插件视觉规范](./plugin-visual-spec.md)。
 
 ---
 
@@ -12,10 +12,10 @@
    - 插件只输出结构化声明式 JSON（`PluginPageDocument`、`PluginPopoverDocument`、`PluginMenuBarPayload`），所有视觉渲染完全交给基座 `AIBroDesignSystem`（默认 Direction A 实体哑光阳极表面 + `v2.2.0+` 深度主题包支持毛玻璃、字体族、圆角与阴影覆盖；国际信号橙默认主色、8 档整数级字阶、270°/360° 表盘与自适应 LED 电平条）。详尽视觉大方向原则、组件映射与验收清单见 [plugin-visual-spec.md](./plugin-visual-spec.md)。
    - 优先使用独立 Bento 模组卡（`metrics style="bento"`）、内联多核 VU 微柱图（`miniBars`）/ 示波趋势线（`sparkline`）与单行紧凑列表（`list layout="compact"`），确保菜单栏 `380pt` 弹层一屏直读、主页面层次清晰。
    - 严禁硬编码颜色、严禁在文案中塞入 Emoji 充当图标（统一使用 SF Symbols `symbol`）、严禁自建原生视觉或假定浅/深色背景；若插件需将外部 HTTPS 工具网页作为菜单栏/侧栏微应用承载，必须通过基座受控的 `manifest.webApp` 或声明式 `type: "webView"` 块并声明 `ui.webView` 权限（见 §3.5）。
-2. **中英文双语实时跟随（默认简体中文）**
-   - 启动时读取 `plugin.handshake` 参数中的 `locale`（`"zh-Hans"` 或 `"en"`），并在收到宿主通知 `plugin.localeChanged`（`{"locale": "zh-Hans" | "en"}`）时立即切换内存语言态并刷新菜单栏、弹层与主页面内容。
-   - 3.0.1 起，`manifest.json` 可选填成对的 `category` 与 `categoryEn` 作为插件管理的单行用途说明，每项不超过 64 个 UTF-8 字节。缺失或格式无效时显示运行状态，不参与权限判断。
-   - `slots.sidebarPage.compactTitle` 和 `compactTitleEn` 可选，分别用于菜单栏窄标签和主题预览选择器，非空单行、最多 32 个 UTF-8 字节。全名始终用于菜单、辅助功能和主窗口。
+2. **插件使用宿主提供的语言**
+   - 新配置从系统偏好依次匹配中文或英文，均未命中时用英文。升级沿用已有语言。插件读取 `plugin.handshake.locale`（`zh-Hans` 或 `en`），收到 `plugin.localeChanged` 后更新页面、弹层和菜单栏。此通知兼容内部偏好变更，设置面板没有语言选择。
+   - `category` 和 `categoryEn` 是成对的可选清单元数据，各不超过 64 个 UTF-8 字节。正式插件管理用 `name` 或 `nameEn` 显示名称，仅按安装状态提供安装、更新、卸载。
+   - `slots.sidebarPage.title` / `titleEn` 用于导航和点选后的通道名称，缺失时回退插件名。`compactTitle` / `compactTitleEn` 为兼容窄宽的可选短名，非空单行、最多 32 个 UTF-8 字节。安装前后不得用导航短名覆盖插件管理的名称。
    - `manifest.json` 与 `registry.json` 必须补齐 `nameEn`、`summaryEn` 与 `slots.sidebarPage.titleEn`。
 3. **极简克制文案（简化说明文字）**
    - 标题、卡片副标题、徽章、空态与权限说明必须短句直达核心事实，禁止冗长解释、营销话术与重复控件选项含义的副标题。
@@ -89,15 +89,15 @@
 | 方法 | 类型 | 说明 |
 |---|---|---|
 | `plugin.handshake` | Request | 初始化握手，传入 `locale`、`options` 与 `hostCapabilities` |
-| `plugin.localeChanged` | Notification | 用户切换中英文时实时广播 `{"locale": "zh-Hans" \| "en"}` |
+| `plugin.localeChanged` | Notification | 宿主语言变化时广播 `{"locale": "zh-Hans" \| "en"}` |
 | `plugin.optionsChanged` | Notification | 插件配置更新通知 |
-| `page.render` | Request | 返回主页面 `PluginPageDocument`；可选参数 `{"forceRefresh": true}`（用户点击宿主顶栏刷新键时传入，插件应绕过缓存执行实时采集/刷新） |
+| `page.render` | Request | 返回主窗 `PluginPageDocument`。可选 `{"forceRefresh": true}` 请求刷新。宿主按生命周期调度，顶栏无通用刷新按钮。 |
 | `popover.render` | Request | 返回菜单栏弹层 `PluginPopoverDocument` |
 | `page.action` | Request | 响应按钮点击或表单提交（`PluginUIAction.form`） |
 | `menubar.render` | Request | 返回顶部状态栏 `PluginMenuBarPayload` |
 | `plugin.scheduleTick` | Request | 进程内登记的采样到期，返回本轮处理状态（需 `host.schedule.live`，见下文） |
 | `plugin.scheduleFired` | Notification | 宿主定时原语到点推送 `{"id", "scheduledFor", "lateBySeconds", "missedSlots", "coalesced"}`（需宿主广播 `host.schedule`；`missedSlots` 与 `coalesced` 自 `v2.7.1` 引入） |
-| `plugin.vaultUpdated` | Notification | 基座完成凭据仓更新（如在「设置 → 权限管理」一键同步本机钥匙串凭据入仓）后主动向运行中插件推送 `{"keys": [String], "profiles": [String]}`（自 `v3.2.1` 引入，可选监听；宿主同时触发页面与弹层失效刷新） |
+| `plugin.vaultUpdated` | Notification | v3.2.1 起，基座更新凭据仓后可通知运行中的插件 `{"keys": [String], "profiles": [String]}`，同步使页面和弹层缓存失效。 |
 
 > **时间槽语义（`host.schedule`）**：宿主拥有时钟与幂等簿记，插件只声明「什么时候想被叫醒」。每个时间槽最多触发一次；休眠唤醒或宿主重启后错过的多个槽**合并为一次** `plugin.scheduleFired`，并通过 `lateBySeconds`（迟延秒数）、`missedSlots`（本次合并覆盖的未触发槽数，至少为 `1`）与 `coalesced`（`missedSlots > 1` 时为 `true`）告知插件，插件自行决定补做还是跳过（例如定时断网可设宽限、行情轮询可直接跳过）。宿主不积压补发。新计划取登记后的第一个时间槽。休眠中的按需插件只由墙钟计划（`daily`、`once`）启动，周期检查保持休眠。`on-demand` 插件被用户唤醒后，可在握手完成时调用 `host.schedule.list` 读取 `lastFiredAt` 与 `missedSlots`，据此判定离线/休眠期间是否错过了时间槽。
 
@@ -105,20 +105,20 @@
 
 - `host.menubar.push` / `host.ui.invalidate` / `host.badge` / `host.notify` / `host.log`
   - **`host.ui.invalidate` 宿主合并语义（`v2.7.1+`）**：宿主对同一插件短时间内连续推送的 `host.ui.invalidate` 执行约 `180ms` 尾沿合并（自动并集合并 `page` 与 `popover` 目标），并对异步 `page.render` / `popover.render` / `menubar.render` 实行“最新请求胜出”与取消安全保护，确保进度型插件高频刷新时既不打断在途渲染、也不会将取消态显示为页面错误。
-  - **`host.notify` 权限强门控与通知点击直达路由（`v3.1.0+` / `v3.2.0+`，能力标识 `host.notify.route`）**：必须声明 `host.notifications` 权限且未被用户在「设置 → 权限管理」关闭复用权；参数支持可选 `target?: "popover" | "page"`（缺省由宿主决定，优先打开 380pt 弹层）。用户点击系统通知后，宿主自动激活并直达发起该通知的插件频道（即使该插件当前折叠在「更多插件」内；若该插件隐藏了弹层入口，则平滑回退至主窗口页面）。
+  - `host.notify` 要求声明 `host.notifications`、系统许可且未被用户拒绝。`host.notify.route` 接受可选 `target`，值为 `popover` 或 `page`。用户点击通知时定位发出通知的插件。弹层不可用时回退到可用的主窗页面。
 - `host.permissions.status` / `host.permissions.request`（`v3.2.0+`，能力标识 `host.permissions`）：
   - **基座唯一权限所有权原则**：所有 macOS 系统授权与敏感能力归基座统一持有与一次性申请；插件严禁直接调用 `/usr/bin/security`、`SecItem*`、`sudo`、`osascript ... with administrator privileges`、`CLLocationManager`、`UNUserNotificationCenter` 等系统授权或密码接口。
   - `host.permissions.status`（空参数 `{}`）：返回本插件已声明权限在基座侧的实时状态 `{"permissions": { "<kind>": {"osStatus": "...", "grantedByUser": Bool, "reusable": Bool} }}`。自 `v3.2.1` 起，当插件声明 `system.keychainImport` 时，其条目额外携带 `"managedInSettings": true` 与 `"profiles": { "<profile>": {"vaultKey": "...", "inVault": Bool, "status": "imported" | "pendingSync" | "notInstalled"} }`，便于插件零弹窗判断入仓状态。
-  - `host.permissions.request`（参数 `{"permission": "host.notifications" | "system.wifiSSID" | "system.privilegedHelper"}`）：仅限在用户显式点击 `page.action` 交互窗口内调用（后台调用一律返回 `-32004`）；对 `host.notifications` 与 `system.wifiSSID` 由基座统一拉起一次系统授权，对 `system.privilegedHelper` 返回 `requiresHostSettings: true` 引导用户在「设置 → 权限管理」中显式安装，绝不由插件直接弹管理员密码框。
+  - `host.permissions.request` 接收 `permission` 为 `host.notifications`、`system.wifiSSID` 或 `system.privilegedHelper`。仅允许在用户主动发起的 `page.action` 交互窗口内申请，后台返回 `-32004`。通知和读取 Wi-Fi 名称由基座按需请求系统授权。特权助手的 `requiresHostSettings: true` 表示插件无权自行安装，不代表应用内有相应页面。
   - 全部敏感宿主 RPC 实施双层强门控：未在 `manifest.json` 声明返回 `-32003`；用户已在基座关闭该插件复用权返回 `-32006`。
 - `host.keychain.importOnce`（`v3.2.0+`，受 `system.keychainImport` + `secrets.pluginVault` + 用户显式 `page.action` 交互窗口三重门控，能力标识 `host.keychain.importOnce`；`v3.2.1+` 新增 `host.keychain.managedInSettings`）：
-  - **推荐模式（`host.keychain.managedInSettings`，零插件导入按钮）**：当宿主广播 `host.keychain.managedInSettings` 时，第三方钥匙串一次同步与系统权限申请已彻底收归基座统一编排——当启用了声明 `system.keychainImport` 的插件且本机检测到待入仓白名单工具时，基座直接自动发起一次只读入仓并向运行中插件推送 `plugin.vaultUpdated` 与页面/弹层失效刷新（持久化记录已申请态，用户取消后绝不自动重弹；「设置 → 权限管理」只展示「已授权 / 未授权」状态，点击「未授权」可重新发起授权，无冗余显式操作按钮）。插件只需声明 `system.keychainImport` + `secrets.pluginVault`，运行期纯读 `host.secrets.get` 并监听 `plugin.vaultUpdated` 清除负缓存即可，**不在弹层或主窗首页挂接任何导入按钮**。
+  - `host.keychain.managedInSettings` 与 `managedInSettings` 是沿用的宿主管理标识。插件读取 `host.secrets.get` 并监听 `plugin.vaultUpdated` 清除负缓存。仅由宿主校验用户手势和白名单后执行一次只读导入。启动、安装和后台刷新不自动申请。拒绝继续生效，不能引导用户寻找已撤下的面板。AI 订阅的本机配置导入不使用钥匙串接口。
   - **兜底与兼容 RPC 参数**：
     - 单项模式：`{"profile": "factory_cli" | "zcode_credential_encryption", "accountHint"?: String, "vaultKey"?: String, "force"?: Bool}`（仅接受基座硬编码白名单 `profile`，绝不接受插件传入任意钥匙串 `service` 名；`accountHint` 仅支持 64 位小写 hex 路径摘要）。若目标 `vaultKey` 已存在于插件 AES-GCM 加密凭据仓且 `force != true`，直接返回 `{"imported": true, "vaultKey": "...", "reason": "alreadyInVault"}` 且绝不触碰 macOS 钥匙串；否则由基座以固定签名身份只读一次并转存，返回 `{"imported": true, "vaultKey": "...", "reason": "imported"}`（失败返回 `notFound` / `userCancelled` / `invalidFormat` / `unavailable`）。
     - 批量模式（`v3.2.1+`）：`{"profile": "all", "force"?: Bool}` 或 `{"profiles": ["factory_cli", ...], "force"?: Bool}`，基座按序一次性处理所有本机存在且未入仓的白名单项（单项取消或缺失跳过不中断），返回 `{"imported": Bool, "importedCount": Int, "newlyImportedCount": Int, "results": [{"profile", "imported", "vaultKey", "reason"}]}` 并对新入仓项推送 `plugin.vaultUpdated`。
 - `host.privileged.run`（`v3.2.0+`，受 `system.privilegedHelper` 权限与单一基座 `SMAppService.daemon` 特权助手门控，能力标识 `host.privilegedHelper`）：
   - 参数：`{"action": "wifi.power.set", "interfaceName": "en0", "enabled": Bool}`（严格枚举白名单，禁止任意命令或 Shell 参数；`interfaceName` 仅允许 `en0`–`en99`）。
-  - 行为：若用户尚未在「设置 → 权限管理」安装并批准基座特权助手，绝不弹密码框，立即返回 `{"ok": false, "reason": "helperNotInstalled" | "helperRequiresApproval", "helperStatus": "..."}`；已安装则通过内核级同签名校验 XPC 免密执行并返回 `{"ok": Bool, "reason": String, "helperStatus": "authorized"}`。
+  - 未安装或未批准时返回 `{"ok": false, "reason": "helperNotInstalled" \| "helperRequiresApproval", "helperStatus": "..."}`，不弹管理员密码框。已注册但系统待批准时才能引导至 macOS 登录项。具备授权时通过同签名校验的 XPC 执行，返回 `{"ok": Bool, "reason": String, "helperStatus": "authorized"}`。
 - `host.app.activate`（`v3.1.0+`，受独立权限 `system.appFocus` 与显式用户交互窗口双重门控，能力标识 `host.app.activate`）：
   - 参数：`{"pid"?: Int, "bundleId"?: String}`（至少提供一项有效标识；`pid` 须为 `> 1` 的正整数，`bundleId` 须为非空无空白字符且 ≤ 160 字节的标识符）。
   - 返回：`{"activated": Bool, "reason": "activated" | "notRunning" | "activationFailed" | "rateLimited" | "unavailable"}`。
@@ -157,6 +157,7 @@
 
 ### 业务表单和对账（3.4.0）
 
+- `ui.form.alternative` 下，空白录入表单可声明 `form.alternative`（`{id,title}`，分别为 1–256、1–80 UTF-8 字节）。只能与普通文本或密码输入共用，不与 `removal`、`submitOnChoice` 并用。用户显式点击才触发，关闭表单并只发动作编号，不传原动作参数、字段或文件。有草稿时不切换。未声明该能力的宿主保留原表单。AI 订阅用于「从本机导入」，本地读取与后续逐项授权导入分离。
 - `ui.form.inlineFeedback` 下，`form.submitOnChoice: true` 仅接受一个可见 `choice` 字段（1–36 个唯一值，无删除动作或条件提示）。点选一行即提交该项，不预选、不自动提交。字段可携带 `notice`（仅字段展示时的影响提示）、`submitWhenVisible`（可见时的提交标题）或 `overnightStartKey`（指向之前普通文本时间字段，仅当结束时间较早时标明次日）。不得把密码字段用于显隐或时间比较。表单动作参数错误时，`page.action` 返回的页面可带 `formError` 短句（上限 120 字，不能含输入值或凭据）。仅在确认未生效时使用。宿主保持表单并允许修改，传输中断或结果未知时不得自动重试。`form.removal` 可声明 `{id,title}` 作为可撤销的移除按钮。按下只发送该动作编号和原动作已有的对象标识 payload，不附带草稿、文件或表单字段。插件在结果旁提供撤销。
 - `ui.metric.selection` 下，`metrics.items[].choices` 可给出 2–64 个无表单、无文件选择、不跳转的动作，仅当前项使用 `primary`，其余为 `quiet`，标题为 1–256 UTF-8 字节。仅表示切换查看对象，不能触发外部登录切换。展示单个对象时省略。相同能力下可改用互斥的 `disclosure`，在卡片上展开或收起当前对象详情，只接受 `quiet` 且没有表单、文件选择、跳转的动作。
 - `ui.metric.tabs` 下，`metrics.items[].tabs` 是同一对象两个视图的分段切换。恰好两项，标题不同、各 1–24 UTF-8 字节，一项 `primary` 表示当前视图，另一项 `quiet`。只允许无图标、无表单、无文件选择、不跳转的动作。同一动作可带不同 payload。可和 `choices` 并用，不能与 `disclosure` 同时提供。单一视图省略，切换后以插件返回的选中项和读数为准。缺少该能力时使用已有查看对象选择器。
@@ -303,7 +304,7 @@
 - `PluginUIAction.form`：基座统一 Direction A 原生表单（支持 `text` / `secret`（内置密码显隐切换与关闭自动清空）/ `multiline` / `toggle` / `choice` / `file`（含原生 `NSOpenPanel` 文件浏览按钮，需宿主广播 `ui.filePicker`），最多 12 字段）。
 - `PluginUIAction.filePicker`：用户显式点击按钮时由宿主直接调起原生 `NSOpenPanel`（`{ title, prompt?, allowsMultipleSelection?, canChooseDirectories?, allowedExtensions? }`，需宿主广播 `ui.filePicker`），零 RPC 超时风险；用户选定后宿主将 `payload.paths: [String]` 透传至 `page.action`（取消则不发送）。
 - `PluginPageDocument.headerActions`：顶栏操作按钮固定单行不折行，适配窄窗口多按钮对齐。
-- **380pt 弹层定量高度预算**：详见 [plugin-visual-spec.md §6.1](./plugin-visual-spec.md#61-380pt-弹层物理预算appkit-单层表面)。
+- 弹层的宽度、高度和滚动边界见[380pt 弹层预算](./plugin-visual-spec.md#popover-budget)。
 
 #### 3.3.4 联动时间轴（`ui.linkedProbe`，3.0.0 起）
 
@@ -344,9 +345,9 @@
 
 ### 3.4 `manifest.optionsSchema` 极简配置与宿主渐进呈现规范
 
-- **零配置优先（建议 0 项，硬上限 ≤ 2 项）**：当 `optionsSchema` 为空时，宿主在插件主页面顶栏与插件管理菜单中**自动隐藏设置入口**；仅当 `optionsSchema` 非空时，宿主在主页面顶栏展示 1 枚直达偏好图标按钮，并在插件卡片 `⋯` 菜单中保留「偏好设置…」。
-- **禁止项**：严禁在 `optionsSchema` 暴露轮询/采样秒数（由插件内部自适应节流）、与页面实时切换重复的默认项（如默认周期/默认排序，应直接通过 `host.storage` 持久化上次选择），或超过 1 个的同类碎片提醒/探测开关（详见 [plugin-visual-spec.md](./plugin-visual-spec.md) 第 4.1 节）。
-- **运维入口由宿主托管**：日志查看、进程重启、权限与 SHA-256 校验、本地目录热重载均由宿主默认收敛至 `⌥ Option` 渐进层或故障横幅就地恢复，插件不得在声明式页面中重复自建。
+- `optionsSchema` 仅用于兼容既有配置。优先零配置，不再生成偏好按钮、更多菜单或设置页。业务对象需要用户输入时，在对象旁通过 `form` 提交。
+- 轮询和采样由插件自行节流。保存上一次显式选择，避免重复暴露默认周期、排序或分散的探测开关。详见[插件视觉规范](./plugin-visual-spec.md)。
+- 运维与调试使用开发工具和隔离目录。普通界面不以 Option 键或错误横幅开放日志、重启、权限页、手动校验或开发目录挂载。下载校验与进程监督由基座执行。
 
 ### 3.5 受控沙箱网页微应用（`ui.webView` 与零进程 `manifest.webApp`，`v2.1.0+`，`v2.7.2` 增强）
 
@@ -354,7 +355,7 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 
 #### 模式 A：零进程纯清单模式（`manifest.webApp` — 推荐用于纯网页封装）
 
-无需任何编译产物或子进程，只需一个 `manifest.json` 即可安装与热挂载：
+`webApp` 只需 `manifest.json`，由基座托管，无独立可执行文件和子进程。正式安装通过插件管理，开发目录联调属于隔离开发流程。
 
 - `runtime.kind` 设为 `"webApp"`（`runtime.entry` 可省略或留空 `""`；宿主安装器与监督器自动跳过可执行文件校验与子进程拉起）。
 - `capabilities` 声明 `["ui.webView"]`（如需同时挂载侧栏/弹层，配置 `slots.popoverCard: true` 和/或 `slots.sidebarPage`）。
@@ -364,8 +365,8 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `url` | `String` | 是 | 默认（简体中文）初始入口地址，**强制 HTTPS**，禁止 `localhost` / 回环 / 私有内网 IP |
-| `urlEn` | `String?` | 否 | 可选英文入口地址（`v2.7.2+`，同受公网 HTTPS 与 `allowedOrigins` 校验）；当宿主语言切换至 `"en"` 时优先使用并实时导航，缺省回退 `url` |
-| `textQueryTemplate` | `String?` | 否 | 可选声明式划词/剪贴板一键查询 HTTPS URL 模板（`v2.7.2+`，必须包含 `{{text}}` 占位符且仅允许位于 path/query/fragment，同受公网 HTTPS 与 `allowedOrigins` 双探针校验）。用户主动触发快捷键 `⌘⇧V`、底栏/顶栏按钮、菜单栏右键或 macOS 系统「服务 → 用 AI Bro 查询选中文本」时，宿主单次读取选区/剪贴板（最多 `4000` 字符），经 RFC 3986 严格百分号编码填入 `{{text}}` 后以纯 HTTPS URL 导航（零 JS 注入、严禁后台轮询监听） |
+| `urlEn` | `String?` | 否 | 可选英文入口，同受公网 HTTPS 和 `allowedOrigins` 校验。英文环境优先使用，缺省回退 `url`。编辑文字不导航。 |
+| `textQueryTemplate` | `String?` | 否 | 模板中的 `{{text}}` 只能位于路径、查询或片段。经公网 HTTPS 和允许域校验，系统服务「在 AI Bro 中打开所选文字」仅将 1–4000 个非空白选区字符带入可编辑草稿，过长拒绝且不截断。点「发送」才按 RFC 3986 编码并导航。无后台剪贴板访问。 |
 | `examples` | `[{zh,en}]?` | 否 | `manifest.webApp.examples`。本机双语例句，1–12 组，每句为非空单行纯文本、至多 200 个字符且不超过 800 UTF-8 字节。须同时声明中英文查询模板。只在用户主动发起在线查询后向目标语言对应模板导航，旧宿主忽略并使用原网页。 |
 | `textQueryTemplateEn` | `String?` | 否 | 可选英文查询模板（`v2.7.2+`，同受校验）；宿主为 `"en"` 时优先使用，缺省回退 `textQueryTemplate` |
 | `allowedOrigins` | `[String]` | 是 | 允许在沙箱内直接导航的 HTTPS Origin 白名单（1–16 项，格式 `https://host[:port]`，必须包含 `url` / `urlEn` / `textQueryTemplate*` 的 Origin）；域外链接自动交由系统默认浏览器打开 |
@@ -373,7 +374,7 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 | `popoverHeight` | `Int?` | 否 | 弹层初始网页视口高度，范围 `280...820`（默认 `520`） |
 | `userAgent` | `String?` | 否 | `"desktop"`（默认，现代桌面响应式布局更适合 macOS 键盘与翻译/对话类工具）或 `"mobile"` |
 | `injectCSS` | `String?` | 否 | 可选声明式 CSS 样式裁剪与深度主题融合，上限 `32 KiB`，严禁注入 JS。可直接使用宿主实时注入的全部 19 个 `--aibro-*` 变量（色值：`--aibro-canvas` / `--aibro-surface` / `--aibro-well` / `--aibro-field` / `--aibro-control-hovered` / `--aibro-control-pressed` / `--aibro-border` / `--aibro-separator` / `--aibro-text` / `--aibro-secondary-text` / `--aibro-tertiary-text` / `--aibro-accent` / `--aibro-on-accent`；形态/字体/材质：`--aibro-radius` / `--aibro-control-radius` / `--aibro-border-width` / `--aibro-shadow` / `--aibro-font-family` / `--aibro-material`）与 `<html>` 根节点属性（`data-aibro-theme="light"\|"dark"`、`data-aibro-preset="<theme-id>"`、`data-aibro-surface="popover"\|"sidebar"`、`data-aibro-pinned="true"\|"false"`）；毛玻璃主题（`vibrancyGlass`）下宿主自动关闭不透明背景并向 `--aibro-canvas` / `--aibro-surface` 透传半透明 `rgba(...)`（完整清单见 [theme-spec.md §4](./theme-spec.md#4-向沙箱网页微应用webapp透传的-css-变量与承载属性)） |
-| `showsToolbar` | `Bool?` | 否 | 是否额外展示顶部浏览微栏，默认 `false`（推荐无框原生微应用形态；后退 `⌘[` / 刷新 `⌘R` / 剪贴板送译 `⌘⇧V` / 置顶 `⌘⇧P` / 还原大小已内置于底栏极简控件与快捷键） |
+| `showsToolbar` | `Bool?` | 否 | 兼容旧网页插件的可选声明，默认 `false`。不赋予读取剪贴板或替用户提交文本的权限。 |
 | `allowPin` | `Bool?` | 否 | 是否允许置顶悬浮与拖拽顶栏离轨常显，默认 `true` |
 | `resizable` | `Bool?` | 否 | 是否允许用户拖拽弹层右下角自由调大小并按插件记忆尺寸，默认 `true` |
 | `darkModeStrategy` | `String?` | 否 | `"native"`（默认：同步 `prefers-color-scheme` 与 `--aibro-*` 变量）或 `"adaptive"`（深色主题下额外对不支持暗黑模式的旧站点应用校准反色兜底） |
@@ -447,7 +448,7 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 
 1. **剪贴板单向写入保障（禁读）**：
    - 在用户显式点击手势（如网页内「复制译文」按钮触发 `navigator.clipboard.writeText()`）或按下 `⌘C` 时，宿主确保标准 Edit 菜单与 HTTPS 上下文可用，允许网页**单向写入剪贴板**；
-   - 宿主绝不向网页开放剪贴板静默读取权限，也不暴露任何 JS 桥接；若插件需将外部选中文本或剪贴板一键送入微应用，请声明 `textQueryTemplate` 交由宿主在用户显式触发时单次读取并按纯 HTTPS URL 导航。
+   - 宿主不向网页开放剪贴板静默读取或 JS 桥接。粘贴和系统服务只改草稿。菜单栏右键、工具栏和快捷键不直接提交选区或剪贴板内容。
 2. **麦克风 / 摄像头默认拒绝（最小权限原则）**：
    - 宿主在 `WKUIDelegate` 的 `requestMediaCapturePermissionFor` 回调中对音频（麦克风）与视频（摄像头）统一返回 `.deny`（零弹窗打扰、零系统麦克风 TCC 申请）；
    - 因此，网页微应用（如谷歌翻译）可在 `injectCSS` 中放心隐藏依赖 `getUserMedia` 的语音输入/摄像头入口，避免留出无反馈的死按钮。

@@ -278,7 +278,8 @@ func updaterSecurityScopeAndParserHardening() throws {
         let contents = app.appendingPathComponent("Contents", isDirectory: true)
         try fm.createDirectory(at: contents, withIntermediateDirectories: true)
         let data = try PropertyListSerialization.data(
-            fromPropertyList: ["CFBundleIdentifier": "com.example.ai", "CFBundleShortVersionString": "1.0.0"],
+            fromPropertyList: ["CFBundleIdentifier": "com.example.ai",
+                               "CFBundleShortVersionString": name.hasSuffix("Installed") ? "1.0.0" : "2.0.0"],
             format: .xml,
             options: 0
         )
@@ -1070,3 +1071,55 @@ func popoverOneScreenRules() throws {
     }
 }
 
+@Test("Display recovery tracks failed outputs across shutdown and refuses unrecorded disconnection")
+func externalDisplayPartialRecovery() throws {
+    let root = try makeIsolatedTempDir("partial-display")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let topology = DisplayTopologySnapshot(allOnlineIDs: [1, 2, 3], hasBuiltinActive: true,
+        activeExternalIDs: [2, 3], inactiveExternalIDs: [], externalNames: ["A", "B"], mainDisplayID: 1)
+    let backend = MockDisplayHardwareBackend(topology: topology)
+    let blocked = root.appendingPathComponent("not-a-directory")
+    try Data([0]).write(to: blocked)
+    let invalid = LiveDisplayPowerController(backend: backend)
+    invalid.configureDataDirectory(blocked.path)
+    #expect(!invalid.toggleOrSleepExternalDisplay().success)
+    #expect(backend.setEnabledCalls.isEmpty)
+    let controller = LiveDisplayPowerController(backend: backend)
+    controller.configureDataDirectory(root.path)
+    #expect(controller.toggleOrSleepExternalDisplay().success)
+    backend.topology = DisplayTopologySnapshot(allOnlineIDs: [1, 2, 3], hasBuiltinActive: true,
+        activeExternalIDs: [], inactiveExternalIDs: [2, 3], externalNames: ["A", "B"], mainDisplayID: 1)
+    backend.onSetEnabled = { _, _ in [2] }
+    #expect(!controller.toggleOrSleepExternalDisplay().success)
+    backend.topology = DisplayTopologySnapshot(allOnlineIDs: [1, 2, 3], hasBuiltinActive: true,
+        activeExternalIDs: [2], inactiveExternalIDs: [3], externalNames: ["A", "B"], mainDisplayID: 1)
+    backend.onSetEnabled = { _, _ in [] }
+    controller.shutdown()
+    #expect(backend.setEnabledCalls.last?.ids == [3])
+    let state = root.appendingPathComponent("display-power-state.json")
+    let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any]
+    #expect(saved?["displayIDs"] as? [Int] == [3])
+}
+
+@Test("Ignore list does not leak across profiles or silently accept failed persistence")
+func ignoredStorageIsTransactional() throws {
+    let root = try makeIsolatedTempDir("ignore-io")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = IgnoredItemsStore()
+    store.configureDataDirectory(root.path)
+    store.ignore("one")
+    let target = root.appendingPathComponent("ignored-storage-items.json")
+    try FileManager.default.removeItem(at: target)
+    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+    store.ignore("two")
+    #expect(store.ignoredIDs() == ["one"])
+    store.configureDataDirectory(root.appendingPathComponent("next").path)
+    #expect(store.ignoredIDs().isEmpty)
+    let other = root.appendingPathComponent("bad")
+    let original = Data("[{".utf8)
+    try original.write(to: other)
+    let invalid = IgnoredItemsStore(fileURL: other)
+    invalid.ignore("no")
+    #expect(invalid.ignoredIDs().isEmpty)
+    #expect(try Data(contentsOf: other) == original)
+}

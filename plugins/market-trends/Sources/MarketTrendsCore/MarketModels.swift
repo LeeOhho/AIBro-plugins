@@ -260,6 +260,12 @@ public enum CoreInstruments {
     public static let apacIndices: [MarketInstrument] = [sse, hsi]
     public static let allIndices: [MarketInstrument] = [ndx, spx, sse, hsi]
 
+    static func quoteBatch(_ instruments: [MarketInstrument]) -> [MarketInstrument] {
+        let ids = Set(instruments.map(\.id))
+        guard ids.contains(ndx.id) || ids.contains(spx.id) else { return instruments }
+        return instruments + auxiliaryFutures.filter { !ids.contains($0.id) }
+    }
+
     public static func byID(_ id: String) -> MarketInstrument? {
         all.first { $0.id == id }
     }

@@ -290,58 +290,33 @@ public enum ProcessAndMCPAnalyzer {
 
     /// Politely unloads resident models from Ollama Unified Memory by sending `keep_alive: 0` to loopback `:11434`.
     public static func unloadOllamaModels(modelNames: [String]) -> (unloadedCount: Int, failedNames: [String]) {
-        let targets = modelNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard !targets.isEmpty,
-              let generateURL = URL(string: "http://127.0.0.1:11434/api/generate") else {
-            return (0, targets)
+        unloadVerified(modelNames, read: LocalRuntimeRequest.ollamaModels) { name in
+            guard let url = URL(string: "http://127.0.0.1:11434/api/generate"),
+                  let body = try? JSONSerialization.data(withJSONObject: [
+                    "model": name, "keep_alive": 0, "prompt": "", "stream": false
+                  ]) else { return false }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+            return LocalRuntimeRequest.send(request, seconds: 4.5) != nil
         }
+    }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 4.0
-        config.timeoutIntervalForResource = 5.0
-        config.connectionProxyDictionary = [:] // Strictly direct loopback — never route through system proxy!
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-
-        var unloaded = 0
-        var failed: [String] = []
-
-        for model in targets {
-            var req = URLRequest(url: generateURL)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: [
-                "model": model,
-                "keep_alive": 0,
-                "prompt": "",
-                "stream": false,
-            ])
-
-            let sem = DispatchSemaphore(value: 0)
-            final class OKBox: @unchecked Sendable { var ok = false }
-            let box = OKBox()
-            session.dataTask(with: req) { _, resp, err in
-                if err == nil, let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                    box.ok = true
-                }
-                sem.signal()
-            }.resume()
-            _ = sem.wait(timeout: .now() + 4.5)
-
-            if box.ok {
-                unloaded += 1
-            } else {
-                // Fallback to `ollama stop <model>` CLI if available
-                let searchDirs = CLIPathResolver.enrichedSearchDirectories()
-                if let ollamaBin = CLIPathResolver.findExecutable("ollama", in: searchDirs),
-                   BoundedCommandRunner.run(executable: ollamaBin, arguments: ["stop", model], timeoutSeconds: 4.0) != nil {
-                    unloaded += 1
-                } else {
-                    failed.append(model)
-                }
+    static func unloadVerified(_ names: [String], read: () -> Data?, stop: (String) -> Bool)
+        -> (unloadedCount: Int, failedNames: [String]) {
+        var seen = Set<String>()
+        var failed = [String]()
+        for name in names where seen.insert(name).inserted {
+            guard let before = TelemetryAlgorithms.verifiedOllamaModels(read()),
+                  before.contains(where: { $0.name == name }), stop(name),
+                  let after = TelemetryAlgorithms.verifiedOllamaModels(read()),
+                  !after.contains(where: { $0.name == name }) else {
+                failed.append(name)
+                continue
             }
         }
-        return (unloaded, failed)
+        return (seen.count - failed.count, failed)
     }
 
     // MARK: Private Ancestor & String Helpers

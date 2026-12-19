@@ -13,7 +13,7 @@ AI Bro 自 `v2.2.0` 起将视觉主题彻底插件化：
   - `theme.json` ≤ `64 KiB`；
   - 单个纹理资源 ≤ `2 MiB`；
   - 整包 `.tar.gz` 压缩归档 ≤ `4 MiB`；
-  - 导入与主题工坊保存时自动计算 `text/canvas`、`text/surface` 与 `onPrimary/accent` 的 WCAG 2.1 对比度，低于 AA（4.5:1）给出醒目风险提示，并随时支持快捷键 `⌘⌥⇧R` 应急复位至内置 `暖白`；自 `v2.9.0` 起，全部 16 套内置/经典主题的 `tertiaryText` 均达到 WCAG AA ≥ 4.5:1，且未显式覆盖 `tertiaryText` 的第三方主题由宿主自动按四表面（`canvas`/`sidebar`/`surface`/`objectSubtle`）对比度推导（≥ 4.55:1）。
+  - 基座对主题的 `text/canvas`、`text/surface` 和 `onPrimary/accent` 检查 WCAG 对比度。未指定 `tertiaryText` 时，宿主结合 `canvas`、`sidebar`、`surface`、`objectSubtle` 推导。主题管理在侧栏就地选色，制作和检查主题包使用开发流程。
 
 ## 2. 包形态与文件布局
 

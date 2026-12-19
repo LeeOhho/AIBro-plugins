@@ -178,6 +178,50 @@ import Testing
     #expect(store.monthlySummary(for:summary.month,now:now).completedDays == 6)
 }
 
+@Test func switchDescribesActualWiFiPlan() throws {
+    typealias Row = [String: Any]
+    let now = Date(timeIntervalSince1970: 1_797_100_000)
+    let store = AttendanceStore(calendar: .current)
+    for (off, on) in [("", "08:15"), ("22:30", ""), ("22:30", "08:15")] {
+        _ = try store.addWifiRule(nameRaw: "", offTimeRaw: off, onTimeRaw: on, dayScopeRaw: "workdays",
+                                 customWeekdaysRaw: "", enabled: !on.isEmpty, now: now).get()
+    }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    try encoder.encode(store.wifiSchedule).write(to: root.appendingPathComponent("schedule.json"))
+    let migrated = AttendanceStore(calendar: store.calendar)
+    _ = migrated.configure(dataDirectory: root.path, now: now)
+    #expect(migrated.wifiSchedule.rules == store.wifiSchedule.rules)
+    for locale in [AttendanceLocale.en, .zhHans] {
+        let off = locale.t("22:30 断开 Wi-Fi", "22:30 Turn off Wi-Fi")
+        let on = locale.t("08:15 开启 Wi-Fi", "08:15 Turn on Wi-Fi")
+        let expected = [off: false, on: true, off + " · " + on: true]
+        for source in [store, migrated] {
+            let month = YearMonth(date: now, calendar: source.calendar)
+            let summary = source.monthlySummary(for: month, now: now)
+            let doc = AttendancePresenter.workDocument(summary, store: source, wifi: .unrestricted, page: .wifi,
+                banner: nil, compact: false, locale: locale, now: now)
+            let block = try #require((doc["blocks"] as? [Row])?.first { $0["id"] as? String == "wifi-plans" })
+            let panel = try #require(block["panel"] as? Row)
+            let rows = try #require(panel["items"] as? [Row])
+            var labels = [String: Bool]()
+            for row in rows {
+                let toggle = try #require(row["toggle"] as? Row)
+                let label = try #require(toggle["title"] as? String)
+                labels[label] = try #require(row["isOn"] as? Bool)
+                if label == off || label == on { #expect(label == row["title"] as? String) }
+                #expect(toggle["id"] as? String == "plan-toggle")
+            }
+            #expect(rows.count == expected.count)
+            #expect(labels == expected)
+            if source === migrated { try capture("work-wifi-mixed" + (locale == .en ? "-en" : ""), doc) }
+        }
+    }
+}
+
 private func capture(_ key: String, _ document: [String: Any]) throws {
     let bytes = try JSONSerialization.data(withJSONObject: document)
     #expect(bytes.count < 4_194_304)

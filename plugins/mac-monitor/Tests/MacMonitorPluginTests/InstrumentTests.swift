@@ -2,6 +2,8 @@ import Foundation
 import Testing
 @testable import MacMonitorCore
 
+private typealias Wire = [String: Any]
+
 @Test("AI 环境只显示读数、单项更新、选中模型和受限构建缓存")
 func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
     let runtime = LocalAIRuntimeSnapshot(
@@ -52,7 +54,6 @@ func usesMeasuredValuesAndSeparatesReviewFromCleanup() throws {
     #expect(caps.supportsInstruments)
     #expect(!HostUICapabilities.from(hostCapabilities: [], hostVersion: "3.0.1").supportsInstruments)
 
-    typealias Wire = [String:Any]
     for locale in [MonitorLocale.zhHans,.en] {
         let suffix = locale == .en ? "-en" : ""
         for (name, page) in [("env",EnvironmentPage.system),("env-tools",.tools),("env-storage",.storage)] {
@@ -280,7 +281,16 @@ func retiredActionsAndStaleConfirmationsCannotRun() async throws {
     }
     for retired in ["environment-progress","unload-ollama-models","optimize-now","ai-storage-clean::test","update-all"] {
         action(retired)
-        let doc = try #require(outputs.all().last(where:{ $0["id"] as? String == retired })?["result"] as? [String:Any])
+        let response = try #require(outputs.all().last(where:{ $0["id"] as? String == retired }))
+        if retired == "environment-progress" {
+            // A legacy tab selection still maps to System.
+            #expect(response["result"] != nil)
+        } else {
+            #expect(response["result"] == nil)
+            #expect((response["error"] as? [String:Any])?["code"] as? Int == -32602)
+        }
+        server.handleMessageSync(["id":"check","method":"page.render","params":[:]])
+        let doc = try #require(outputs.all().last(where:{ $0["id"] as? String == "check" })?["result"] as? [String:Any])
         #expect(!String(describing:doc).contains("optimize-now"))
     }
     action("unload-model",["model":"Small"])

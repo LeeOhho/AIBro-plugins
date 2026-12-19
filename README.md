@@ -2,20 +2,26 @@
 
 AI Bro 的独立官方插件仓库与商店索引。
 
-AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 下载并校验 SHA-256 后按需安装运行；所有插件通过统一的 **AIBro Plugin Protocol v1（JSON-RPC 2.0 over stdio）** 与基座通信，不持久化明文密钥、不开放对外 TCP 监听。
+AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。七款原生插件通过 JSON-RPC 2.0 标准输入输出与基座通信。谷歌翻译是由基座托管的 `webApp`，没有独立子进程，打开选区只带入草稿，点「发送」才翻译。插件不保存明文密钥，不开对外监听端口。
 
 [AI 订阅开发手册](docs/ai-subscriptions.md) 按服务列出套餐、额度单位、重置规则、接口字段、显示取舍与回归案例。
 
+## AI Bro 3.4.5 适配说明
+
+- 在 AI 订阅的「添加服务」中点击「从本机导入」，先离线查找和去重。点某一行的「导入」才查询所选服务，其他候选不会发送。
+- AI 用量在菜单栏按工具列出模型，切换时段后忽略上一次请求的结果。工作助手在保存失败时恢复原记录，定时切换 Wi-Fi 后核对实际状态。
+- 安装或更新后，插件使用与侧栏相同的顺序。早期基座按已有能力显示，仍可手动添加服务。
+
 ## 官方插件列表
 
-### AI Bro 3.4.3 配套版本
+### 已发布目录 · AI Bro 3.4.3
 
-先在「设置」中检查 [AI Bro 更新](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.3)，再到「插件管理」更新已安装的插件。下表列出[官方目录](registry.json)中的全部插件，ID 均以 `com.aibro.plugin.` 开头。
+AI Bro 在后台检查应用更新，也可[下载已发布的应用](https://github.com/LeeOhho/AIBro-releases/releases/latest)。已安装的插件有新版时，请在「插件管理」点「更新」。下表列出[已发布目录](registry.json)的八个插件，ID 前缀为 `com.aibro.plugin.`。开发中的版本以各自清单为准。
 
 | 插件 | ID 后缀 | 版本 | 最低基座版本 | 菜单栏功能 |
 | --- | --- | --- | --- | --- |
 | AI 用量 | `local-usage` | [1.6.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/local-usage-v1.6.2) | 2.2.0 | 按工具列出模型，点选或拖动柱图查看用量。支持 DSH 压缩记录，改进 WorkBuddy 和 Antigravity 历史读取 |
-| AI 订阅 | `ai-subscriptions` | [1.15.3](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-subscriptions-v1.15.3) | 2.2.0 | Factory 在一张卡内切换 Standard 和 Core，支持自动续期。订阅额度与 API 余额分开显示 |
+| AI 订阅 | `ai-subscriptions` | [1.15.3](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-subscriptions-v1.15.3) | 2.2.0 | Factory 在一张卡内切换 Standard 和 Core，自动刷新可用的 Factory 登录授权。订阅额度与 API 余额分开显示 |
 | AI 环境 | `mac-monitor` | [2.7.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/mac-monitor-v2.7.1) | 1.1.0 | 查看高占用应用的 CPU 和内存用量 |
 | AI 任务 | `ai-tasks` | [1.5.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-tasks-v1.5.0) | 1.3.1 | 按状态筛选，待处理项优先 |
 | 工作助手 | `attendance` | [2.7.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/attendance-v2.7.1) | 3.4.0 | 查看今日考勤、敲击分时图、亮屏、Wi-Fi 状态及近期记录。可直接打卡、补卡和撤销 |
@@ -23,7 +29,7 @@ AI Bro 基座通过 `registry.json` 发现可下载插件，从 GitHub Releases 
 | 谷歌翻译 | `google-translate` | [1.6.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.6.0) | 3.4.0 | 选择方向，点击发送后才访问目标网页 |
 | 自定义触发 | `custom-triggers` | [1.4.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.4.1) | 3.4.0 | 查看今天最近一次触发的时间和结果 |
 
-AI 用量的全宽柱图和两级明细、Factory 卡片内切换需要基座提供对应能力。旧版基座沿用原有分组和选择方式。AI 任务、投资趋势和谷歌翻译沿用上一版。
+旧基座根据能力回退显示。下面的历史说明只适用于对应版本。
 
 ## 历史版本
 
@@ -122,9 +128,13 @@ scripts/          构建、发布、索引与合同校验工具
 
 本仓库与 AI Bro 基座仓库（`AIBro`）完全物理拆分为独立平级仓库，零源码依赖。`contracts/` 是基座已发布版本的只读合同快照，由基座仓库显式运行 `node scripts/contracts.mjs publish ../AIBro-plugins` 写入；`scripts/test-plugin.sh` 与 `scripts/build-and-package.sh` 运行前自动执行 `scripts/lib/contract_tool.py check`，要求快照文档摘要完整、`minHostVersion` 不高于快照 `hostVersion`、握手 `protocolVersion` 与快照一致。插件私有共享代码（`local-usage` 用量模型、`ai-subscriptions` 的 Protobuf 与 `gen/`）由各插件自行维护。构建缓存与本地 Go 工具链统一写入 `.cache/`（缺少系统 Go 时运行一次 `scripts/setup.sh` 即可），开发联调使用独立的测试目录。
 
+## 每次开发
+
+阅读 [开发与验收](docs/development.md) 和对应插件目录的 `AGENTS.md`。日常用 `scripts/test-plugin.sh <slug>`，全部在用插件和检查脚本用 `scripts/test-plugin.sh --all`。检查会核对合同、分层、权限、选项默认值和实际通过的回归用例。开发变更记录见 [CHANGELOG](CHANGELOG.md)。
+
 ## 打包与发布
 
-每个插件使用独立且不可变的版本标签 `<slug>-v<version>`。先从 GitHub Release 回下载并校验文件大小、SHA-256、包结构与签名，再以最新的 `registry.json` 为基础更新目录。批量发布时，等所有目标包通过验证后将目录变更合为一次提交。
+每个插件使用独立且不可变的版本标签 `<slug>-v<version>`。先从 GitHub Release 回下载并校验文件大小、SHA-256、包结构与签名，再以最新的 `registry.json` 为基础更新目录。发布脚本从客户端访问的公开地址回读该插件完整条目，确认与合并结果一致。批量发布时，等所有目标包通过验证后将目录变更合为一次提交。
 
 ### 1. 本地测试、构建与预检（不修改 `registry.json`）
 

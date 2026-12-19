@@ -241,8 +241,8 @@ public final class TriggerServer: @unchecked Sendable {
         case "plugin.scheduleTick":
             guard useHostClock else { return }
             scheduledByHost = false
-            evaluateSchedule(now: now, pushIfUnchanged: false)
-            sendResponse(id: requestID, result: ["status": "ok"])
+            let saved = evaluateSchedule(now: now, pushIfUnchanged: false)
+            sendResponse(id: requestID, result: ["status": saved ? "ok" : "retry"])
 
         case "plugin.localeChanged":
             let incomingLocale = TriggerLocale(raw: params["locale"] as? String)
@@ -270,6 +270,7 @@ public final class TriggerServer: @unchecked Sendable {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "page.action":
+            guard requestID != nil else { return }
             handlePageAction(requestID: requestID, params: params, now: now)
 
         case "plugin.removal.status":
@@ -356,13 +357,18 @@ public final class TriggerServer: @unchecked Sendable {
             }
             rearmAndRespond(now: now, requestID: requestID)
         case "toggle-pause":
-            let (paused, loc) = stateLock.withLock { () -> (Bool, TriggerLocale) in
+            let (paused, loc) = stateLock.withLock { () -> (Bool?, TriggerLocale) in
                 if let desired = payload["paused"] as? Bool, desired == store.config.globalPaused {
                     return (desired,locale)
                 }
+                let prior = store.config.globalPaused
                 let isPaused = store.toggleGlobalPaused(now: now)
+                guard prior != isPaused else { return (nil, locale) }
                 banner = nil
                 return (isPaused, locale)
+            }
+            guard let paused else {
+                return sendError(id: requestID, code: -32000, message: TriggerValidationError.saveFailed.localizedMessage(locale: loc))
             }
             sendLog(
                 level: "info",
@@ -387,9 +393,13 @@ public final class TriggerServer: @unchecked Sendable {
             rearmAndRespond(now: now, requestID: requestID)
 
         case "clear-logs":
-            stateLock.withLock {
-                store.clearLogs()
+            let saved = stateLock.withLock {
+                guard store.clearLogs() else { return false }
                 banner = nil
+                return true
+            }
+            guard saved else {
+                return sendError(id: requestID, code: -32000, message: TriggerValidationError.saveFailed.localizedMessage(locale: locale))
             }
             cancelFailureClearTimer()
             rearmAndRespond(now: now, requestID: requestID)
@@ -417,8 +427,8 @@ public final class TriggerServer: @unchecked Sendable {
             } else if actionID.hasPrefix("inspect-log-") {
                 let logID = (payload["logId"] as? String) ?? String(actionID.dropFirst("inspect-log-".count))
                 handleInspectLog(logID: logID, requestID: requestID, now: now)
-            } else {
-                sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+            } else if let requestID {
+                sendError(id: requestID, code: -32602, message: "Invalid action")
             }
         }
     }
@@ -917,11 +927,12 @@ public final class TriggerServer: @unchecked Sendable {
             }
         }
 
-        stateLock.withLock {
-            if activeRuns[scriptID]?.runID == prep.runID {
-                activeHandles[scriptID] = handle
-            }
+        let stillActive = stateLock.withLock {
+            guard !isShuttingDown, activeRuns[scriptID]?.runID == prep.runID else { return false }
+            activeHandles[scriptID] = handle
+            return true
         }
+        guard stillActive else { handle.stopSync(); return false }
         ensureRunningPulseTimer()
         return true
     }
@@ -936,16 +947,11 @@ public final class TriggerServer: @unchecked Sendable {
     ) {
         let (shouldProcess, loc, mode, hasRemainingRuns) = stateLock.withLock { () -> (Bool, TriggerLocale, TriggerNotifyMode, Bool) in
             guard !isShuttingDown else { return (false, locale, notifyMode, false) }
-            // If trigger was removed while running, drop completion cleanly without writing a ghost log.
-            guard store.script(id: scriptID) != nil else {
-                activeRuns.removeValue(forKey: scriptID)
-                activeHandles.removeValue(forKey: scriptID)
-                return (false, locale, notifyMode, !activeRuns.isEmpty)
-            }
-            if activeRuns[scriptID]?.runID == runID {
-                activeRuns.removeValue(forKey: scriptID)
-                activeHandles.removeValue(forKey: scriptID)
-            }
+            // A late or repeated callback cannot consume another run's handle or log.
+            guard activeRuns[scriptID]?.runID == runID else { return (false, locale, notifyMode, !activeRuns.isEmpty) }
+            activeRuns.removeValue(forKey: scriptID)
+            activeHandles.removeValue(forKey: scriptID)
+            guard store.script(id: scriptID) != nil else { return (false, locale, notifyMode, !activeRuns.isEmpty) }
             store.recordExecutionResult(
                 scriptID: scriptID,
                 scriptName: scriptName,
@@ -955,11 +961,8 @@ public final class TriggerServer: @unchecked Sendable {
             )
             return (true, locale, notifyMode, !activeRuns.isEmpty)
         }
+        if !hasRemainingRuns { stopRunningPulseTimer() }
         guard shouldProcess else { return }
-
-        if !hasRemainingRuns {
-            stopRunningPulseTimer()
-        }
 
         if result.outcome.isError {
             armFailureClearTimer()
@@ -973,12 +976,11 @@ public final class TriggerServer: @unchecked Sendable {
             locale: loc
         )
         let logLevel = result.outcome.isError ? "warning" : "info"
-        let detailSuffix = result.outputSummary.map { " · \($0)" } ?? ""
         sendLog(
             level: logLevel,
             message: loc.t(
-                "执行结束：\(scriptName)（\(statusText)）\(detailSuffix)",
-                "Finished: \(scriptName) (\(statusText))\(detailSuffix)"
+                "执行结束：\(scriptName)（\(statusText)）",
+                "Finished: \(scriptName) (\(statusText))"
             )
         )
 
@@ -988,17 +990,11 @@ public final class TriggerServer: @unchecked Sendable {
         case .all: result.outcome != .stopped
         }
         if shouldNotify {
-            let body: String = {
-                if let out = result.outputSummary, !out.isEmpty {
-                    return "\(statusText) · \(out)"
-                }
-                return statusText
-            }()
             sendNotification(
                 title: result.outcome.isError
                     ? loc.t("触发失败：\(scriptName)", "Trigger Failed: \(scriptName)")
                     : loc.t("触发完成：\(scriptName)", "Trigger Finished: \(scriptName)"),
-                body: body,
+                body: statusText,
                 tone: result.outcome.isError ? "critical" : "success",
                 dedupeKey: "run-\(scriptID)-\(result.outcome.rawValue)",
                 cooldownSeconds: 30
@@ -1010,20 +1006,27 @@ public final class TriggerServer: @unchecked Sendable {
 
     // MARK: - Scheduler Evaluation & Timers
 
-    private func evaluateSchedule(now: Date, pushIfUnchanged: Bool) {
-        let (outcome, loc) = stateLock.withLock { () -> (TriggerTickOutcome, TriggerLocale) in
+    @discardableResult
+    private func evaluateSchedule(now: Date, pushIfUnchanged: Bool) -> Bool {
+        let (outcome, loc) = stateLock.withLock { () -> (TriggerTickOutcome?, TriggerLocale) in
             guard !isShuttingDown else {
                 return (TriggerTickOutcome(eventsToRun: [], missedEvents: [], slotKeysToMarkFired: [], intervalScriptIDsTriggered: [], onceScriptIDsToDisable: [], nextWakeupSeconds: nil), locale)
             }
             let eval = TriggerScheduleEngine.evaluateTick(config: store.config, now: now, calendar: store.calendar)
-            store.applyTickState(
+            let saved = store.applyTickState(
                 slotKeys: eval.slotKeysToMarkFired,
                 intervalScriptIDs: eval.intervalScriptIDsTriggered,
                 onceScriptIDsToDisable: eval.onceScriptIDsToDisable,
                 missedEvents: eval.missedEvents,
                 now: now
             )
-            return (eval, locale)
+            return (saved ? eval : nil, locale)
+        }
+        guard let outcome else {
+            // Retry inside the normal grace window. The next evaluation decides
+            // whether the slot is still due or should be recorded as missed.
+            armScheduleTimer(delaySeconds: 60)
+            return false
         }
 
         for missed in outcome.missedEvents {
@@ -1050,6 +1053,7 @@ public final class TriggerServer: @unchecked Sendable {
         } else {
             pushMenuBarIfChanged(now: now)
         }
+        return true
     }
 
     private func rearmAndRespond(now: Date, requestID: Any?) {

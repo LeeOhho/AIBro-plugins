@@ -96,6 +96,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
     private var historyFileURL: URL?
     private var isCancelled = false
     private var isBackgroundChecking = false
+    private var hasCachedInventory = false
 
     public init(
         scanner: (any EnvironmentScanning)? = nil,
@@ -126,7 +127,8 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
             if let loaded = loadedRecord {
                 history = loaded
                 if items.isEmpty, let persistedItems = loaded.cachedItems, !persistedItems.isEmpty {
-                    items = EnvironmentUpdateAlgorithms.sortItems(persistedItems.map { item in
+                    hasCachedInventory = true
+                items = EnvironmentUpdateAlgorithms.sortItems(persistedItems.map { item in
                         var copy = item
                         if copy.status == .updating {
                             copy.status = .updateAvailable
@@ -203,42 +205,28 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
                 }
                 onStateChange(self.currentState(now: .now))
             }
-            guard !self.lock.withLock({ self.isCancelled }) else {
-                self.lock.withLock { self.phase = .idle }
-                return
-            }
-
             let checkedAt = Date.now
-            self.lock.withLock {
-                // Preserve `.updated` badge for items that already match latest version from earlier in the session
-                let recentlyUpdatedIDs = Set(self.items.filter { $0.status == .updated }.map(\.id))
-                self.items = EnvironmentUpdateAlgorithms.sortItems(scanned.map { item in
-                    var copy = item
-                    if copy.status == .upToDate && recentlyUpdatedIDs.contains(copy.id) {
-                        copy.status = .updated
-                    }
-                    return copy
-                })
-                self.history.lastCheckedAt = checkedAt
-                self.phase = .idle
+            let targets = self.lock.withLock { () -> [String]? in
+                guard !self.isCancelled else {
+                    self.phase = .idle
+                    return nil
+                }
+                self.acceptScan(scanned, at: checkedAt)
+                let pending = silentAutoUpdateAfterCheck ? self.items.filter(\.canSilentAutoUpdate) : []
+                if let first = pending.first {
+                    self.phase = .updating(stepIndex: 1, totalSteps: pending.count, currentName: first.name,
+                        progressFraction: 0.08, updatedSoFar: 0, wasSilent: true)
+                } else {
+                    self.phase = .idle
+                }
+                return pending.map(\.id)
             }
+            guard let targets else { return }
             self.persistHistory()
             onStateChange(self.currentState(now: checkedAt))
-
-            if silentAutoUpdateAfterCheck {
-                // Safety guardrail: unattended background silent updates ONLY run on AI apps & curated AI CLIs
-                // (never general system Homebrew/npm/uv/pipx infrastructure or breaking major SemVer jumps).
-                let silentTargets = self.lock.withLock {
-                    self.items.filter { $0.canSilentAutoUpdate }
-                }
-                if !silentTargets.isEmpty {
-                    self.runUpdateBatch(
-                        targetIDs: silentTargets.map(\.id),
-                        silent: true,
-                        onStateChange: onStateChange,
-                        onCompleted: onSilentCompleted
-                    )
-                }
+            if !targets.isEmpty {
+                self.runUpdateBatch(targetIDs: targets, silent: true, onStateChange: onStateChange,
+                    onCompleted: onSilentCompleted)
             }
         }
         return true
@@ -272,26 +260,14 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
         queue.async { [weak self] in
             guard let self else { return }
             let scanned = self.scanner.scanEnvironment { _, _ in }
-            let cancelled = self.lock.withLock { () -> Bool in
-                self.isBackgroundChecking = false
-                return self.isCancelled
-            }
-            guard !cancelled else { return }
-            // Avoid overwriting cached software inventory or timestamp when offline/failed scan yields empty results.
-            guard !scanned.isEmpty else { return }
-
             let checkedAt = Date.now
-            self.lock.withLock {
-                let recentlyUpdatedIDs = Set(self.items.filter { $0.status == .updated }.map(\.id))
-                self.items = EnvironmentUpdateAlgorithms.sortItems(scanned.map { item in
-                    var copy = item
-                    if copy.status == .upToDate && recentlyUpdatedIDs.contains(copy.id) {
-                        copy.status = .updated
-                    }
-                    return copy
-                })
-                self.history.lastCheckedAt = checkedAt
+            let accepted = self.lock.withLock { () -> Bool in
+                defer { self.isBackgroundChecking = false }
+                guard !self.isCancelled, !scanned.isEmpty else { return false }
+                self.acceptScan(scanned, at: checkedAt)
+                return true
             }
+            guard accepted else { return }
             self.persistHistory()
             onCompleted(self.currentState(now: checkedAt))
         }
@@ -306,6 +282,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
         onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
     ) -> Bool {
         let targets: [EnvironmentSoftwareItem] = lock.withLock {
+            if isBackgroundChecking { return [] }
             switch phase {
             case .checking, .updating: return []
             default:
@@ -345,6 +322,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
         onCompleted: @escaping @Sendable (EnvironmentUpdateSummary) -> Void
     ) -> Bool {
         let accepted: Bool = lock.withLock {
+            if isBackgroundChecking { return false }
             switch phase {
             case .checking, .updating: return false
             default:
@@ -425,6 +403,25 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
         return true
     }
 
+    // Called under lock. Preserve the badge only for the exact version we last observed.
+    private func acceptScan(_ scanned: [EnvironmentSoftwareItem], at now: Date) {
+        let previous = items.filter { $0.status == .updated }
+        let byID = Dictionary(grouping: scanned, by: \.id)
+        items = EnvironmentUpdateAlgorithms.sortItems(scanned.compactMap { item in
+            guard byID[item.id]?.count == 1 else { return nil }
+            var copy = item
+            if item.status == .upToDate, let known = previous.first(where: {
+                $0.id == item.id && $0.installedVersion == item.installedVersion
+            }) {
+                copy.status = .updated
+                copy.updatedAt = known.updatedAt
+            }
+            return copy
+        })
+        hasCachedInventory = false
+        history.lastCheckedAt = now
+    }
+
     private func runUpdateBatch(
         targetIDs: [String],
         silent: Bool,
@@ -438,6 +435,9 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
         var updatedNames: [String] = []
         let total = targetIDs.count
 
+        // Cached commands, paths and download URLs are display data. Re-resolve before execution.
+        let fresh = lock.withLock({ hasCachedInventory && !isCancelled })
+            ? Dictionary(grouping: scanner.scanEnvironment { _, _ in }, by: \.id) : nil
         for (index, itemID) in targetIDs.enumerated() {
             if lock.withLock({ isCancelled }) {
                 lock.withLock { phase = .idle }
@@ -447,6 +447,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
             let stepStart = Date.now
             let itemOpt: EnvironmentSoftwareItem? = lock.withLock {
                 guard let idx = items.firstIndex(where: { $0.id == itemID }) else { return nil }
+                let original = items[idx]
                 items[idx].status = .updating
                 let frac = max(0.08, Double(index) / Double(max(1, total)))
                 phase = .updating(
@@ -457,29 +458,54 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
                     updatedSoFar: updatedCount,
                     wasSilent: silent
                 )
-                return items[idx]
+                return original
             }
             guard let item = itemOpt else { continue }
             onStateChange(currentState(now: .now))
 
-            let result = itemUpdater.update(item: item, silent: silent)
-            let verifiedVersion: String? = result == .installed
+            let result: AtomicAppBundleInstaller.InstallResult
+            if let fresh {
+                if let matches = fresh[item.id], matches.count == 1, let live = matches.first,
+                   live.installedVersion == item.installedVersion, live.latestVersion == item.latestVersion,
+                   live.updateSource == item.updateSource, live.installPath == item.installPath,
+                   live.bundleIdentifier == item.bundleIdentifier, live.kind == item.kind,
+                   silent ? live.canSilentAutoUpdate : live.canOneClickUpdate {
+                    result = itemUpdater.update(item: live, silent: silent)
+                } else {
+                    result = .failed("软件已变化，请重新检查")
+                }
+            } else {
+                result = itemUpdater.update(item: item, silent: silent)
+            }
+            let measured = result == .installed && !cancellation.isCancelled
                 ? itemUpdater.verifyInstalledVersion(for: item)
                 : nil
 
             lock.withLock {
                 if let idx = items.firstIndex(where: { $0.id == itemID }) {
+                    guard !isCancelled else {
+                        items[idx].status = item.status
+                        return
+                    }
                     switch result {
                     case .installed:
-                        if let verified = verifiedVersion, !verified.isEmpty {
+                        if let verified = EnvironmentUpdateAlgorithms.verifiedUpgrade(
+                            from: item.installedVersion, target: item.latestVersion, measured: measured
+                        ) {
                             items[idx].installedVersion = verified
-                        } else if let latest = items[idx].latestVersion, !latest.isEmpty {
-                            items[idx].installedVersion = latest
+                            items[idx].latestVersion = verified
+                            items[idx].status = .updated
+                            items[idx].updatedAt = Date.now
+                            updatedCount += 1
+                            updatedNames.append(items[idx].name)
+                        } else {
+                            if let actual = EnvironmentUpdateAlgorithms.measuredVersion(measured) {
+                                items[idx].installedVersion = actual
+                            }
+                            items[idx].status = .failed("未能确认新版本")
+                            items[idx].updatedAt = nil
+                            failedCount += 1
                         }
-                        items[idx].status = .updated
-                        items[idx].updatedAt = Date.now
-                        updatedCount += 1
-                        updatedNames.append(items[idx].name)
                     case .deferredRunning:
                         items[idx].status = .deferredRunning
                         items[idx].isRunning = true
@@ -549,9 +575,7 @@ public final class EnvironmentUpdateCoordinator: EnvironmentUpdating, @unchecked
 
     private func persistHistory() {
         let (record, url) = lock.withLock { () -> (EnvironmentUpdateHistoryRecord, URL?) in
-            if !items.isEmpty {
-                history.cachedItems = items
-            }
+            history.cachedItems = items
             return (history, historyFileURL)
         }
         guard let url else { return }

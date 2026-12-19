@@ -175,9 +175,9 @@ func TestHostV321ManagedInSettingsZeroButtonsAndVaultUpdatedNotification(t *test
 			t.Fatalf("v3.2.1 managedInSettings surface %q must render ZERO keychain import buttons: %s", surface.name, raw)
 		}
 	}
-	// Factory detail callout still explains where to re-authorize in Host Settings -> Permissions.
-	if raw, _ := json.Marshal(eng.RenderPage()); !strings.Contains(string(raw), "设置 → 权限管理") {
-		t.Fatalf("expected Factory keychain_unavailable callout to reference Host Settings -> Permissions: %s", raw)
+	// Legacy details must never send a user to a retired settings page.
+	if raw, _ := json.Marshal(eng.RenderPage()); !strings.Contains(string(raw), "尚未读取 Droid 登录信息") || strings.Contains(string(raw), "设置 → 权限管理") {
+		t.Fatalf("expected accurate keychain status without a settings link: %s", raw)
 	}
 
 	// 2. Host populates vault and pushes `plugin.vaultUpdated` -> plugin clears negative caches,
@@ -260,7 +260,7 @@ func TestKeychainImportOnceAllBranchesBilingualAndNoDuplicateRead(t *testing.T) 
 		}
 	})
 
-	// 2. RPC error branches: -32006 (user disabled reuse in Settings -> Permissions) and -32004 (outside user window).
+	// 2. RPC errors after a prior denial or outside the interaction window.
 	t.Run("RPC errors -32006 and -32004 bilingual", func(t *testing.T) {
 		eng, host := setupEngine([]string{"ui.instrument", "ui.rings", "host.keychain.importOnce"})
 		defer eng.Stop()
@@ -270,13 +270,13 @@ func TestKeychainImportOnceAllBranchesBilingualAndNoDuplicateRead(t *testing.T) 
 		}
 		doc := eng.HandleAction(ctx, "keychain.importOnce", mustJSON(t, map[string]any{"profile": hostKeychainFactoryProfile}))
 		rawZh, _ := json.Marshal(doc)
-		if !strings.Contains(string(rawZh), "权限复用已关闭") || !strings.Contains(string(rawZh), "设置 → 权限管理") {
-			t.Fatalf("expected -32006 Chinese Settings->Permissions guidance, got %s", rawZh)
+		if !strings.Contains(string(rawZh), "未允许导入") || !strings.Contains(string(rawZh), "未读取钥匙串") || strings.Contains(string(rawZh), "权限管理") {
+			t.Fatalf("incorrect -32006 notice: %s", rawZh)
 		}
 		eng.SetLocale("en")
 		rawEn, _ := json.Marshal(eng.RenderPage())
-		if !strings.Contains(string(rawEn), "Permission reuse disabled") || !strings.Contains(string(rawEn), "Settings → Permissions") {
-			t.Fatalf("expected -32006 English Settings->Permissions guidance, got %s", rawEn)
+		if !strings.Contains(string(rawEn), "Import disabled") || !strings.Contains(string(rawEn), "Saved accounts are unchanged") || strings.Contains(string(rawEn), "Settings → Permissions") {
+			t.Fatalf("incorrect -32006 notice: %s", rawEn)
 		}
 
 		eng.SetLocale("zh-Hans")

@@ -1177,16 +1177,16 @@ func sanitizeCustomAPIKey(raw string) (string, bool) {
 }
 
 var ignoredInternalAPIHosts = map[string]bool{
-	"agent.minimax.cn":     true,
-	"agent.minimaxi.com":   true,
-	"agent.minimax.io":     true,
-	"copilot.tencent.com":  true,
-	"www.workbuddy.cn":     true,
-	"workbuddy.cn":         true,
-	"www.workbuddy.ai":     true,
-	"workbuddy.ai":         true,
-	"wb.tencentbuddy.com":  true,
-	"zcode.z.ai":           true,
+	"agent.minimax.cn":    true,
+	"agent.minimaxi.com":  true,
+	"agent.minimax.io":    true,
+	"copilot.tencent.com": true,
+	"www.workbuddy.cn":    true,
+	"workbuddy.cn":        true,
+	"www.workbuddy.ai":    true,
+	"workbuddy.ai":        true,
+	"wb.tencentbuddy.com": true,
+	"zcode.z.ai":          true,
 }
 
 func normalizeCustomAPIURL(rawURL, protoHint string) (string, string, bool) {
@@ -1257,15 +1257,8 @@ func sanitizeSuggestedModel(raw string) string {
 }
 
 func readBoundedFile(path string) ([]byte, bool) {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxConfigFileBytes {
-		return nil, false
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 {
-		return nil, false
-	}
-	return raw, true
+	raw, err := readLocalConfig(path)
+	return raw, err == nil
 }
 
 func dedupResolvedPaths(paths []string) []string {

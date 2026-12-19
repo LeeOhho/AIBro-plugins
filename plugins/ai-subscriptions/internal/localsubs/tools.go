@@ -73,7 +73,7 @@ func loadDroidNonKeychainAuth(env Env) (token, orgID, baseURL string, ok bool) {
 	}
 	now := env.now()
 	for _, path := range candidates {
-		raw, err := os.ReadFile(path)
+		raw, err := readLocalConfig(path)
 		if err != nil {
 			continue
 		}
@@ -170,7 +170,7 @@ func loadGrokLocalAuth(env Env) (string, bool) {
 
 	// Brief read-only retry on torn JSON write (NEVER acquires flock or writes).
 	for attempt := 0; attempt < 3; attempt++ {
-		raw, err := os.ReadFile(authPath)
+		raw, err := readLocalConfig(authPath)
 		if err != nil {
 			return "", false
 		}
@@ -346,7 +346,7 @@ func workBuddyEndpointForDomain(dom, fallback string) string {
 }
 
 func parseWorkBuddyInfoFile(path, defaultDom, defaultEnd string, nowMs int64) (workBuddyAuthCandidate, bool) {
-	raw, err := os.ReadFile(path)
+	raw, err := readLocalConfig(path)
 	if err != nil || len(raw) > 256*1024 {
 		return workBuddyAuthCandidate{}, false
 	}
@@ -456,7 +456,7 @@ func loadWorkBuddyAuthCandidates(env Env) []workBuddyAuthCandidate {
 	}
 	pluginKeys := []string{"workbuddy", "workbuddy-cn", "workbuddy-ai"}
 	for _, path := range pluginAuthFiles {
-		raw, err := os.ReadFile(path)
+		raw, err := readLocalConfig(path)
 		if err != nil || len(raw) > 512*1024 {
 			continue
 		}
@@ -677,7 +677,7 @@ func fetchZhipuQuotaLimit(ctx context.Context, env Env, root, authHeader string)
 func resolveZCodeDataRoot(home string) (dataRoot string, site string) {
 	dataRoot = home
 	settingDir := filepath.Join(home, ".zcode", "v2")
-	if rawSetting, err := os.ReadFile(filepath.Join(settingDir, "setting.json")); err == nil {
+	if rawSetting, err := readLocalConfig(filepath.Join(settingDir, "setting.json")); err == nil {
 		var s struct {
 			DataBaseDir          string `json:"dataBaseDir"`
 			ProviderFamilyDomain string `json:"providerFamilyDomain"`
@@ -703,7 +703,7 @@ func ResolveZCodeOSCredentialsPath(env Env) (string, bool) {
 	}
 	dataRoot, _ := resolveZCodeDataRoot(home)
 	credPath := filepath.Join(dataRoot, ".zcode", "v2", "credentials.json")
-	raw, err := os.ReadFile(credPath)
+	raw, err := readLocalConfig(credPath)
 	if err != nil || len(raw) > 512*1024 {
 		return "", false
 	}
@@ -728,7 +728,7 @@ func loadZCodeAuth(env Env) (zcodeAuth, bool) {
 
 	var apiKey, jwtTok string
 	credPath := filepath.Join(dataRoot, ".zcode", "v2", "credentials.json")
-	if raw, err := os.ReadFile(credPath); err == nil {
+	if raw, err := readLocalConfig(credPath); err == nil {
 		var creds map[string]string
 		if json.Unmarshal(raw, &creds) == nil && len(creds) > 0 {
 			v1Key := zcodeV1FallbackKey(env, home)
@@ -854,7 +854,7 @@ func loadZCodeAuth(env Env) (zcodeAuth, bool) {
 			filepath.Join(home, ".local", "share", "opencode", "auth.json"),
 		}
 		for _, path := range pluginAuthFiles {
-			raw, err := os.ReadFile(path)
+			raw, err := readLocalConfig(path)
 			if err != nil || len(raw) > 512*1024 {
 				continue
 			}
@@ -967,7 +967,7 @@ func loadZCodeDeviceMid(env Env, dataRoot string) string {
 		filepath.Join(dataRoot, ".zcode", "v2", "telemetry-state.json"),
 		filepath.Join(dataRoot, ".zcode", "v2", "onboarding-record.json"),
 	} {
-		raw, err := os.ReadFile(jsonPath)
+		raw, err := readLocalConfig(jsonPath)
 		if err != nil || len(raw) > 64*1024 {
 			continue
 		}
@@ -979,7 +979,7 @@ func loadZCodeDeviceMid(env Env, dataRoot string) string {
 		}
 	}
 	if home := env.home(); home != "" {
-		if raw, err := os.ReadFile(filepath.Join(home, ".config", "magpie", "zcode-device-mid")); err == nil && len(raw) <= 256 {
+		if raw, err := readLocalConfig(filepath.Join(home, ".config", "magpie", "zcode-device-mid")); err == nil && len(raw) <= 256 {
 			if mid := strings.TrimSpace(string(raw)); mid != "" {
 				return mid
 			}

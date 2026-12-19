@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.15.3",
+  "version": "1.15.5",
   "minHostVersion": "2.2.0",
   "category": "访问服务",
   "categoryEn": "Service access",
@@ -48,7 +48,8 @@
   "permissions": [
     {
       "kind": "local.codexRuntime",
-      "reason": "监测本机已登录 AI 工具额度（含 Codex、Factory、MiniMax、WorkBuddy、zCode 等）；在用户主动触发时只读扫描自定义 API，并经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不直接读取 macOS 钥匙串或落盘明文令牌）"
+      "reason": "读取已登录工具的订阅额度。点「从本机导入」才查找自定义 API 地址和 Key，选中后只添加对应项。切换 Factory 只改变查看对象，刷新 Droid 授权仅限同账号、同组织。",
+      "reasonEn": "Read quotas for signed-in tools. Import from Mac finds configured API URLs and keys only on request. Only selected entries are added. Choosing a Factory account changes only the view. Droid credentials refresh for the same account and organization."
     },
     {
       "kind": "system.keychainImport",
@@ -57,7 +58,8 @@
     },
     {
       "kind": "network.userConfiguredOrigins",
-      "reason": "向 Factory（api.factory.ai、api.eu.factory.ai、api.workos.com）、WorkBuddy（www.workbuddy.cn、copilot.tencent.com、www.workbuddy.ai）、zCode（api.z.ai、bigmodel.cn、zcode.z.ai）、支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，不支持本机回环地址。"
+      "reason": "通过 HTTPS 从订阅服务及你添加的远程 API 查询额度和模型目录，按需刷新登录授权。",
+      "reasonEn": "Use HTTPS to retrieve usage limits and model lists from subscription services and remote APIs you add, and refresh sign-in credentials when needed."
     },
     {
       "kind": "secrets.pluginVault",

@@ -622,7 +622,7 @@ func TestPopoverMultiKeyExpandCollapsePureQuota(t *testing.T) {
 	}
 
 	// Deleting an expanded provider cleans up in-memory expansion map.
-	eng.handleDeleteProvider(context.Background(), "p-partial", nil)
+	eng.handleDeleteProvider(context.Background(), "p-partial", map[string]any{"confirm": true})
 	if eng.popoverExpandedProviders["p-partial"] {
 		t.Fatal("deleting provider should clear its popoverExpandedProviders entry")
 	}

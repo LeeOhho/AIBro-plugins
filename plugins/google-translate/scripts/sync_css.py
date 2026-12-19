@@ -113,14 +113,12 @@ def lint_css(css: str) -> list[str]:
     if size > MAX_INJECT_CSS_BYTES:
         errors.append(f"Generated CSS exceeds 32 KiB contract cap ({size} bytes)")
 
-    lower = css.lower()
-    for forbidden in ("@import", "javascript:", "expression(", "url(", "<style", "</style"):
-        if forbidden in lower:
-            errors.append(f"Forbidden CSS construct found: {forbidden!r}")
-
-    # Balance check outside quoted strings
-    depth_brace = 0
-    depth_paren = 0
+    if "\0" in css:
+        errors.append("NUL in injected CSS")
+    # Strings may contain brackets. Real delimiters must close in nested order.
+    closing = {"{": "}", "(": ")", "[": "]"}
+    stack: list[str] = []
+    code: list[str] = []
     quote: str | None = None
     i = 0
     while i < len(css):
@@ -135,25 +133,20 @@ def lint_css(css: str) -> list[str]:
             continue
         if ch in ('"', "'"):
             quote = ch
-        elif ch == "{":
-            depth_brace += 1
-        elif ch == "}":
-            depth_brace -= 1
-            if depth_brace < 0:
-                errors.append("Unmatched closing brace '}'")
-                break
-        elif ch == "(":
-            depth_paren += 1
-        elif ch == ")":
-            depth_paren -= 1
-            if depth_paren < 0:
-                errors.append("Unmatched closing paren ')'")
+        else:
+            code.append(ch)
+            if ch in closing:
+                stack.append(closing[ch])
+            elif ch in closing.values() and (not stack or stack.pop() != ch):
+                errors.append(f"Mismatched CSS delimiter {ch!r}")
                 break
         i += 1
-    if depth_brace != 0:
-        errors.append(f"Unbalanced braces: delta={depth_brace}")
-    if depth_paren != 0:
-        errors.append(f"Unbalanced parentheses: delta={depth_paren}")
+    if quote or stack:
+        errors.append("Unclosed CSS string or delimiter")
+    compact = re.sub(r"\s+", "", "".join(code)).lower()
+    for forbidden in ("@import", "@font-face", "javascript:", "expression(", "url(", "image-set(", "<style", "</style", "\\"):
+        if forbidden in compact:
+            errors.append(f"Forbidden CSS construct found: {forbidden!r}")
 
     # Guard against hardcoded colors (allow #000 inside mask-image gradients only)
     for m in re.finditer(r"#[0-9a-fA-F]{3,8}\b", css):

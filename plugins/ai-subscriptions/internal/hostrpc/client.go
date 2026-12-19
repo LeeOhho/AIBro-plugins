@@ -147,7 +147,10 @@ func (c *StdioClient) writeLine(v any) error {
 	data = append(data, '\n')
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err = c.out.Write(data)
+	n, err := c.out.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -203,6 +206,9 @@ func (c *StdioClient) Close() {
 func (c *StdioClient) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -262,26 +268,27 @@ func (c *StdioClient) SecretGet(ctx context.Context, key string) (string, bool, 
 		return "", false, err
 	}
 	var resp struct {
-		Exists bool    `json:"exists"`
+		Exists *bool   `json:"exists"`
 		Value  *string `json:"value"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return "", false, err
 	}
-	if !resp.Exists || resp.Value == nil {
+	if resp.Exists == nil || *resp.Exists != (resp.Value != nil) {
+		return "", false, errors.New("invalid credential response")
+	}
+	if !*resp.Exists {
 		return "", false, nil
 	}
 	return *resp.Value, true, nil
 }
 
 func (c *StdioClient) SecretSet(ctx context.Context, key, value string) error {
-	_, err := c.Call(ctx, "host.secrets.set", map[string]any{"key": key, "value": value})
-	return err
+	return c.write(ctx, "host.secrets.set", map[string]any{"key": key, "value": value})
 }
 
 func (c *StdioClient) SecretDelete(ctx context.Context, key string) error {
-	_, err := c.Call(ctx, "host.secrets.delete", map[string]any{"key": key})
-	return err
+	return c.write(ctx, "host.secrets.delete", map[string]any{"key": key})
 }
 
 func (c *StdioClient) SecretList(ctx context.Context) ([]string, error) {
@@ -304,13 +311,16 @@ func (c *StdioClient) StorageGet(ctx context.Context, key string, dst any) (bool
 		return false, err
 	}
 	var resp struct {
-		Exists bool            `json:"exists"`
+		Exists *bool           `json:"exists"`
 		Value  json.RawMessage `json:"value"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return false, err
 	}
-	if !resp.Exists || len(resp.Value) == 0 || string(resp.Value) == "null" {
+	if resp.Exists == nil || *resp.Exists != (len(resp.Value) > 0 && string(resp.Value) != "null") {
+		return false, errors.New("invalid storage response")
+	}
+	if !*resp.Exists {
 		return false, nil
 	}
 	if dst != nil {
@@ -322,13 +332,11 @@ func (c *StdioClient) StorageGet(ctx context.Context, key string, dst any) (bool
 }
 
 func (c *StdioClient) StorageSet(ctx context.Context, key string, value any) error {
-	_, err := c.Call(ctx, "host.storage.set", map[string]any{"key": key, "value": value})
-	return err
+	return c.write(ctx, "host.storage.set", map[string]any{"key": key, "value": value})
 }
 
 func (c *StdioClient) StorageDelete(ctx context.Context, key string) error {
-	_, err := c.Call(ctx, "host.storage.delete", map[string]any{"key": key})
-	return err
+	return c.write(ctx, "host.storage.delete", map[string]any{"key": key})
 }
 
 // KeychainImportOnce asks the signed AI Bro Host to perform a strictly allowlisted one-time
@@ -429,4 +437,18 @@ func (c *StdioClient) Log(level, message string) {
 		"level":   level,
 		"message": message,
 	})
+}
+
+func (c *StdioClient) write(ctx context.Context, method string, params map[string]any) error {
+	raw, err := c.Call(ctx, method, params)
+	if err != nil {
+		return err
+	}
+	var response struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil || !response.OK {
+		return errors.New("host did not acknowledge storage mutation")
+	}
+	return nil
 }

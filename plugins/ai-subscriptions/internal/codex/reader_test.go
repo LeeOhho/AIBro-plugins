@@ -3,7 +3,9 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -193,4 +195,28 @@ func TestCodexActualPeriodAndPrecision(t *testing.T) {
 			t.Fatalf("accepted invalid window %v", m)
 		}
 	}
+}
+
+func TestRejectPartialCodexReply(t *testing.T) {
+	reader := newBoundedLineReader(strings.NewReader("{\"id\":\"init\",\"result\":1} {}\n{\"id\":\"init\",\"result\":2}\n"))
+	msg, err := reader.readMessage(context.Background(), "init")
+	if err != nil || msg["result"] != json.Number("2") {
+		t.Error("partial reply used")
+	}
+}
+
+func TestCodexReaderStopsAtMessageLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// No consumer until the producer has reached the read limit or stalled.
+		reader := newBoundedLineReader(strings.NewReader(strings.Repeat("{}\n", maxMessages*3)))
+		synctest.Wait()
+		queued := len(reader.lines)
+		total := 0
+		for range reader.lines {
+			total++
+		}
+		if total != maxMessages || queued != total {
+			t.Fatalf("%d of %d messages queued, producer must terminate without a consumer", queued, total)
+		}
+	})
 }

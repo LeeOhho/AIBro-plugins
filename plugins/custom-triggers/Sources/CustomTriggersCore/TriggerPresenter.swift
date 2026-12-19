@@ -2,7 +2,7 @@ import Foundation
 
 public enum TriggerPresenter {
     public static let pluginID = "com.aibro.plugin.custom-triggers"
-    public static let pluginVersion = "1.4.1"
+    public static let pluginVersion = "1.4.3"
 
     /// Maximum triggers per declarative `list` block (`33 × 3 = 99 <= 100` protocol row cap).
     public static let maxScriptsPerListBlock = 33
@@ -33,12 +33,12 @@ public enum TriggerPresenter {
             let shortName = truncateLabel(firstRunning.scriptName, maxChars: 10)
             let elapsed = TriggerTimeHelper.formatDuration(max(0, now.timeIntervalSince(firstRunning.startedAt)))
             if count == 1 {
-                compact = locale.t("运行中", "Run 1")
-                standard = locale.t("运行 · \(shortName)", "Run · \(shortName)")
+                compact = locale.t("运行中", "1 running")
+                standard = locale.t("运行中 · \(shortName)", "Running · \(shortName)")
                 detailed = locale.t("运行中：\(shortName)（\(elapsed)）", "Running: \(shortName) (\(elapsed))")
             } else {
-                compact = locale.t("运行 \(count)", "Run \(count)")
-                standard = locale.t("运行 \(count) 项", "\(count) Running")
+                compact = locale.t("\(count) 项运行中", "\(count) running")
+                standard = locale.t("\(count) 项运行中", "\(count) running")
                 detailed = locale.t("\(count) 项运行中 · \(shortName)", "\(count) running · \(shortName)")
             }
             tone = "healthy"
@@ -660,7 +660,7 @@ public enum TriggerPresenter {
         if let activeRun {
             let elapsed = TriggerTimeHelper.formatDuration(max(0, now.timeIntervalSince(activeRun.startedAt)))
             row["subtitle"] = locale.t("\(activeRun.source.label(locale: locale)) · \(elapsed)", "\(activeRun.source.label(locale: locale)) · \(elapsed)")
-            row["badge"] = locale.t("进行中", "Running")
+            row["badge"] = locale.t("运行中", "Running")
             row["badgeTone"] = "accent"
             row["action"] = [
                 "id": "stop-\(script.id)",
@@ -745,7 +745,7 @@ public enum TriggerPresenter {
 
         if let activeRun {
             let elapsed = TriggerTimeHelper.formatDuration(max(0, now.timeIntervalSince(activeRun.startedAt)))
-            parentRow["badge"] = locale.t("进行中", "Running")
+            parentRow["badge"] = locale.t("运行中", "Running")
             parentRow["badgeTone"] = "accent"
             parentRow["value"] = elapsed
             parentRow["action"] = [

@@ -1,0 +1,22 @@
+# AI 用量
+
+自动读取允许的本机计量元数据，保护旧版关闭意愿。只采集计量事实，不读正文。坏文件单独跳过，内部处理可恢复的错误。先按工具再按模型，菜单栏与主窗同一统计口径。
+
+- 权限 `filesystem.localUsageLogs` 在本机增量读取已支持来源的计量数据，不扫描任意项目。
+- 选项 `menuBarMetric` 默认 `"total"` 直接给出合计，保留已有显示选择。
+- 回归 `bothSurfacesShareTheSelectedPeriodWithoutSourceControls` 两个入口共享周期，不增加来源设置。当前弹层样本启用工具和模型的两级展示，旧版能力单独验证。
+- 回归 `weeksClipBothBoundariesWithoutLosingTotalsAndSelectedMetrics` 跨周边界截取后总量与选中指标可对账。
+- 回归 `fullPeriodPopoverShowsYesterdayCodexAlongsideTodayAndTrimsFutureHours` 不遗漏昨日来源，不填未来小时。
+- 回归 `testDSHCompressedHistoryIsLocalBoundedAndIndependentOfBrokenFiles` 坏压缩记录不能阻断其他可用计量。
+- 回归 `testAllTimeRollsForwardWithoutLosingOrDuplicatingBuckets` 增量滚动时不重复或丢失历史桶。
+
+- 回归 `testSameLengthRewriteAwayFromTheTailReconcilesAndKeepsPartialLines` 发现、回放和计量核对文件身份与变更时间。等长改写应重算，追加半行只在闭合后入账，重启结果一致。
+- 回归 `testInvalidCalendarTimestampsCannotFallThroughToANormalizedDay` 日期、时区和尾部都须完整合法。不能把日期错误的记录归到另一天。
+
+- 回归 `testReadDescriptorLosesAuthorityWhenPathIsReplaced` 读取前后的路径和已经打开的句柄须指向同一文件版本，变化时仅重试该文件。
+- 回归 `testSpeedOwnershipAndInvalidReplaysKeepTheLastVerifiedSample` 速度样本归属随文件重放核对，完整且可信的重放才能删除最后一个来源，速度单独变化也须刷新读数。
+- 回归 `testZCodeSpeedCheckpointCannotAdvancePastAnAbortedCommit` zCode 的完成时间与速度样本必须同时提交。事务失败后重试仍要覆盖回看窗口外的未提交记录。
+
+- 回归 `testLateDashboardReadsNeverRewindMenuOrRetagHeatmapWithNewerRevision` 同一次读取的统计和修订号必须来自同一份数据库快照。切换周期、采集或退出后旧异步结果不得回写。
+
+- 打包回归 `scripts/lib/verify_runtime.py` 验证未知及缺失的操作标识返回 `-32602`。非法日期、工具或动作不能改写当前统计范围。

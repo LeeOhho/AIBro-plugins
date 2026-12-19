@@ -17,6 +17,7 @@ public final class TriggerStore: @unchecked Sendable {
     public private(set) var config: CustomTriggersConfig
     private var fileURL: URL?
     private var dirty = false
+    private var writeBlocked = false
 
     public init(
         calendar: Calendar = .current,
@@ -30,8 +31,10 @@ public final class TriggerStore: @unchecked Sendable {
 
     @discardableResult
     public func configure(dataDirectory: String?, now: Date = .now, locale: TriggerLocale = .zhHans) -> String? {
+        fileURL = nil
+        writeBlocked = false
+        dirty = false
         guard let raw = dataDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            fileURL = nil
             return nil
         }
 
@@ -43,6 +46,8 @@ public final class TriggerStore: @unchecked Sendable {
                 attributes: [.posixPermissions: 0o700]
             )
         } catch {
+            writeBlocked = true
+            config = CustomTriggersConfig()
             return locale.t(
                 "无法创建插件数据目录：\(error.localizedDescription)",
                 "Failed to create plugin data directory: \(error.localizedDescription)"
@@ -60,7 +65,14 @@ public final class TriggerStore: @unchecked Sendable {
             let data = try Data(contentsOf: target)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            config = try decoder.decode(CustomTriggersConfig.self, from: data)
+            let loaded = try decoder.decode(CustomTriggersConfig.self, from: data)
+            guard (1...2).contains(loaded.schemaVersion),
+                  Set(loaded.scripts.map(\.id)).count == loaded.scripts.count else {
+                writeBlocked = true
+                config = CustomTriggersConfig()
+                return locale.t("无法读取触发配置，原文件已保留。", "Cannot load triggers. The original file is unchanged.")
+            }
+            config = loaded
             pruneExpiredSlots(now: now)
             return nil
         } catch {
@@ -75,6 +87,7 @@ public final class TriggerStore: @unchecked Sendable {
             }
             config = CustomTriggersConfig()
             dirty = false
+            writeBlocked = !preserved
             let backupName = backup.lastPathComponent
             return preserved
                 ? locale.t(
@@ -82,8 +95,8 @@ public final class TriggerStore: @unchecked Sendable {
                     "Local Custom Triggers config was corrupted; the original was kept as \(backupName) and a fresh empty config was started: \(error.localizedDescription)"
                 )
                 : locale.t(
-                    "本地自定义触发配置损坏，且无法备份原文件，已重置为空配置：\(error.localizedDescription)",
-                    "Local Custom Triggers config was corrupted and could not be backed up; a fresh empty config was started: \(error.localizedDescription)"
+                    "无法读取触发配置，原文件已保留。",
+                    "Cannot load triggers. The original file is unchanged."
                 )
         }
     }
@@ -97,7 +110,7 @@ public final class TriggerStore: @unchecked Sendable {
     }()
 
     public func flushIfDirty(force: Bool = false) {
-        guard dirty || force, let fileURL else { return }
+        guard !writeBlocked, dirty || force, let fileURL else { return }
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -122,19 +135,12 @@ public final class TriggerStore: @unchecked Sendable {
     // Pausing individual entries keeps them off after an undo, even if another entry is enabled later.
     func pauseForRemoval(now: Date) -> Bool {
         guard hasActiveSchedules else { return true }
-        let prior = config, priorDirty = dirty
-        for i in config.scripts.indices where config.scripts[i].schedule.isArmed {
-            config.scripts[i].schedule.enabled = false
-            config.scripts[i].schedule.updatedAt = now
+        return writeChange { next in
+            for i in next.scripts.indices where next.scripts[i].schedule.isArmed {
+                next.scripts[i].schedule.enabled = false
+                next.scripts[i].schedule.updatedAt = now
+            }
         }
-        dirty = true
-        flushIfDirty()
-        guard fileURL == nil || !dirty else {
-            config = prior
-            dirty = priorDirty
-            return false
-        }
-        return true
     }
 
     public func armedTriggers(for kind: TriggerScheduleKind) -> [CustomScriptTrigger] {
@@ -295,9 +301,7 @@ public final class TriggerStore: @unchecked Sendable {
             createdAt: now,
             updatedAt: now
         )
-        config.scripts.append(trigger)
-        dirty = true
-        flushIfDirty()
+        guard writeChange({ $0.scripts.append(trigger) }) else { return .failure(.saveFailed) }
         return .success(trigger)
     }
 
@@ -354,11 +358,10 @@ public final class TriggerStore: @unchecked Sendable {
             return .failure(.scriptNotFound)
         }
         if removeScript {
-            config.scripts.remove(at: idx)
-            let prefix = "\(id)|"
-            config.firedSlots = config.firedSlots.filter { !$0.key.hasPrefix(prefix) }
-            dirty = true
-            flushIfDirty()
+            guard writeChange({ next in
+                next.scripts.remove(at: idx)
+                next.firedSlots = next.firedSlots.filter { !$0.key.hasPrefix("\(id)|") }
+            }) else { return .failure(.saveFailed) }
             return .success(nil)
         }
 
@@ -441,14 +444,10 @@ public final class TriggerStore: @unchecked Sendable {
         updated.showInMenuBar = showInMenuBar
         updated.updatedAt = now
 
-        if moveToTop && idx > 0 {
-            config.scripts.remove(at: idx)
-            config.scripts.insert(updated, at: 0)
-        } else {
-            config.scripts[idx] = updated
-        }
-        dirty = true
-        flushIfDirty()
+        guard writeChange({ next in
+            next.scripts.remove(at: idx)
+            next.scripts.insert(updated, at: moveToTop ? 0 : idx)
+        }) else { return .failure(.saveFailed) }
         return .success(updated)
     }
 
@@ -485,9 +484,7 @@ public final class TriggerStore: @unchecked Sendable {
             updated.lastOutcome = nil
             updated.lastOutputSummary = nil
         }
-        config.scripts[idx] = updated
-        dirty = true
-        flushIfDirty()
+        guard writeChange({ $0.scripts[idx] = updated }) else { return .failure(.saveFailed) }
         return .success(updated)
     }
 
@@ -597,23 +594,26 @@ public final class TriggerStore: @unchecked Sendable {
         )
         updated.updatedAt = now
 
-        config.scripts[idx] = updated
-        // Clear any prior fired slots for this script so an edited time today can still fire cleanly.
-        let prefix = "\(scriptID)|"
-        config.firedSlots = config.firedSlots.filter { !$0.key.hasPrefix(prefix) }
-        dirty = true
-        flushIfDirty()
+        guard writeChange({ next in
+            next.scripts[idx] = updated
+            next.firedSlots = next.firedSlots.filter { !$0.key.hasPrefix("\(scriptID)|") }
+        }) else { return .failure(.saveFailed) }
         return .success(updated)
     }
 
     private func writeChange(_ change: (inout CustomTriggersConfig) -> Void) -> Bool {
         let prior = config, hadChanges = dirty
+        guard !writeBlocked else { return false }
         change(&config)
+        return commit(orRestore: prior, wasDirty: hadChanges)
+    }
+
+    private func commit(orRestore prior: CustomTriggersConfig, wasDirty: Bool) -> Bool {
         dirty = true
         flushIfDirty()
-        if fileURL != nil && dirty {
+        if writeBlocked || (fileURL != nil && dirty) {
             config = prior
-            dirty = hadChanges
+            dirty = wasDirty
             return false
         }
         return true
@@ -715,35 +715,34 @@ public final class TriggerStore: @unchecked Sendable {
 
     @discardableResult
     public func toggleGlobalPaused(now: Date = .now) -> Bool {
-        config.globalPaused.toggle()
-        config.lastTickAt = now
-        if !config.globalPaused {
-            // Re-anchor interval schedules when resuming so a long pause does not cause a burst.
-            for idx in config.scripts.indices where config.scripts[idx].schedule.kind == .interval {
-                config.scripts[idx].schedule.lastScheduledAt = now
+        _ = writeChange { next in
+            next.globalPaused.toggle()
+            next.lastTickAt = now
+            if !next.globalPaused {
+                // Resume from now rather than replaying slots from the pause.
+                for idx in next.scripts.indices where next.scripts[idx].schedule.kind == .interval {
+                    next.scripts[idx].schedule.lastScheduledAt = now
+                }
             }
         }
-        dirty = true
-        flushIfDirty()
         return config.globalPaused
     }
 
-    public func clearLogs() {
-        guard !config.logs.isEmpty else { return }
-        config.logs.removeAll()
-        dirty = true
-        flushIfDirty()
+    @discardableResult
+    public func clearLogs() -> Bool {
+        config.logs.isEmpty || writeChange { $0.logs.removeAll() }
     }
 
-    // MARK: - Execution & Tick Recording
-
+    // Commit the slot, interval anchor and one-shot disarm before dispatch.
+    @discardableResult
     public func applyTickState(
         slotKeys: [String],
         intervalScriptIDs: [String],
         onceScriptIDsToDisable: [String] = [],
         missedEvents: [ScheduledScriptEvent],
         now: Date
-    ) {
+    ) -> Bool {
+        let prior = config, wasDirty = dirty
         var changed = false
         for key in slotKeys {
             config.firedSlots[key] = now
@@ -778,10 +777,7 @@ public final class TriggerStore: @unchecked Sendable {
         }
         config.lastTickAt = now
         pruneExpiredSlots(now: now)
-        if changed {
-            dirty = true
-            flushIfDirty()
-        }
+        return !changed || commit(orRestore: prior, wasDirty: wasDirty)
     }
 
     public func recordExecutionResult(

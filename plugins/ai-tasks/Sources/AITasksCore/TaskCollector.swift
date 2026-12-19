@@ -33,8 +33,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
     }
 
     private struct CachedProcessMeta {
-        let command: String
-        let executablePath: String?
+        let childTool: String?
         let identity: AgentIdentity?
         let flags: ProcessMatchFlags
     }
@@ -110,7 +109,12 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
     private var metaCache: [Int32: (key: ProcessIdentityKey, meta: CachedProcessMeta)] = [:]
     private var cpuSamples: [Int32: CPUSample] = [:]
     private var rusageSamples: [Int32: RUsageSample] = [:]
-    private var observedProgress: [String: ProgressRecord] = [:]
+    private struct ProgressKey: Hashable {
+        let source: String
+        let id: String
+        let startedAt: Date?
+    }
+    private var observedProgress: [ProgressKey: ProgressRecord] = [:]
     private var lastWallNanos: UInt64 = 0
     private var kinfoScratch: [kinfo_proc] = []
     private var procArgsScratch = [UInt8](repeating: 0, count: 32_768)
@@ -150,7 +154,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
         let hostStarts = listed.hostStarts
         let antigravityHostStart = hostStarts.antigravityMaxElapsed.map { now.addingTimeInterval(-Double($0)) }
         let antigravitySessions = hostStarts.antigravityDesktopOpen ? AntigravitySessionStore.load(home: homePath) : nil
-        let antigravityProgress = recordObservedProgress(antigravitySessions, now: now)
+        let antigravityProgress = recordObservedProgress(antigravitySessions, source: "AntiGravity", now: now)
         let merged = TaskSession.applyingAntigravitySessions(
             tasks: named,
             sessions: antigravitySessions,
@@ -162,7 +166,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
 
         let codexHostStart = hostStarts.codexMaxElapsed.map { now.addingTimeInterval(-Double($0)) }
         let codexSessions = codexHostStart != nil ? CodexSessionStore.load(home: homePath, now: now) : nil
-        let codexProgress = recordObservedProgress(codexSessions, now: now)
+        let codexProgress = recordObservedProgress(codexSessions, source: "Codex", now: now)
         let withCodex = TaskSession.applyingCodexSessions(
             tasks: merged,
             sessions: codexSessions,
@@ -183,11 +187,12 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
         return AITaskSnapshot(collectedAt: now, tasks: indexed, hasOpenAIHosts: hasOpenHosts)
     }
 
-    private func recordObservedProgress(_ sessions: [IndexedSession]?, now: Date) -> [String: Date] {
+    func recordObservedProgress(_ sessions: [IndexedSession]?, source: String, now: Date) -> [String: Date] {
         guard let sessions, !sessions.isEmpty else { return [:] }
         return lock.withLock {
             var dates: [String: Date] = [:]
             for session in sessions {
+                let key = ProgressKey(source: source, id: session.id, startedAt: session.startedAt)
                 let record = ProgressRecord(
                     stepCount: session.facts.stepCount,
                     currentTool: session.facts.currentTool,
@@ -196,7 +201,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                     deletions: session.facts.deletions,
                     lastObservedChangeAt: now
                 )
-                if let previous = observedProgress[session.id],
+                if let previous = observedProgress[key],
                    previous.stepCount == record.stepCount,
                    previous.currentTool == record.currentTool,
                    previous.fileCount == record.fileCount,
@@ -205,15 +210,15 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                     // Only treat an observed progress timestamp as freshness once we have actually seen
                     // at least one live change after first sighting; keep initial sighting timestamp neutral.
                     dates[session.id] = previous.lastObservedChangeAt
-                } else if observedProgress[session.id] != nil {
-                    observedProgress[session.id] = record
+                } else if observedProgress[key] != nil {
+                    observedProgress[key] = record
                     dates[session.id] = now
                 } else {
                     // First sighting: store baseline using session's own activity date so stale rows
                     // never get artificially refreshed just by being observed for the first time.
                     var initial = record
                     initial.lastObservedChangeAt = TaskSession.maxDate(session.lastActivityAt, session.startedAt) ?? .distantPast
-                    observedProgress[session.id] = initial
+                    observedProgress[key] = initial
                 }
             }
             if observedProgress.count > 256 {
@@ -281,27 +286,23 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                 if let cached = metaCache[pid], cached.key == key {
                     meta = cached.meta
                 } else {
-                    let args = readCommandLineLocked(pid: pid)
                     let path = Self.executablePath(pid: pid)
-                    let rawCommand: String
-                    if let args, !args.isEmpty {
-                        rawCommand = String(args.prefix(4096))
-                    } else if let path, !path.isEmpty {
-                        rawCommand = String(path.prefix(4096))
-                    } else {
-                        rawCommand = Self.extractComm(kp.kp_proc.p_comm)
-                    }
-                    let flags = Self.classifyCommand(rawCommand)
-                    // Identity depends only on the cached process key, command and executable.
-                    // CPU, I/O, elapsed time, active descendants and task phases remain live.
-                    let identity = flags.contains(.mightMatch) ? path.flatMap {
-                        TaskSession.identify(command: rawCommand, executablePath: $0)
-                    } : nil
-                    meta = CachedProcessMeta(command: rawCommand, executablePath: path, identity: identity, flags: flags)
-                    metaCache[pid] = (key, meta)
+                    let name = Self.extractComm(kp.kp_proc.p_comm)
+                    let source = path ?? name
+                    // Inspect argv only for recognized tools or their launchers. Never cache it
+                    // or the executable path. Retry transient path failures for possible agents.
+                    let candidate = Self.needsArguments(source) || Self.needsArguments(name)
+                    let args = candidate ? readCommandLineLocked(pid: pid) : nil
+                    let command = args ?? source
+                    let flags = Self.classifyCommand(command)
+                    let identity = flags.contains(.mightMatch)
+                        ? TaskSession.identify(command: command, executablePath: path ?? "") : nil
+                    let childTool = TaskSession.workingChildToolName(command: source, elapsedSeconds: 0,
+                        state: "R", cpuPercent: 0, hasLiveIOActivity: false)
+                    meta = CachedProcessMeta(childTool: childTool, identity: identity, flags: flags)
+                    if !candidate || (path != nil && args != nil) { metaCache[pid] = (key, meta) }
+                    else { metaCache.removeValue(forKey: pid) }
                 }
-
-                guard !meta.command.isEmpty else { continue }
 
                 let elapsedDouble = nowEpoch - (Double(startSec) + Double(startUsec) / 1_000_000.0)
                 let elapsedSeconds = max(0, Int(elapsedDouble))
@@ -310,7 +311,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                     elapsedSeconds: elapsedSeconds,
                     stat: kp.kp_proc.p_stat,
                     pctcpu: kp.kp_proc.p_pctcpu,
-                    command: meta.command
+                    command: meta.childTool ?? ""
                 )
 
                 if pid != selfPID, !meta.flags.isEmpty {
@@ -321,13 +322,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                 if pid != selfPID, meta.flags.contains(.mightMatch) {
                     var state = kp.kp_proc.p_stat == Int8(SRUN) ? "R" : "S"
                     var cpuPercent = Double(kp.kp_proc.p_pctcpu) * 100.0 / 2048.0
-                    if meta.executablePath != nil {
-                        identities[pid] = meta.identity
-                    } else {
-                        // A temporarily unavailable path must not turn into a permanent negative.
-                        let path = Self.executablePath(pid: pid) ?? ""
-                        identities[pid] = TaskSession.identify(command: meta.command, executablePath: path)
-                    }
+                    identities[pid] = meta.identity
                     if let taskInfo = Self.readTaskInfo(pid: pid) {
                         if taskInfo.pti_numrunning > 0 {
                             state = "R"
@@ -362,7 +357,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                         elapsedSeconds: elapsedSeconds,
                         state: state,
                         cpuPercent: cpuPercent,
-                        command: meta.command,
+                        command: meta.childTool ?? "",
                         activeChildTool: nil,
                         hasLiveIOActivity: hasLiveIO
                     ))
@@ -397,23 +392,20 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
                 }
             }
             for ancestorPID in neededAncestors {
-                guard let ppid = parentOf[ancestorPID],
-                      let cached = metaCache[ancestorPID] else { continue }
+                guard let ppid = parentOf[ancestorPID] else { continue }
                 candidateProcesses.append(ListedProcess(
                     pid: ancestorPID,
                     ppid: ppid,
                     elapsedSeconds: quickByPID[ancestorPID]?.elapsedSeconds ?? 0,
                     state: "S",
                     cpuPercent: 0,
-                    command: cached.meta.command
+                    command: ""
                 ))
             }
 
             // In-place prune of exited PIDs to avoid full-dictionary reallocations every poll.
-            if metaCache.count != livePIDs.count {
-                for pid in Array(metaCache.keys) where !livePIDs.contains(pid) {
-                    metaCache.removeValue(forKey: pid)
-                }
+            for pid in Array(metaCache.keys) where !livePIDs.contains(pid) {
+                metaCache.removeValue(forKey: pid)
             }
             for pid in Array(cpuSamples.keys) where !livePIDs.contains(pid) {
                 cpuSamples.removeValue(forKey: pid)
@@ -522,6 +514,13 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
         return fallbackShell
     }
 
+    static func needsArguments(_ executable: String) -> Bool {
+        if !classifyCommand(executable).isEmpty { return true }
+        let name = executable.split(separator: "/").last?.lowercased() ?? ""
+        return ["node", "nodejs", "bun", "deno", "npx", "python", "python3"].contains(name)
+            || name.hasPrefix("python3.")
+    }
+
     private static func classifyCommand(_ command: String) -> ProcessMatchFlags {
         var flags: ProcessMatchFlags = []
         if TaskSession.mightMatch(command: command) { flags.insert(.mightMatch) }
@@ -562,7 +561,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
             guard let maxElapsed else { continue }
             let hostStart = now.addingTimeInterval(-Double(maxElapsed))
             let loaded = load()
-            let progress = recordObservedProgress(loaded, now: now)
+            let progress = recordObservedProgress(loaded, source: toolName, now: now)
             current = TaskSession.applyingToolSessions(
                 tasks: current,
                 toolName: toolName,
@@ -623,6 +622,13 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
 
     private func readCommandLineLocked(pid: Int32) -> String? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        // Darwin may include environment bytes after argv. Wipe the entire scratch
+        // allocation even if the kernel only wrote a partial result on error.
+        defer {
+            procArgsScratch.withUnsafeMutableBytes { bytes in
+                if let base = bytes.baseAddress { _ = memset_s(base, bytes.count, 0, bytes.count) }
+            }
+        }
         var size = procArgsScratch.count
         let rc = procArgsScratch.withUnsafeMutableBytes { raw -> Int32 in
             sysctl(&mib, 3, raw.baseAddress, &size, nil, 0)
@@ -636,7 +642,7 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
     /// Parses Darwin `KERN_PROCARGS2` buffer layout:
     /// `[Int32 argc][exec_path\0][\0 padding][argv[0]\0]...[argv[argc-1]\0]`.
     static func parseProcArgs2(_ bytes: [UInt8], byteCount: Int) -> String? {
-        guard byteCount >= MemoryLayout<Int32>.size else { return nil }
+        guard byteCount >= MemoryLayout<Int32>.size, byteCount <= bytes.count else { return nil }
         let argc = bytes.withUnsafeBytes { raw -> Int32 in
             raw.loadUnaligned(as: Int32.self)
         }
@@ -652,21 +658,30 @@ final class AgentProcessCollector: AgentProcessCollecting, @unchecked Sendable {
         guard index < byteCount else { return nil }
 
         var args: [String] = []
-        args.reserveCapacity(min(Int(argc), 32))
-        var totalChars = 0
-        for _ in 0..<argc {
+        for position in 0..<argc {
             guard index < byteCount else { break }
             let start = index
-            while index < byteCount, bytes[index] != 0 {
-                index += 1
-            }
-            if index > start {
-                let piece = String(decoding: bytes[start..<index], as: UTF8.self)
-                args.append(piece)
-                totalChars += piece.count + 1
-            }
+            while index < byteCount, bytes[index] != 0 { index += 1 }
+            guard index < byteCount else { break }
+            let length = index - start
             index += 1
-            if totalChars >= 4096 { break }
+            guard length > 0, length <= (position < 2 ? 4096 : 64) else { continue }
+            let piece = String(decoding: bytes[start..<(index - 1)], as: UTF8.self)
+            if position == 0 {
+                args.append(piece)
+            } else if position == 1, !piece.hasPrefix("-"), !piece.contains(where: \.isWhitespace),
+                      (piece.contains("/") || piece.hasSuffix(".js") || piece.hasSuffix(".mjs")),
+                      !classifyCommand(piece).isEmpty, !piece.contains("://") {
+                args.append(piece)
+            } else if ["--type=gpu-process", "--type=utility", "--resume"].contains(piece) {
+                args.append(piece)
+            } else if let first = args.first, TaskSession.isOneShotCLICommand(first + " " + piece) {
+                // Presence is sufficient. Prompt and message bodies never enter the projection.
+                if !args.contains("exec") {
+                    args.append(piece == "exec" ? piece : "--non-interactive")
+                }
+                break
+            }
         }
         guard !args.isEmpty else { return nil }
         return args.joined(separator: " ")

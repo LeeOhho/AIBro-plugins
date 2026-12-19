@@ -198,9 +198,7 @@ private actor LocalUsageCoordinator {
     private var pendingHostResponses: [String: CheckedContinuation<SendableJSONBox?, Never>] = [:]
     private var summaryCache: [SummaryCacheKey: CachedSummaryEntry] = [:]
     private var heatmapCache: [HeatmapCacheKey: CachedHeatmapEntry] = [:]
-    private var cacheEpoch: Int64 = 0
-    private var lastVerifiedRevision: Int64?
-    private var lastRevisionCheckedAt: Date = .distantPast
+    private var reads = UsageDashboardReadState()
     /// Rolling 24h boundary advances continuously; refresh at most every 60s when `dataRevision` is unchanged.
     /// Multi-day windows (`7d` / `30d` / `90d`) and the 91d heatmap stay valid indefinitely until `dataRevision` or local date changes.
     private let rolling24hCacheTTL: TimeInterval = 60
@@ -283,25 +281,21 @@ private actor LocalUsageCoordinator {
     }
 
     private func invalidateSummaryCache() {
-        cacheEpoch &+= 1
+        reads.invalidate()
         summaryCache.removeAll(keepingCapacity: true)
         heatmapCache.removeAll(keepingCapacity: true)
-        lastVerifiedRevision = nil
-        lastRevisionCheckedAt = .distantPast
     }
 
     private func probeLiveRevisionIfDue(now: Date) async -> Int64? {
-        if let verified = lastVerifiedRevision,
-           now.timeIntervalSince(lastRevisionCheckedAt) < revisionProbeInterval {
+        if let verified = reads.revision, (0..<revisionProbeInterval).contains(now.timeIntervalSince(reads.checkedAt)) {
             return verified
         }
-        guard let reader = dashboardReader else { return nil }
-        let rev = try? await reader.currentDataRevision()
-        if let rev {
-            lastVerifiedRevision = rev
-            lastRevisionCheckedAt = Date.now
+        guard !isShuttingDown, let reader = dashboardReader else { return reads.revision }
+        let epoch = reads.epoch
+        if let rev = try? await reader.currentDataRevision(), !isShuttingDown, !Task.isCancelled {
+            _ = reads.accept(rev, epoch: epoch)
         }
-        return rev
+        return reads.revision
     }
 
     private func isCachedSummaryValid(
@@ -329,8 +323,10 @@ private actor LocalUsageCoordinator {
         source: UsageSource?,
         includeProjects: Bool = false,
         menu: Bool = true,
-        bypassCache: Bool = false
+        bypassCache: Bool = false,
+        retryOnChange: Bool = true
     ) async throws -> UsageDashboardSummary {
+        guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
         let now = Date.now
         let today = Calendar.current.startOfDay(for: now)
         if let day = selectedDay, day > today || day != Calendar.current.startOfDay(for: day)
@@ -344,12 +340,14 @@ private actor LocalUsageCoordinator {
         let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects, probeDay: probeDay)
         let todayKey = Self.localDayKey(for: now)
         if !bypassCache, let cached = summaryCache[key] {
+            let cachedEpoch = reads.epoch
             let liveRev = await probeLiveRevisionIfDue(now: now)
-            if isCachedSummaryValid(cached, window: window, liveRevision: liveRev, now: now, todayKey: todayKey) {
+            guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
+            if reads.epoch == cachedEpoch, isCachedSummaryValid(cached, window: window, liveRevision: liveRev, now: now, todayKey: todayKey) {
                 return cached.summary
             }
         }
-        let readEpoch = cacheEpoch
+        let readEpoch = reads.epoch
         let fresh: UsageDashboardSummary
         if let reader = dashboardReader {
             fresh = try await reader.dashboardSummary(
@@ -368,16 +366,17 @@ private actor LocalUsageCoordinator {
                 probeDay: probeDay
             )
         }
-        if readEpoch == cacheEpoch {
-            summaryCache[key] = CachedSummaryEntry(
-                summary: fresh,
-                cachedAt: Date.now,
-                revision: fresh.dataRevision,
-                localDayKey: todayKey
+        guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
+        guard reads.accept(fresh.dataRevision, epoch: readEpoch) else {
+            guard retryOnChange else { throw CancellationError() }
+            return try await cachedSummary(
+                monitor: monitor, window: window, source: source, includeProjects: includeProjects,
+                menu: menu, bypassCache: true, retryOnChange: false
             )
-            lastVerifiedRevision = fresh.dataRevision
-            lastRevisionCheckedAt = Date.now
         }
+        summaryCache[key] = CachedSummaryEntry(
+            summary: fresh, cachedAt: Date.now, revision: fresh.dataRevision, localDayKey: todayKey
+        )
         return fresh
     }
 
@@ -397,31 +396,19 @@ private actor LocalUsageCoordinator {
            (liveRev == nil || cached.revision == liveRev) {
             return cached.days
         }
-        let readEpoch = cacheEpoch
-        let fresh: [UsageHeatmapDay]
+        let readEpoch = reads.epoch
+        let fresh: UsageHeatmapSnapshot?
         if let reader = dashboardReader {
-            fresh = (try? await reader.dailyHeatmap(days: 91, source: source, now: now)) ?? []
+            fresh = try? await reader.heatmapSnapshot(days: 91, source: source, now: now)
         } else {
-            fresh = (try? await monitor.dailyHeatmap(days: 91, source: source, now: now)) ?? []
+            fresh = try? await monitor.heatmapSnapshot(days: 91, source: source, now: now)
         }
-        if readEpoch == cacheEpoch, !fresh.isEmpty {
-            let rev: Int64
-            if let liveRev {
-                rev = liveRev
-            } else if let reader = dashboardReader {
-                rev = (try? await reader.currentDataRevision()) ?? 0
-            } else {
-                rev = 0
-            }
-            heatmapCache[key] = CachedHeatmapEntry(days: fresh, revision: rev, localDayKey: todayKey)
-            lastVerifiedRevision = rev
-            lastRevisionCheckedAt = Date.now
-        }
-        return fresh
+        guard let fresh, !isShuttingDown, !Task.isCancelled, !fresh.days.isEmpty,
+              reads.accept(fresh.revision, epoch: readEpoch) else { return [] }
+        heatmapCache[key] = CachedHeatmapEntry(days: fresh.days, revision: fresh.revision, localDayKey: todayKey)
+        return fresh.days
     }
 
-    /// Pre-warms sibling time windows (`24h` / `7d` / `30d` / `90d`) and the 91-day heatmap on the WAL
-    /// read-only connection so switching periods or opening the main page hits memory immediately (< 0.1ms).
     private func scheduleSiblingWindowPrewarm() {
         guard !isShuttingDown, let reader = dashboardReader else { return }
         prewarmTask?.cancel()
@@ -429,7 +416,7 @@ private actor LocalUsageCoordinator {
             ? [.hours24, .days7, .days30].filter { $0 != activeWindow }
             : UsageDashboardWindow.allCases.filter { $0 != activeWindow && $0 != .allTime }
         let shouldPrewarmHeatmap = !usesProbe && resolvedHostCapabilities().supportsHeatmap
-        let readEpoch = cacheEpoch
+        let readEpoch = reads.epoch
         prewarmTask = Task(priority: .utility) { [weak self] in
             // Yield briefly so an immediate post-handshake `page.render` / `popover.render`
             // never queues behind background pre-warming on `UsageDashboardReader`.
@@ -439,10 +426,9 @@ private actor LocalUsageCoordinator {
                 let alreadyWarm = await self.isHeatmapCached(source: nil)
                 if !alreadyWarm {
                     let now = Date.now
-                    if let days = try? await reader.dailyHeatmap(days: 91, source: nil, now: now),
-                       !days.isEmpty {
-                        let rev = (try? await reader.currentDataRevision()) ?? 0
-                        await self.storePrewarmedHeatmap(days, revision: rev, todayKey: Self.localDayKey(for: now), epoch: readEpoch)
+                    if let map = try? await reader.heatmapSnapshot(days: 91, source: nil, now: now),
+                       !map.days.isEmpty {
+                        await self.storePrewarmedHeatmap(map.days, revision: map.revision, todayKey: Self.localDayKey(for: now), epoch: readEpoch)
                     }
                 }
             }
@@ -480,13 +466,13 @@ private actor LocalUsageCoordinator {
     }
 
     private func storePrewarmedSummary(_ summary: UsageDashboardSummary, for window: UsageDashboardWindow, probeDay: Date? = nil, todayKey: String, epoch: Int64) {
-        guard !isShuttingDown, epoch == cacheEpoch else { return }
+        guard !isShuttingDown, !Task.isCancelled, reads.accept(summary.dataRevision, epoch: epoch) else { return }
         let key = SummaryCacheKey(window: window, source: nil, includeProjects: false, probeDay: probeDay)
         summaryCache[key] = CachedSummaryEntry(summary: summary, cachedAt: Date.now, revision: summary.dataRevision, localDayKey: todayKey)
     }
 
     private func storePrewarmedHeatmap(_ days: [UsageHeatmapDay], revision: Int64, todayKey: String, epoch: Int64) {
-        guard !isShuttingDown, epoch == cacheEpoch else { return }
+        guard !isShuttingDown, !Task.isCancelled, reads.accept(revision, epoch: epoch) else { return }
         heatmapCache[HeatmapCacheKey(source: nil)] = CachedHeatmapEntry(days: days, revision: revision, localDayKey: todayKey)
     }
 
@@ -532,6 +518,7 @@ private actor LocalUsageCoordinator {
     }
 
     private func pushMenuBarIfChanged(summary: UsageDashboardSummary, force: Bool = false) {
+        guard !isShuttingDown, !Task.isCancelled, reads.canPublish(summary, window: activeWindow) else { return }
         let payload = UsageDeclarativePresenter.menuBarPayload(
             summary: summary,
             options: options,
@@ -548,6 +535,7 @@ private actor LocalUsageCoordinator {
     }
 
     private func notifyInvalidate(target: String, minInterval: TimeInterval = 0) {
+        guard !isShuttingDown, !Task.isCancelled else { return }
         let now = Date.now
         if minInterval > 0, now.timeIntervalSince(lastInvalidateAt) < minInterval {
             return
@@ -636,6 +624,7 @@ private actor LocalUsageCoordinator {
             if missedSlots > 0, existing["pendingDelivery"] as? Bool == true { return }
         }
 
+        guard !isShuttingDown, !Task.isCancelled else { return }
         if !existingFound {
             writer.writeRequest(
                 id: "sched-set-usage-periodic",
@@ -672,17 +661,18 @@ private actor LocalUsageCoordinator {
     }
 
     private func runManualRefresh(monitor: UsageMonitor, returningPageDocument: Bool = false) async throws {
+        guard !isShuttingDown, !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
         completedLockTask?.cancel()
         completedLockTask = nil
-
         let beforeSummary = try? await cachedSummary(monitor: monitor, window: activeWindow, source: nil)
         let beforeTokens = beforeSummary?.totalTokens.total ?? 0
         let totalSources = max(1, beforeSummary?.sources.filter(\.enabled).count ?? UsageSource.allCases.count)
 
-        isRefreshing = true
+        guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
         var completedNormally = false
         defer {
-            isRefreshing = false
             if !completedNormally {
                 scanState = .idle
             }
@@ -719,7 +709,8 @@ private actor LocalUsageCoordinator {
 
         invalidateSummaryCache()
         let afterSummary = try await cachedSummary(monitor: monitor, window: activeWindow, source: nil, bypassCache: true)
-        let added = max(0, afterSummary.totalTokens.total - beforeTokens)
+        let added = beforeSummary?.window == afterSummary.window
+            ? max(0, afterSummary.totalTokens.total - beforeTokens) : 0
         let verifiedCount = max(1, (latestSnap?.sources ?? afterSummary.sources).filter(\.enabled).count)
         scanState = afterSummary.pendingSources.isEmpty && afterSummary.incompleteSources.isEmpty
             ? .completed(addedTokens: added, totalSources: verifiedCount) : .idle
@@ -785,6 +776,7 @@ private actor LocalUsageCoordinator {
 
     func shutdown() async {
         isShuttingDown = true
+        invalidateSummaryCache()
         preferenceWrites.sync {}
         prewarmTask?.cancel()
         prewarmTask = nil
@@ -899,6 +891,7 @@ private actor LocalUsageCoordinator {
             case "menubar.render":
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 let summary = try await cachedSummary(monitor: owner, window: activeWindow, source: nil)
+                guard reads.canPublish(summary, window: activeWindow) else { throw CancellationError() }
                 let payload = UsageDeclarativePresenter.menuBarPayload(
                     summary: summary,
                     options: options,
@@ -941,7 +934,9 @@ private actor LocalUsageCoordinator {
                 lastUserInteractionAt = .now
                 let actionID = params["actionId"] as? String ?? ""
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let updatedDoc = try await handlePageAction(actionID: actionID, monitor: owner)
+                guard let updatedDoc = try await handlePageAction(actionID: actionID, monitor: owner) else {
+                    return writer.writeError(id: id, code: -32602, message: "Invalid action")
+                }
                 writer.writeResponse(id: id, result: updatedDoc)
 
             // MARK: Legacy `usage.*` JSON-RPC methods (preserved for full host compatibility)
@@ -1015,6 +1010,7 @@ private actor LocalUsageCoordinator {
                 writer.writeError(id: id, code: -32601, message: "unsupported method: \(method)")
             }
         } catch {
+            guard !isShuttingDown else { return }
             writer.writeError(id: id, code: -32000, message: error.localizedDescription)
         }
     }
@@ -1038,17 +1034,16 @@ private actor LocalUsageCoordinator {
     private func handlePageAction(
         actionID: String,
         monitor: UsageMonitor
-    ) async throws -> [String: Any] {
+    ) async throws -> [String: Any]? {
         var windowChanged = false
         var popoverStateChanged = false
         switch actionID {
         case let id where id.hasPrefix("date.") && hostCapabilities.contains("ui.linkedProbe"):
-            if let day = UsageDashboardSummary.selectedDay(actionID: id) {
-                selectedDay = Calendar.current.isDateInToday(day) ? nil : day
-                activeWindow = .hours24
-                invalidateSummaryCache()
-                windowChanged = true
-            }
+            guard let day = UsageDashboardSummary.selectedDay(actionID: id) else { return nil }
+            selectedDay = Calendar.current.isDateInToday(day) ? nil : day
+            activeWindow = .hours24
+            invalidateSummaryCache()
+            windowChanged = true
         case "probe.day" where hostCapabilities.contains("ui.linkedProbe"),
              "window.24h", "window.7d", "window.30d", "window.90d", "window.all",
              "menu.today", "menu.7d", "menu.30d", "menu.90d", "menu.all":
@@ -1082,14 +1077,13 @@ private actor LocalUsageCoordinator {
             modelsExpanded = false
         case _ where actionID.hasPrefix("filter.tool::"):
             let raw = String(actionID.dropFirst("filter.tool::".count))
-            if let parsed = UsageSource(rawValue: raw) {
-                focusedTool = (focusedTool == parsed) ? nil : parsed
-                modelsExpanded = false
-            }
+            guard let parsed = UsageSource(rawValue: raw) else { return nil }
+            focusedTool = (focusedTool == parsed) ? nil : parsed
+            modelsExpanded = false
         case "refresh":
             try await runManualRefresh(monitor: monitor, returningPageDocument: true)
         default:
-            break
+            return nil
         }
 
         if windowChanged {

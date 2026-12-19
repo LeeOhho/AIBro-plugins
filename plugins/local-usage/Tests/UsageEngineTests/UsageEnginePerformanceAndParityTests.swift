@@ -454,6 +454,38 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
         XCTAssertEqual(try again.dashboardSummary(window: .allTime, now: now).totalTokens.total, 510)
     }
 
+    func testLateDashboardReadsNeverRewindMenuOrRetagHeatmapWithNewerRevision() async throws {
+        let root = try makeTempRoot("late-dashboard")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("usage.sqlite3")
+        let now = Date.now
+        let db = try UsageDatabase(url: url)
+        let reader = try UsageDashboardReader(storageURL: url)
+        let old = try await reader.dashboardSummary(window: .days7, now: now)
+        let oldMap = try await reader.heatmapSnapshot(days: 7, source: nil, now: now)
+        XCTAssertEqual(oldMap.revision, old.dataRevision)
+        XCTAssertEqual(oldMap.days.reduce(0) { $0 + $1.totalTokens }, 0)
+        var state = UsageDashboardReadState()
+        let start = state.epoch
+        XCTAssertTrue(state.accept(old.dataRevision, epoch: start))
+        let record = UsageRecord(source: .pi, eventID: "new", date: now, model: "mock",
+                                 tokens: UsageTokens(input: 9, output: 2))
+        try db.commit([record], cursor: UsageLogCursor(), id: "fresh")
+        let fresh = try await reader.dashboardSummary(window: .days7, now: now)
+        let latest = try await reader.heatmapSnapshot(days: 7, source: nil, now: now)
+        XCTAssertEqual(latest.revision, fresh.dataRevision)
+        XCTAssertGreaterThan(latest.revision, oldMap.revision)
+        XCTAssertEqual(latest.days.reduce(0) { $0 + $1.totalTokens }, 11)
+        XCTAssertTrue(state.accept(latest.revision, epoch: start))
+        XCTAssertFalse(state.accept(oldMap.revision, epoch: start))
+        XCTAssertFalse(state.canPublish(old, window: .days7))
+        XCTAssertFalse(state.canPublish(fresh, window: .hours24))
+        XCTAssertTrue(state.canPublish(fresh, window: .days7))
+        state.invalidate()
+        XCTAssertFalse(state.accept(latest.revision, epoch: start))
+        XCTAssertFalse(state.canPublish(fresh, window: .days7))
+    }
+
     func testLegacyEOFBackfillDisabledSourceReindexAndMissingHistory() async throws {
         let root = try makeTempRoot("upgrade")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -511,6 +543,137 @@ final class UsageEnginePerformanceAndParityTests: XCTestCase {
     }
 
     // MARK: - Large Multi-File Codex Drain in Single Collect
+
+    func testZCodeSpeedCheckpointCannotAdvancePastAnAbortedCommit() async throws {
+        let root = try makeTempRoot("speed-retry"); defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(source.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let t = Int64(Date.now.timeIntervalSince1970 * 1000) - 600_000
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            CREATE TABLE model_usage(id TEXT, model_id TEXT, session_id TEXT, started_at INTEGER, first_token_at INTEGER,
+                completed_at INTEGER, output_tokens INTEGER, status TEXT, query_source TEXT);
+            INSERT INTO model_usage VALUES('a','A','s',\(t),\(t+10),\(t+100),42,'completed','main_turn');
+            INSERT INTO model_usage VALUES('b','B','s',\(t+400000),\(t+400010),\(t+400100),10,'completed','subagent');
+            """, nil, nil, nil), SQLITE_OK)
+        let dest = root.appendingPathComponent("usage.sqlite3")
+        let monitor = try UsageMonitor(storageURL: dest, toolHome: root, environment: [:])
+        let control = try UsageDatabase(url: dest)
+        try control.execute("CREATE TRIGGER nope BEFORE INSERT ON usage_speed BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        do {
+            _ = try await monitor.collectLedger(source, source: .zcode)
+            XCTFail("The injected transaction failure was swallowed")
+        } catch { XCTAssertTrue(error is UsageDatabaseError || error is UsageReadError) }
+        XCTAssertEqual(try control.scalar("SELECT COUNT(*) FROM usage_speed"), 0)
+        try control.execute("DROP TRIGGER nope")
+        _ = try await monitor.collectLedger(source, source: .zcode)
+        XCTAssertEqual(try control.scalar("SELECT COUNT(*) FROM usage_speed"), 2)
+    }
+
+    func testSpeedOwnershipAndInvalidReplaysKeepTheLastVerifiedSample() throws {
+        let root = try makeTempRoot("speed-rewrite"); defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let db = try UsageDatabase(url: root.appendingPathComponent("usage.sqlite3"), clock: { now })
+        let meter = UsageSpeedRow(id: "shared", source: .dsh, date: now, model: "A",
+                                  outputTokens: 41, decodeMilliseconds: 500)
+        let initial = try db.currentDataRevision()
+        let first = UsageLogCursor(generation: "one")
+        let second = UsageLogCursor(generation: "two")
+        try db.commit([], cursor: first, id: "A", speed: [meter], sweep: true)
+        let saved = try db.currentDataRevision()
+        XCTAssertGreaterThan(saved, initial)
+        try db.commit([], cursor: first, id: "B", speed: [meter], sweep: true)
+        try db.commit([], cursor: second, id: "A", sweep: true)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_speed"), 1)
+        try db.commit([], cursor: second, id: "B", sweep: true)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_speed"), 0)
+        XCTAssertGreaterThan(try db.currentDataRevision(), saved)
+
+        let good = UsageRecord(source: .dsh, eventID: "old", date: now, model: "A",
+                               tokens: UsageTokens(input: 1, output: 3), project: nil)
+        let invalid = UsageRecord(source: .dsh, eventID: "new", date: now.addingTimeInterval(7 * 86_400), model: "A",
+                                  tokens: UsageTokens(input: 2, output: 4), project: nil)
+        try db.commit([good], cursor: first, id: "A", speed: [meter], sweep: true)
+        try db.commit([invalid], cursor: second, id: "A", sweep: true)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_events WHERE id='old'"), 1)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_speed"), 1)
+        try db.commit([], cursor: second, id: "A", sweep: true)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_events"), 0)
+        XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM usage_speed"), 0)
+    }
+
+    func testReadDescriptorLosesAuthorityWhenPathIsReplaced() throws {
+        let root = try makeTempRoot("log-rotate"); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sample.jsonl")
+        try Data("first".utf8).write(to: url)
+        let version = try UsageFileVersion(url)
+        let opened = try UsageDatabase.inputHandle(url)
+        defer { try? opened.close() }
+        XCTAssertEqual(try UsageFileVersion(opened), version)
+        try Data("other".utf8).write(to: url, options: .atomic)
+        XCTAssertNotEqual(try UsageFileVersion(url), version)
+        XCTAssertNotEqual(try UsageFileVersion(url).identity, try UsageFileVersion(opened).identity)
+    }
+
+    func testSameLengthRewriteAwayFromTheTailReconcilesAndKeepsPartialLines() async throws {
+        let root = try makeTempRoot("rewrite"); defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home")
+        let sessions = home.appendingPathComponent(".codex/sessions/2026/12/05")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let file = sessions.appendingPathComponent("rollout-1.jsonl")
+        let timestamp = ISO8601DateFormatter().string(from: Date.now.addingTimeInterval(-45))
+        func event(_ n: Int) -> String {
+            #"{"timestamp":"\#(timestamp)","type":"token_usage_record","payload":{"response_id":"r-\#(n)","usage":{"input_tokens":\#(n),"output_tokens":12}}}"#
+        }
+        let head = #"{"timestamp":"\#(timestamp)","type":"session_meta","payload":{"id":"session-one"}}"#
+        let tail = #"{"timestamp":"\#(timestamp)","type":"response_item","payload":{"type":"function_call_output","output":"\#(String(repeating: "z", count: 512))"}}"#
+        func rewrite(_ n: Int, partial: String = "") throws {
+            let data = Data("\(head)\n\(event(n))\n\(tail)\n\(partial)".utf8)
+            if !FileManager.default.fileExists(atPath: file.path) { try data.write(to: file) }
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: data)
+            try handle.truncate(atOffset: UInt64(data.count))
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_787_000_000)],
+                                                 ofItemAtPath: file.path)
+        }
+        try rewrite(100)
+        let db = root.appendingPathComponent("usage.sqlite3")
+        let monitor = try UsageMonitor(storageURL: db, toolHome: home, environment: [:])
+        for src in UsageSource.allCases where src != .codex { _ = try await monitor.setEnabled(false, source: src) }
+        func total() async throws -> Int64 {
+            let snapshot = try await monitor.collect()
+            return snapshot.summary(days: 7).tokens.total
+        }
+        let original = try await total()
+        XCTAssertEqual(original, 112)
+        try rewrite(200)
+        let corrected = try await total()
+        XCTAssertEqual(corrected, 212)
+        let fragment = event(300)
+        try rewrite(200, partial: String(fragment.dropLast(4)))
+        let partial = try await total()
+        XCTAssertEqual(partial, 212)
+        let writer = try FileHandle(forWritingTo: file)
+        _ = try writer.seekToEnd()
+        try writer.write(contentsOf: Data((String(fragment.suffix(4)) + "\n").utf8))
+        try writer.close()
+        let combined = try await total()
+        XCTAssertEqual(combined, 524)
+        await monitor.stopDiscovery()
+        let reopened = try UsageMonitor(storageURL: db, toolHome: home, environment: [:])
+        let stable = try await reopened.collect()
+        XCTAssertEqual(stable.summary(days: 7).tokens.total, 524)
+        await reopened.stopDiscovery()
+    }
+
+    func testInvalidCalendarTimestampsCannotFallThroughToANormalizedDay() {
+        XCTAssertThrowsError(try UsageLogParser.date("2026-02-30T12:00:00Z"))
+        XCTAssertThrowsError(try UsageLogParser.date("2026-02-28T12:00:00Zbad"))
+        XCTAssertThrowsError(try UsageLogParser.date("2026-02-28T12:00:00+05:61"))
+    }
 
     func testLargeMultiFileCodexDrainsRapidlyInOnePass() async throws {
         let root = try makeTempRoot("codex-bulk"); defer { try? FileManager.default.removeItem(at: root) }

@@ -8,7 +8,8 @@ extension UsageDatabase {
         let hasDetail = try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_speed'") > 0
         let hasRollup = try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_speed_rollups'") > 0
         let hasIndex = try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='usage_speed_time'") > 0
-        guard !(hasDetail && hasRollup && hasIndex) else { return }
+        let hasOwners = try scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_speed_membership'") > 0
+        guard !(hasDetail && hasRollup && hasIndex && hasOwners) else { return }
         try execute("BEGIN IMMEDIATE")
         do {
             if !hasDetail {
@@ -26,6 +27,18 @@ extension UsageDatabase {
                       PRIMARY KEY(source,day,model)) WITHOUT ROWID
                     """)
             }
+            // Existing rows have no proven owner until a verified reread. Never guess their origin.
+            try execute("""
+                CREATE TABLE IF NOT EXISTS usage_speed_membership(
+                    cursor TEXT NOT NULL, source TEXT NOT NULL, sample TEXT NOT NULL, generation TEXT NOT NULL,
+                    PRIMARY KEY(cursor, source, sample)) WITHOUT ROWID
+                """)
+            try execute("CREATE INDEX IF NOT EXISTS usage_speed_owner ON usage_speed_membership(source,sample)")
+            try execute("""
+                CREATE TRIGGER IF NOT EXISTS usage_speed_cleanup AFTER DELETE ON usage_speed BEGIN
+                    DELETE FROM usage_speed_membership WHERE source=OLD.source AND sample=OLD.id;
+                END
+                """)
             try execute("COMMIT")
         } catch { try? execute("ROLLBACK"); throw error }
     }

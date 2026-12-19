@@ -250,6 +250,7 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 	}
 	prober := &fakeAPIProber{}
 	eng := NewEngine(host, cx, prober)
+	t.Cleanup(eng.Stop)
 	eng.RefreshCodex(context.Background())
 
 	// 1. Reject adding URL without explicit user-provided name.
@@ -279,7 +280,7 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 		},
 	})
 	doc = eng.HandleAction(context.Background(), "provider.add", addPayload)
-	eng.Stop() // wait for background probes to finish
+	eng.wg.Wait() // wait for background probes to finish
 
 	if len(eng.state.Providers) != 1 {
 		t.Fatalf("expected 1 provider, got %d", len(eng.state.Providers))
@@ -327,7 +328,7 @@ func TestEngineRequiresUserNameAndSupportsMultipleEncryptedKeysPerURL(t *testing
 		},
 	})
 	_ = eng.HandleAction(context.Background(), "provider.addKeys", appendPayload)
-	eng.Stop()
+	eng.wg.Wait()
 	if len(eng.state.Providers[0].Credentials) != 4 {
 		t.Fatalf("expected 4 keys after appending unique key, got %d", len(eng.state.Providers[0].Credentials))
 	}
@@ -409,6 +410,7 @@ func TestEngineEditProviderRenameMergeSameURLAndSingleKeyDelete(t *testing.T) {
 	host := newFakeHost()
 	prober := &fakeAPIProber{}
 	eng := NewEngine(host, nil, prober)
+	t.Cleanup(eng.Stop)
 	eng.ApplyOptions(map[string]any{"enableCodex": false})
 
 	addOne, _ := json.Marshal(map[string]any{
@@ -419,7 +421,7 @@ func TestEngineEditProviderRenameMergeSameURLAndSingleKeyDelete(t *testing.T) {
 		},
 	})
 	_ = eng.HandleAction(context.Background(), "provider.add", addOne)
-	eng.Stop()
+	eng.wg.Wait()
 	if len(eng.state.Providers) != 1 {
 		t.Fatalf("expected 1 provider, got %d", len(eng.state.Providers))
 	}
@@ -434,7 +436,7 @@ func TestEngineEditProviderRenameMergeSameURLAndSingleKeyDelete(t *testing.T) {
 		},
 	})
 	_ = eng.HandleAction(context.Background(), "provider.add", addDupURL)
-	eng.Stop()
+	eng.wg.Wait()
 	if len(eng.state.Providers) != 1 || eng.state.Providers[0].Name != "个人主站" || len(eng.state.Providers[0].Credentials) != 2 {
 		t.Fatalf("expected merged pool under original user name, got %+v", eng.state.Providers)
 	}
@@ -895,6 +897,7 @@ func TestMenuBarAggregatesMultiKeyProviderAndCyclesByProvider(t *testing.T) {
 	host := newFakeHost()
 	eng := NewEngine(host, nil, nil)
 	eng.EnsureLoaded(context.Background())
+	defer eng.Stop()
 	sevenDay := 76.0
 	eng.mu.Lock()
 	eng.state.Codex = store.CodexSnapshot{
@@ -949,17 +952,25 @@ func TestMenuBarAggregatesMultiKeyProviderAndCyclesByProvider(t *testing.T) {
 			},
 		},
 	}
+	// EnsureLoaded publishes readiness before the initial menu push completes.
+	// Snapshot under the same lock as RenderMenuBar, including in tests.
+	targets := countSwitchableFocusTargets(eng.state, eng.options)
 	eng.mu.Unlock()
+	focus := func() store.FocusTarget {
+		eng.mu.RLock()
+		defer eng.mu.RUnlock()
+		return eng.state.Focus
+	}
 
 	// Switchable targets: Codex, WOYAO.PRO (1 summed target, NOT 3!), openkodo -> total 3!
-	if got := countSwitchableFocusTargets(eng.state, eng.options); got != 3 {
+	if got := targets; got != 3 {
 		t.Fatalf("expected 3 provider-level focus targets, got %d", got)
 	}
 
 	// Cycle 1: Codex -> WOYAO.PRO (must show summed $810.7, NOT Key 1's $31.97!)
 	_ = eng.HandleAction(context.Background(), "focus.next", nil)
-	if eng.state.Focus.Kind != "provider" || eng.state.Focus.ProviderID != "p-woyao" {
-		t.Fatalf("expected focus on p-woyao provider, got %+v", eng.state.Focus)
+	if current := focus(); current.Kind != "provider" || current.ProviderID != "p-woyao" {
+		t.Fatalf("expected focus on p-woyao provider, got %+v", current)
 	}
 	mb := eng.RenderMenuBar()
 	if mb.CompactText != "$810.7" {
@@ -977,8 +988,8 @@ func TestMenuBarAggregatesMultiKeyProviderAndCyclesByProvider(t *testing.T) {
 
 	// Cycle 2: WOYAO.PRO -> openkodo directly (never steps through Key 2 / Key 3!)
 	_ = eng.HandleAction(context.Background(), "focus.next", nil)
-	if eng.state.Focus.Kind != "provider" || eng.state.Focus.ProviderID != "p-kodo" {
-		t.Fatalf("expected focus.next to skip individual keys and move directly to p-kodo, got %+v", eng.state.Focus)
+	if current := focus(); current.Kind != "provider" || current.ProviderID != "p-kodo" {
+		t.Fatalf("expected focus.next to skip individual keys and move directly to p-kodo, got %+v", current)
 	}
 	mbKodo := eng.RenderMenuBar()
 	if mbKodo.CompactText != "52%" || mbKodo.GaugeFraction == nil || mbKodo.SecondaryGaugeFraction == nil {
@@ -987,8 +998,8 @@ func TestMenuBarAggregatesMultiKeyProviderAndCyclesByProvider(t *testing.T) {
 
 	// Cycle 3: openkodo -> back to Codex!
 	_ = eng.HandleAction(context.Background(), "focus.next", nil)
-	if eng.state.Focus.Kind != "codex" {
-		t.Fatalf("expected focus.next to wrap cleanly back to codex, got %+v", eng.state.Focus)
+	if current := focus(); current.Kind != "codex" {
+		t.Fatalf("expected focus.next to wrap cleanly back to codex, got %+v", current)
 	}
 
 	// Manage action selecting merged provider target OR any individual key focuses the summed provider.
@@ -999,15 +1010,18 @@ func TestMenuBarAggregatesMultiKeyProviderAndCyclesByProvider(t *testing.T) {
 		},
 	})
 	_ = eng.HandleAction(context.Background(), "subscription.manage", managePayload)
-	if eng.state.Focus.Kind != "provider" || eng.state.Focus.ProviderID != "p-woyao" {
-		t.Fatalf("expected provider:p-woyao focus to succeed, got %+v", eng.state.Focus)
+	if current := focus(); current.Kind != "provider" || current.ProviderID != "p-woyao" {
+		t.Fatalf("expected provider:p-woyao focus to succeed, got %+v", current)
 	}
 
 	// Legacy persisted credential-level focus is automatically normalized to provider sum on LoadState.
 	eng.mu.Lock()
 	eng.state.Focus = store.FocusTarget{Kind: "credential", ProviderID: "p-woyao", CredentialID: "c-w1"}
-	_ = store.SaveState(context.Background(), host, cloneState(eng.state))
+	state := cloneState(eng.state)
 	eng.mu.Unlock()
+	if err := store.SaveState(context.Background(), host, state); err != nil {
+		t.Fatal(err)
+	}
 	loaded, err := store.LoadState(context.Background(), host)
 	if err != nil {
 		t.Fatalf("LoadState failed: %v", err)
@@ -1390,5 +1404,28 @@ func TestCompactQuotaReadingsShareRawThresholds(t *testing.T) {
 				t.Errorf("value %v: got %q, want %q", value, got, fixture.label)
 			}
 		}
+	}
+}
+
+// Most rendering fixtures examine just the document. The wire contract tests
+// exercise DispatchAction directly, including rejection and transport status.
+func (e *Engine) HandleAction(ctx context.Context, actionID string, payload json.RawMessage) PageDocument {
+	doc, _ := e.DispatchAction(ctx, actionID, payload)
+	return doc
+}
+
+func TestRejectedActionPreservesBannerAndDoesNotEchoPayload(t *testing.T) {
+	for _, caps := range [][]string{nil, {"ui.metric.selection"}} {
+		e := NewEngine(newFakeHost(), nil, nil)
+		e.loadedFlag.Store(true)
+		e.ApplyHostCapabilities(caps)
+		message := &statusBanner{Title: "keep", Tone: "warning"}
+		e.setBanner(message)
+		for _, payload := range []json.RawMessage{nil, []byte(`["unexpected"]`)} {
+			if doc, err := e.DispatchAction(context.Background(), "audit.unsupported", payload); err != ErrInvalidAction || len(doc.Blocks) != 0 || e.banner != message {
+				t.Fatal("unknown action changed state or returned a success document")
+			}
+		}
+		e.Stop()
 	}
 }
