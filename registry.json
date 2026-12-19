@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-18T09:59:36Z",
+  "updatedAt": "2026-12-19T03:24:42Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
       "name": "AI 订阅",
       "nameEn": "AI Subscriptions",
-      "version": "1.15.3",
+      "version": "1.15.5",
       "minHostVersion": "2.2.0",
       "summary": "查看订阅额度和 API 余额",
       "summaryEn": "View subscription quotas and API balances",
@@ -16,9 +16,9 @@
         "com.aibro.plugin.api-quota"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.15.3/ai-subscriptions-1.15.3-darwin-arm64.tar.gz",
-      "sha256": "5c0795a52a4075521bd31d161b29a1b466323b5161d5804d649877bb39012390",
-      "sizeBytes": 8110226,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-subscriptions-v1.15.5/ai-subscriptions-1.15.5-darwin-arm64.tar.gz",
+      "sha256": "7d729e51d2d79e8a68487d874062ce670fd8f3445581dcc1cc705737ece161c0",
+      "sizeBytes": 8134022,
       "capabilities": [
         "quota.codex",
         "quota.api",
@@ -46,7 +46,8 @@
       "permissions": [
         {
           "kind": "local.codexRuntime",
-          "reason": "监测本机已登录 AI 工具额度（含 Codex、Factory、MiniMax、WorkBuddy、zCode 等）；在用户主动触发时只读扫描自定义 API，并经 Droid 凭证锁原子切换 ~/.factory/auth.v2.loginkeychain（绝不直接读取 macOS 钥匙串或落盘明文令牌）"
+          "reason": "读取已登录工具的订阅额度。点「从本机导入」才查找自定义 API 地址和 Key，选中后只添加对应项。切换 Factory 只改变查看对象，刷新 Droid 授权仅限同账号、同组织。",
+          "reasonEn": "Read quotas for signed-in tools. Import from Mac finds configured API URLs and keys only on request. Only selected entries are added. Choosing a Factory account changes only the view. Droid credentials refresh for the same account and organization."
         },
         {
           "kind": "system.keychainImport",
@@ -55,7 +56,8 @@
         },
         {
           "kind": "network.userConfiguredOrigins",
-          "reason": "向 Factory（api.factory.ai、api.eu.factory.ai、api.workos.com）、WorkBuddy（www.workbuddy.cn、copilot.tencent.com、www.workbuddy.ai）、zCode（api.z.ai、bigmodel.cn、zcode.z.ai）、支持的订阅服务和用户添加或主动扫描的远程 HTTPS API 查询额度与模型目录，不支持本机回环地址。"
+          "reason": "通过 HTTPS 从订阅服务及你添加的远程 API 查询额度和模型目录，按需刷新登录授权。",
+          "reasonEn": "Use HTTPS to retrieve usage limits and model lists from subscription services and remote APIs you add, and refresh sign-in credentials when needed."
         },
         {
           "kind": "secrets.pluginVault",
@@ -76,15 +78,15 @@
       "id": "com.aibro.plugin.local-usage",
       "name": "AI 用量",
       "nameEn": "AI Usage",
-      "version": "1.6.2",
+      "version": "1.6.4",
       "minHostVersion": "2.2.0",
       "summary": "查看本机 AI 工具和模型的用量",
       "summaryEn": "View local AI usage by tool and model",
       "icon": "chart.bar",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/local-usage-v1.6.2/local-usage-1.6.2-darwin-arm64.tar.gz",
-      "sha256": "3cf161bae8ce6853da50a9edfd747db4b673f55f9ce2c56fe0cc83b34350d5e3",
-      "sizeBytes": 1101678,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/local-usage-v1.6.4/local-usage-1.6.4-darwin-arm64.tar.gz",
+      "sha256": "f049b13f8d7d8da9244090e08d0ca8b59822af30cddfbc125936c85ab16e5e0a",
+      "sizeBytes": 1103428,
       "capabilities": [
         "local.usage",
         "ui.page",
@@ -106,7 +108,8 @@
       "permissions": [
         {
           "kind": "filesystem.localUsageLogs",
-          "reason": "只读增量扫描本机 30 个 AI 工具的用量日志元数据，不读取对话正文或项目源码。"
+          "reason": "只读统计本机 30 个来源的用量元数据，不读取对话正文或项目源码。",
+          "reasonEn": "Read usage metadata from 30 local sources without reading conversation content or project code."
         }
       ]
     },
@@ -114,15 +117,15 @@
       "id": "com.aibro.plugin.mac-monitor",
       "name": "AI 环境",
       "nameEn": "AI Environment",
-      "version": "2.7.1",
+      "version": "2.7.3",
       "minHostVersion": "1.1.0",
       "summary": "查看 Mac 负载、工具和储存空间",
       "summaryEn": "View Mac performance, tools and storage",
       "icon": "cpu",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.7.1/mac-monitor-2.7.1-darwin-arm64.tar.gz",
-      "sha256": "538c873db3329d891a808466ba960ef82ca0c4e82b54ff015a25d28105d16129",
-      "sizeBytes": 1172659,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/mac-monitor-v2.7.3/mac-monitor-2.7.3-darwin-arm64.tar.gz",
+      "sha256": "c27bb563cd411c41c3a8ac0dc2b1f88092f2c733f98d1de539e0911bb009b7e5",
+      "sizeBytes": 1196407,
       "capabilities": [
         "companion",
         "ui.page",
@@ -164,15 +167,15 @@
       "id": "com.aibro.plugin.ai-tasks",
       "name": "AI 任务",
       "nameEn": "AI Tasks",
-      "version": "1.5.0",
+      "version": "1.5.2",
       "minHostVersion": "1.3.1",
       "summary": "追踪本机 AI 任务进度",
       "summaryEn": "Track AI tasks on this Mac",
       "icon": "timer",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.5.0/ai-tasks-1.5.0-darwin-arm64.tar.gz",
-      "sha256": "8760404c7e4b16b1396596f5c67331ab20699c4b9e84b45b12c8a31412376079",
-      "sizeBytes": 243752,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/ai-tasks-v1.5.2/ai-tasks-1.5.2-darwin-arm64.tar.gz",
+      "sha256": "0fcbe0a20ee1ff7fb713aa03c4a0e3a800ac882918d1ad13dd2394dd0d456f43",
+      "sizeBytes": 247945,
       "capabilities": [
         "companion",
         "ui.page",
@@ -202,7 +205,7 @@
       "id": "com.aibro.plugin.attendance",
       "name": "工作助手",
       "nameEn": "Work Assistant",
-      "version": "2.7.1",
+      "version": "2.7.3",
       "minHostVersion": "3.4.0",
       "summary": "查看今日工时、亮屏和敲击，打卡与补卡",
       "summaryEn": "See today’s hours, screen time and keystrokes, clock in and fill missed days",
@@ -211,9 +214,9 @@
         "com.aibro.plugin.wifi-schedule"
       ],
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v2.7.1/attendance-2.7.1-darwin-arm64.tar.gz",
-      "sha256": "6ac21612a89cf69b1a432d5be6cff838f544c6db447b23f6fc0d7eb8d375c4e2",
-      "sizeBytes": 661874,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/attendance-v2.7.3/attendance-2.7.3-darwin-arm64.tar.gz",
+      "sha256": "13907d0fab0edada4ba04164cae39d2f3768a8883c06ab6214a335e6d75556f0",
+      "sizeBytes": 679345,
       "capabilities": [
         "plugin.removalProtection",
         "companion",
@@ -262,15 +265,15 @@
       "id": "com.aibro.plugin.market-trends",
       "name": "投资趋势",
       "nameEn": "Market Trends",
-      "version": "1.3.0",
+      "version": "1.3.2",
       "minHostVersion": "3.4.0",
       "summary": "查看自选行情和走势",
       "summaryEn": "Follow quotes and trends for your watchlist",
       "icon": "chart.line.uptrend.xyaxis",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/market-trends-v1.3.0/market-trends-1.3.0-darwin-arm64.tar.gz",
-      "sha256": "ec5f2c1ff621eb4b30a20333bbbf7ee63ff47921eea7ed214fa5f5d19647b531",
-      "sizeBytes": 237813,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/market-trends-v1.3.2/market-trends-1.3.2-darwin-arm64.tar.gz",
+      "sha256": "b3eea25ca333a02ba02e14fc3ca2d055a877c7bcbb49e3e90e63f2a9a686b616",
+      "sizeBytes": 241085,
       "capabilities": [
         "companion",
         "ui.page",
@@ -302,15 +305,15 @@
       "id": "com.aibro.plugin.custom-triggers",
       "name": "自定义触发",
       "nameEn": "Custom Triggers",
-      "version": "1.4.1",
+      "version": "1.4.3",
       "minHostVersion": "3.4.0",
       "summary": "手动或定时运行常用操作",
       "summaryEn": "Run local actions manually or on a schedule",
       "icon": "bolt",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/custom-triggers-v1.4.1/custom-triggers-1.4.1-darwin-arm64.tar.gz",
-      "sha256": "bb180e12fd304aa5a93778afb427b205d71b1aafa30103df0060f19997ee9416",
-      "sizeBytes": 390482,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/custom-triggers-v1.4.3/custom-triggers-1.4.3-darwin-arm64.tar.gz",
+      "sha256": "4d15cbf440285b25af71917bbeb87d1175a643848376774c753f68dfea70bcb7",
+      "sizeBytes": 393017,
       "capabilities": [
         "plugin.removalProtection",
         "companion",
@@ -335,7 +338,8 @@
       "permissions": [
         {
           "kind": "process.userScripts",
-          "reason": "仅在手动触发或命中已配置的定时/唤醒/启动/文件变更条件时执行你主动添加的脚本、.app 应用、命令、网址或快捷指令，不修改或删除原文件。"
+          "reason": "按你设置的条件或手动运行指定操作。移除触发记录会保留原文件。运行脚本或命令可能更改文件。",
+          "reasonEn": "Run the actions you choose, manually or when your conditions are met. Removing a trigger keeps the original file. Running scripts or commands may change files."
         },
         {
           "kind": "host.notifications",

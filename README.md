@@ -14,9 +14,28 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。七
 
 ## 官方插件列表
 
-### 已发布目录 · AI Bro 3.4.3
+### AI Bro 3.4.5 配套版本
 
-AI Bro 在后台检查应用更新，也可[下载已发布的应用](https://github.com/LeeOhho/AIBro-releases/releases/latest)。已安装的插件有新版时，请在「插件管理」点「更新」。下表列出[已发布目录](registry.json)的八个插件，ID 前缀为 `com.aibro.plugin.`。开发中的版本以各自清单为准。
+AI Bro 会在后台检查更新。也可以[下载 AI Bro 3.4.5](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.5)。已安装的插件有新版时，在「插件管理」点「更新」。
+
+[官方目录](registry.json)包含以下八个插件，ID 前缀为 `com.aibro.plugin.`。本次更新七个原生插件，谷歌翻译继续使用 1.6.0。
+
+| 插件 | ID 后缀 | 版本 | 最低基座版本 | 功能与改进 |
+| --- | --- | --- | --- | --- |
+| AI 用量 | `local-usage` | [1.6.4](https://github.com/LeeOhho/AIBro-plugins/releases/tag/local-usage-v1.6.4) | 2.2.0 | 按工具列出模型。改进写入中、改写和共享记录的去重与统计 |
+| AI 订阅 | `ai-subscriptions` | [1.15.5](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-subscriptions-v1.15.5) | 2.2.0 | 从本机导入服务。切换账户后显示该账户的额度，订阅与余额分开显示 |
+| AI 环境 | `mac-monitor` | [2.7.3](https://github.com/LeeOhho/AIBro-plugins/releases/tag/mac-monitor-v2.7.3) | 1.1.0 | 查看高占用应用。更新软件、卸载模型后核对结果，清理前复查文件 |
+| AI 任务 | `ai-tasks` | [1.5.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-tasks-v1.5.2) | 1.3.1 | 按状态查看任务。修复任务重启后进度跳变和已结束任务再次出现的问题 |
+| 工作助手 | `attendance` | [2.7.3](https://github.com/LeeOhho/AIBro-plugins/releases/tag/attendance-v2.7.3) | 3.4.0 | 查看今日考勤、敲击和亮屏。补卡可撤销，保存失败时保留原记录，定时切换 Wi-Fi 后核对状态 |
+| 投资趋势 | `market-trends` | [1.3.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.3.2) | 3.4.0 | 查看分时、5 日和 30 日走势。修复旧报价覆盖新数据、移除后标的再次出现的问题 |
+| 谷歌翻译 | `google-translate` | [1.6.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.6.0) | 3.4.0 | 选择方向，点击发送后才访问目标网页 |
+| 自定义触发 | `custom-triggers` | [1.4.3](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.4.3) | 3.4.0 | 查看最近一次触发的时间和结果。避免重复执行，显示前过滤敏感输出 |
+
+## 历史版本
+
+### AI Bro 3.4.3 配套版本
+
+[AI Bro 3.4.3 更新说明](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.4.3)
 
 | 插件 | ID 后缀 | 版本 | 最低基座版本 | 菜单栏功能 |
 | --- | --- | --- | --- | --- |
@@ -28,10 +47,6 @@ AI Bro 在后台检查应用更新，也可[下载已发布的应用](https://gi
 | 投资趋势 | `market-trends` | [1.3.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.3.0) | 3.4.0 | 查看分时、5 日和 30 日走势 |
 | 谷歌翻译 | `google-translate` | [1.6.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.6.0) | 3.4.0 | 选择方向，点击发送后才访问目标网页 |
 | 自定义触发 | `custom-triggers` | [1.4.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.4.1) | 3.4.0 | 查看今天最近一次触发的时间和结果 |
-
-旧基座根据能力回退显示。下面的历史说明只适用于对应版本。
-
-## 历史版本
 
 ### AI Bro 3.4.0 配套版本
 
