@@ -294,7 +294,15 @@ func main() {
 					rpcClient.SendResponse(reqID, nil, &hostrpc.RPCError{Code: -32602, Message: "invalid page.action params"})
 					return
 				}
-				doc := engine.HandleAction(ctx, p.ActionID, p.Payload)
+				doc, err := engine.DispatchAction(ctx, p.ActionID, p.Payload)
+				if err != nil {
+					code := -32000
+					if err == service.ErrInvalidAction {
+						code = -32602
+					}
+					rpcClient.SendResponse(reqID, nil, &hostrpc.RPCError{Code: code, Message: err.Error()})
+					return
+				}
 				rpcClient.SendResponse(reqID, doc, nil)
 			})
 

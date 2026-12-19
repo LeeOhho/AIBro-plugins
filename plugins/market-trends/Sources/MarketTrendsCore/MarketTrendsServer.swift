@@ -102,10 +102,12 @@ public final class MarketTrendsServer: @unchecked Sendable {
         if let previous = lastSnapshotAttemptAt, now < previous { return false }
         lastSnapshotAttemptAt = now
         let previous = missedQuotes
-        let quotes = update.quotes.filter { $0.value.price.isFinite && $0.value.price > 0 }
-        missedQuotes = Set(requested.map(\.id)).subtracting(quotes.keys)
-        guard !quotes.isEmpty else { return previous != missedQuotes }
-        store.updateQuotes(quotes, now:now)
+        guard !isShuttingDown else { return false }
+        let active = Set(store.allTrackedInstruments.map(\.id))
+        let ids = Set(CoreInstruments.quoteBatch(requested.filter { active.contains($0.id) }).map(\.id))
+        let accepted = store.updateQuotes(update.quotes.filter { ids.contains($0.key) }, now: now)
+        missedQuotes = ids.subtracting(accepted)
+        guard !accepted.isEmpty else { return previous != missedQuotes }
         sourceLabel = update.primarySourceLabel
         lastSnapshotSyncAt = now
         return true
@@ -138,10 +140,12 @@ public final class MarketTrendsServer: @unchecked Sendable {
         let collected = collector.snapshot()
         if !collected.isEmpty {
             stateLock.withLock {
+                guard !isShuttingDown else { return }
+                var updated = false
                 for series in collected {
-                    store.updateTrend(series, now: now)
+                    if store.updateTrend(series, now: now) { updated = true }
                 }
-                lastTrendSyncAtByRange[range] = now
+                if updated { lastTrendSyncAtByRange[range] = now }
             }
         }
     }
@@ -261,7 +265,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "page.action":
-            defer { updateHostInterval(now: now) }
+            guard requestID != nil else { return }
             handlePageAction(requestID: requestID, params: params, now: now)
 
         case "plugin.shutdown":
@@ -275,7 +279,13 @@ public final class MarketTrendsServer: @unchecked Sendable {
     }
 
     private func handlePageAction(requestID: Any?, params: [String: Any], now: Date) {
-        stateLock.withLock { lastUIRequestAt = now }
+        var accepted = true
+        defer {
+            if accepted {
+                stateLock.withLock { lastUIRequestAt = now }
+                updateHostInterval(now: now)
+            }
+        }
         let actionID = params["actionId"] as? String ?? ""
         let payload = params["payload"] as? [String: Any] ?? [:]
 
@@ -360,14 +370,15 @@ public final class MarketTrendsServer: @unchecked Sendable {
             case "set-range-30d": targetRange = .thirtyDay
             default: targetRange = .intraday
             }
-            let needsTrendFetch: Bool = stateLock.withLock {
-                store.setRange(targetRange)
+            let needsTrendFetch: Bool? = stateLock.withLock {
+                guard store.setRange(targetRange) else { return nil }
                 banner = nil
                 let hasAll = store.allTrackedInstruments.filter(\.isCore).allSatisfy {
                     store.trend(for: $0.id, range: targetRange) != nil
                 }
                 return !hasAll
             }
+            guard let needsTrendFetch else { return rejectChange(requestID) }
             if needsTrendFetch {
                 fetchQueue.async { [weak self] in
                     guard let self else { return }
@@ -381,11 +392,13 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
         case "set-gold-xau", "set-gold-au9999":
             let mode: GoldQuoteMode = actionID == "set-gold-xau" ? .xau : .au9999
-            stateLock.withLock {
-                store.setGoldMode(mode)
+            let changed = stateLock.withLock {
+                guard store.setGoldMode(mode) else { return false }
                 selectedMarketID = mode.instrumentID
                 banner = nil
+                return true
             }
+            guard changed else { return rejectChange(requestID) }
             pushUpdates(now: now, target: "popover")
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
@@ -412,16 +425,15 @@ public final class MarketTrendsServer: @unchecked Sendable {
                     banner = nil
                     return store.addWatchlist(resolved.instrument, quote: resolved.quote)
                 }
-                if added {
-                    sendLog(
-                        level: "info",
-                        message: loc.t(
-                            "已添加自选：\(resolved.instrument.displayName(locale: loc)) (\(resolved.instrument.symbol))",
-                            "Added watchlist: \(resolved.instrument.displayName(locale: loc)) (\(resolved.instrument.symbol))"
-                        )
+                guard added else { return rejectChange(requestID) }
+                sendLog(
+                    level: "info",
+                    message: loc.t(
+                        "已添加自选：\(resolved.instrument.displayName(locale: loc)) (\(resolved.instrument.symbol))",
+                        "Added watchlist: \(resolved.instrument.displayName(locale: loc)) (\(resolved.instrument.symbol))"
                     )
-                    pushUpdates(now: now, target: "popover")
-                }
+                )
+                pushUpdates(now: now, target: "popover")
             } else {
                 stateLock.withLock {
                     banner = MarketStatusBanner(
@@ -449,23 +461,22 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 let shouldRemove = boolValue(values["remove"])
                 let loc = stateLock.withLock { locale }
 
-                stateLock.withLock {
+                let changed = stateLock.withLock {
                     banner = nil
-                    if shouldRemove {
-                        _ = store.removeWatchlist(id: instID)
-                    } else if shouldPin {
-                        store.setPinnedSymbolOverride(instID)
-                    } else if store.state.pinnedSymbolOverride == instID {
-                        store.setPinnedSymbolOverride(nil)
-                    }
+                    if shouldRemove { return store.removeWatchlist(id: instID) }
+                    if shouldPin { return store.setPinnedSymbolOverride(instID) }
+                    if store.state.pinnedSymbolOverride == instID { return store.setPinnedSymbolOverride(nil) }
+                    return true
                 }
+                guard changed else { return rejectChange(requestID) }
                 if shouldRemove {
                     sendLog(level: "info", message: loc.t("已移除自选：\(instID)", "Removed watchlist: \(instID)"))
                 }
                 pushUpdates(now: now, target: "popover")
                 sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
-            } else {
-                sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+            } else if let requestID {
+                accepted = false
+                sendError(id: requestID, code: -32602, message: "Invalid action")
             }
         }
     }
@@ -575,8 +586,8 @@ public final class MarketTrendsServer: @unchecked Sendable {
                         currentQuote: quotesSnapshot[inst.id],
                         now: now
                     ) {
-                        self.stateLock.withLock { self.store.updateTrend(series, now: now) }
-                        fetchedAny = true
+                        let saved = self.stateLock.withLock { !self.isShuttingDown && self.store.updateTrend(series, now: now) }
+                        fetchedAny = fetchedAny || saved
                     }
                     // Gentle 100ms stagger between background trend calls to remain polite to public endpoints.
                     Thread.sleep(forTimeInterval: 0.10)
@@ -628,7 +639,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 for: item, range: range, currentQuote: quote, now: now) else { return }
             let show = self.stateLock.withLock {
                 guard !self.isShuttingDown, self.store.state.visibleCharts.contains(where: { $0.id == item.id }) else { return false }
-                self.store.updateTrend(series, now: now)
+                guard self.store.updateTrend(series, now: now) else { return false }
                 return (self.selectedMarketID ?? self.store.state.visibleCharts.first?.id) == item.id && self.store.state.selectedRange == range
             }
             if show { self.pushUpdates(now: .now, target: "all") }
@@ -694,6 +705,12 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private func sendResponse(id: Any?, result: Any) {
         guard let id else { return }
         writeLine(["jsonrpc": "2.0", "id": id, "result": result])
+    }
+
+    private func rejectChange(_ id: Any?) {
+        guard let id else { return }
+        let message = stateLock.withLock { locale.t("更改未保存，请重试。", "Changes not saved. Try again.") }
+        sendError(id: id, code: -32000, message: message)
     }
 
     private func sendError(id: Any, code: Int, message: String) {

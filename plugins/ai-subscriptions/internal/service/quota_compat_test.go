@@ -161,7 +161,8 @@ func TestOnlyRealBalancesGetBalanceRows(t *testing.T) {
 	for _, mini := range []bool{true, false} {
 		page := tabHost.simpleServices(st, DefaultOptions(), renderActivity{}, "relay", nil, mini, false, time.Now())
 		text := string(mustJSON(t, page))
-		if strings.Contains(text, "余额与积分") || strings.Contains(text, "已用 tok") || strings.Contains(text, "暂不可用") || strings.Contains(text, "Relay") == mini || strings.Contains(text, "service.remove") == mini {
+		if strings.Contains(text, "余额与积分") || strings.Contains(text, "已用 tok") || strings.Contains(text, "暂不可用") || !strings.Contains(text, "Relay") || strings.Contains(text, "no-accounts") || strings.Contains(text, "service.remove") == mini ||
+			(mini && (strings.Contains(text, "service.toggle") || strings.Contains(text, "value") || strings.Contains(text, "balances-"))) {
 			t.Fatalf("wrong no-balance projection: %s", text)
 		}
 	}

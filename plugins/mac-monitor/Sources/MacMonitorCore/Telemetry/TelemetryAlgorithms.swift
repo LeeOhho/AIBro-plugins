@@ -828,18 +828,27 @@ public enum TelemetryAlgorithms {
 
     /// Parses JSON response from Ollama's local loopback `GET http://127.0.0.1:11434/api/ps`.
     public static func parseOllamaPSResponse(_ data: Data) -> [LocalAIModelSnapshot] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let models = root["models"] as? [[String: Any]] else {
-            return []
+        verifiedOllamaModels(data) ?? []
+    }
+
+    // A missing list cannot confirm that the requested model stopped.
+    static func verifiedOllamaModels(_ data: Data?) -> [LocalAIModelSnapshot]? {
+        guard let data, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["error"] == nil, let models = root["models"] as? [[String: Any]] else { return nil }
+        func bytes(_ raw: Any?) -> UInt64 {
+            guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                  let value = UInt64(exactly: n) else { return 0 }
+            return value
         }
         var out: [LocalAIModelSnapshot] = []
         out.reserveCapacity(models.count)
         for item in models {
-            guard let rawName = (item["name"] as? String) ?? (item["model"] as? String) else { continue }
+            guard let rawName = (item["name"] as? String) ?? (item["model"] as? String) else { return nil }
             let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { continue }
-            let size = (item["size"] as? NSNumber)?.uint64Value ?? 0
-            let vram = (item["size_vram"] as? NSNumber)?.uint64Value ?? 0
+            guard !name.isEmpty, name.utf8.count <= 512, !name.hasPrefix("-"),
+                  name.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            let size = bytes(item["size"])
+            let vram = bytes(item["size_vram"])
             out.append(LocalAIModelSnapshot(name: name, sizeBytes: size, vramBytes: vram))
         }
         return out.sorted { lhs, rhs in

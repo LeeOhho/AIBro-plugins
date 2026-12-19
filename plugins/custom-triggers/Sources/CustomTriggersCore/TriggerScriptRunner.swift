@@ -55,8 +55,8 @@ public struct ScriptExecutionResult: Equatable, Sendable {
         self.outcome = outcome
         self.exitCode = exitCode
         self.durationSeconds = durationSeconds
-        self.outputSummary = outputSummary
-        self.outputDetail = outputDetail
+        self.outputSummary = outputSummary.flatMap { TriggerOutputSanitizer.summarize($0) }
+        self.outputDetail = outputDetail.flatMap { TriggerOutputSanitizer.cleanTail($0) }
     }
 }
 

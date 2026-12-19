@@ -100,80 +100,53 @@ public enum BoundedCommandRunner {
         }
         proc.environment = env
 
-        do {
-            try proc.run()
-        } catch {
-            return nil
-        }
-
-        if let cancellation {
-            if !cancellation.register(proc) {
-                if proc.isRunning { proc.terminate() }
-                return nil
-            }
-        }
-        defer { cancellation?.unregister(proc) }
-
-        let lock = NSLock()
-        var timedOut = false
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + max(0.2, timeoutSeconds))
-        timer.setEventHandler {
-            lock.withLock { timedOut = true }
+        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else { return nil }
+        let deadline = DispatchTime.now() + timeoutSeconds
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
+        do { try proc.run() } catch { return nil }
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe?.fileHandleForWriting.close()
+        defer {
+            cancellation?.unregister(proc)
             if proc.isRunning {
                 proc.terminate()
-                let pid = proc.processIdentifier
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
-                    if proc.isRunning {
-                        _ = Darwin.kill(pid, SIGKILL)
-                    }
+                if exited.wait(timeout: .now() + 0.25) == .timedOut, proc.isRunning {
+                    _ = Darwin.kill(proc.processIdentifier, SIGKILL)
                 }
             }
         }
-        timer.resume()
+        guard cancellation?.register(proc) != false else { return nil }
 
-        // Drain stderr concurrently when captured so neither pipe buffer can block the child process.
-        final class DataBox: @unchecked Sendable { var data = Data() }
-        let errBox = DataBox()
-        let errGroup = DispatchGroup()
-        if let errPipe {
-            errGroup.enter()
-            DispatchQueue.global(qos: .utility).async {
-                defer { errGroup.leave() }
-                let handle = errPipe.fileHandleForReading
-                var buf = Data()
-                while true {
-                    let chunk = handle.availableData
-                    if chunk.isEmpty { break }
-                    if buf.count < maxStderrBytes {
-                        buf.append(chunk.prefix(maxStderrBytes - buf.count))
-                    }
-                }
-                errBox.data = buf
+        // A grandchild can keep either writer open after its parent exits. Apply the
+        // deadline to both streams and process exit, including cancellation.
+        var streams = [outPipe.fileHandleForReading]
+        if let errPipe { streams.append(errPipe.fileHandleForReading) }
+        defer { for stream in streams { try? stream.close() } }
+        var descriptors = streams.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        var data = [Data(), Data()]
+        let limits = [maxOutputBytes, maxStderrBytes]
+        var bytes = [UInt8](repeating: 0, count: 32_768)
+        let timeout = CommandResult(exitCode: -1, stdout: Data(), stderr: Data(), timedOut: true)
+        while descriptors.contains(where: { $0.fd >= 0 }) {
+            guard cancellation?.isCancelled != true else { return nil }
+            let now = DispatchTime.now()
+            guard now < deadline else { return timeout }
+            let ms = Int32(min(100, (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1))
+            let count = nfds_t(descriptors.count)
+            let ready = poll(&descriptors, count, ms)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0 else { return nil }
+            for i in descriptors.indices where descriptors[i].revents != 0 {
+                let n = Darwin.read(descriptors[i].fd, &bytes, bytes.count)
+                if n < 0, errno == EINTR { continue }
+                guard n >= 0, n <= limits[i] - data[i].count else { return nil }
+                if n == 0 { descriptors[i].fd = -1 } else { data[i].append(contentsOf: bytes.prefix(n)) }
             }
         }
-
-        let readHandle = outPipe.fileHandleForReading
-        var buffer = Data()
-        while true {
-            let chunk = readHandle.availableData
-            if chunk.isEmpty { break }
-            if buffer.count < maxOutputBytes {
-                let remaining = maxOutputBytes - buffer.count
-                buffer.append(chunk.prefix(remaining))
-            }
-        }
-        proc.waitUntilExit()
-        timer.cancel()
-        errGroup.wait()
-
-        let didTimeout = lock.withLock { timedOut }
-        return CommandResult(
-            exitCode: proc.terminationStatus,
-            stdout: buffer,
-            stderr: errBox.data,
-            timedOut: didTimeout
-        )
+        guard exited.wait(timeout: deadline) == .success else { return timeout }
+        guard cancellation?.isCancelled != true else { return nil }
+        return CommandResult(exitCode: proc.terminationStatus, stdout: data[0], stderr: data[1], timedOut: false)
     }
 
     public static func run(

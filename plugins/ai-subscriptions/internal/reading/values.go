@@ -11,6 +11,7 @@ import (
 	"time"
 )
 
+var decimal = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
 var grouped = regexp.MustCompile("^[+-]?[0-9]{1,3}(,[0-9]{3})+(\\.[0-9]+)?$")
 
 func Number(raw any) (float64, bool) {
@@ -23,6 +24,9 @@ func Number(raw any) (float64, bool) {
 	case int64:
 		n = float64(v)
 	case json.Number:
+		if !decimal.MatchString(v.String()) {
+			return 0, false
+		}
 		f, err := v.Float64()
 		if err != nil {
 			return 0, false
@@ -35,6 +39,9 @@ func Number(raw any) (float64, bool) {
 				return 0, false
 			}
 			v = strings.ReplaceAll(v, ",", "")
+		}
+		if !decimal.MatchString(v) {
+			return 0, false
 		}
 		f, err := strconv.ParseFloat(v, 64)
 		if err != nil {
@@ -139,4 +146,37 @@ func Reset(row map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// ErrorEnvelope rejects failed replies even when a provider also fills in
+// quota or catalog fields. Some services use a boolean or a text success code.
+func ErrorEnvelope(row map[string]any) bool {
+	if v := row["error"]; v != nil && v != false && v != "" {
+		return true
+	}
+	for _, field := range []string{"success", "ok", "isValid", "is_valid", "code"} {
+		if row[field] == false {
+			return true
+		}
+	}
+	if code, ok := Number(row["code"]); ok {
+		if code >= 400 || code < 0 {
+			return true
+		}
+	} else if code, ok := row["code"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(code)) {
+		case "", "ok", "success":
+		default:
+			return true
+		}
+	}
+	for _, field := range []string{"status", "state"} {
+		if status, ok := row[field].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(status)) {
+			case "error", "failed", "failure", "unauthorized", "forbidden", "denied":
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -26,6 +26,10 @@ extension UsageMonitor {
         cursor.offset += UInt64(consumed)
         let finished = cursor.offset == data.count
         if finished { cursor.offset = 0; cursor.signature = fingerprint }
+        try Task.checkCancellation()
+        guard try fingerprint == usageFingerprint(file) else {
+            return UsageReadBatch(pending: true)
+        }
         try database.commit(decoded.records, cursor: cursor, id: key, replace: true, activities: decoded.activities, speed: decoded.speed,
                             sweep: finished && !cursor.incomplete)
         return UsageReadBatch(bytes: data.count, incomplete: cursor.incomplete || !finished,

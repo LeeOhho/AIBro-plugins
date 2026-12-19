@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.mac-monitor",
   "name": "AI 环境",
   "nameEn": "AI Environment",
-  "version": "2.7.1",
+  "version": "2.7.3",
   "minHostVersion": "1.1.0",
   "category": "系统信息",
   "categoryEn": "System metrics",

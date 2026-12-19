@@ -10,6 +10,8 @@ set -euo pipefail
 #   4. Mandatory online verification: re-download live GitHub Release asset, verify HTTP 200 + SHA-256 + size + tar + codesign
 #   5. Atomic isolated git-worktree merge of ONLY this plugin's entry into origin/main's registry.json & push (with rebase-free retry)
 #
+#   6. Read the exact merged plugin entry from the anonymous client-facing index before success
+#
 # registry.json is NEVER touched before the live GitHub Release asset passes full SHA-256 verification.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -157,8 +159,8 @@ PKG_VERSION="$(read_manifest_field version)"
 MIN_HOST_VERSION="$(read_manifest_field minHostVersion)"
 
 RELEASE_TAG="${CUSTOM_TAG:-${SLUG}-v${PKG_VERSION}}"
-if [[ "${RELEASE_TAG}" == *"/"* ]]; then
-  echo "error: release tag '${RELEASE_TAG}' must not contain '/'" >&2
+if [[ ! "${RELEASE_TAG}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+  echo "error: invalid release tag" >&2
   exit 1
 fi
 
@@ -188,14 +190,15 @@ trap cleanup EXIT
 
 echo "==> Preparing release: ${SLUG} (${PLUGIN_ID}) v${PKG_VERSION} -> tag ${RELEASE_TAG}"
 
-# Guardrail 1: ensure plugin source directory has no uncommitted changes (except warn in --dry-run)
-DIRTY_PLUGIN="$(git -C "${ROOT}" status --porcelain -- "plugins/${SLUG}")"
+# Bind the tested plugin, build scripts and pinned contract to the tag together.
+inputs=("plugins/${SLUG}" scripts contracts AGENTS.md)
+DIRTY_PLUGIN="$(git -C "${ROOT}" status --porcelain -- "${inputs[@]}")"
 if [[ -n "${DIRTY_PLUGIN}" ]]; then
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "[warn] plugins/${SLUG} has uncommitted changes (would block real publish):" >&2
+    echo "[warn] release inputs have uncommitted changes (would block real publish):" >&2
     echo "${DIRTY_PLUGIN}" >&2
   else
-    echo "error: plugins/${SLUG} has uncommitted changes; commit and push plugin source before publishing:" >&2
+    echo "error: release inputs have uncommitted changes; commit and push plugin source before publishing:" >&2
     echo "${DIRTY_PLUGIN}" >&2
     exit 1
   fi
@@ -226,10 +229,10 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
       exit 1
     fi
 
-    # Ensure origin/main has not moved ahead on THIS same plugin (changes to other plugins are fine!)
-    if ! git -C "${ROOT}" diff --quiet "${HEAD_SHA}" origin/main -- "plugins/${SLUG}"; then
-      echo "error: origin/main contains newer commits in plugins/${SLUG} than your local HEAD (${HEAD_SHA:0:8})." >&2
-      echo "Pull the latest changes for plugins/${SLUG} before publishing." >&2
+    # Changes to other plugins alone must not prevent a release.
+    if ! git -C "${ROOT}" diff --quiet "${HEAD_SHA}" origin/main -- "${inputs[@]}"; then
+      echo "error: origin/main contains newer release inputs than your local HEAD (${HEAD_SHA:0:8})." >&2
+      echo "Pull the latest changes for this plugin and the shared build tools before publishing." >&2
       exit 1
     fi
 
@@ -295,8 +298,13 @@ if [[ "${SYNC_REGISTRY_ONLY}" -eq 0 ]]; then
   SHA_VALUE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["sha256"])' "${ENTRY_JSON}")"
   SIZE_VALUE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["sizeBytes"])' "${ENTRY_JSON}")"
 
+  if [[ "$(git -C "${ROOT}" rev-parse HEAD)" != "${HEAD_SHA}" ]] ||
+      [[ -n "$(git -C "${ROOT}" status --porcelain -- "${inputs[@]}" registry.json)" ]]; then
+    echo "error: release inputs changed after preflight" >&2
+    exit 1
+  fi
   echo "==> Creating and pushing immutable Git tag ${RELEASE_TAG}"
-  git -C "${ROOT}" tag -a "${RELEASE_TAG}" -m "Release ${SLUG} v${PKG_VERSION}" HEAD
+  git -C "${ROOT}" tag -a "${RELEASE_TAG}" -m "Release ${SLUG} v${PKG_VERSION}" "${HEAD_SHA}"
   git -C "${ROOT}" push origin "refs/tags/${RELEASE_TAG}"
 
   NOTES_TMP="$(mktemp "${TMPDIR:-/tmp}/aibro-release-notes.XXXXXX")"
@@ -377,6 +385,11 @@ if [[ "${PUSHED}" -ne 1 ]]; then
   echo "The GitHub Release '${RELEASE_TAG}' is already live; re-run with --sync-registry-only to finish syncing registry.json." >&2
   exit 1
 fi
+
+# Read through the uncredentialed client path even on an already-merged recovery.
+python3 -B "${REGISTRY_TOOL}" verify-public-entry \
+  --registry "${WORKTREE_DIR}/registry.json" --id "${PLUGIN_ID}" \
+  --owner "${REPO_OWNER}" --repo "${REPO_NAME}"
 
 # Clean up worktree immediately before optional local fast-forward
 git -C "${ROOT}" worktree remove --force "${WORKTREE_DIR}" >/dev/null 2>&1 || true

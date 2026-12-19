@@ -289,18 +289,23 @@ func (r *Reader) readTransaction(ctx context.Context, comp *component, expectedF
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Wait may run while the last reply is still buffered. Own the pipe
+	// explicitly so Wait cannot discard an unread reply on process exit.
+	stdout, childOutput, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		return nil, err
 	}
 
+	cmd.Stdout = childOutput
 	if err := cmd.Start(); err != nil {
+		_ = childOutput.Close()
 		_ = stdin.Close()
 		_ = stdout.Close()
 		return nil, err
 	}
 
+	_ = childOutput.Close()
 	waitDone := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
@@ -459,7 +464,10 @@ func sendJSONLine(w io.Writer, value map[string]any) error {
 		return errOutputLimit
 	}
 	data = append(data, '\n')
-	_, err = w.Write(data)
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -474,13 +482,15 @@ type boundedLineReader struct {
 }
 
 func newBoundedLineReader(r io.Reader) *boundedLineReader {
-	ch := make(chan lineResult, 16)
+	// Never leave a sender blocked after a reply, timeout or cancellation.
+	// Both total bytes and the number of messages have hard bounds.
+	ch := make(chan lineResult, maxMessages)
 	go func() {
 		defer close(ch)
 		br := bufio.NewReaderSize(r, 16*1024)
 		totalBytes := 0
 		var lineBuf bytes.Buffer
-		for {
+		for sent := 0; sent < maxMessages; {
 			fragment, isPrefix, err := br.ReadLine()
 			if len(fragment) > 0 {
 				totalBytes += len(fragment)
@@ -513,6 +523,7 @@ func newBoundedLineReader(r io.Reader) *boundedLineReader {
 				return
 			}
 			ch <- lineResult{line: out}
+			sent++
 		}
 	}()
 	return &boundedLineReader{lines: ch}
@@ -542,6 +553,9 @@ func (r *boundedLineReader) readMessage(ctx context.Context, expectedID string) 
 		dec := json.NewDecoder(bytes.NewReader(res.line))
 		dec.UseNumber()
 		var value map[string]any
+		if !json.Valid(res.line) {
+			continue
+		}
 		if err := dec.Decode(&value); err != nil {
 			continue
 		}

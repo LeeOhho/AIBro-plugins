@@ -2,6 +2,8 @@ import Foundation
 import Testing
 @testable import AttendanceCore
 
+private typealias Wire = [String: Any]
+
 private final class StubScreenProbe: ScreenStateProbing, @unchecked Sendable {
     private let lock = NSLock()
     private var value: Bool
@@ -748,7 +750,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.7.1")
+        #expect(manifest["version"] as? String == "2.7.3")
         #expect(manifest["version"] as? String == AttendancePresenter.pluginVersion)
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
@@ -1006,7 +1008,6 @@ struct AttendanceCoreTests {
     @Test("All three fill actions use the visible month, need no confirmation and disappear until undone",
           arguments: [AttendanceLocale.zhHans, .en])
     func directFillActions(_ locale: AttendanceLocale) throws {
-        typealias Wire = [String: Any]
         let cal = makeShanghaiCalendar()
         let now = makeDate(2026, 12, 10, 17, 0, cal: cal)
         let spans = [(11, 30), (12, 1), (12, 2), (12, 3)].map { month, day in
@@ -2601,6 +2602,143 @@ struct AttendanceCoreTests {
 
     // MARK: - Work Assistant v2.0.0 Fused Suite (Legacy Migration, Shared Workdays & Wi-Fi Scope, Scheduler Runtime, Visual Budget)
 
+    @Test func wifiMigrationRetriesAfterReadFailureAndDeduplicatesRules() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 11, 10, 0, cal: cal)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("schedule.json")
+        try Data("{".utf8).write(to: file)
+        let first = AttendanceStore(calendar: cal)
+        #expect(first.configure(dataDirectory: dir.path, now: now) != nil)
+        #expect(first.wifiSchedule.rules.isEmpty)
+        let rule = WifiScheduleRule(name: "Fixture", offTimeMinutes: 1350, onTimeMinutes: 510, createdAt: now, updatedAt: now)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(WifiScheduleState(rules: [rule, rule]))
+        try data.write(to: file)
+        for _ in 0..<2 {
+            let restarted = AttendanceStore(calendar: cal)
+            _ = restarted.configure(dataDirectory: dir.path, now: now)
+            #expect(restarted.wifiSchedule.rules.map(\.id) == [rule.id])
+        }
+        #expect(try Data(contentsOf: file) == data)
+    }
+
+    @Test func futureAttendanceLedgerIsNotRewrittenOrArmed() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 11, 10, 0, cal: cal)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        let rule = WifiScheduleRule(name: "Fixture", offTimeMinutes: 1350, onTimeMinutes: 510, createdAt: now, updatedAt: now)
+        let data = try JSONEncoder().encode(AttendanceLedgerFile(schemaVersion: 8, wifiSchedule: .init(rules: [rule])))
+        try data.write(to: file)
+        let store = AttendanceStore(calendar: cal)
+        #expect(store.configure(dataDirectory: dir.path, now: now) != nil)
+        #expect(!store.hasActiveSchedules)
+        #expect(!store.saveNow())
+        #expect(!store.saveOfficeNetworks(["Office"], now: now))
+        store.flushIfDirty(now: now, force: true)
+        #expect(try Data(contentsOf: file) == data)
+    }
+
+    @Test func interruptedWifiSlotIsRecoveredWithoutReplayingTheSwitch() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 7, 22, 30, cal: cal)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AttendanceStore(calendar: cal)
+        _ = store.configure(dataDirectory: dir.path, now: now)
+        #expect(store.reserveWifiSwitch(["fixture-slot"], at: now))
+        // Simulate process exit before the hardware response and log are saved.
+        for _ in 0..<2 {
+            let loaded = AttendanceStore(calendar: cal)
+            _ = loaded.configure(dataDirectory: dir.path, now: now)
+            #expect(loaded.wifiSchedule.firedEventKeys["fixture-slot"] == now)
+            #expect(loaded.wifiSchedule.logs.isEmpty)
+        }
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("wifi-pending.v1.json").path))
+    }
+
+    @Test func wifiCommandDrainsLongOutputAndStopsOnTimeoutOrOverflow() {
+        func command(_ name: String, _ args: [String]) -> Process {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: name)
+            p.arguments = args
+            return p
+        }
+        let valid = CoreWLANWifiProbe.readCommand(command("/usr/bin/printf", ["%140000s", "a"]))
+        #expect(valid.exitCode == 0 && valid.stdout.count == 140000)
+        let large = CoreWLANWifiProbe.readCommand(command("/usr/bin/printf", ["%280000s", "a"]))
+        #expect(large.exitCode != 0 && large.stdout.isEmpty)
+        let slow = command("/bin/sleep", ["5"])
+        let expired = CoreWLANWifiProbe.readCommand(slow, timeout: .milliseconds(100))
+        #expect(expired.exitCode != 0 && !slow.isRunning)
+    }
+
+    @Test func oldActionsCannotAcknowledgeAnUnwrittenPunchOrSchedule() throws {
+        let cal = makeShanghaiCalendar(), now = makeDate(2026, 12, 7, 8, 15, cal: cal)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let recorder = MessageRecorder()
+        let server = AttendanceServer(calendar: cal, screenProbe: StubScreenProbe(false),
+            keyboardProbe: StubKeyboardProbe(nil), wifiProbe: StubWifiProbe(), logBackfiller: StubBackfiller(intervals: []),
+            writer: { recorder.append($0) }, enableTimers: false, now: now)
+        server.handleMessageSync(["id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "dataDirectory": dir.path]], now: now)
+        let file = dir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        let data = try Data(contentsOf: file)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        for (offset, action) in ["clock-in", "apply-preset", "toggle-pause"].enumerated() {
+            let id = 2 + offset
+            server.handleMessageSync(["id": id, "method": "page.action", "params": ["actionId": action]], now: now)
+            let response = try #require(recorder.all().first { ($0["id"] as? Int) == id })
+            #expect(response["error"] != nil && response["result"] == nil)
+        }
+        try FileManager.default.removeItem(at: file)
+        try data.write(to: file)
+        server.handleMessageSync(["id": 6, "method": "page.action", "params": ["actionId": "apply-preset"]], now: now)
+        #expect(recorder.response(for: 6) != nil)
+        let saved = try JSONDecoder().decode(AttendanceLedgerFile.self, from: Data(contentsOf: file))
+        #expect(saved.wifiSchedule.rules.count == 1)
+        #expect(saved.records.isEmpty)
+    }
+
+    @Test func unwritableAttendanceStateMustNotSwitchWifiOrLoseRetry() throws {
+        let cal = makeShanghaiCalendar()
+        let now = makeDate(2026, 12, 7, 22, 0, cal: cal)
+        let due = makeDate(2026, 12, 7, 22, 30, 5, cal: cal)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let probe = StubWifiProbe(.init(interfaceName: "en0", isPowerOn: true, currentSSID: "Fixture",
+                                        locationAuthStatus: .authorized))
+        let server = AttendanceServer(calendar: cal, screenProbe: StubScreenProbe(true),
+            keyboardProbe: StubKeyboardProbe(nil), wifiProbe: probe, logBackfiller: StubBackfiller(intervals: []),
+            writer: { _ in }, enableTimers: false, now: now)
+        server.handleMessageSync(["id": 1, "method": "plugin.handshake",
+            "params": ["protocolVersion": 1, "dataDirectory": dir.path]], now: now)
+        server.handleMessageSync(["id": 2, "method": "page.action", "params": ["actionId": "apply-preset"]], now: now)
+        let file = dir.appendingPathComponent(AttendanceStore.ledgerFilename)
+        let data = try Data(contentsOf: file)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        server.runScheduleTickSync(now: due)
+        #expect(probe.recordedSetPowerCalls().isEmpty)
+        try FileManager.default.removeItem(at: file)
+        try data.write(to: file)
+        server.runScheduleTickSync(now: due.addingTimeInterval(1))
+        server.runScheduleTickSync(now: due.addingTimeInterval(2))
+        #expect(probe.recordedSetPowerCalls() == [false])
+        let loaded = AttendanceStore(calendar: cal)
+        _ = loaded.configure(dataDirectory: dir.path, now: due)
+        #expect(loaded.wifiSchedule.logs.first?.outcome == .succeeded)
+        #expect(!loaded.wifiSchedule.firedEventKeys.isEmpty)
+    }
+
     @Test("Lossless one-time migration imports legacy com.aibro.plugin.wifi-schedule/schedule.json idempotently")
     func legacyWifiScheduleMigration() throws {
         let cal = makeShanghaiCalendar()
@@ -3538,16 +3676,16 @@ struct AttendanceCoreTests {
 
         let pageNotInstalledZH = try #require(recorder.response(for: 4))
         let notInstalledZHJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageNotInstalledZH), as: UTF8.self)
-        #expect(notInstalledZHJSON.contains("AI Bro 设置 → 权限管理"))
-        #expect(notInstalledZHJSON.contains("基座特权助手"))
+        #expect(!notInstalledZHJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(notInstalledZHJSON.contains("请手动切换"))
         #expect(notInstalledZHJSON.contains("wifi-schedule-hardware-error"))
 
         server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "en"]], now: now)
         server.handleMessageSync(["jsonrpc": "2.0", "id": 5, "method": "page.render", "params": [:]], now: now)
         let pageNotInstalledEN = try #require(recorder.response(for: 5))
         let notInstalledENJSON = String(decoding: try JSONSerialization.data(withJSONObject: pageNotInstalledEN), as: UTF8.self)
-        #expect(notInstalledENJSON.contains("AI Bro Settings → Permissions"))
-        #expect(notInstalledENJSON.contains("Host Privileged Helper"))
+        #expect(!notInstalledENJSON.contains("AI Bro Settings → Permissions"))
+        #expect(notInstalledENJSON.contains("Switch Wi-Fi manually"))
 
         //    Case B: `requiresApproval` & `helperRequiresApproval` (both strings supported cleanly in zh & en)
         server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "zh-Hans"]], now: now)
@@ -3555,28 +3693,28 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 6, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
         let approvalZHJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 6))), as: UTF8.self)
         #expect(approvalZHJSON.contains("登录项与扩展"))
-        #expect(approvalZHJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(!approvalZHJSON.contains("AI Bro 设置 → 权限管理"))
 
         host.setPrivilegedReply(["ok": false, "reason": "helperRequiresApproval", "helperStatus": "requiresApproval"])
         server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "en"]], now: now)
         server.handleMessageSync(["jsonrpc": "2.0", "id": 7, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
         let approvalENJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 7))), as: UTF8.self)
         #expect(approvalENJSON.contains("Login Items & Extensions"))
-        #expect(approvalENJSON.contains("AI Bro Settings → Permissions"))
+        #expect(!approvalENJSON.contains("AI Bro Settings → Permissions"))
 
-        //    Case C: JSON-RPC `-32006` (user disabled reuse in AI Bro Settings -> Permissions)
+        //    Case C: JSON-RPC `-32006` (prior denial of helper access)
         server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "zh-Hans"]], now: now)
         host.setPrivilegedReply(["error": ["code": -32006, "message": "Permission disabled by user"]])
         server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now)
         let revokedZHJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 8))), as: UTF8.self)
-        #expect(revokedZHJSON.contains("复用权"))
-        #expect(revokedZHJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(revokedZHJSON.contains("未允许切换 Wi-Fi"))
+        #expect(!revokedZHJSON.contains("AI Bro 设置 → 权限管理"))
 
         server.handleMessageSync(["jsonrpc": "2.0", "method": "plugin.localeChanged", "params": ["locale": "en"]], now: now)
         server.handleMessageSync(["jsonrpc": "2.0", "id": 9, "method": "popover.render", "params": [:]], now: now)
         let revokedPopENJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 9))), as: UTF8.self)
-        #expect(revokedPopENJSON.contains("AI Bro Settings → Permissions"))
-        #expect(revokedPopENJSON.contains("Privileged Helper Reuse Disabled"))
+        #expect(!revokedPopENJSON.contains("AI Bro Settings → Permissions"))
+        #expect(revokedPopENJSON.contains("Wi-Fi control disabled"))
 
         // 3. Recovery via read-only `host.permissions.status` on `refresh-wifi` (NEVER invokes `host.permissions.request`)
         host.setHelperPermission(["osStatus": "authorized", "grantedByUser": true, "reusable": true])
@@ -3588,6 +3726,13 @@ struct AttendanceCoreTests {
 
         // 4. `host.privileged.run` succeeds -> clears stale probe error and toggles power cleanly with zero error callout
         host.setPrivilegedReply(["ok": true, "reason": "ok", "helperStatus": "authorized"])
+        // A success reply alone must not claim the hardware switched.
+        wifiProbe.set(.init(interfaceName: "en0", isPowerOn: true, currentSSID: "Fixture", locationAuthStatus: .authorized))
+        server.handleMessageSync(["jsonrpc": "2.0", "id": 101, "method": "page.action",
+            "params": ["actionId": "wifi-off"]], now: now.addingTimeInterval(39))
+        let mismatch = try #require(recorder.response(for: 101)?["blocks"] as? [[String: Any]])
+        #expect(mismatch.contains { ($0["id"] as? String) == "wifi-schedule-hardware-error" })
+        wifiProbe.set(.init(interfaceName: "en0", isPowerOn: false, currentSSID: nil, locationAuthStatus: .authorized))
         let clearsBefore = wifiProbe.recordedClearLastErrorCount()
         server.handleMessageSync(["jsonrpc": "2.0", "id": 11, "method": "page.action", "params": ["actionId": "wifi-off"]], now: now.addingTimeInterval(40))
         let okPage = try #require(recorder.response(for: 11))
@@ -3700,7 +3845,8 @@ struct AttendanceCoreTests {
         server.handleMessageSync(["jsonrpc": "2.0", "id": 8, "method": "page.action", "params": ["actionId": "request-wifi-auth"]], now: now.addingTimeInterval(80))
         #expect(host.recordedMethods().contains("host.wifi.requestAuthorization"))
         let explicitBannerJSON = String(decoding: try JSONSerialization.data(withJSONObject: try #require(recorder.response(for: 8))), as: UTF8.self)
-        #expect(explicitBannerJSON.contains("AI Bro 设置 → 权限管理"))
+        #expect(explicitBannerJSON.contains("未允许读取 Wi-Fi 名称"))
+        #expect(!explicitBannerJSON.contains("AI Bro 设置 → 权限管理"))
     }
 
     @Test("v2.3.0 legacy Host (< 3.2.0): graceful degradation without host.privilegedHelper or host.permissions")
@@ -3924,7 +4070,6 @@ func hostSampleCadenceFollowsScreen() {
 
 @Test("3.4 直接打卡、撤销、跨夜编辑、未来时刻与清除恢复")
 func workDayFlowWithRollback() throws {
-    typealias Wire = [String:Any]
     let cal = makeShanghaiCalendar()
     let day = makeDate(2026,12,17,9,0,cal:cal)
     let box = MessageRecorder()

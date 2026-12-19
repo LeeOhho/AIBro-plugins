@@ -28,11 +28,17 @@ import AIBroDomain
             }
         }
     }
-    let caps = UsageHostCapabilities.resolve(hostCapabilities:["ui.instrument","ui.linkedProbe"],hostVersion:"3.0.1")
+    let caps = UsageHostCapabilities.resolve(
+        hostCapabilities: ["ui.instrument", "ui.linkedProbe", "ui.linkedProbe.compactHierarchy"], hostVersion: "3.4.2"
+    )
+    let older = UsageHostCapabilities.resolve(hostCapabilities:["ui.instrument","ui.linkedProbe"],hostVersion:"3.0.1")
     let summary = try db.dashboardSummary(window:.hours24,now:now,calendar:calendar,probeDay:start)
     for lang in ["en","zh-Hans"] {
         let doc = UsageDeclarativePresenter.pageDocument(summary:summary,locale:lang,capabilities:caps)
-        let pop = UsageDeclarativePresenter.popoverDocument(summary:summary,locale:lang)
+        let pop = UsageDeclarativePresenter.popoverDocument(summary:summary,locale:lang,capabilities:caps)
+        let olderMenu = UsageDeclarativePresenter.popoverDocument(summary:summary,locale:lang,capabilities:older)
+        let olderProbe = try #require((olderMenu["blocks"] as? [[String:Any]])?.last?["probe"] as? [String:Any])
+        #expect(olderProbe["compactHierarchy"] == nil)
         let block = try #require((doc["blocks"] as? [[String:Any]])?.last)
         let probe = try #require(block["probe"] as? [String:Any])
         #expect(probe["inspector"] == nil)
@@ -52,10 +58,13 @@ import AIBroDomain
             return status
         }
         let affected = UsageDeclarativePresenter.pageDocument(summary:partial,locale:lang,capabilities:caps)
-        let tray = UsageDeclarativePresenter.popoverDocument(summary:partial,locale:lang)
+        let tray = UsageDeclarativePresenter.popoverDocument(summary:partial,locale:lang,capabilities:caps)
         let blocks = try #require(tray["blocks"] as? [[String:Any]])
         #expect(blocks.compactMap { $0["id"] as? String } == ["pop-window-actions", "usage-timeline"])
         let popProbe = try #require(blocks.last?["probe"] as? [String:Any])
+        #expect(popProbe["compactHierarchy"] as? Bool == true)
+        #expect(popProbe["breakdownTitle"] as? String == (lang == "en" ? "AGENT / MODEL" : "AGENT / 模型"))
+        #expect(probe["compactHierarchy"] == nil)
         let values = try #require((popProbe["points"] as? [[String:Any]])?.compactMap { $0["value"] as? Int64 })
         #expect(values.reduce(0,+) == summary.totalTokens.total)
         // A source failure outside this period must not change either document or any reading.

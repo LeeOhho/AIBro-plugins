@@ -28,7 +28,7 @@ const (
 
 // keychainImportHints summarizes Host Keychain import availability for the current render pass.
 // On AI Bro v3.2.1+ (`host.keychain.managedInSettings`), the Host itself manages automatic
-// one-time Keychain migration and Settings → Permissions re-authorization, so plugins render
+// one-time Keychain import, so plugins render
 // ZERO import buttons anywhere on Popover, Home, Manage, or Detail views.
 type keychainImportHints struct {
 	NeedsFactory      bool
@@ -249,7 +249,7 @@ func (e *Engine) computeKeychainImportHints(st store.State, opts Options) keycha
 
 // HandleVaultUpdated processes Host v3.2.1+ `plugin.vaultUpdated` notifications after AI Bro
 // writes newly imported Keychain keys into this plugin's AES-GCM vault (either on first-run
-// automatic Host prompt or when the user clicks "未授权" in Settings → Permissions).
+// explicit Host import).
 // It clears negative caches, reloads vault state, and refreshes Factory / zCode quotas immediately.
 func (e *Engine) HandleVaultUpdated(ctx context.Context, keys, profiles []string) {
 	if e.host == nil {
@@ -596,9 +596,9 @@ func (e *Engine) handleKeychainImportRPCError(err error) {
 		switch rpcErr.Code {
 		case -32006:
 			e.setKeychainImportBanner("warning",
-				"权限复用已关闭", "Permission reuse disabled",
-				"你已在 AI Bro「设置 → 权限管理」关闭本插件的钥匙串一次导入权限。如需导入，请重新开启后再试。",
-				"Keychain one-time import is turned off for this plugin in AI Bro Settings → Permissions. Re-enable it there and try again.",
+				"未允许导入", "Import disabled",
+				"未读取钥匙串，已保存的账号不变。",
+				"The Keychain was not read. Saved accounts are unchanged.",
 			)
 			return
 		case -32004:
@@ -611,8 +611,8 @@ func (e *Engine) handleKeychainImportRPCError(err error) {
 		case -32003:
 			e.setKeychainImportBanner("warning",
 				"缺少导入权限", "Import permission required",
-				"当前未获得钥匙串一次导入权限，请在 AI Bro「设置 → 权限管理」检查权限后重试。",
-				"Keychain one-time import permission is not granted. Check AI Bro Settings → Permissions and try again.",
+				"此插件无权导入钥匙串中的登录信息。",
+				"This plugin cannot import sign-in details from the Keychain.",
 			)
 			return
 		case -32601:

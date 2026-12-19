@@ -6,64 +6,52 @@ public final class IgnoredItemsStore: @unchecked Sendable {
     private let lock = NSLock()
     private var fileURL: URL?
     private var ignored: Set<String> = []
+    private var canSave = true
 
     public init(fileURL: URL? = nil) {
-        self.fileURL = fileURL
-        if let fileURL {
-            loadFromDisk(url: fileURL)
-        }
+        if let fileURL { load(fileURL) }
     }
 
     public func configureDataDirectory(_ path: String?) {
-        guard let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return
-        }
-        let url = URL(fileURLWithPath: trimmed, isDirectory: true)
-            .appendingPathComponent("ignored-storage-items.json", isDirectory: false)
-        lock.withLock { self.fileURL = url }
-        loadFromDisk(url: url)
+        guard let path = path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return }
+        let url = URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent("ignored-storage-items.json")
+        lock.withLock { load(url) }
     }
 
-    public func ignoredIDs() -> Set<String> {
-        lock.withLock { ignored }
-    }
+    public func ignoredIDs() -> Set<String> { lock.withLock { ignored } }
 
-    public func ignore(_ itemID: String) {
+    @discardableResult
+    public func ignore(_ itemID: String) -> Bool {
         let clean = itemID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        let changed = lock.withLock { ignored.insert(clean).inserted }
-        if changed { persist() }
+        guard !clean.isEmpty else { return false }
+        return lock.withLock { save(ignored.union([clean])) }
     }
 
-    public func resetAll() {
-        let hadItems = lock.withLock { () -> Bool in
-            let nonEmpty = !ignored.isEmpty
-            ignored.removeAll()
-            return nonEmpty
-        }
-        if hadItems { persist() }
-    }
+    @discardableResult
+    public func resetAll() -> Bool { lock.withLock { save([]) } }
 
-    private func loadFromDisk(url: URL) {
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
-            return
-        }
-        lock.withLock {
-            ignored.formUnion(decoded)
+    private func load(_ url: URL) {
+        fileURL = url
+        ignored = []
+        do {
+            ignored = Set(try JSONDecoder().decode([String].self, from: Data(contentsOf: url)))
+            canSave = true
+        } catch {
+            canSave = (error as? CocoaError)?.code == .fileReadNoSuchFile
         }
     }
 
-    private func persist() {
-        let (url, snapshot) = lock.withLock { (fileURL, Array(ignored).sorted()) }
-        guard let url else { return }
-        if snapshot.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return
+    private func save(_ next: Set<String>) -> Bool {
+        guard canSave else { return false }
+        guard next != ignored else { return true }
+        if let url = fileURL {
+            do {
+                let data = try JSONEncoder().encode(next.sorted())
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            } catch { return false }
         }
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }
+        ignored = next
+        return true
     }
 }

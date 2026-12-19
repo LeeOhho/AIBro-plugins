@@ -7,6 +7,7 @@ import argparse
 import copy
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -71,6 +72,68 @@ def is_valid_relative_path(value: Any) -> bool:
         return False
     segments = value.split("/")
     return bool(segments) and all(seg and seg not in (".", "..") for seg in segments)
+
+
+def web_origin(value: str, *, origin_only: bool = False) -> tuple[str, int]:
+    """Check literal destinations offline. The host still enforces navigation at runtime."""
+    if (not isinstance(value, str) or not value.startswith("https://")
+            or "\\" in value or any(c.isspace() for c in value) or contains_control(value)):
+        raise ValidationError("webApp requires an HTTPS destination")
+    try:
+        url = urllib.parse.urlsplit(value)
+        host, port = url.hostname or "", url.port
+    except ValueError as exc:
+        raise ValidationError("webApp destination has an invalid host or port") from exc
+    if (not host or url.username is not None or port == 0 or url.netloc.endswith(":")
+            or (origin_only and value != "https://" + url.netloc)):
+        raise ValidationError("webApp requires a bare HTTPS origin without credentials")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if ("." not in host or host.endswith((".localhost", ".local", ".internal", ".home.arpa", ".lan")) or not host[-1].isalpha()
+                or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                           for part in host.split("."))):
+            raise ValidationError("webApp requires a public host")
+    else:
+        if not address.is_global or address.is_multicast or "%" in host:
+            raise ValidationError("webApp cannot navigate to a local or private address")
+    return host, port or 443
+
+
+def validate_web_destinations(web: dict[str, Any]) -> None:
+    origins = web.get("allowedOrigins")
+    if not isinstance(origins, list) or not 1 <= len(origins) <= 16:
+        raise ValidationError("webApp.allowedOrigins must contain 1..16 HTTPS origins")
+    allowed = {web_origin(value, origin_only=True) for value in origins}
+    if any(len(value.encode("utf-8")) > 512 for value in origins):
+        raise ValidationError("webApp origin exceeds 512 bytes")
+    for field, lower, upper in (("popoverWidth", 360, 760), ("popoverHeight", 280, 820)):
+        n = web.get(field)
+        if n is not None and (type(n) is not int or not lower <= n <= upper):
+            raise ValidationError(f"webApp.{field} must be an integer in {lower}..{upper}")
+    css = web.get("injectCSS")
+    if css is not None and (not isinstance(css, str) or "\0" in css or len(css.encode("utf-8")) > 32 * 1024):
+        raise ValidationError("webApp.injectCSS must be at most 32 KiB and NUL-free")
+    examples = web.get("examples")
+    if examples is not None:
+        if (not isinstance(examples, list) or not 1 <= len(examples) <= 12
+                or not web.get("textQueryTemplate") or not web.get("textQueryTemplateEn")):
+            raise ValidationError("webApp.examples requires 1..12 examples and both templates")
+        for pair in examples:
+            for field in ("zh", "en"):
+                phrase = pair.get(field) if isinstance(pair, dict) else None
+                if (not isinstance(phrase, str) or not phrase.strip() or contains_control(phrase)
+                        or len(phrase) > 200 or len(phrase.encode("utf-8")) > 800):
+                    raise ValidationError("webApp.examples requires short single-line bilingual phrases")
+    for key in ("url", "urlEn", "textQueryTemplate", "textQueryTemplateEn"):
+        if key != "url" and key not in web:
+            continue
+        value = web.get(key)
+        if web_origin(value) not in allowed or len(value.encode("utf-8")) > 2048:
+            raise ValidationError(f"webApp.{key} is outside allowedOrigins")
+        count = 1 if key.startswith("textQueryTemplate") else 0
+        if value.count("{{text}}") != count or "{{text}}" in urllib.parse.urlsplit(value).netloc:
+            raise ValidationError(f"webApp.{key} has an invalid text placeholder")
 
 
 def validate_manifest(manifest: dict[str, Any]) -> None:
@@ -157,16 +220,7 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         web_app = manifest.get("webApp")
         if not isinstance(web_app, dict):
             raise ValidationError("webApp runtime requires manifest.webApp object")
-        url = web_app.get("url")
-        if not isinstance(url, str) or not url.startswith("https://"):
-            raise ValidationError(f"webApp.url must be HTTPS: {url!r}")
-        origins = web_app.get("allowedOrigins")
-        if (
-            not isinstance(origins, list)
-            or not (1 <= len(origins) <= 16)
-            or not all(isinstance(o, str) and o.startswith("https://") for o in origins)
-        ):
-            raise ValidationError(f"webApp.allowedOrigins must contain 1..16 HTTPS origins: {origins!r}")
+        validate_web_destinations(web_app)
         perm_kinds = {p.get("kind") for p in permissions if isinstance(p, dict)}
         if "ui.webView" not in perm_kinds:
             raise ValidationError("webApp runtime requires 'ui.webView' permission")
@@ -178,17 +232,22 @@ def validate_download_url(url: Any) -> tuple[str, str, str, str] | None:
     """Validate HTTPS download URL; return (owner, repo, tag, filename) for GitHub release URLs."""
     if not isinstance(url, str) or not url:
         raise ValidationError("downloadURL must be a non-empty string")
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
-        raise ValidationError(f"downloadURL must use HTTPS with a non-empty host: {url}")
-    if parsed.hostname and parsed.hostname.lower() == "github.com":
-        parts = [p for p in parsed.path.split("/") if p]
+    host, port = web_origin(url)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.fragment or not parsed.path:
+        raise ValidationError("downloadURL must identify an artifact without a fragment")
+    if host == "github.com":
+        if port != 443 or parsed.query:
+            raise ValidationError("expected a canonical public GitHub release URL")
+        parts = parsed.path.removeprefix("/").split("/")
+        if any(not p or urllib.parse.unquote(p) in (".", "..") or "/" in urllib.parse.unquote(p) for p in parts):
+            raise ValidationError("invalid GitHub release path")
         # Host AppUpdater.resolveGitHubAPIAssetURL requires exact 6 path segments:
         # [owner, repo, "releases", "download", tag, filename]
         if len(parts) != 6 or parts[2] != "releases" or parts[3] != "download":
             raise ValidationError(
                 f"GitHub downloadURL must match https://github.com/<owner>/<repo>/releases/download/<tag>/<file> "
-                f"(tag must not contain '/'): {url}"
+                "(tag must not contain '/')"
             )
         return parts[0], parts[1], parts[4], parts[5]
     return None
@@ -477,6 +536,8 @@ def cmd_build_entry(args: argparse.Namespace) -> int:
         verify_codesign=not args.skip_codesign_verify,
     )
 
+    if inspected["manifest"] != manifest:
+        raise ValidationError("archive manifest differs from the tested source")
     existing = load_existing_entry(Path(args.existing_registry) if args.existing_registry else None, manifest["id"])
     entry, warnings = build_entry_dict(
         manifest,
@@ -591,6 +652,13 @@ def cmd_merge_entry(args: argparse.Namespace) -> int:
         return 0
 
     output_path = Path(args.output) if args.output else registry_path
+    if existing == merged_entry:
+        # Preserve the old timestamp and bytes. A recovery must still check CDN
+        # visibility without creating a second commit for an identical entry.
+        if output_path != registry_path:
+            shutil.copyfile(registry_path, output_path)
+        print(f"Already current: {merged_entry['id']} v{merged_entry['version']}")
+        return 0
     write_json_atomic(output_path, new_catalog)
     print(f"Merged {merged_entry['id']} v{merged_entry['version']} into {output_path} ({len(updated_plugins)} plugins total)")
     return 0
@@ -744,6 +812,51 @@ def cmd_verify_registry(args: argparse.Namespace) -> int:
     return 0
 
 
+def fetch_public_catalog(url: str) -> dict:
+    # Use the same unauthenticated URL as installed clients, independent of git and the gh login.
+    response = subprocess.run(
+        ["/usr/bin/curl", "-q", "-fsS", "--proto", "=https", "--max-time", "15",
+         "--max-filesize", str(4 * 1024 * 1024), url],
+        capture_output=True, check=True,
+    )
+    return json.loads(response.stdout)
+
+
+def wait_for_public_entry(url: str, expected: dict, *, fetch=fetch_public_catalog, sleep=time.sleep,
+                          attempts: int = 30) -> None:
+    """An accepted push and a client-visible entry are separate observations."""
+    validate_registry_entry(expected)
+    reason = "no result"
+    for attempt in range(attempts):
+        try:
+            for address in (url, f"{url}?t={int(time.time())}"):
+                catalog = fetch(address)
+                validate_catalog(catalog)
+                current = next((p for p in catalog["plugins"] if p["id"] == expected["id"]), None)
+                if current != expected:
+                    reason = "entry missing" if current is None else "entry differs from verified publication"
+                    break
+            else:
+                return
+        except (ValidationError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+            reason = type(exc).__name__
+        if attempt + 1 < attempts:
+            sleep(10)
+    raise ValidationError(f"{expected['id']} public index not verified ({reason}). Check CDN before retrying")
+
+
+def cmd_verify_public_entry(args: argparse.Namespace) -> int:
+    merged = json.loads(Path(args.registry).read_text(encoding="utf-8"))
+    validate_catalog(merged)
+    expected = next((p for p in merged["plugins"] if p["id"] == args.id), None)
+    if expected is None:
+        raise ValidationError("merged catalog is missing the target plugin")
+    url = f"https://raw.githubusercontent.com/{args.owner}/{args.repo}/main/registry.json"
+    wait_for_public_entry(url, expected)
+    print(f"Public index verified: {expected['id']} v{expected['version']} {expected['sha256']}")
+    return 0
+
+
 def cmd_verify_live_entry(args: argparse.Namespace) -> int:
     entry = json.loads(Path(args.entry).read_text(encoding="utf-8"))
     validate_registry_entry(entry)
@@ -849,6 +962,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--mode", choices=("offline", "head", "full"), default="head")
     p_verify.add_argument("--retries", type=int, default=3)
     p_verify.set_defaults(func=cmd_verify_registry)
+
+    p_public = sub.add_parser("verify-public-entry", help="Read the exact published entry through the client URL")
+    for field in ("registry", "id", "owner", "repo"):
+        p_public.add_argument("--" + field, required=True)
+    p_public.set_defaults(func=cmd_verify_public_entry)
 
     p_live = sub.add_parser("verify-live-entry", help="Download and fully verify a staged entry.json against live GitHub")
     p_live.add_argument("--entry", required=True)

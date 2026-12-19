@@ -80,7 +80,7 @@ extension MacMonitorPresenter {
         if let disk = snap.disks.first {
             meters["m-disk"]?["detail"] = t("共 ", "Total ") + formatDiskBytes(disk.totalBytes)
         }
-        var power: Wire = ["id":"m-power","label":t("整机功耗","System Power"), "symbol":"bolt", "value":"—"]
+        var power: Wire = ["id":"m-power","label":t("整机功耗", ctx.compact ? "Power" : "System Power"), "symbol":"bolt", "value":"—"]
         if let watts = snap.power.systemPowerWatts {
             let reading = formatWattsWithUnit(watts)
             power["value"] = reading.value
@@ -200,7 +200,8 @@ extension MacMonitorPresenter {
                 "submitTitle":title, "fields":[]
             ]
             let action: Wire = ["id":"clean-build-cache","title":title, "form":form,
-                                "payload":["cache":item.id, "bytes":String(item.bytes), "count":item.itemCount]]
+                                "payload":["cache":item.id, "bytes":String(item.bytes), "count":item.itemCount,
+                                           "confirmation":item.cacheConfirmationID ?? ""]]
             var row: Wire = ["id":item.id,"title":name,"systemImage":"folder","subtitle":amount]
             if ctx.storage.isCleaningItemID == item.id { row["status"] = t("正在清理…","Cleaning…") }
             else if ctx.storage.isCleaningItemID == nil && !ctx.storage.isScanning { row["actions"] = [action] }

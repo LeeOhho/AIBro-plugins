@@ -67,6 +67,9 @@ extension UsageMonitor {
 
     private static func fileStamp(for file: URL, size: Int?, modified: Date?, source: UsageSource) -> String {
         var stamp = "\(size ?? 0)|\((modified ?? .distantPast).timeIntervalSince1970)"
+        if let version = try? UsageFileVersion(file) {
+            stamp += "|\(version.identity)|\(version.change)"
+        }
         if source == .antigravity || file.pathExtension == "db" || file.pathExtension == "sqlite" {
             // Include -wal mtime/size so live SQLite WAL writes are always detected during reconciliation.
             if let walAttrs = try? FileManager.default.attributesOfItem(atPath: file.path + "-wal") {
@@ -77,10 +80,8 @@ extension UsageMonitor {
         }
         if hasCompanionFiles(source) {
             for companion in companionFilesStatic(file, source: source) {
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: companion.path) {
-                    let cSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-                    let cMod = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                    stamp += "|c:\(cSize):\(cMod)"
+                if let version = try? UsageFileVersion(companion) {
+                    stamp += "|c:\(version.fingerprint)"
                 }
             }
         }

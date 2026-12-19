@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -17,10 +15,7 @@ import (
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
-const (
-	scanSessionTTL       = 15 * time.Minute
-	scanInitialProbeWait = 1200 * time.Millisecond
-)
+const scanSessionTTL = 15 * time.Minute
 
 // LocalAPIScanner abstracts read-only discovery of custom API URLs and keys across local AI tools.
 type LocalAPIScanner interface {
@@ -41,7 +36,7 @@ type scanKeyCandidate struct {
 	SharedDuplicateInScan   bool // duplicate key for the same shared account on a brand-new URL
 	DifferentAccountBalance bool // account-scoped key whose balance differs from existing imported key(s)
 
-	ProbeState       string // probing | done
+	ProbeState       string // pending | probing | done
 	Reachable        bool
 	ConnectionError  string
 	Models           []string
@@ -68,6 +63,8 @@ type scanURLCandidate struct {
 }
 
 type scanSession struct {
+	perKey      bool
+	expiryTimer *time.Timer
 	ID          string
 	ScannedAt   time.Time
 	ExpiresAt   time.Time
@@ -108,11 +105,6 @@ func cloneScanSessionForRender(s *scanSession) *scanSession {
 		cp.Candidates[i] = cCopy
 	}
 	return cp
-}
-
-func scanCandidateIDForURL(baseURL string) string {
-	sum := sha256.Sum256([]byte(baseURL))
-	return "scan-" + hex.EncodeToString(sum[:6])
 }
 
 func (c scanURLCandidate) newKeyCount() int {
@@ -235,8 +227,12 @@ func refreshCandidateSharedStatus(c *scanURLCandidate) {
 
 // clearScanSessionLocked cancels any in-flight scan probes and wipes all ephemeral raw keys from memory.
 func (e *Engine) clearScanSessionLocked() {
+	e.discoveryOrder++
 	if e.scanSession == nil {
 		return
+	}
+	if e.scanSession.expiryTimer != nil {
+		e.scanSession.expiryTimer.Stop()
 	}
 	if e.scanSession.cancelProbe != nil {
 		e.scanSession.cancelProbe()
@@ -249,22 +245,38 @@ func (e *Engine) clearScanSessionLocked() {
 	e.scanSession = nil
 }
 
-// handleScanLocalAPIs executes a user-initiated read-only scan of local AI tools, deduplicates
-// against both cross-tool hits and already-configured user URLs/keys, and starts live read-only
-// quota probes so the scan page presents URL, masked Key, and read quota together.
+// Both forms of local discovery are offline. Legacy hosts select one URL,
+// newer hosts select an individual key.
 func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
-	e.mu.RLock()
+	e.collectLocalAPIs(ctx, false)
+}
+
+// The current importer stops at local discovery. Network access requires
+// selecting a particular result, and uses the standard add-service transaction.
+func (e *Engine) collectLocalAPIs(ctx context.Context, perKey bool) {
+	e.mu.Lock()
+	if e.closed || ctx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
+	e.clearScanSessionLocked()
+	order := e.discoveryOrder
 	scanner := e.localAPIScanner
-	providers := append([]store.ProviderRecord(nil), e.state.Providers...)
-	prober := e.prober
-	e.mu.RUnlock()
+	providers := cloneState(e.state).Providers
+	e.mu.Unlock()
 
 	var discovered []localsubs.DiscoveredAPIURL
 	if scanner != nil {
 		for _, candidate := range scanner.ScanLocalAPIs(ctx) {
-			if _, err := endpoint.Parse(candidate.BaseURL); err == nil {
-				discovered = append(discovered, candidate)
+			if _, err := endpoint.Parse(candidate.BaseURL); err != nil {
+				continue
 			}
+			normalized, _, err := store.NormalizeBaseURL(candidate.BaseURL)
+			if err != nil || len(normalized) > 2048 {
+				continue
+			}
+			candidate.BaseURL = normalized
+			discovered = append(discovered, candidate)
 		}
 	}
 
@@ -314,18 +326,9 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 
 	now := e.now()
 	candidates := make([]scanURLCandidate, 0, len(discovered))
-	type probeTarget struct {
-		candidateID string
-		keyID       string
-		baseURL     string
-		protocol    string
-		rawKey      string
-		model       string
-	}
-	var toProbe []probeTarget
-
+	seen := make(map[string]struct{})
 	for _, d := range discovered {
-		cid := scanCandidateIDForURL(d.BaseURL)
+		cid := store.NewID()
 		cand := scanURLCandidate{
 			CandidateID:    cid,
 			BaseURL:        d.BaseURL,
@@ -348,12 +351,23 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 			existingKeys = existingKeyLookup[ep.ID]
 		}
 
-		for idx, k := range d.Keys {
-			keyID := fmt.Sprintf("%s-k%d", cid, idx+1)
+		for _, k := range d.Keys {
+			if store.ValidateAPIKey(k.RawKey) != nil || strings.Contains(d.BaseURL, k.RawKey) {
+				continue
+			}
+			key := d.BaseURL + "\x00" + k.RawKey
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if strings.Contains(k.SuggestedModel, k.RawKey) {
+				k.SuggestedModel = ""
+			}
+			keyID := store.NewID()
 			kc := scanKeyCandidate{
 				KeyID:          keyID,
 				RawKey:         k.RawKey,
-				MaskedHint:     k.MaskedHint,
+				MaskedHint:     store.MaskAPIKey(k.RawKey),
 				Sources:        append([]string(nil), k.Sources...),
 				ProtocolHint:   k.ProtocolHint,
 				SuggestedModel: k.SuggestedModel,
@@ -373,119 +387,126 @@ func (e *Engine) handleScanLocalAPIs(ctx context.Context) {
 				kc.QuotaUnsupported = match.cred.QuotaUnsupported
 				kc.QuotaNotEntitled = match.cred.QuotaNotEntitled
 				kc.LastCheckedAt = match.cred.LastCheckedAt
-			} else if prober != nil {
-				kc.ProbeState = "probing"
-				kc.QuotaScope = store.InferQuotaScopeFromURL(d.BaseURL)
-				proto := d.Protocol
-				if k.ProtocolHint != "" {
-					proto = k.ProtocolHint
-				}
-				toProbe = append(toProbe, probeTarget{
-					candidateID: cid,
-					keyID:       keyID,
-					baseURL:     d.BaseURL,
-					protocol:    proto,
-					rawKey:      k.RawKey,
-					model:       k.SuggestedModel,
-				})
 			} else {
-				kc.ProbeState = "done"
+				kc.ProbeState = "pending"
 				kc.QuotaScope = store.InferQuotaScopeFromURL(d.BaseURL)
 			}
 			cand.Keys = append(cand.Keys, kc)
+		}
+		if len(cand.Keys) == 0 {
+			continue
 		}
 		refreshCandidateSharedStatus(&cand)
 		candidates = append(candidates, cand)
 	}
 
-	e.mu.RLock()
-	parentCtx := e.rootCtx
-	e.mu.RUnlock()
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	probeCtx, cancelProbe := context.WithCancel(parentCtx)
-
-	sessionID := store.NewID()
-	sess := &scanSession{
-		ID:          sessionID,
-		ScannedAt:   now,
-		ExpiresAt:   now.Add(scanSessionTTL),
-		Probing:     len(toProbe) > 0,
-		Candidates:  candidates,
-		cancelProbe: cancelProbe,
-	}
-
+	sess := &scanSession{ID: store.NewID(), ScannedAt: now, ExpiresAt: now.Add(scanSessionTTL), Candidates: candidates, perKey: perKey}
 	e.mu.Lock()
-	e.clearScanSessionLocked()
-	e.editingTarget = nil
-	e.banner = nil
-	e.scanSession = sess
-	e.mu.Unlock()
-
-	if len(toProbe) == 0 {
+	defer e.mu.Unlock()
+	if e.closed || e.discoveryOrder != order || ctx.Err() != nil {
 		return
 	}
-
-	allDone := make(chan struct{})
-	e.wg.Add(1)
-	go func() {
-		defer e.wg.Done()
-		defer close(allDone)
-
-		sem := make(chan struct{}, 4)
-		var pwg sync.WaitGroup
-		for _, target := range toProbe {
-			pwg.Add(1)
-			go func(t probeTarget) {
-				defer pwg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-probeCtx.Done():
-					return
-				}
-
-				parsedURL, err := endpoint.Parse(t.baseURL)
-				if err != nil {
-					e.applyScanProbeResult(sessionID, t.candidateID, t.keyID, nil, apiAddressMessage(err, e.isEnglish()))
-					return
-				}
-				src := config.Source{
-					ID:            t.keyID,
-					DisplayName:   hostDisplayName(t.baseURL),
-					BaseURL:       parsedURL,
-					APIKey:        t.rawKey,
-					UpstreamModel: t.model,
-					Protocol:      toConfigProtocol(t.protocol),
-				}
-				callCtx, cancel := context.WithTimeout(probeCtx, 10*time.Second)
-				resp := prober.ProbeWithQuotaHint(callCtx, src, true, nil)
-				cancel()
-
-				if probeCtx.Err() != nil {
-					return
-				}
-				e.applyScanProbeResult(sessionID, t.candidateID, t.keyID, resp, "")
-			}(target)
-		}
-		pwg.Wait()
-
+	e.editingTarget = nil
+	e.banner = nil
+	sess.expiryTimer = time.AfterFunc(scanSessionTTL, func() {
 		e.mu.Lock()
-		if e.scanSession != nil && e.scanSession.ID == sessionID {
-			e.scanSession.Probing = false
+		defer e.mu.Unlock()
+		if e.scanSession == sess {
+			e.clearScanSessionLocked()
 		}
-		e.mu.Unlock()
-		e.pushPageOnly()
-	}()
+	})
+	e.scanSession = sess
+}
 
-	// Wait briefly so fast endpoints already show live quotas on the initial scan render,
-	// while slow endpoints stream in asynchronously via host.ui.invalidate.
-	select {
-	case <-allDone:
-	case <-ctx.Done():
-	case <-time.After(scanInitialProbeWait):
+// Called only after a user submits the legacy import form for this session.
+// Compare account balances only within the selected URL. A superseded or
+// timed-out scan must not authorize another request or a metadata write.
+func (e *Engine) prepareLegacyScanImport(ctx context.Context, id string) bool {
+	e.mu.Lock()
+	sess := e.scanSession
+	prober := e.prober
+	if e.closed || ctx.Err() != nil || prober == nil || id == "" || sess == nil || sess.perKey || !e.now().Before(sess.ExpiresAt) {
+		e.mu.Unlock()
+		return false
 	}
+	var inputs []config.Source
+	found := false
+	for i := range sess.Candidates {
+		c := &sess.Candidates[i]
+		if c.CandidateID != id {
+			continue
+		}
+		url, err := endpoint.Parse(c.BaseURL)
+		if err != nil {
+			break
+		}
+		found = true
+		for j := range c.Keys {
+			k := &c.Keys[j]
+			if k.AlreadyImported || k.RawKey == "" || k.ProbeState == "done" && k.Reachable {
+				continue
+			}
+			inputs = append(inputs, config.Source{ID: k.KeyID, DisplayName: hostDisplayName(c.BaseURL), BaseURL: url, APIKey: k.RawKey, UpstreamModel: k.SuggestedModel, Protocol: toConfigProtocol(emptyFallback(k.ProtocolHint, c.Protocol))})
+		}
+		break
+	}
+	if !found || len(inputs) > store.MaxKeysPerProvider {
+		e.mu.Unlock()
+		return false
+	}
+	if len(inputs) == 0 {
+		e.mu.Unlock()
+		return true
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
+	sess.cancelProbe = cancel
+	sess.Probing = true
+	e.mu.Unlock()
+	sem := make(chan struct{}, 4)
+	var pending sync.WaitGroup
+	for _, src := range inputs {
+		pending.Add(1)
+		go func() {
+			defer pending.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-probeCtx.Done():
+				return
+			}
+			if probeCtx.Err() != nil {
+				return
+			}
+			resp := prober.ProbeWithQuotaHint(probeCtx, src, true, nil)
+			if probeCtx.Err() == nil {
+				e.applyScanProbeResult(sess.ID, id, src.ID, resp, "")
+			}
+		}()
+	}
+	pending.Wait()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.scanSession != sess {
+		return false
+	}
+	sess.Probing = false
+	sess.cancelProbe = nil
+	if probeCtx.Err() != nil || !e.now().Before(sess.ExpiresAt) {
+		return false
+	}
+	for _, c := range sess.Candidates {
+		if c.CandidateID != id {
+			continue
+		}
+		for _, k := range c.Keys {
+			if k.RawKey != "" && !k.Reachable {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (e *Engine) applyScanProbeResult(
@@ -592,9 +613,12 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 		return
 	}
 
+	if !e.prepareLegacyScanImport(ctx, candidateID) {
+		return
+	}
 	e.mu.RLock()
 	sess := e.scanSession
-	if sess == nil || e.now().After(sess.ExpiresAt) {
+	if sess == nil || !e.now().Before(sess.ExpiresAt) {
 		e.mu.RUnlock()
 		e.mu.Lock()
 		e.clearScanSessionLocked()
@@ -620,7 +644,7 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 	if candCopy != nil {
 		existingIdx = e.state.FindProviderByCanonicalURL(candCopy.BaseURL)
 		if existingIdx >= 0 {
-			existingProvider = e.state.Providers[existingIdx]
+			existingProvider = cloneState(e.state).Providers[existingIdx]
 		}
 	}
 	totalKeys := e.state.TotalCredentialCount()
@@ -718,49 +742,33 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 			updatedSecrets[k] = v
 		}
 		newCreds := make([]store.CredentialRecord, 0, len(uniqueNew))
-		var needProbe []store.CredentialRecord
+
 		for i, k := range uniqueNew {
 			cid := store.NewID()
 			rec := buildCredentialFromScanCandidate(cid, fmt.Sprintf("Key %d", nextNum+i), k)
 			newCreds = append(newCreds, rec)
 			updatedSecrets[cid] = k.RawKey
-			if k.ProbeState != "done" {
-				needProbe = append(needProbe, rec)
-			}
-		}
-
-		if err := store.SaveProviderSecrets(ctx, e.host, existingProvider.ID, updatedSecrets); err != nil {
-			e.setBanner(&statusBanner{
-				Title:   tr(en, "保存凭据失败", "Failed to Save Credentials"),
-				Message: err.Error(),
-				Tone:    "critical",
-			})
-			return
 		}
 
 		e.mu.Lock()
-		pIdx := e.state.FindProviderByID(existingProvider.ID)
-		if pIdx < 0 {
+		draft := cloneState(e.state)
+		pIdx := draft.FindProviderByID(existingProvider.ID)
+		if pIdx < 0 || e.scanSession != sess || !e.now().Before(sess.ExpiresAt) {
 			e.mu.Unlock()
 			return
 		}
-		e.state.Providers[pIdx].Name = name
-		e.state.Providers[pIdx].Credentials = append(e.state.Providers[pIdx].Credentials, newCreds...)
-		e.state.Providers[pIdx].Expanded = true
-		if hasDistinctAccountMerge && e.state.Providers[pIdx].QuotaAggregation == store.QuotaAggAuto {
-			// User explicitly merged a key with a distinct account balance under an account-scoped URL:
-			// switch to sum so both accounts' balances are reflected (still adjustable in Edit Page).
-			e.state.Providers[pIdx].QuotaAggregation = store.QuotaAggSum
+		p := &draft.Providers[pIdx]
+		p.Name = name
+		p.Credentials = append(p.Credentials, newCreds...)
+		p.Expanded = true
+		if hasDistinctAccountMerge && p.QuotaAggregation == store.QuotaAggAuto {
+			p.QuotaAggregation = store.QuotaAggSum
 		}
-		snapshot := cloneState(e.state)
+		saved := e.commitLegacyLocked(ctx, draft, existingProvider.ID, existingSecrets, updatedSecrets)
 		e.mu.Unlock()
-
-		if err := e.saveState(ctx, snapshot); err != nil {
-			_ = store.SaveProviderSecrets(ctx, e.host, existingProvider.ID, existingSecrets)
-			e.setBanner(&statusBanner{Title: tr(en, "保存配置失败", "Failed to Save"), Message: err.Error(), Tone: "critical"})
+		if !saved {
 			return
 		}
-
 		e.markScanCandidateImported(candidateID, existingProvider.ID, name)
 		e.setBanner(&statusBanner{
 			Title: tr(en, "已合并新 Key", "Keys Merged"),
@@ -773,14 +781,6 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 		})
 		e.pushLiveUpdates()
 
-		if len(needProbe) > 0 {
-			pid := existingProvider.ID
-			e.launchBackground(func(bgCtx context.Context) {
-				for _, c := range needProbe {
-					e.probeSingleCredential(bgCtx, pid, c.ID, updatedSecrets[c.ID])
-				}
-			})
-		}
 		return
 	}
 
@@ -805,24 +805,12 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 	providerID := store.NewID()
 	secretMap := make(map[string]string, len(pendingKeys))
 	creds := make([]store.CredentialRecord, 0, len(pendingKeys))
-	var needProbe []store.CredentialRecord
+
 	for i, k := range pendingKeys {
 		cid := store.NewID()
 		rec := buildCredentialFromScanCandidate(cid, fmt.Sprintf("Key %d", i+1), k)
 		creds = append(creds, rec)
 		secretMap[cid] = k.RawKey
-		if k.ProbeState != "done" {
-			needProbe = append(needProbe, rec)
-		}
-	}
-
-	if err := store.SaveProviderSecrets(ctx, e.host, providerID, secretMap); err != nil {
-		e.setBanner(&statusBanner{
-			Title:   tr(en, "保存凭据失败", "Failed to Save Credentials"),
-			Message: err.Error(),
-			Tone:    "critical",
-		})
-		return
 	}
 
 	proto := candCopy.Protocol
@@ -840,21 +828,17 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 	}
 
 	e.mu.Lock()
-	e.state.Providers = append(e.state.Providers, newProvider)
-	snapshot := cloneState(e.state)
-	e.mu.Unlock()
-
-	if err := e.saveState(ctx, snapshot); err != nil {
-		_ = store.DeleteProviderSecrets(ctx, e.host, providerID)
-		e.mu.Lock()
-		if idx := e.state.FindProviderByID(providerID); idx >= 0 {
-			e.state.Providers = append(e.state.Providers[:idx], e.state.Providers[idx+1:]...)
-		}
+	if e.scanSession != sess || !e.now().Before(sess.ExpiresAt) {
 		e.mu.Unlock()
-		e.setBanner(&statusBanner{Title: tr(en, "保存配置失败", "Failed to Save"), Message: err.Error(), Tone: "critical"})
 		return
 	}
-
+	draft := cloneState(e.state)
+	draft.Providers = append(draft.Providers, newProvider)
+	saved := e.commitLegacyLocked(ctx, draft, providerID, nil, secretMap)
+	e.mu.Unlock()
+	if !saved {
+		return
+	}
 	e.markScanCandidateImported(candidateID, providerID, name)
 	if e.host != nil {
 		e.host.Log("info", fmt.Sprintf("从本机扫描导入服务「%s」（%d 把 Key）", name, len(creds)))
@@ -870,13 +854,6 @@ func (e *Engine) handleScanImportURL(ctx context.Context, candidateID string, va
 	})
 	e.pushLiveUpdates()
 
-	if len(needProbe) > 0 {
-		e.launchBackground(func(bgCtx context.Context) {
-			for _, c := range needProbe {
-				e.probeSingleCredential(bgCtx, providerID, c.ID, secretMap[c.ID])
-			}
-		})
-	}
 }
 
 func buildCredentialFromScanCandidate(credID, label string, k scanKeyCandidate) store.CredentialRecord {

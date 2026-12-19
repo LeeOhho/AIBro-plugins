@@ -384,6 +384,7 @@ public final class AttendanceServer: @unchecked Sendable {
             sendResponse(id: requestID, result: doc)
 
         case "page.action":
+            guard requestID != nil else { return }
             handlePageAction(requestID: requestID, params: params, now: now)
 
         case "plugin.removal.status":
@@ -404,6 +405,20 @@ public final class AttendanceServer: @unchecked Sendable {
                 sendError(id: requestID, code: -32601, message: "Unsupported method: \(method)")
             }
         }
+    }
+
+    private func savedEdit<T>(_ id: Any?, _ body: () -> T) -> T? {
+        let saved: T? = stateLock.withLock {
+            let previous = (banner, selectedMonth, lastAutoFillUndo, recentlyAutoFilledDates, lastQuickAddedCompanySSID)
+            if let value = store.savedEdit(body) { return value }
+            (banner, selectedMonth, lastAutoFillUndo, recentlyAutoFilledDates, lastQuickAddedCompanySSID) = previous
+            return nil
+        }
+        if saved == nil, let id {
+            let message = stateLock.withLock { locale.t("未能保存，请重试", "Could not save. Try again.") }
+            sendError(id: id, code: -32000, message: message)
+        }
+        return saved
     }
 
     private func handlePageAction(requestID: Any?, params: [String: Any], now: Date) {
@@ -459,7 +474,7 @@ public final class AttendanceServer: @unchecked Sendable {
             pushUpdates(now: now, target: "popover")
             sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
         case "punch":
-            let (outcome, loc) = stateLock.withLock { () -> (PunchOutcome, AttendanceLocale) in
+            guard let (outcome, loc) = savedEdit(requestID, { () -> (PunchOutcome, AttendanceLocale) in
                 syncCalendarRolloverLocked(now: now)
                 let result = store.punch(now: now)
                 selectedMonth = YearMonth(date: now, calendar: store.calendar)
@@ -491,7 +506,7 @@ public final class AttendanceServer: @unchecked Sendable {
                     banner = nil
                 }
                 return (result, locale)
-            }
+            }) else { return }
             let rec = outcome.record
             let punchText = AttendanceTime.formatClockMinutes(outcome.punchMinutes, locale: loc)
             let inText = rec.clockInMinutes.map { AttendanceTime.formatClockMinutes($0, locale: loc) } ?? "—"
@@ -512,13 +527,13 @@ public final class AttendanceServer: @unchecked Sendable {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "clock-in":
-            let (rec, loc) = stateLock.withLock { () -> (DailyAttendanceRecord, AttendanceLocale) in
+            guard let (rec, loc) = savedEdit(requestID, { () -> (DailyAttendanceRecord, AttendanceLocale) in
                 let updated = store.clockIn(now: now)
                 selectedMonth = YearMonth(date: now, calendar: store.calendar)
                 banner = nil
                 lastAutoFillUndo = nil
                 return (updated, locale)
-            }
+            }) else { return }
             if let inMins = rec.clockInMinutes {
                 let timeStr = AttendanceTime.formatClockMinutes(inMins, locale: loc)
                 sendLog(level: "info", message: loc.t("已记录上班打卡：\(rec.date) \(timeStr)", "Clocked in: \(rec.date) \(timeStr)"))
@@ -527,13 +542,13 @@ public final class AttendanceServer: @unchecked Sendable {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "clock-out":
-            let (rec, loc) = stateLock.withLock { () -> (DailyAttendanceRecord, AttendanceLocale) in
+            guard let (rec, loc) = savedEdit(requestID, { () -> (DailyAttendanceRecord, AttendanceLocale) in
                 let updated = store.clockOut(now: now)
                 selectedMonth = YearMonth(date: now, calendar: store.calendar)
                 banner = nil
                 lastAutoFillUndo = nil
                 return (updated, locale)
-            }
+            }) else { return }
             if let outMins = rec.clockOutMinutes {
                 let timeStr = AttendanceTime.formatClockMinutes(outMins, locale: loc)
                 sendLog(level: "info", message: loc.t("已记录下班打卡：\(rec.date) \(timeStr)", "Clocked out: \(rec.date) \(timeStr)"))
@@ -649,29 +664,29 @@ public final class AttendanceServer: @unchecked Sendable {
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "chart-metric-workHours":
-            stateLock.withLock { store.setChartMetric(.workHours) }
+            guard savedEdit(requestID, { store.setChartMetric(.workHours) }) != nil else { return }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "chart-metric-screenTime":
-            stateLock.withLock { store.setChartMetric(.screenTime) }
+            guard savedEdit(requestID, { store.setChartMetric(.screenTime) }) != nil else { return }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "chart-metric-keystrokes":
-            stateLock.withLock { store.setChartMetric(.keystrokes) }
+            guard savedEdit(requestID, { store.setChartMetric(.keystrokes) }) != nil else { return }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "chart-range-month":
-            stateLock.withLock { store.setChartRange(.month) }
+            guard savedEdit(requestID, { store.setChartRange(.month) }) != nil else { return }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "chart-range-last90Days":
-            stateLock.withLock { store.setChartRange(.last90Days) }
+            guard savedEdit(requestID, { store.setChartRange(.last90Days) }) != nil else { return }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "toggle-chart-range":
-            stateLock.withLock {
+            guard savedEdit(requestID, {
                 store.setChartRange(store.chartRange == .month ? .last90Days : .month)
-            }
+            }) != nil else { return }
             sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
 
         case "export-csv":
@@ -717,16 +732,16 @@ public final class AttendanceServer: @unchecked Sendable {
             handleSnoozeWifi(addMinutes: 30, requestID: requestID, now: now)
 
         case "cancel-snooze":
-            let loc = stateLock.withLock { () -> AttendanceLocale in
+            guard let loc = savedEdit(requestID, { () -> AttendanceLocale in
                 store.clearWifiSnooze()
                 banner = nil
                 return locale
-            }
+            }) else { return }
             sendLog(level: "info", message: loc.t("已取消延后断网", "Cancelled Wi-Fi snooze"))
             rearmScheduleAndRespond(now: now, requestID: requestID, invalidateTarget: "all")
 
         case "toggle-skip-today":
-            let (skipped, loc) = stateLock.withLock { () -> (Bool, AttendanceLocale) in
+            guard let (skipped, loc) = savedEdit(requestID, { () -> (Bool, AttendanceLocale) in
                 let isSkipped = store.toggleWifiSkipToday(now: now)
                 banner = isSkipped
                     ? StatusBanner(
@@ -739,7 +754,7 @@ public final class AttendanceServer: @unchecked Sendable {
                     )
                     : nil
                 return (isSkipped, locale)
-            }
+            }) else { return }
             sendLog(
                 level: "info",
                 message: skipped
@@ -749,14 +764,14 @@ public final class AttendanceServer: @unchecked Sendable {
             rearmScheduleAndRespond(now: now, requestID: requestID, invalidateTarget: "all")
 
         case "toggle-pause":
-            let (paused, loc) = stateLock.withLock { () -> (Bool, AttendanceLocale) in
+            guard let (paused, loc) = savedEdit(requestID, { () -> (Bool, AttendanceLocale) in
                 if let desired = payload["paused"] as? Bool, desired == store.wifiSchedule.globalPaused {
                     return (desired,locale)
                 }
                 let isPaused = store.toggleWifiGlobalPaused(now: now)
                 banner = nil
                 return (isPaused, locale)
-            }
+            }) else { return }
             sendLog(
                 level: "info",
                 message: paused
@@ -779,8 +794,8 @@ public final class AttendanceServer: @unchecked Sendable {
             } else if actionID.hasPrefix("toggle-rule-") {
                 let ruleID = (payload["ruleId"] as? String) ?? String(actionID.dropFirst("toggle-rule-".count))
                 handleToggleWifiRule(ruleID: ruleID, desired: payload["enabled"] as? Bool, requestID: requestID, now: now)
-            } else {
-                sendResponse(id: requestID, result: buildCurrentPageDocument(now: now))
+            } else if let requestID {
+                sendError(id: requestID, code: -32602, message: "Invalid action")
             }
         }
     }
@@ -981,7 +996,7 @@ public final class AttendanceServer: @unchecked Sendable {
         let useScreenTimes = boolValue(values["useScreenTimes"])
         let clearRecord = boolValue(values["clearRecord"])
 
-        let (result, loc) = stateLock.withLock { () -> (Result<DailyAttendanceRecord?, AttendanceEditError>, AttendanceLocale) in
+        guard let (result, loc) = savedEdit(requestID, { () -> (Result<DailyAttendanceRecord?, AttendanceEditError>, AttendanceLocale) in
             let res = store.editDay(
                 dateRaw: dateRaw,
                 clockInRaw: clockInRaw,
@@ -1009,7 +1024,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
             }
             return (res, locale)
-        }
+        }) else { return }
 
         if case let .success(updated) = result {
             if let updated {
@@ -1100,7 +1115,7 @@ public final class AttendanceServer: @unchecked Sendable {
             refreshWifiStatus(requestAuthorization: false, force: false, includeSavedSSIDs: false, allowAsyncSWR: true, now: now)
         }
 
-        let (addedInfo, loc) = stateLock.withLock { () -> ((ssid: String, alreadyPresent: Bool)?, AttendanceLocale) in
+        guard let (addedInfo, loc) = savedEdit(requestID, { () -> ((ssid: String, alreadyPresent: Bool)?, AttendanceLocale) in
             syncCalendarRolloverLocked(now: now)
             lastAutoFillUndo = nil
             let target = wifiHardwareStatus.currentSSID ?? explicitSSID
@@ -1140,7 +1155,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
             }
             return (info, locale)
-        }
+        }) else { return }
 
         if let addedInfo, !addedInfo.alreadyPresent {
             sendLog(level: "info", message: loc.t("已添加公司 Wi-Fi：\(addedInfo.ssid)", "Added office Wi-Fi: \(addedInfo.ssid)"))
@@ -1153,7 +1168,7 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func handleRemoveCurrentCompanyWifi(requestID: Any?, payload: [String: Any], now: Date) {
         let explicitSSID = AttendanceWifiSSIDMatcher.normalize(payload["ssid"] as? String)
-        let (removed, loc, becameUnrestricted) = stateLock.withLock { () -> (String?, AttendanceLocale, Bool) in
+        guard let (removed, loc, becameUnrestricted) = savedEdit(requestID, { () -> (String?, AttendanceLocale, Bool) in
             syncCalendarRolloverLocked(now: now)
             lastAutoFillUndo = nil
             lastQuickAddedCompanySSID = nil
@@ -1170,7 +1185,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 tone: "neutral"
             )
             return (target, locale, wasScoped && !store.isOfficeWifiScoped)
-        }
+        }) else { return }
         if let removed {
             sendLog(level: "info", message: loc.t("已移出公司 Wi-Fi：\(removed)", "Removed office Wi-Fi: \(removed)"))
         }
@@ -1183,7 +1198,7 @@ public final class AttendanceServer: @unchecked Sendable {
     }
 
     private func handleUndoAddCompanyWifi(requestID: Any?, now: Date) {
-        let (removed, loc, becameUnrestricted) = stateLock.withLock { () -> (String?, AttendanceLocale, Bool) in
+        guard let (removed, loc, becameUnrestricted) = savedEdit(requestID, { () -> (String?, AttendanceLocale, Bool) in
             guard let target = lastQuickAddedCompanySSID else {
                 banner = nil
                 return (nil, locale, false)
@@ -1193,7 +1208,7 @@ public final class AttendanceServer: @unchecked Sendable {
             lastQuickAddedCompanySSID = nil
             banner = nil
             return (target, locale, wasScoped && !store.isOfficeWifiScoped)
-        }
+        }) else { return }
         if let removed {
             sendLog(level: "info", message: loc.t("已撤销添加公司 Wi-Fi：\(removed)", "Undid adding office Wi-Fi: \(removed)"))
         }
@@ -1215,7 +1230,7 @@ public final class AttendanceServer: @unchecked Sendable {
             ? boolValue(values["respectCompanySSIDsForSchedule"])
             : nil
 
-        let (updated, loc, becameUnrestricted) = stateLock.withLock { () -> ([String], AttendanceLocale, Bool) in
+        guard let (updated, loc, becameUnrestricted) = savedEdit(requestID, { () -> ([String], AttendanceLocale, Bool) in
             syncCalendarRolloverLocked(now: now)
             lastAutoFillUndo = nil
             lastQuickAddedCompanySSID = nil
@@ -1249,7 +1264,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
             }
             return (next, locale, wasScoped && next.isEmpty)
-        }
+        }) else { return }
 
         let desc = updated.isEmpty ? loc.t("清空（全部亮屏）", "cleared (all screen time)") : updated.joined(separator: ", ")
         sendLog(level: "info", message: loc.t("公司 Wi-Fi 名单已更新：\(desc)", "Updated office Wi-Fi list: \(desc)"))
@@ -1287,8 +1302,8 @@ public final class AttendanceServer: @unchecked Sendable {
                 banner = StatusBanner(
                     title: locale.t("请在系统弹窗中点击「允许」", "Click Allow in the System Prompt"),
                     message: locale.t(
-                        "授权后即可自动识别当前 Wi-Fi 名称（仅用于匹配公司 Wi-Fi，绝不上传位置）。",
-                        "Once allowed, your current Wi-Fi name will appear automatically (never uploads location)."
+                        "允许后可识别公司网络和计划指定的 Wi-Fi。",
+                        "Allow access to identify office networks and networks in your schedules."
                     ),
                     tone: "neutral"
                 )
@@ -1296,8 +1311,8 @@ public final class AttendanceServer: @unchecked Sendable {
                 banner = StatusBanner(
                     title: locale.t("已打开系统定位服务设置", "Opened Location Services Settings"),
                     message: locale.t(
-                        "请开启「定位服务」并勾选 AI Bro，完成后返回点击刷新。",
-                        "Enable Location Services and toggle AI Bro on, then refresh."
+                        "请在系统定位服务中允许 AI Bro 读取 Wi-Fi 名称。",
+                        "Allow AI Bro in Location Services to read the Wi-Fi name."
                     ),
                     tone: "warning"
                 )
@@ -1312,10 +1327,10 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
             case .permissionRevokedByHost:
                 banner = StatusBanner(
-                    title: locale.t("请在 AI Bro 设置开启 Wi-Fi 名称权限", "Enable Wi-Fi Access in AI Bro Settings"),
+                    title: locale.t("未允许读取 Wi-Fi 名称", "Wi-Fi name access disabled"),
                     message: locale.t(
-                        "你在「AI Bro 设置 → 权限管理」关闭了本插件的 Wi-Fi 名称读取复用权。重新开启后返回点击刷新即可。",
-                        "Wi-Fi SSID reuse is disabled for this plugin in AI Bro Settings → Permissions. Re-enable it there, then refresh."
+                        "无法自动识别公司网络。",
+                        "Office networks cannot be detected automatically."
                     ),
                     tone: "warning"
                 )
@@ -1338,7 +1353,7 @@ public final class AttendanceServer: @unchecked Sendable {
             selected.append(idx + 1)
         }
 
-        let (result, loc) = stateLock.withLock { () -> (Result<[Int], ScheduleValidationError>, AttendanceLocale) in
+        guard let (result, loc) = savedEdit(requestID, { () -> (Result<[Int], ScheduleValidationError>, AttendanceLocale) in
             syncCalendarRolloverLocked(now: now)
             let res = store.updateWorkdays(selected, now: now)
             switch res {
@@ -1360,7 +1375,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
             }
             return (res, locale)
-        }
+        }) else { return }
 
         if case let .success(days) = result {
             let summary = ScheduleWeekdays.summary(days, locale: loc)
@@ -1370,7 +1385,7 @@ public final class AttendanceServer: @unchecked Sendable {
     }
 
     private func handleApplyWifiPreset(requestID: Any?, now: Date) {
-        let (rule, loc) = stateLock.withLock { () -> (WifiScheduleRule, AttendanceLocale) in
+        guard let (rule, loc) = savedEdit(requestID, { () -> (WifiScheduleRule, AttendanceLocale) in
             syncCalendarRolloverLocked(now: now)
             let created = store.applyRecommendedWifiPreset(locale: locale, now: now)
             let workdaysText = ScheduleWeekdays.summary(store.workdays, locale: locale)
@@ -1383,7 +1398,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 tone: "success"
             )
             return (created, locale)
-        }
+        }) else { return }
         sendLog(level: "info", message: loc.t("已启用推荐断网计划：\(rule.displayName(locale: loc))", "Applied Wi-Fi preset: \(rule.displayName(locale: loc))"))
         rearmScheduleAndRespond(now: now, requestID: requestID)
     }
@@ -1407,6 +1422,9 @@ public final class AttendanceServer: @unchecked Sendable {
     /// for an administrator password from the plugin process).
     private func setWifiPowerWithHostFallback(_ enable: Bool) -> Result<AttendanceWifiStatus, WifiControlError> {
         let primary = wifiProbe.setPower(enable)
+        if case let .success(observed) = primary, !observed.hasWifiInterface || observed.isPowerOn != enable {
+            return .failure(.commandFailed("Wi-Fi"))
+        }
         guard case let .failure(.authorizationRequired(rawDetail)) = primary else {
             return primary
         }
@@ -1430,19 +1448,15 @@ public final class AttendanceServer: @unchecked Sendable {
         switch reply {
         case let .result(hostResult):
             if (hostResult["ok"] as? Bool) == true {
-                wifiProbe.clearLastError()
                 let refreshed = wifiProbe.currentStatus(includeSavedSSIDs: false)
-                return .success(
-                    AttendanceWifiStatus(
-                        interfaceName: refreshed.interfaceName ?? ifaceName,
-                        isPowerOn: enable,
-                        currentSSID: enable ? refreshed.currentSSID : nil,
-                        savedSSIDs: refreshed.savedSSIDs,
-                        locationAuthStatus: refreshed.locationAuthStatus,
-                        hasActiveEthernet: refreshed.hasActiveEthernet,
-                        lastError: nil
-                    )
-                )
+                guard refreshed.interfaceName == ifaceName, refreshed.isPowerOn == enable else {
+                    return .failure(.commandFailed("Wi-Fi"))
+                }
+                wifiProbe.clearLastError()
+                return .success(AttendanceWifiStatus(
+                    interfaceName: refreshed.interfaceName, isPowerOn: refreshed.isPowerOn,
+                    currentSSID: enable ? refreshed.currentSSID : nil, savedSSIDs: refreshed.savedSSIDs,
+                    locationAuthStatus: refreshed.locationAuthStatus, hasActiveEthernet: refreshed.hasActiveEthernet))
             }
             let reason = (hostResult["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let helperStatus = (hostResult["helperStatus"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1541,7 +1555,7 @@ public final class AttendanceServer: @unchecked Sendable {
         let customDaysRaw = (values["customWeekdays"] as? String) ?? ""
         let enabled = values["enabled"] == nil ? true : boolValue(values["enabled"])
 
-        let (result, loc) = stateLock.withLock { () -> (Result<WifiScheduleRule, ScheduleValidationError>, AttendanceLocale) in
+        guard let (result, loc) = savedEdit(requestID, { () -> (Result<WifiScheduleRule, ScheduleValidationError>, AttendanceLocale) in
             syncCalendarRolloverLocked(now: now)
             let res = store.addWifiRule(
                 nameRaw: nameRaw,
@@ -1570,7 +1584,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
             }
             return (res, locale)
-        }
+        }) else { return }
 
         if case let .success(rule) = result {
             sendLog(level: "info", message: loc.t("已新增定时断网规则：\(rule.displayName(locale: loc))", "Added Wi-Fi rule: \(rule.displayName(locale: loc))"))
@@ -1588,7 +1602,7 @@ public final class AttendanceServer: @unchecked Sendable {
         let enabled = values["enabled"] == nil ? true : boolValue(values["enabled"])
         let deleteRule = boolValue(values["deleteRule"])
 
-        let (result, loc) = stateLock.withLock { () -> (Result<WifiScheduleRule?, ScheduleValidationError>, AttendanceLocale) in
+        guard let (result, loc) = savedEdit(requestID, { () -> (Result<WifiScheduleRule?, ScheduleValidationError>, AttendanceLocale) in
             syncCalendarRolloverLocked(now: now)
             let res = store.updateWifiRule(
                 id: ruleID,
@@ -1618,7 +1632,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 )
             }
             return (res, locale)
-        }
+        }) else { return }
 
         if case let .success(updated) = result {
             if let updated {
@@ -1631,7 +1645,7 @@ public final class AttendanceServer: @unchecked Sendable {
     }
 
     private func handleToggleWifiRule(ruleID: String, desired: Bool?, requestID: Any?, now: Date) {
-        let (toggled, loc) = stateLock.withLock { () -> (WifiScheduleRule?, AttendanceLocale) in
+        guard let (toggled, loc) = savedEdit(requestID, { () -> (WifiScheduleRule?, AttendanceLocale) in
             syncCalendarRolloverLocked(now: now)
             if let desired, let rule = store.wifiSchedule.rules.first(where: { $0.id == ruleID }), rule.enabled == desired {
                 return (rule,locale)
@@ -1639,7 +1653,7 @@ public final class AttendanceServer: @unchecked Sendable {
             let updated = store.toggleWifiRule(id: ruleID, now: now)
             banner = nil
             return (updated, locale)
-        }
+        }) else { return }
         if let toggled {
             sendLog(
                 level: "info",
@@ -1652,7 +1666,7 @@ public final class AttendanceServer: @unchecked Sendable {
     }
 
     private func handleSnoozeWifi(addMinutes: Int, requestID: Any?, now: Date) {
-        let (snoozed, loc) = stateLock.withLock { () -> (WifiSnoozeState?, AttendanceLocale) in
+        guard let (snoozed, loc) = savedEdit(requestID, { () -> (WifiSnoozeState?, AttendanceLocale) in
             syncCalendarRolloverLocked(now: now)
             let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
             guard let nextOff = snap.nextTurnOff else {
@@ -1671,7 +1685,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 actionTitle: locale.t("撤销延后", "Undo")
             )
             return (state, locale)
-        }
+        }) else { return }
         if let snoozed {
             let clock = AttendanceTime.formatClockDate(snoozed.delayedUntil, calendar: store.calendar)
             sendLog(level: "info", message: loc.t("已将「\(snoozed.ruleName)」延后至 \(clock)", "Snoozed \(snoozed.ruleName) until \(clock)"))
@@ -1713,7 +1727,7 @@ public final class AttendanceServer: @unchecked Sendable {
         defer { stateLock.withLock { store.endBatch() } }
 
         let (outcome, loc, currentAlertMode, currentHardware) = stateLock.withLock {
-            () -> (ScheduleTickOutcome, AttendanceLocale, DisconnectAlertMode, AttendanceWifiStatus) in
+            () -> (ScheduleTickOutcome?, AttendanceLocale, DisconnectAlertMode, AttendanceWifiStatus) in
             syncCalendarRolloverLocked(now: now)
             let tick = WifiScheduleEngine.evaluateTick(
                 state: store.wifiSchedule,
@@ -1725,6 +1739,12 @@ public final class AttendanceServer: @unchecked Sendable {
                 locale: locale,
                 calendar: store.calendar
             )
+            if let event = tick.actionToExecute, wifiHardwareStatus.hasWifiInterface,
+               wifiHardwareStatus.isPowerOn != (event.action == .turnOn),
+               !store.reserveWifiSwitch(tick.eventKeysToMarkFired, at: now) {
+                nextScheduleWakeupSeconds = 60
+                return (nil, locale, alertMode, wifiHardwareStatus)
+            }
             nextScheduleWakeupSeconds = tick.nextWakeupSeconds
             if tick.shouldClearExpiredSnooze || tick.shouldClearExpiredSkipDate {
                 store.clearExpiredWifiOverrides(
@@ -1780,6 +1800,11 @@ public final class AttendanceServer: @unchecked Sendable {
                 store.markWifiEventWarned(warn.key, at: now)
             }
             return (tick, locale, alertMode, wifiHardwareStatus)
+        }
+
+        guard let outcome else {
+            if enableTimers { scheduleTimer(active: screenProbe.isScreenActivelyOn(), scheduleWakeupSeconds: 60) }
+            return
         }
 
         for skipped in outcome.skippedByWifiFilterEvents {

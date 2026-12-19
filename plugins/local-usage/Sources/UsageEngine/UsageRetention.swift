@@ -81,6 +81,7 @@ extension UsageDatabase {
         NOT EXISTS(SELECT 1 FROM usage_provenance p WHERE p.cursor=c.id)
         AND NOT EXISTS(SELECT 1 FROM usage_membership m WHERE m.cursor=c.id)
         AND NOT EXISTS(SELECT 1 FROM usage_activity_membership a WHERE a.cursor=c.id)
+        AND NOT EXISTS(SELECT 1 FROM usage_speed_membership s WHERE s.cursor=c.id)
         """
 
     private func retireCursorIfUnreferenced(_ id: String) throws {
@@ -190,6 +191,7 @@ extension UsageDatabase {
                 DELETE FROM usage_file_selection WHERE cursor NOT IN (SELECT cursor FROM usage_provenance)
                 AND cursor NOT IN (SELECT cursor FROM usage_membership)
                 AND cursor NOT IN (SELECT cursor FROM usage_activity_membership)
+                AND cursor NOT IN (SELECT cursor FROM usage_speed_membership)
                 """)
             // Keep one baseline per still-active credit period, so the first visible increment remains exact.
             try execute("""

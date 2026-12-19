@@ -105,48 +105,40 @@ func (e *Engine) decryptDroidBlobWithRetry(blob []byte) (*localsubs.DroidAuthPay
 	return payload2, key2, nil
 }
 
-// migrateFactoryToLoginSnapshots runs once on upgrade to v1.9.0:
-//   - wipes all legacy fk-... API key records from host.secrets and old key-based Factory accounts
-//   - stamps SchemaVersion = 2
-//   - auto-imports the currently logged-in local ~/.factory/auth.v2.loginkeychain if present
+// Commit the migration before deleting retired keys. A pending marker survives
+// process interruption, a denied vault operation, or an unavailable secret list.
 func (e *Engine) migrateFactoryToLoginSnapshots(ctx context.Context) {
 	if e.host == nil || !e.loadedFlag.Load() {
 		return
 	}
-	cur := e.factoryCopy()
-	if cur.SchemaVersion < store.FactorySchemaVersionV2 {
-		e.factoryMu.Lock()
-		latest := e.factoryCopy()
-		if latest.SchemaVersion < store.FactorySchemaVersionV2 {
-			wipeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			deletedKeys := map[string]bool{}
-			for _, a := range latest.Accounts {
-				k := store.FactoryVaultKey(a.ID)
-				if !deletedKeys[k] {
-					_ = e.host.SecretDelete(wipeCtx, k)
-					deletedKeys[k] = true
-				}
-			}
-			if allKeys, err := e.host.SecretList(wipeCtx); err == nil {
-				for _, k := range allKeys {
-					if strings.HasPrefix(k, "factory_key:") && !deletedKeys[k] {
-						_ = e.host.SecretDelete(wipeCtx, k)
-						deletedKeys[k] = true
+	e.factoryMu.Lock()
+	next := e.factoryCopy()
+	if next.SchemaVersion < store.FactorySchemaVersionV2 {
+		next = store.FactoryState{SchemaVersion: store.FactorySchemaVersionV2, LegacyCleanupPending: true}
+		if !e.commitFactory(ctx, next) {
+			e.factoryMu.Unlock()
+			return
+		}
+	}
+	if next.LegacyCleanupPending {
+		cleanup, cancel := context.WithTimeout(ctx, 6*time.Second)
+		keys, err := e.host.SecretList(cleanup)
+		if err == nil {
+			for _, key := range keys {
+				if strings.HasPrefix(key, "factory_key:") {
+					if err = e.host.SecretDelete(cleanup, key); err != nil {
+						break
 					}
 				}
 			}
-			next := store.FactoryState{
-				SchemaVersion: store.FactorySchemaVersionV2,
-			}
-			_ = e.commitFactory(wipeCtx, next)
-			cancel()
-			if len(deletedKeys) > 0 || len(latest.Accounts) > 0 {
-				e.host.Log("info", "已升级至 Factory 登录快照模式并清理旧版 API Key 记录")
-			}
 		}
-		e.factoryMu.Unlock()
+		if err == nil {
+			next.LegacyCleanupPending = false
+			e.commitFactory(cleanup, next)
+		}
+		cancel()
 	}
-
+	e.factoryMu.Unlock()
 	e.mu.RLock()
 	autoDetect := e.options.EnableLocalAutoDetect
 	stFactory := e.state.Factory
@@ -443,13 +435,14 @@ func (e *Engine) startAddFactoryLogin(ctx context.Context, reloginAccountID stri
 
 	bindCtx, bindCancel := context.WithTimeout(runCtx, timeout)
 	e.mu.Lock()
-	if e.bindingFactoryID != "" {
+	if e.bindingFactoryID != "" || e.closed {
 		e.mu.Unlock()
 		bindCancel()
 		session.Cleanup()
 		e.factoryNotice("已有终端登录正在进行，请先完成或取消当前登录。", "A Terminal login is already in progress.")
 		return
 	}
+	e.wg.Add(1)
 	e.bindingFactoryID = pendingKey
 	e.bindCancel = bindCancel
 	e.bindSession = session
@@ -462,7 +455,6 @@ func (e *Engine) startAddFactoryLogin(ctx context.Context, reloginAccountID stri
 		"Opened Terminal for Factory login: finish Droid login (confirm device code on this or another device), then type /quit to save the account.",
 	)
 
-	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		ticker := time.NewTicker(pollEvery)
@@ -959,7 +951,7 @@ func factoryStatus(status string, en bool) string {
 	case "missing_snapshot", "missing_key":
 		return tr(en, "缺少登录快照，请重新登录", "Login snapshot missing. Sign in again.")
 	case "keychain_unavailable":
-		return tr(en, "请在 AI Bro「设置 → 权限管理」完成钥匙串授权，授权后将由基座转存加密凭据仓并自动读取额度。", "Authorize Keychain access in AI Bro Settings → Permissions; once stored in the encrypted vault, quotas load automatically.")
+		return tr(en, "尚未读取 Droid 登录信息", "Droid sign-in details have not been read.")
 	case "forbidden":
 		return tr(en, "无权读取", "Permission denied")
 	case "rate_limited":

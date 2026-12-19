@@ -43,15 +43,18 @@ final class ReadOnlySQLite {
 
         if isWALDatabase(path: path) {
             let hasSHM = FileManager.default.fileExists(atPath: path + "-shm")
-            if hasSHM {
+            let hasWAL = FileManager.default.fileExists(atPath: path + "-wal")
+            if hasSHM && hasWAL {
                 // Active WAL writer holds `-shm`: normal read-only open sees live WAL frames
                 // without creating any files in the external tool's directory.
                 return openURI("file:\(escaped)?mode=ro")
             }
-            // No `-shm`: refuse to create one, and refuse `immutable=1` if a non-empty `-wal`
+            // If either companion is absent, never create it. Refuse immutable reads if a non-empty WAL
             // exists (which would silently hide uncommitted WAL transitions like `completed`).
             guard !hasNonEmptyWAL(databasePath: path) else { return nil }
-            return openURI("file:\(escaped)?mode=ro&immutable=1")
+            guard let db = openURI("file:\(escaped)?mode=ro&immutable=1"),
+                  !hasNonEmptyWAL(databasePath: path) else { return nil }
+            return db
         }
 
         return openURI("file:\(escaped)?mode=ro")

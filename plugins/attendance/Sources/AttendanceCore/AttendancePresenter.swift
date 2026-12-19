@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.7.1"
+    public static let pluginVersion = "2.7.3"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")
@@ -120,7 +120,7 @@ public enum AttendancePresenter {
             case .noInterface:
                 standard = locale.t("无 Wi-Fi", "No Wi-Fi")
             case .privilegedHelperNotInstalled, .privilegedHelperRequiresApproval, .privilegedHelperPermissionRevoked:
-                standard = locale.t("需启用特权助手", "Helper Needed")
+                standard = locale.t("Wi-Fi 受限", "Wi-Fi restricted")
             case .authorizationRequired, .commandFailed:
                 standard = locale.t("Wi-Fi 受限", "Wi-Fi Error")
             }
@@ -528,8 +528,8 @@ public enum AttendancePresenter {
                     "style": "quiet",
                 ]
             case .permissionRevokedByHost:
-                authTitle = locale.t("已关闭 Wi-Fi 名称复用权", "Wi-Fi Access Disabled")
-                authSubtitle = locale.t("请在「AI Bro 设置 → 权限管理」重新开启后刷新", "Re-enable in AI Bro Settings → Permissions, then refresh")
+                authTitle = locale.t("未允许读取 Wi-Fi 名称", "Wi-Fi name access disabled")
+                authSubtitle = locale.t("无法自动识别公司网络", "Office networks cannot be detected automatically")
                 authAction = [
                     "id": "refresh-wifi",
                     "title": locale.t("刷新", "Refresh"),
@@ -1791,8 +1791,8 @@ public enum AttendancePresenter {
                 ]
             case .permissionRevokedByHost:
                 currentSubtitle = locale.t(
-                    "请在「AI Bro 设置 → 权限管理」重新开启 Wi-Fi 名称复用权",
-                    "Re-enable Wi-Fi SSID reuse in AI Bro Settings → Permissions"
+                    "未允许读取 Wi-Fi 名称，无法自动识别公司网络。",
+                    "Wi-Fi name access is disabled. Office networks cannot be detected automatically."
                 )
                 currentAction = [
                     "id": "refresh-wifi",
@@ -3368,11 +3368,11 @@ extension AttendancePresenter {
         fields.append(["key":"dayScope","kind":"choice","label":t("重复","Repeat"),"choices":scopes,
                        "defaultValue":rule?.dayScope.rawValue ?? "workdays"])
         if needsNetwork {
-            fields.append(["key":"offTime","kind":"text","label":t("断开时间","Disconnect at"),"required":true,
+            fields.append(["key":"offTime","kind":"text","label":t("断开时间","Turn off at"),"required":true,
                            "defaultValue":rule?.offTimeMinutes.map(ScheduleTime.formatClockMinutes) ?? "22:30"])
         }
         if let on = rule?.onTimeMinutes {
-            fields.append(["key":"onTime","kind":"text","label":t("开启时间","Connect at"),"required":true,
+            fields.append(["key":"onTime","kind":"text","label":t("开启时间","Turn on at"),"required":true,
                            "defaultValue":ScheduleTime.formatClockMinutes(on)])
         }
         var form: Wire = ["title":title,"fields":fields,"submitTitle":rule == nil ? t("保存并启用","Save and enable") : t("保存","Save")]
@@ -3462,7 +3462,7 @@ extension AttendancePresenter {
         } else if let next = snapshot.nextEvent {
             let day = ScheduleTime.relativeDayLabel(for:next.scheduledAt,now:now,locale:l,calendar:store.calendar)
             let off = next.action == .turnOff
-            row["title"] = off ? t("定时断开 Wi-Fi","Disconnect Wi-Fi") : t("定时开启 Wi-Fi","Turn on Wi-Fi")
+            row["title"] = off ? t("定时断开 Wi-Fi","Turn off Wi-Fi") : t("定时开启 Wi-Fi","Turn on Wi-Fi")
             let network = schedule.rules.first { $0.id == next.ruleID }?.networkName
             let scope = network ?? (snapshot.effectiveAllowedSSIDs.isEmpty ? nil : formatCompanySSIDSummary(snapshot.effectiveAllowedSSIDs,locale:l))
             row["subtitle"] = off ? [day,scope].compactMap { $0 }.joined(separator:" · ") : day
@@ -3689,16 +3689,19 @@ extension AttendancePresenter {
             let create = wifiPlanAction(nil, store:store, wifi:wifi, locale:l)
             let rows: [Wire] = rules.prefix(128).map { rule in
                 let on = rule.enabled && !schedule.globalPaused
-                let mode = rule.isOffOnly ? t(" 断开 Wi-Fi"," Disconnect Wi-Fi") :
-                    rule.isOnOnly ? t(" 开启 Wi-Fi"," Connect Wi-Fi") : ""
+                let steps = [
+                    rule.offTimeMinutes.map { ScheduleTime.formatClockMinutes($0) + t(" 断开 Wi-Fi"," Turn off Wi-Fi") },
+                    rule.onTimeMinutes.map { ScheduleTime.formatClockMinutes($0) + t(" 开启 Wi-Fi"," Turn on Wi-Fi") }
+                ].compactMap { $0 }
+                let label = steps.joined(separator: " · ")
                 let scope = rule.dayScope == .workdays ? t("工作日","Workdays") :
                     rule.dayScope == .everyDay ? t("每天","Daily") : rule.dayScope.title(workdays:store.workdays,locale:l)
                 let network = rule.networkName ?? (store.effectiveScheduleAllowedSSIDs.isEmpty ?
                     t("所有网络","All networks") : formatCompanySSIDSummary(store.effectiveScheduleAllowedSSIDs,locale:l))
-                let time = rule.isOffOnly || rule.isOnOnly ? (rule.offTimeMinutes ?? rule.onTimeMinutes).map(ScheduleTime.formatClockMinutes) ?? "—" : rule.timeRangeText(locale:l)
-                return ["id":rule.id,"title":time+mode,"subtitle":scope+" · "+network,
+                let title = steps.count == 1 ? label : rule.timeRangeText(locale:l)
+                return ["id":rule.id,"title":title,"subtitle":rule.isOnOnly ? scope : scope+" · "+network,
                     "systemImage":"wifi","isOn":on, "actions":[wifiPlanAction(rule,store:store,wifi:wifi,locale:l)],
-                    "toggle":["id":"plan-toggle","title":t("定时断开 Wi-Fi","Schedule Wi-Fi"),
+                    "toggle":["id":"plan-toggle","title":label,
                               "payload":["ruleId":rule.id,"enabled":!on]]]
             }
             if rows.isEmpty {

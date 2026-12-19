@@ -11,17 +11,25 @@ public enum SafeDirectorySweeper {
         public let bytes: UInt64
         /// Optional parent directories inside `baseDirectory` to prune if emptied after removing targets.
         public let pruneEmptyParentsUnder: URL?
+        fileprivate let identity: Int?
 
         public init(url: URL, baseDirectory: URL, bytes: UInt64, pruneEmptyParentsUnder: URL? = nil) {
             self.url = url
             self.baseDirectory = baseDirectory
             self.bytes = bytes
             self.pruneEmptyParentsUnder = pruneEmptyParentsUnder
+            self.identity = SafeDirectorySweeper.identity(of: url)
         }
     }
 
     public struct Plan: Sendable, Equatable {
         public let targets: [Target]
+        // A confirmation belongs to a single scan, even when count and total bytes do not change.
+        let confirmationID = UUID().uuidString
+
+        public static func == (lhs: Plan, rhs: Plan) -> Bool {
+            lhs.targets == rhs.targets && lhs.skippedRunningAppNames == rhs.skippedRunningAppNames
+        }
         public let skippedRunningAppNames: [String]
         public var totalBytes: UInt64 { targets.reduce(0) { $0 &+ $1.bytes } }
 
@@ -1054,7 +1062,11 @@ public enum SafeDirectorySweeper {
                 continue
             }
             let canonicalTarget = target.url.resolvingSymlinksInPath().standardizedFileURL
-            guard isStrictlyInside(canonicalTarget, base: canonicalBase) else { continue }
+            guard canonicalBase.path == target.baseDirectory.standardizedFileURL.path,
+                  canonicalTarget.path == target.url.standardizedFileURL.path,
+                  isStrictlyInside(canonicalTarget, base: canonicalBase), let identity = target.identity,
+                  identity == Self.identity(of: canonicalTarget, cancelled: isCancelled),
+                  isCancelled?() != true else { continue }
 
             if dryRun {
                 removed += 1

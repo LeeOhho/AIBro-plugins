@@ -6,10 +6,8 @@ extension UsageMonitor {
     /// zCode `model_usage` 的 decode 速度 只采用可证明的行：`status='completed'`、
     /// 模型请求本身落的首 token 时刻；没有首次 token 的 row 不做降级平均。
     /// 按完成时间维护 60 秒回看水位，处理在途行到完成态的迁移；行 ID 幂等去重。
-    private func collectZCodeSpeed(_ reader: UsageReadOnlySQLite, file: URL) throws -> [UsageSpeedRow] {
-        let watermarkID = "speed-watermark|zcode|" + file.path
-        let lookBack: Double = 60_000
-        let saved = try database.read(Double.self, table: "usage_settings", id: watermarkID)
+    private func collectZCodeSpeed(_ reader: UsageReadOnlySQLite, cursor: inout UsageLogCursor) throws -> [UsageSpeedRow] {
+        let saved = max(0, cursor.zcodeSpeedThrough ?? 0)
         guard try !reader.columns("model_usage").isEmpty else { return [] }
         let statement = try reader.prepare("""
             SELECT id,model_id,session_id,started_at,first_token_at,completed_at,output_tokens
@@ -18,20 +16,24 @@ extension UsageMonitor {
             AND query_source IN ('main_turn','subagent')
             """)
         defer { sqlite3_finalize(statement) }
-        let beginMs = Int64(max(0, (saved ?? 0) - lookBack))
+        let beginMs = max(0, saved - 60_000)
         sqlite3_bind_int64(statement, 1, beginMs)
         var rows: [UsageSpeedRow] = []
-        var newest: Double = saved ?? 0
+        var newest = saved
+        let ceiling = Int64(Date.now.timeIntervalSince1970 * 1000)
         let sessionIdColumnIndex: Int32 = 2
         while true {
+            try Task.checkCancellation()
             let code = sqlite3_step(statement)
             if code == SQLITE_DONE { break }
+            if code == SQLITE_INTERRUPT { throw UsageReadError.interrupted }
             guard code == SQLITE_ROW else { throw UsageReadError.incompatible }
             let completedMs = sqlite3_column_int64(statement, 5)
             let firstTokenMs = sqlite3_column_int64(statement, 4)
             let startedMs = sqlite3_column_int64(statement, 3)
             let outputTokens = sqlite3_column_int64(statement, 6)
-            guard completedMs > 0, firstTokenMs > 0, firstTokenMs < completedMs, outputTokens > 0 else { continue }
+            guard completedMs > 0, firstTokenMs > 0, firstTokenMs < completedMs,
+                  outputTokens > 0, outputTokens <= 1_000_000_000_000 else { continue }
             let model: String
             if sqlite3_column_type(statement, 1) != SQLITE_NULL, let pointer = sqlite3_column_text(statement, 1) {
                 model = String(cString: pointer)
@@ -46,10 +48,11 @@ extension UsageMonitor {
                 id: usageHash("zcode-speed|" + id), source: .zcode,
                 date: Date(timeIntervalSince1970: Double(completedMs) / 1_000), model: String(model.prefix(160)), session: session,
                 outputTokens: outputTokens, decodeMilliseconds: completedMs - firstTokenMs,
-                firstTokenMilliseconds: max(0, firstTokenMs - startedMs)))
-            newest = max(newest, Double(completedMs))
+                firstTokenMilliseconds: startedMs > 0 && firstTokenMs >= startedMs ? firstTokenMs - startedMs : nil))
+            if completedMs <= ceiling { newest = max(newest, completedMs) }
         }
-        if newest > (saved ?? 0) { try database.save(newest, table: "usage_settings", id: watermarkID) }
+        // Persist the watermark with the samples, never before their transaction commits.
+        cursor.zcodeSpeedThrough = newest
         return rows
     }
 
@@ -139,9 +142,9 @@ extension UsageMonitor {
             if incremental {
                 sqlite3_bind_double(statement, 1, cursor.modified)
                 sqlite3_bind_double(statement, 2, cursor.modified)
-                sqlite3_bind_int64(statement, 3, Int64(cursor.offset))
+                sqlite3_bind_int64(statement, 3, Int64(bitPattern: cursor.offset))
             } else {
-                sqlite3_bind_int64(statement, 1, Int64(cursor.offset))
+                sqlite3_bind_int64(statement, 1, Int64(clamping: cursor.offset))
             }
             var pageRows = 0
             var pageFinished = true
@@ -160,7 +163,7 @@ extension UsageMonitor {
                 pageRows += 1
                 if incremental {
                     cursor.modified = sqlite3_column_double(statement, 8)
-                    cursor.offset = UInt64(sqlite3_column_int64(statement, 9))
+                    cursor.offset = UInt64(bitPattern: sqlite3_column_int64(statement, 9))
                 }
                 do {
                     func text(_ column: Int32) -> String? {
@@ -266,11 +269,11 @@ extension UsageMonitor {
         if source == .opencode, cursor.layer != "opencode-v2-schema-v1" {
             cursor = UsageLogCursor(); cursor.layer = "opencode-v2-schema-v1"
         }
-        // v3 层：对齐 Magpie zCode forkOrigin 复制消息去重与自适应 reasoning 契约；
+        // v4 将 zCode 的速度游标并入计量事务，保留 forkOrigin 去重和 reasoning 契约。
         // 首次升级触发全量重放 + 成员清扫（sweep），把历史重复计入的 fork 副本从 usage_events 移除。
-        if source == .zcode, cursor.layer != "zcode-message-model-v3" {
+        if source == .zcode, cursor.layer != "zcode-message-model-v4" {
             cursor = UsageLogCursor()
-            cursor.layer = "zcode-message-model-v3"
+            cursor.layer = "zcode-message-model-v4"
             cursor.generation = UUID().uuidString
         }
         cursor.ledgerIdentity = identity; cursor.ledgerSize = size
@@ -283,8 +286,7 @@ extension UsageMonitor {
 
         // OpenCode 2.x uses `session_v2` + `session_message` instead of legacy `session` + `message`.
         if source == .opencode {
-            let hasSessionV2 = (try? !reader.columns("session_v2").isEmpty) == true
-                && (try? !reader.columns("session_message").isEmpty) == true
+            let hasSessionV2 = try !reader.columns("session_v2").isEmpty && !reader.columns("session_message").isEmpty
             if hasSessionV2 {
                 return try collectOpenCodeV2(reader, file: file, key: key, cursor: cursor, fingerprint: fingerprint, deadline: deadline)
             }
@@ -327,9 +329,9 @@ extension UsageMonitor {
             if incremental {
                 sqlite3_bind_double(statement, 1, cursor.modified)
                 sqlite3_bind_double(statement, 2, cursor.modified)
-                sqlite3_bind_int64(statement, 3, Int64(cursor.offset))
+                sqlite3_bind_int64(statement, 3, Int64(bitPattern: cursor.offset))
             } else {
-                sqlite3_bind_int64(statement, 1, Int64(cursor.offset))
+                sqlite3_bind_int64(statement, 1, Int64(clamping: cursor.offset))
             }
             var pageRows = 0
             var pageFinished = true
@@ -348,7 +350,7 @@ extension UsageMonitor {
                 pageRows += 1
                 if incremental {
                     cursor.modified = sqlite3_column_double(statement, 7)
-                    cursor.offset = UInt64(sqlite3_column_int64(statement, 8))
+                    cursor.offset = UInt64(bitPattern: sqlite3_column_int64(statement, 8))
                 }
                 do {
                     func text(_ column: Int32) -> String? {
@@ -403,12 +405,11 @@ extension UsageMonitor {
                 cursor.modified = max(0, cursor.modified - 1)
             } else if isFullSweepReplay {
                 shouldSweep = !cursor.incomplete
-                if source == .zcode,
-                   let maxStmt = try? reader.prepare("SELECT MAX(time_updated) FROM message"),
-                   sqlite3_step(maxStmt) == SQLITE_ROW {
-                    let maxUpdated = sqlite3_column_double(maxStmt, 0)
-                    sqlite3_finalize(maxStmt)
-                    cursor.modified = max(0, maxUpdated - 1)
+                if source == .zcode, let stmt = try? reader.prepare("SELECT MAX(time_updated) FROM message") {
+                    defer { sqlite3_finalize(stmt) }
+                    if sqlite3_step(stmt) == SQLITE_ROW {
+                        cursor.modified = max(0, sqlite3_column_double(stmt, 0) - 1)
+                    }
                 }
             }
         }
@@ -417,21 +418,21 @@ extension UsageMonitor {
             // 速度样本与账本同事务、同一许可边界独立成表；`model_usage` 由 zCode 自行维护，
             // 只读取 `status='completed'`、证明输出与首 token 时刻的行；仍在运行或降级的请求不计入。
             do {
-                speedRows = try collectZCodeSpeed(reader, file: file)
+                speedRows = try collectZCodeSpeed(reader, cursor: &cursor)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch UsageReadError.interrupted {
-                finished = false
+                // Retry from the last durable cursor, including a full initial replay.
+                return UsageReadBatch(bytes: totalBytes, pending: true)
+            } catch {
+                cursor.incomplete = true
                 shouldSweep = false
-            } catch { cursor.incomplete = true }
+            }
         }
-        var savedCursor = cursor
-        if finished && isFullSweepReplay {
-            // Keep generation in the commit item for `sweep`, then clear it for subsequent incremental reads.
-            savedCursor.generation = nil
-        }
-        try database.commit(records, cursor: cursor, id: key, replace: true, activities: activities, speed: speedRows, sweep: shouldSweep)
-        if finished && isFullSweepReplay {
-            try database.save(savedCursor, table: "usage_cursors", id: key)
-        }
+        try database.commitBatch([UsageCommitItem(
+            records: records, cursor: cursor, id: key, activities: activities, speed: speedRows,
+            sweep: shouldSweep, finishLedgerReplay: finished && isFullSweepReplay
+        )])
         return UsageReadBatch(bytes: totalBytes, incomplete: cursor.incomplete, pending: !finished, didRead: true)
     }
 }

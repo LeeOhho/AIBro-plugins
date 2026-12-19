@@ -12,18 +12,26 @@ source "${SCRIPT_DIR}/lib/plugins.sh"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-plugin.sh <slug> [<slug>...]
-  scripts/test-plugin.sh --all
+  scripts/test-plugin.sh [--race] <slug> [<slug>...]
+  scripts/test-plugin.sh [--race] --all
 
 Caches go to $AIBRO_PLUGIN_CACHE_ROOT/<slug>/ (default: .cache/<slug>/).
 EOF
 }
 
+quality="${SCRIPT_DIR}/lib/plugin_quality.py"
+race=0
+if [[ "${1:-}" == --race ]]; then race=1; shift; fi
 slugs=()
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
   "") usage >&2; exit 64 ;;
-  --all) while IFS= read -r slug; do slugs+=("${slug}"); done < <(aibro_catalog_slugs) ;;
+  --all)
+    [[ $# -eq 1 ]] || { usage >&2; exit 64; }
+    while IFS= read -r slug; do slugs+=("${slug}"); done < <(aibro_catalog_slugs)
+    [[ "${#slugs[@]}" -gt 0 ]] || { echo "error: no active plugins" >&2; exit 1; }
+    python3 -B "${quality}" catalog "${slugs[@]}"
+    ;;
   *)
     for slug in "$@"; do
       if ! aibro_is_catalog_slug "${slug}"; then
@@ -35,39 +43,28 @@ case "${1:-}" in
     ;;
 esac
 
-python3 "${SCRIPT_DIR}/lib/contract_tool.py" check "${slugs[@]}"
+review=""
+if [[ "$1" == --all && -n "${AIBRO_REVIEW_DIR:-}" ]]; then
+  review="$AIBRO_REVIEW_DIR"
+  python3 -B "${SCRIPT_DIR}/lib/review_fixtures.py" "$review"
+fi
+before="$(python3 -B "${quality}" fingerprint "${slugs[@]}")"
+if [[ "$1" == --all || "${race}" == 1 ]]; then
+  python3 -B "${SCRIPT_DIR}/tests/test_quality.py"
+fi
 
 test_plugin() {
-  local slug="$1" source_dir cache
-  source_dir="$(aibro_plugin_source_dir "${slug}")"
-  cache="$(aibro_plugin_cache_dir "${slug}")"
+  local slug="$1" source_dir cache go_bin
+  source_dir="$(aibro_plugin_source_dir "${slug}")" || return 1
+  cache="$(aibro_plugin_cache_dir "${slug}")" || return 1
+  local args=("${slug}" --cache "${cache}")
   if [[ -f "${source_dir}/go.mod" ]]; then
-    local go_bin
-    go_bin="$(aibro_resolve_go)"
-    aibro_prepare_go_env
-    (cd "${source_dir}" && GOCACHE="${cache}/go-build" CGO_ENABLED=1 "${go_bin}" test ./...)
-  elif [[ -f "${source_dir}/Package.swift" ]]; then
-    if [[ -d "${source_dir}/Tests" ]]; then
-      # Test scratch data stays in the isolated cache: /var is a symlink and UsageEngine rejects
-      # symlinked path components, and the plugin sources must not accumulate build artifacts.
-      AIBRO_TEST_SCRATCH_ROOT="${cache}/test-scratch" \
-        swift test --package-path "${source_dir}" --scratch-path "${cache}/swift" || return $?
-      if [[ "${slug}" == "attendance" ]]; then
-        # Verify the optional system reader as an ordinary plugin executable. The SwiftPM
-        # runner also tests the public fallback under its own additional restrictions.
-        local test_bin_dir
-        test_bin_dir="$(swift build --package-path "${source_dir}" --scratch-path "${cache}/swift" --show-bin-path)" || return $?
-        "${test_bin_dir}/AttendanceArchiveTestProbe" || return $?
-      fi
-    else
-      swift build --package-path "${source_dir}" --scratch-path "${cache}/swift"
-    fi
-  elif python3 -c 'import json,sys; m=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if (m.get("runtime") or {}).get("kind") == "webApp" else 1)' "${source_dir}/manifest.json"; then
-    python3 -c 'import json,sys; sys.path.insert(0, sys.argv[1]); import registry_tool; registry_tool.validate_manifest(json.load(open(sys.argv[2], encoding="utf-8"))); print("webApp manifest validated:", sys.argv[2])' "${SCRIPT_DIR}/lib" "${source_dir}/manifest.json"
-  else
-    echo "error: ${slug} has neither go.mod, Package.swift, nor runtime.kind == webApp" >&2
-    return 1
+    go_bin="$(aibro_resolve_go)" || return 1
+    aibro_prepare_go_env || return 1
+    args+=(--go "${go_bin}")
+    if [[ "${race}" == 1 ]]; then args+=(--race); fi
   fi
+  python3 -B "${SCRIPT_DIR}/lib/plugin_tests.py" "${args[@]}"
 }
 
 failed=()
@@ -80,5 +77,9 @@ echo ""
 if [[ "${#failed[@]}" -gt 0 ]]; then
   echo "plugins: ${#failed[@]}/${#slugs[@]} failed: ${failed[*]}" >&2
   exit 1
+fi
+python3 -B "${quality}" check "${slugs[@]}" --expected "${before}"
+if [[ -n "$review" ]]; then
+  python3 -B "${SCRIPT_DIR}/lib/review_fixtures.py" "$review" "${slugs[@]}" --expected "$before"
 fi
 echo "plugins: ${#slugs[@]}/${#slugs[@]} passed"

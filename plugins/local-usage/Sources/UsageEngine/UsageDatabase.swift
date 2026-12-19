@@ -3,6 +3,36 @@ import Darwin
 import Foundation
 import SQLite3
 
+// File identity is checked on the opened descriptor and again at the path before
+// committing. ctime records same-length edits even when a writer restores the mtime.
+struct UsageFileVersion: Sendable, Equatable {
+    let identity: String
+    let size: UInt64
+    let modified: Double
+    let change: String
+    var fingerprint: String { "\(identity)|\(size)|\(modified)|\(change)" }
+
+    init(_ url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw UsageReadError.unsafePath }
+        try self.init(info)
+    }
+
+    init(_ handle: FileHandle) throws {
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0 else { throw UsageReadError.unsafePath }
+        try self.init(info)
+    }
+
+    private init(_ info: stat) throws {
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size >= 0 else { throw UsageReadError.unsafePath }
+        identity = "\(info.st_dev)-\(info.st_ino)"
+        size = UInt64(info.st_size)
+        modified = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        change = "\(info.st_ctimespec.tv_sec).\(info.st_ctimespec.tv_nsec)"
+    }
+}
+
 struct UsageDatabaseError: Error, LocalizedError {
     var code: Int32
     var operation: String
@@ -21,6 +51,7 @@ struct UsageCommitItem: Sendable {
     var credits: [UsageCredit] = []
     var speed: [UsageSpeedRow] = []
     var sweep: Bool = false
+    var finishLedgerReplay: Bool = false
     /// Optional observation metadata so batch commits can also update cursor status in one pass.
     var observeSource: UsageSource?
     var observeComplete: Bool = false
@@ -325,7 +356,7 @@ final class UsageDatabase {
             let historyFloor = Self.historyStart(clock())
             @inline(__always) func plausible(_ date: Date) -> Bool {
                 let t = date.timeIntervalSince1970
-                return t.isFinite && t <= ceiling
+                return t.isFinite && t > 0 && t <= ceiling
             }
 
             var neededSources = Set<UsageSource>()
@@ -379,6 +410,11 @@ final class UsageDatabase {
             let insertSpeed = hasSpeed ? try prepare("""
                 INSERT INTO usage_speed VALUES(?,?,?,?)
                 ON CONFLICT(source,id) DO UPDATE SET ts=excluded.ts,state=excluded.state
+                WHERE ts<>excluded.ts OR state<>excluded.state
+                """) : nil
+            let insertSpeedOwner = hasSpeed ? try prepare("""
+                INSERT INTO usage_speed_membership VALUES(?,?,?,?)
+                ON CONFLICT(cursor,source,sample) DO UPDATE SET generation=excluded.generation
                 """) : nil
             let insertCredit = hasCredits ? try prepare("""
                 INSERT INTO usage_credits VALUES(?,?,?)
@@ -397,11 +433,12 @@ final class UsageDatabase {
                 if let s = insertActivity { sqlite3_finalize(s) }
                 if let s = insertActivityMembership { sqlite3_finalize(s) }
                 if let s = insertSpeed { sqlite3_finalize(s) }
+                if let s = insertSpeedOwner { sqlite3_finalize(s) }
                 if let s = insertCredit { sqlite3_finalize(s) }
                 sqlite3_finalize(saveCursorStmt)
             }
 
-            var creditChanged = false
+            var auxiliaryChanged = false
             for item in items {
                 let invalidDates = item.records.contains { !plausible($0.date) }
                     || item.activities.contains { !plausible($0.date) }
@@ -493,7 +530,8 @@ final class UsageDatabase {
                     }
                 }
 
-                if item.sweep, let gen = item.cursor.generation {
+                let verifiedReplay = item.sweep && !item.cursor.incomplete && !invalidDates
+                if verifiedReplay, let gen = item.cursor.generation {
                     // Only reconcile records previously owned by this file after a complete, successful replay.
                     let stale = """
                         SELECT m.source,m.event FROM usage_membership m WHERE m.cursor=? AND m.generation<>?
@@ -511,7 +549,7 @@ final class UsageDatabase {
                     try execute("DELETE FROM usage_activity_membership WHERE cursor=? AND generation<>?", [item.id, gen])
                 }
 
-                if let insertSpeed {
+                if let insertSpeed, let insertSpeedOwner {
                     for row in item.speed {
                         let ts = row.date.timeIntervalSince1970
                         guard plausible(row.date), ts >= cutoffs[row.source, default: 0] else { continue }
@@ -523,7 +561,26 @@ final class UsageDatabase {
                         bindDouble(insertSpeed, 3, ts)
                         bindText(insertSpeed, 4, data)
                         try stepDone(insertSpeed, operation: "INSERT usage_speed")
+                        if sqlite3_changes(connection) > 0 { auxiliaryChanged = true }
+                        sqlite3_reset(insertSpeedOwner)
+                        sqlite3_clear_bindings(insertSpeedOwner)
+                        bindText(insertSpeedOwner, 1, item.id)
+                        bindText(insertSpeedOwner, 2, row.source.rawValue)
+                        bindText(insertSpeedOwner, 3, row.id)
+                        bindText(insertSpeedOwner, 4, generation)
+                        try stepDone(insertSpeedOwner, operation: "INSERT usage_speed_membership")
                     }
+                }
+                if verifiedReplay, let gen = item.cursor.generation {
+                    try execute("""
+                        DELETE FROM usage_speed WHERE (source,id) IN (
+                            SELECT m.source,m.sample FROM usage_speed_membership m
+                            WHERE m.cursor=? AND m.generation<>? AND NOT EXISTS(
+                                SELECT 1 FROM usage_speed_membership other
+                                WHERE other.source=m.source AND other.sample=m.sample AND other.cursor<>m.cursor))
+                        """, [item.id, gen])
+                    if sqlite3_changes(connection) > 0 { auxiliaryChanged = true }
+                    try execute("DELETE FROM usage_speed_membership WHERE cursor=? AND generation<>?", [item.id, gen])
                 }
 
                 if let insertCredit {
@@ -537,11 +594,12 @@ final class UsageDatabase {
                         bindDouble(insertCredit, 2, ts)
                         bindText(insertCredit, 3, data)
                         try stepDone(insertCredit, operation: "INSERT usage_credits")
-                        if sqlite3_changes(connection) > 0 { creditChanged = true }
+                        if sqlite3_changes(connection) > 0 { auxiliaryChanged = true }
                     }
                 }
 
                 var savedCursor = item.cursor
+                if item.finishLedgerReplay { savedCursor.generation = nil }
                 savedCursor.incomplete = savedCursor.incomplete || invalidDates
                 let encodedCursor = String(decoding: try jsonEncoder.encode(savedCursor), as: UTF8.self)
                 sqlite3_reset(saveCursorStmt)
@@ -557,7 +615,7 @@ final class UsageDatabase {
                 }
             }
 
-            if creditChanged {
+            if auxiliaryChanged {
                 try execute("UPDATE usage_control SET revision=revision+1 WHERE id=1")
             }
             try flushAggregates()

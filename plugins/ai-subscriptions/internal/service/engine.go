@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -139,7 +140,8 @@ type Engine struct {
 	editingTarget            *editTarget
 	scanSession              *scanSession
 	popoverExpandedProviders map[string]bool
-	loadOnce                 sync.Once
+	closed                   bool
+	discoveryOrder           uint64
 	loadedCh                 chan struct{}
 	loadedClose              sync.Once
 	loadedFlag               atomic.Bool
@@ -148,6 +150,12 @@ type Engine struct {
 	codexBusy                bool
 	localBusy                bool
 	busyCredIDs              map[string]bool
+	requestOrder             uint64 // allocated under mu before blocking reads
+	detectionEpoch           uint64
+	localScanOrder           uint64
+	localOverrides           map[string]uint64
+	credentialOrders         map[string]uint64
+	factoryReadOrder         uint64
 	lastUpdated              time.Time
 
 	sem        chan struct{}
@@ -177,19 +185,20 @@ type Engine struct {
 // NewEngine creates a new AI Subscriptions plugin engine.
 func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProber) *Engine {
 	return &Engine{
-		host:                     host,
-		codex:                    codexReader,
-		prober:                   prober,
-		factoryLoginLauncher:     localsubs.LaunchIsolatedDroidLogin,
-		factoryBindPollEvery:     400 * time.Millisecond,
-		factoryBindTimeout:       5 * time.Minute,
-		now:                      time.Now,
-		state:                    store.NewDefaultState(),
-		options:                  DefaultOptions(),
-		locale:                   "zh-Hans",
-		hostCapabilities:         make(map[string]bool),
-		loadedCh:                 make(chan struct{}),
-		busyCredIDs:              make(map[string]bool),
+		host:                 host,
+		codex:                codexReader,
+		prober:               prober,
+		factoryLoginLauncher: localsubs.LaunchIsolatedDroidLogin,
+		factoryBindPollEvery: 400 * time.Millisecond,
+		factoryBindTimeout:   5 * time.Minute,
+		now:                  time.Now,
+		state:                store.NewDefaultState(),
+		options:              DefaultOptions(),
+		locale:               "zh-Hans",
+		hostCapabilities:     make(map[string]bool),
+		loadedCh:             make(chan struct{}),
+		busyCredIDs:          make(map[string]bool),
+		credentialOrders:     make(map[string]uint64), localOverrides: make(map[string]uint64),
 		busyFactory:              make(map[string]bool),
 		popoverExpandedProviders: make(map[string]bool),
 		sem:                      make(chan struct{}, maxConcurrentProbes),
@@ -201,6 +210,7 @@ func NewEngine(host hostrpc.HostClient, codexReader CodexReader, prober APIProbe
 // SetLocalScanner attaches a strictly read-only scanner for local AI tools (MiniMax Code, Droid, Grok Build, etc.).
 func (e *Engine) SetLocalScanner(scanner LocalSubsScanner) {
 	e.mu.Lock()
+	e.detectionEpoch++
 	e.localScanner = scanner
 	e.mu.Unlock()
 }
@@ -216,6 +226,7 @@ func (e *Engine) SetLocalAPIScanner(scanner LocalAPIScanner) {
 // which Factory account is currently active on this Mac.
 func (e *Engine) SetFactoryActiveReader(reader localsubs.FactoryActiveReader) {
 	e.mu.Lock()
+	e.factoryReadOrder++
 	e.factoryActiveReader = reader
 	e.factoryActiveAt = time.Time{}
 	e.mu.Unlock()
@@ -242,30 +253,29 @@ const factoryActiveRefreshTTL = 2 * time.Second
 // non-secret ~/.factory metadata caches without ever touching macOS Keychain.
 func (e *Engine) refreshFactoryLocalActive(force bool) bool {
 	now := e.now()
-	e.mu.RLock()
-	enabled := e.options.EnableLocalAutoDetect
+	e.mu.Lock()
 	reader := e.factoryActiveReader
-	lastAt := e.factoryActiveAt
-	prev := e.state.Factory.LocalActive
-	e.mu.RUnlock()
-
-	if !enabled || reader == nil {
-		if prev == nil {
-			return false
-		}
-		e.mu.Lock()
+	if !e.options.EnableLocalAutoDetect || reader == nil {
+		changed := e.state.Factory.LocalActive != nil
+		e.factoryReadOrder++
 		e.state.Factory.LocalActive = nil
 		e.factoryActiveAt = now
 		e.mu.Unlock()
-		return true
+		return changed
 	}
-
-	if !force && !lastAt.IsZero() && now.Sub(lastAt) < factoryActiveRefreshTTL {
+	if !force && !e.factoryActiveAt.IsZero() && now.Sub(e.factoryActiveAt) < factoryActiveRefreshTTL {
+		e.mu.Unlock()
 		return false
 	}
-
+	e.factoryReadOrder++
+	order := e.factoryReadOrder
+	e.mu.Unlock()
 	next := reader()
 	e.mu.Lock()
+	if e.factoryReadOrder != order || !e.options.EnableLocalAutoDetect || (e.rootCtx != nil && e.rootCtx.Err() != nil) {
+		e.mu.Unlock()
+		return false
+	}
 	prevActive := e.state.Factory.LocalActive
 	changed := !sameFactoryActiveSession(prevActive, next)
 	if prevActive != nil && next != nil {
@@ -356,6 +366,7 @@ func (e *Engine) ApplyOptions(raw map[string]any) {
 		return
 	}
 	e.mu.Lock()
+	previous := e.options
 	if v, ok := raw["refreshIntervalSeconds"]; ok {
 		if sec, ok := parseOptionInt(v); ok {
 			if sec < 60 {
@@ -378,6 +389,9 @@ func (e *Engine) ApplyOptions(raw map[string]any) {
 		if _, merged := raw["enableLocalAutoDetect"]; !merged {
 			e.options.EnableCodex = v
 		}
+	}
+	if previous.EnableLocalAutoDetect != e.options.EnableLocalAutoDetect || previous.EnableCodex != e.options.EnableCodex {
+		e.detectionEpoch++
 	}
 	e.mu.Unlock()
 	e.refreshFactoryLocalActive(true)
@@ -413,15 +427,14 @@ func parseOptionInt(raw any) (int, bool) {
 // Start loads persisted state and launches the resident background refresh loop.
 func (e *Engine) Start(ctx context.Context) {
 	e.mu.Lock()
-	if e.rootCtx != nil {
+	if e.rootCtx != nil || e.closed {
 		e.mu.Unlock()
 		return
 	}
 	e.rootCtx, e.rootCancel = context.WithCancel(ctx)
 	runCtx := e.rootCtx
-	e.mu.Unlock()
-
 	e.wg.Add(1)
+	e.mu.Unlock()
 	go func() {
 		defer e.wg.Done()
 		e.loadInitialState(runCtx)
@@ -664,6 +677,11 @@ func (e *Engine) Stop() {
 	e.pushMu.Unlock()
 
 	e.mu.Lock()
+	e.closed = true
+	e.detectionEpoch++
+	e.factoryReadOrder++
+	clear(e.credentialOrders)
+	clear(e.busyCredIDs)
 	cancel := e.rootCancel
 	bindCancel := e.bindCancel
 	bindSess := e.bindSession
@@ -709,13 +727,39 @@ func (e *Engine) saveState(ctx context.Context, snapshot store.State) error {
 		return errStateNotLoaded
 	}
 	snapshot.SchemaVersion = 1
-	raw, _ := json.Marshal(snapshot)
+	raw, err := json.Marshal(snapshot)
+	// Host KV values are capped at 256 KiB. A 2 MiB model catalog is a
+	// refetchable cache. Drop whole catalogs, never truncate user records.
+	if len(raw) > 256<<10 {
+		snapshot = cloneStateSummary(snapshot)
+		for i := range snapshot.Providers {
+			for j := range snapshot.Providers[i].Credentials {
+				snapshot.Providers[i].Credentials[j].ModelsCheckedAt = ""
+			}
+		}
+		for i := range snapshot.RemovedServices {
+			p := &snapshot.RemovedServices[i].Provider
+			p.Credentials = append([]store.CredentialRecord(nil), p.Credentials...)
+			for j := range p.Credentials {
+				p.Credentials[j].Models = nil
+				p.Credentials[j].ModelsCheckedAt = ""
+			}
+		}
+		raw, err = json.Marshal(snapshot)
+	}
+	if err != nil {
+		return err
+	}
 	sig := string(raw)
 
 	e.saveMu.Lock()
 	defer e.saveMu.Unlock()
 	// A refresh which started before a user action must never resurrect a deleted provider or overwrite an undo.
-	if snapshot.ServiceRevision < e.savedServiceRevision || (sig != "" && sig == e.lastSavedStateJSON) {
+	if snapshot.ServiceRevision < e.savedServiceRevision {
+		return nil
+	}
+	if sig == e.lastSavedStateJSON {
+		e.savedServiceRevision = snapshot.ServiceRevision
 		return nil
 	}
 	if err := store.SaveState(ctx, e.host, snapshot); err != nil {
@@ -788,9 +832,16 @@ func (e *Engine) loadInitialState(ctx context.Context) {
 	defer e.loadingFlag.Store(false)
 
 	st, err := store.LoadState(ctx, e.host)
+	if ctx.Err() != nil {
+		return
+	}
 	if err == nil {
 		recoverQuotaRoutes(&st)
 		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			return
+		}
 		prevLocalActive := e.state.Factory.LocalActive
 		e.state = st
 		e.state.Factory.LocalActive = prevLocalActive
@@ -826,7 +877,13 @@ func (e *Engine) EnsureLoaded(ctx context.Context) {
 	if e.host == nil || e.loadedFlag.Load() {
 		return
 	}
-	go e.loadInitialState(ctx)
+	e.launchBackground(func(lifetime context.Context) {
+		loadCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(lifetime, cancel)
+		defer stop()
+		e.loadInitialState(loadCtx)
+	})
 	select {
 	case <-e.loadedCh:
 	case <-ctx.Done():
@@ -838,199 +895,154 @@ func (e *Engine) ensureLoaded(ctx context.Context) {
 	e.EnsureLoaded(ctx)
 }
 
-// maybeMigrateLegacyProviders performs a one-time controlled inheritance of legacy host API providers
-// ONLY when the host explicitly advertises "host.legacyProviders" in handshake hostCapabilities.
-// It never reads host private files directly and safely preserves any existing user-entered providers.
+// Publish each provider only after both its encrypted keys and metadata are durable.
+// A restart can deduplicate the successful providers and resume the remaining work.
 func (e *Engine) maybeMigrateLegacyProviders(ctx context.Context) {
 	if e.host == nil || !e.hasHostCapability("host.legacyProviders") {
 		return
 	}
+	if !e.loadedFlag.Load() {
+		e.loadInitialState(ctx)
+	}
+	if !e.loadedFlag.Load() || ctx.Err() != nil {
+		return
+	}
+	e.serviceMu.Lock()
+	defer e.serviceMu.Unlock()
 	e.mu.RLock()
-	alreadyDone := e.state.LegacyMigrated
+	done := e.state.LegacyMigrated
 	e.mu.RUnlock()
-	if alreadyDone {
+	if done {
 		return
 	}
-
 	exported, err := e.host.ExportLegacyProviders(ctx)
-	if err != nil {
-		e.host.Log("warning", "未能继承宿主旧版 API 配置（将保持当前插件配置）："+err.Error())
+	if err != nil || exported == nil {
 		return
 	}
-	if exported == nil || len(exported.Providers) == 0 {
-		e.mu.Lock()
-		e.state.LegacyMigrated = true
-		snapshot := cloneState(e.state)
-		e.mu.Unlock()
-		_ = e.saveState(ctx, snapshot)
-		return
+	for _, p := range exported.Providers {
+		if ctx.Err() != nil || !e.migrateProvider(ctx, p) {
+			return
+		}
 	}
-
-	importedProviders := 0
-	importedKeys := 0
-	nowISO := e.now().UTC().Format(time.RFC3339)
-
-	for _, lp := range exported.Providers {
-		baseURL, inferredProto, err := store.NormalizeBaseURL(lp.BaseURL)
-		if err != nil {
-			continue
-		}
-		proto := inferredProto
-		switch strings.ToLower(strings.TrimSpace(lp.Protocol)) {
-		case store.ProtocolOpenAI, store.ProtocolAnthropic, store.ProtocolGemini:
-			proto = strings.ToLower(strings.TrimSpace(lp.Protocol))
-		}
-		name, err := store.ValidateProviderName(lp.Name)
-		if err != nil {
-			name = hostDisplayName(baseURL)
-		}
-
-		// Filter valid non-empty API keys from legacy export.
-		type validCred struct {
-			rawKey  string
-			label   string
-			enabled bool
-			model   string
-			models  []string
-		}
-		var valid []validCred
-		seenInProvider := make(map[string]struct{})
-		for idx, lc := range lp.Credentials {
-			k := strings.TrimSpace(lc.APIKey)
-			if k == "" {
-				continue
-			}
-			if _, dup := seenInProvider[k]; dup {
-				continue
-			}
-			seenInProvider[k] = struct{}{}
-			enabled := true
-			if lc.Enabled != nil {
-				enabled = *lc.Enabled
-			}
-			label := strings.TrimSpace(lc.Label)
-			if label == "" {
-				label = fmt.Sprintf("Key %d", idx+1)
-			}
-			valid = append(valid, validCred{
-				rawKey:  k,
-				label:   label,
-				enabled: enabled,
-				model:   strings.TrimSpace(lc.SelectedModel),
-				models:  append([]string(nil), lc.Models...),
-			})
-		}
-		if len(valid) == 0 {
-			continue
-		}
-
-		e.mu.RLock()
-		existingIdx := e.state.FindProviderByURL(baseURL, proto)
-		var existingID string
-		var existingCreds []store.CredentialRecord
-		if existingIdx >= 0 {
-			existingID = e.state.Providers[existingIdx].ID
-			existingCreds = append([]store.CredentialRecord(nil), e.state.Providers[existingIdx].Credentials...)
-		}
-		e.mu.RUnlock()
-
-		if existingIdx >= 0 {
-			// Merge any missing keys into existing provider's vault.
-			secrets, err := store.LoadProviderSecrets(ctx, e.host, existingID)
-			if err != nil {
-				continue
-			}
-			existingVals := make(map[string]struct{}, len(secrets))
-			for _, v := range secrets {
-				existingVals[v] = struct{}{}
-			}
-			nextNum := store.NextKeyNumber(existingCreds)
-			var added []store.CredentialRecord
-			for _, vc := range valid {
-				if _, dup := existingVals[vc.rawKey]; dup {
-					continue
-				}
-				cid := store.NewID()
-				secrets[cid] = vc.rawKey
-				added = append(added, store.CredentialRecord{
-					ID:              cid,
-					Label:           fmt.Sprintf("Key %d", nextNum+len(added)),
-					MaskedHint:      store.MaskAPIKey(vc.rawKey),
-					Enabled:         vc.enabled,
-					SelectedModel:   vc.model,
-					Models:          vc.models,
-					ConnectionState: "untested",
-				})
-			}
-			if len(added) == 0 {
-				continue
-			}
-			if err := store.SaveProviderSecrets(ctx, e.host, existingID, secrets); err != nil {
-				continue
-			}
-			e.mu.Lock()
-			if idx := e.state.FindProviderByID(existingID); idx >= 0 {
-				e.state.Providers[idx].Credentials = append(e.state.Providers[idx].Credentials, added...)
-			}
-			e.mu.Unlock()
-			importedKeys += len(added)
-			continue
-		}
-
-		pid := store.NewID()
-		secretMap := make(map[string]string, len(valid))
-		creds := make([]store.CredentialRecord, 0, len(valid))
-		for _, vc := range valid {
-			cid := store.NewID()
-			secretMap[cid] = vc.rawKey
-			creds = append(creds, store.CredentialRecord{
-				ID:              cid,
-				Label:           vc.label,
-				MaskedHint:      store.MaskAPIKey(vc.rawKey),
-				Enabled:         vc.enabled,
-				SelectedModel:   vc.model,
-				Models:          vc.models,
-				ConnectionState: "untested",
-			})
-		}
-		if err := store.SaveProviderSecrets(ctx, e.host, pid, secretMap); err != nil {
-			continue
-		}
-		e.mu.Lock()
-		e.state.Providers = append(e.state.Providers, store.ProviderRecord{
-			ID:          pid,
-			Name:        name,
-			BaseURL:     baseURL,
-			Protocol:    proto,
-			Expanded:    len(creds) > 1,
-			CreatedAt:   nowISO,
-			Credentials: creds,
-		})
-		e.mu.Unlock()
-		importedProviders++
-		importedKeys += len(creds)
-	}
-
 	e.mu.Lock()
-	e.state.LegacyMigrated = true
-	snapshot := cloneState(e.state)
+	next := cloneState(e.state)
+	next.LegacyMigrated = true
+	committed := e.commitServicesLocked(ctx, next)
 	e.mu.Unlock()
-	_ = e.saveState(ctx, snapshot)
-
-	if importedProviders > 0 || importedKeys > 0 {
-		e.host.Log("info", fmt.Sprintf("已安全继承原有 %d 个 API 服务（共 %d 把加密 Key）", importedProviders, importedKeys))
-		e.setBanner(&statusBanner{
-			Title:   "已继承原有 API 服务",
-			Message: fmt.Sprintf("已自动迁移 %d 个原有 API 服务与 %d 把加密 Key 至基座加密凭据仓。", importedProviders, importedKeys),
-			Tone:    "success",
-		})
+	if committed && len(exported.Providers) > 0 {
 		e.pushLiveUpdates()
 	}
 }
 
-func (e *Engine) persistStateLocked(ctx context.Context) error {
-	snapshot := cloneState(e.state)
-	return e.saveState(ctx, snapshot)
+// Called under serviceMu. Invalid, retired endpoints are never probed or copied.
+func (e *Engine) migrateProvider(ctx context.Context, p hostrpc.LegacyProviderExport) bool {
+	base, proto, err := store.NormalizeBaseURL(p.BaseURL)
+	if err != nil {
+		return true
+	}
+	switch candidate := strings.ToLower(strings.TrimSpace(p.Protocol)); candidate {
+	case store.ProtocolOpenAI, store.ProtocolAnthropic, store.ProtocolGemini:
+		proto = candidate
+	}
+	name, err := store.ValidateProviderName(p.Name)
+	if err != nil {
+		name = hostDisplayName(base)
+	}
+	e.mu.RLock()
+	current := cloneState(e.state)
+	e.mu.RUnlock()
+	for _, removed := range current.RemovedServices {
+		if removed.Provider.BaseURL == base {
+			return true
+		}
+	}
+	existing := current.FindProviderByURL(base, proto)
+	provider := store.ProviderRecord{ID: store.NewID(), Name: name, BaseURL: base, Protocol: proto, CreatedAt: e.now().UTC().Format(time.RFC3339)}
+	previous := map[string]string{}
+	if existing >= 0 {
+		provider = current.Providers[existing]
+		previous, err = store.LoadProviderSecrets(ctx, e.host, provider.ID)
+		if err != nil {
+			return false
+		}
+		for _, c := range provider.Credentials {
+			if previous[c.ID] == "" {
+				return false
+			}
+		}
+	}
+	secrets := make(map[string]string, len(previous))
+	seen := map[string]bool{}
+	for id, k := range previous {
+		secrets[id] = k
+		seen[k] = true
+	}
+	var added []store.CredentialRecord
+	start := store.NextKeyNumber(provider.Credentials)
+	for _, c := range p.Credentials {
+		k := strings.TrimSpace(c.APIKey)
+		if seen[k] || store.ValidateAPIKey(k) != nil || strings.Contains(base, k) {
+			continue
+		}
+		seen[k] = true
+		if strings.Contains(provider.Name, k) {
+			provider.Name = hostDisplayName(base)
+		}
+		label, err := store.ValidateProviderName(c.Label)
+		if existing >= 0 || err != nil || strings.Contains(label, k) {
+			label = fmt.Sprintf("Key %d", start+len(added))
+		}
+		model, _ := store.ValidateOptionalModel(c.SelectedModel)
+		if strings.Contains(model, k) {
+			model = ""
+		}
+		var models []string
+		for _, m := range c.Models {
+			if clean, err := store.ValidateOptionalModel(m); err == nil && clean != "" && !strings.Contains(clean, k) {
+				models = append(models, clean)
+			}
+		}
+		id := store.NewID()
+		secrets[id] = k
+		added = append(added, store.CredentialRecord{ID: id, Label: label, MaskedHint: store.MaskAPIKey(k),
+			Enabled: c.Enabled == nil || *c.Enabled, SelectedModel: model, Models: models, ConnectionState: "untested"})
+	}
+	if len(added) == 0 {
+		return true
+	}
+	if current.TotalCredentialCount()+len(added) > store.MaxTotalKeys || len(secrets) > store.MaxKeysPerProvider ||
+		(existing < 0 && len(current.Providers) >= store.MaxProviders) {
+		return false
+	}
+	if err := store.SaveProviderSecrets(ctx, e.host, provider.ID, secrets); err != nil {
+		return false
+	}
+	e.mu.Lock()
+	next := cloneState(e.state)
+	if existing < 0 {
+		provider.Credentials = added
+		provider.Expanded = len(added) > 1
+		next.Providers = append(next.Providers, provider)
+	} else {
+		next.Providers[existing].Credentials = append(next.Providers[existing].Credentials, added...)
+	}
+	saved := e.commitServicesLocked(ctx, next)
+	e.mu.Unlock()
+	if !saved {
+		rollback, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		if err := store.SaveProviderSecrets(rollback, e.host, provider.ID, previous); err != nil {
+			e.host.Log("warning", "Provider migration rollback pending")
+		}
+	}
+	return saved
+}
+
+// Capture a revision under mu, not when the asynchronous writer finally runs.
+// All state writers share the sequence, including two ordinary quota refreshes.
+func (e *Engine) snapshotForSaveLocked() store.State {
+	e.state.ServiceRevision++
+	return cloneState(e.state)
 }
 
 func (e *Engine) pushLiveUpdates() {
@@ -1061,13 +1073,6 @@ func (e *Engine) pushProgressUpdate(target string) {
 	e.pushMenuBarIfChanged()
 	e.pushBadgeIfChanged()
 	e.invalidateUI(target, true)
-}
-
-func (e *Engine) pushPageOnly() {
-	if e.host == nil {
-		return
-	}
-	e.invalidateUI("page", false)
 }
 
 func (e *Engine) pushPageProgress() {
@@ -1251,7 +1256,7 @@ func (e *Engine) refreshAll(ctx context.Context, routine bool) {
 		var snapshot *store.State
 		if ctx.Err() == nil {
 			e.state.LastFullRefreshAt = now.UTC().Format(time.RFC3339)
-			cp := cloneState(e.state)
+			cp := e.snapshotForSaveLocked()
 			snapshot = &cp
 		}
 		e.mu.Unlock()
@@ -1313,75 +1318,89 @@ func (e *Engine) RefreshLocalSubs(ctx context.Context) {
 		return
 	}
 	e.localBusy = true
+	e.requestOrder++
+	order, epoch := e.requestOrder, e.detectionEpoch
+	e.localScanOrder = order
+	clear(e.localOverrides)
 	e.mu.Unlock()
-
-	defer func() {
-		e.mu.Lock()
-		e.localBusy = false
-		e.mu.Unlock()
-	}()
-
 	qCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
-
 	found := scanner.ScanAll(qCtx)
 	e.mu.RLock()
 	alreadyBatch := e.refreshing
 	e.mu.RUnlock()
-	if !alreadyBatch {
+	if !alreadyBatch && qCtx.Err() == nil {
 		e.refreshFactoryLocalActive(true)
 	}
 	e.mu.Lock()
-	e.state.LocalSubs = found
 	e.localBusy = false
-	inBatch := e.refreshing
-	snapshot := cloneState(e.state)
-	e.mu.Unlock()
-
-	if inBatch {
-		e.pushProgressUpdate("all")
-	} else {
-		_ = e.saveState(ctx, snapshot)
-		e.pushLiveUpdates()
+	if qCtx.Err() != nil || epoch != e.detectionEpoch || !e.options.EnableLocalAutoDetect {
+		e.mu.Unlock()
+		return
 	}
+	// An individual read that started later owns just that tool.
+	merged := make([]store.LocalSubSnapshot, 0, len(found))
+	for _, item := range found {
+		if e.localOverrides[item.ID] <= order {
+			merged = append(merged, item)
+		}
+	}
+	for _, item := range e.state.LocalSubs {
+		if e.localOverrides[item.ID] > order {
+			merged = append(merged, item)
+		}
+	}
+	e.publishLocalLocked(ctx, merged)
 }
 
 // RefreshSingleLocalSub probes one detected local tool by ID.
 func (e *Engine) RefreshSingleLocalSub(ctx context.Context, localID string) {
-	e.mu.RLock()
+	e.ensureLoaded(ctx)
+	e.mu.Lock()
 	scanner := e.localScanner
-	enabled := e.options.EnableLocalAutoDetect
-	e.mu.RUnlock()
-	if !enabled || scanner == nil {
+	if !e.options.EnableLocalAutoDetect || scanner == nil || localID == "" || ctx.Err() != nil {
+		e.mu.Unlock()
 		return
 	}
+	e.requestOrder++
+	order, epoch := e.requestOrder, e.detectionEpoch
+	e.localOverrides[localID] = order
+	e.mu.Unlock()
 	qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-
 	snap, matched := scanner.ScanOne(qCtx, localID)
-	if !matched {
+	e.mu.Lock()
+	if !matched || qCtx.Err() != nil || epoch != e.detectionEpoch || e.localOverrides[localID] != order || e.localScanOrder > order || (snap.ID != "" && snap.ID != localID) {
+		e.mu.Unlock()
 		return
 	}
-	e.mu.Lock()
+	available := snap.Status == "available" && len(snap.Quotas) > 0 && snap.ID == localID
 	var updated []store.LocalSubSnapshot
-	replaced := false
 	for _, cur := range e.state.LocalSubs {
-		if cur.ID == localID {
-			if snap.Status == "available" && len(snap.Quotas) > 0 {
-				updated = append(updated, snap)
-			}
-			replaced = true
+		if cur.ID != localID {
+			updated = append(updated, cur)
 			continue
 		}
-		updated = append(updated, cur)
+		if available {
+			updated = append(updated, snap)
+			available = false
+		}
 	}
-	if !replaced && snap.Status == "available" && len(snap.Quotas) > 0 {
+	if available {
 		updated = append(updated, snap)
 	}
-	e.state.LocalSubs = updated
-	snapshot := cloneState(e.state)
-	e.mu.Unlock()
+	e.publishLocalLocked(ctx, updated)
+}
 
+func (e *Engine) publishLocalLocked(ctx context.Context, items []store.LocalSubSnapshot) {
+	e.state.LocalSubs = items
+	if e.refreshing {
+		e.mu.Unlock()
+		e.pushProgressUpdate("all")
+		return
+	}
+	snapshot := e.snapshotForSaveLocked()
+	e.mu.Unlock()
 	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
 }
@@ -1397,6 +1416,7 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		return
 	}
 	e.codexBusy = true
+	epoch := e.detectionEpoch
 	inBatchRefresh := e.refreshing
 	notifyRunning := e.hostCapabilities["ui.activityState"] && !inBatchRefresh
 	e.mu.Unlock()
@@ -1406,12 +1426,6 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 	if !inBatchRefresh {
 		e.refreshFactoryLocalActive(true)
 	}
-
-	defer func() {
-		e.mu.Lock()
-		e.codexBusy = false
-		e.mu.Unlock()
-	}()
 
 	qCtx, cancel := context.WithTimeout(ctx, 16*time.Second)
 	defer cancel()
@@ -1438,10 +1452,14 @@ func (e *Engine) RefreshCodex(ctx context.Context) {
 		}
 	}
 	e.mu.Lock()
-	e.state.Codex = codexSnapshot(e.state.Codex, resp, nowISO)
 	e.codexBusy = false
+	if qCtx.Err() != nil || e.detectionEpoch != epoch || !e.options.EnableCodex {
+		e.mu.Unlock()
+		return
+	}
+	e.state.Codex = codexSnapshot(e.state.Codex, resp, nowISO)
 	inBatch := e.refreshing
-	snapshot := cloneState(e.state)
+	snapshot := e.snapshotForSaveLocked()
 	e.mu.Unlock()
 
 	if inBatch {
@@ -1505,28 +1523,28 @@ func (e *Engine) RefreshProvider(ctx context.Context, providerID string) {
 	e.refreshProviderWithMode(ctx, providerID, false)
 }
 
-func (e *Engine) refreshProviderWithMode(ctx context.Context, providerID string, routine bool) {
-	e.mu.RLock()
+func (e *Engine) refreshProviderWithMode(ctx context.Context, providerID string, routine bool, requested ...string) {
+	e.mu.Lock()
 	pIdx := e.state.FindProviderByID(providerID)
-	if pIdx < 0 {
-		e.mu.RUnlock()
+	if e.closed || ctx.Err() != nil || pIdx < 0 || e.prober == nil {
+		e.mu.Unlock()
 		return
 	}
 	provider := e.state.Providers[pIdx]
 	enabledCreds := make([]store.CredentialRecord, 0, len(provider.Credentials))
 	for _, c := range provider.Credentials {
-		if c.Enabled {
+		if c.Enabled && (len(requested) == 0 || slices.Contains(requested, c.ID)) {
 			enabledCreds = append(enabledCreds, c)
 		}
 	}
-	e.mu.RUnlock()
-
 	if len(enabledCreds) == 0 {
+		e.mu.Unlock()
 		return
 	}
 	// Older installations may have saved a loopback provider. Keep its
 	// configuration and vault entry intact without reading its keys to refresh.
 	if _, err := endpoint.Parse(provider.BaseURL); err != nil {
+		e.mu.Unlock()
 		return
 	}
 
@@ -1547,6 +1565,23 @@ func (e *Engine) refreshProviderWithMode(ctx context.Context, providerID string,
 		}
 	}
 
+	// Reserve the request order before the first asynchronous call. A slow
+	// vault reply must not start a newer probe with old credentials.
+	e.requestOrder++
+	order := e.requestOrder
+	for _, c := range targetCreds {
+		e.credentialOrders[c.ID] = order
+	}
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, c := range targetCreds {
+			if e.credentialOrders[c.ID] == order {
+				e.retireProbeLocked(c.ID)
+			}
+		}
+	}()
 	secrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
 	if err != nil {
 		if e.host != nil {
@@ -1561,21 +1596,13 @@ func (e *Engine) refreshProviderWithMode(ctx context.Context, providerID string,
 		wg.Add(1)
 		go func(credID, apiKey string) {
 			defer wg.Done()
-			e.probeSingleCredentialMode(ctx, providerID, credID, apiKey, routine)
+			e.probeSingleCredentialMode(ctx, providerID, credID, apiKey, routine, order)
 		}(c.ID, rawKey)
 	}
 	wg.Wait()
 }
 
-func (e *Engine) probeSingleCredential(ctx context.Context, providerID, credID, rawKey string) {
-	e.probeSingleCredentialMode(ctx, providerID, credID, rawKey, false)
-}
-
-func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, credID, rawKey string, routine bool) {
-	if e.prober == nil {
-		return
-	}
-
+func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, credID, rawKey string, routine bool, order uint64) {
 	now := e.now()
 	e.mu.Lock()
 	pIdx := e.state.FindProviderByID(providerID)
@@ -1596,6 +1623,11 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 			return
 		}
 	}
+	if e.credentialOrders[credID] != order || ctx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
+
 	// Resolve cached quota endpoint hint from this credential or a sibling credential sharing the same URL.
 	hintBackend, hintPath := cred.QuotaHintBackend, cred.QuotaHintPath
 	if hintPath == "" {
@@ -1626,6 +1658,10 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 	defer releaseHost()
 
 	e.mu.Lock()
+	if e.credentialOrders[credID] != order || ctx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
 	e.busyCredIDs[credID] = true
 	notifyRunning := e.hostCapabilities["ui.activityState"] && !e.refreshing
 	e.mu.Unlock()
@@ -1633,15 +1669,9 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 		e.invalidateUI("page", true)
 	}
 
-	defer func() {
-		e.mu.Lock()
-		delete(e.busyCredIDs, credID)
-		e.mu.Unlock()
-	}()
-
 	nowISO := e.now().UTC().Format(time.RFC3339)
 	if strings.TrimSpace(rawKey) == "" {
-		e.applyCredentialMissingSecret(ctx, providerID, credID, nowISO)
+		e.applyCredentialMissingSecret(ctx, providerID, credID, nowISO, order)
 		return
 	}
 
@@ -1686,6 +1716,10 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 	}
 
 	e.mu.Lock()
+	if ctx.Err() != nil || e.credentialOrders[credID] != order {
+		e.mu.Unlock()
+		return
+	}
 	pIdx = e.state.FindProviderByID(providerID)
 	if pIdx < 0 {
 		e.mu.Unlock()
@@ -1745,7 +1779,11 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 		} else if numeric := extractNumericQuotas(items); len(numeric) > 0 {
 			target.BalanceHistory, target.BalanceHistoryAt = store.AppendTimedHistory(target.BalanceHistory, target.BalanceHistoryAt, numeric[0].Amount, nowISO)
 		}
-	} else if code := resp.GetQuotaErrorCode(); code != "" || len(resp.GetQuota()) != 0 {
+	} else {
+		code := resp.GetQuotaErrorCode()
+		if code == "" {
+			code = resp.GetErrorCode()
+		}
 		if code == "" {
 			code = "invalid_quota_response"
 		}
@@ -1767,13 +1805,10 @@ func (e *Engine) probeSingleCredentialMode(ctx context.Context, providerID, cred
 		}
 		target.ConsecutiveFailures++
 		target.BackoffUntil = computeCredentialBackoff(e.now(), code, target.ConsecutiveFailures)
-	} else if !resp.GetReachable() {
-		target.ConsecutiveFailures++
-		target.BackoffUntil = computeCredentialBackoff(e.now(), resp.GetErrorCode(), target.ConsecutiveFailures)
 	}
 	delete(e.busyCredIDs, credID)
 	inBatch := e.refreshing
-	snapshot := cloneState(e.state)
+	snapshot := e.snapshotForSaveLocked()
 	e.mu.Unlock()
 
 	if inBatch {
@@ -1812,8 +1847,12 @@ func computeCredentialBackoff(now time.Time, errCode string, failures int) strin
 	}
 }
 
-func (e *Engine) applyCredentialMissingSecret(ctx context.Context, providerID, credID, nowISO string) {
+func (e *Engine) applyCredentialMissingSecret(ctx context.Context, providerID, credID, nowISO string, order uint64) {
 	e.mu.Lock()
+	if ctx.Err() != nil || e.credentialOrders[credID] != order {
+		e.mu.Unlock()
+		return
+	}
 	pIdx := e.state.FindProviderByID(providerID)
 	if pIdx >= 0 {
 		cIdx := findCredIndex(e.state.Providers[pIdx].Credentials, credID)
@@ -1824,7 +1863,7 @@ func (e *Engine) applyCredentialMissingSecret(ctx context.Context, providerID, c
 			c.LastCheckedAt = nowISO
 		}
 	}
-	snapshot := cloneState(e.state)
+	snapshot := e.snapshotForSaveLocked()
 	e.mu.Unlock()
 	_ = e.saveState(ctx, snapshot)
 	e.pushLiveUpdates()
@@ -1931,7 +1970,7 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 		}
 	}
 	delete(e.busyCredIDs, credID)
-	snapshot := cloneState(e.state)
+	snapshot := e.snapshotForSaveLocked()
 	e.mu.Unlock()
 
 	_ = e.saveState(ctx, snapshot)
@@ -1956,21 +1995,36 @@ type actionPayload struct {
 	Values       map[string]any `json:"values,omitempty"`
 }
 
-// HandleAction executes a declarative UI action (instant button or native modal form submit)
-// and returns the refreshed PageDocument.
-func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload json.RawMessage) PageDocument {
+var (
+	ErrInvalidAction     = errors.New("invalid page action")
+	ErrActionUnavailable = errors.New("page action unavailable")
+)
+
+// DispatchAction returns a document only for understood requests. A form error
+// is handled by the host in place. An unknown ID must not acknowledge a click.
+func (e *Engine) DispatchAction(ctx context.Context, actionID string, rawPayload json.RawMessage) (PageDocument, error) {
 	e.ensureLoaded(ctx)
 	var p actionPayload
 	if len(rawPayload) > 0 && string(rawPayload) != "null" {
-		_ = json.Unmarshal(rawPayload, &p)
+		if json.Unmarshal(rawPayload, &p) != nil {
+			return PageDocument{}, ErrInvalidAction
+		}
 	}
 
 	e.mu.RLock()
-	simple := e.hostCapabilities["ui.metric.selection"]
+	simple, closed := e.hostCapabilities["ui.metric.selection"], e.closed
 	e.mu.RUnlock()
+	if closed || ctx.Err() != nil {
+		return PageDocument{}, ErrActionUnavailable
+	}
 	if simple {
 		return e.handleServiceAction(ctx, actionID, p)
 	}
+	if (e.host != nil && !e.loadedFlag.Load()) || !e.serviceMu.TryLock() {
+		return PageDocument{}, ErrActionUnavailable
+	}
+	defer e.serviceMu.Unlock()
+
 	switch actionID {
 	case "banner.dismiss":
 		e.setBanner(nil)
@@ -2087,22 +2141,30 @@ func (e *Engine) HandleAction(ctx context.Context, actionID string, rawPayload j
 
 	case "credential.edit":
 		e.handleEditCredential(ctx, p.ProviderID, p.CredentialID, p.Values)
+	default:
+		return PageDocument{}, ErrInvalidAction
 	}
-
-	return e.RenderPage()
+	return e.RenderPage(), nil
 }
 
+// No Add may race Stop's Wait after the engine has closed.
 func (e *Engine) launchBackground(fn func(context.Context)) {
-	e.mu.RLock()
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	runCtx := e.rootCtx
-	e.mu.RUnlock()
 	if runCtx == nil {
 		runCtx = context.Background()
 	}
 	e.wg.Add(1)
+	e.mu.Unlock()
 	go func() {
 		defer e.wg.Done()
-		fn(runCtx)
+		if runCtx.Err() == nil {
+			fn(runCtx)
+		}
 	}()
 }
 
@@ -2112,34 +2174,73 @@ func (e *Engine) setBanner(b *statusBanner) {
 	e.mu.Unlock()
 }
 
+// Call with mu held. Older hosts use multi-key forms. Keep a draft invisible
+// to concurrent refreshes until both the vault and metadata have committed.
+func (e *Engine) commitLegacyLocked(ctx context.Context, draft store.State, providerID string, before, after map[string]string) bool {
+	en := isEnglishLocale(e.locale)
+	if after != nil {
+		if err := store.SaveProviderSecrets(ctx, e.host, providerID, after); err != nil {
+			e.banner = &statusBanner{Title: tr(en, "保存凭据失败", "Failed to Save Credentials"), Tone: "critical"}
+			return false
+		}
+	}
+	if e.commitServicesLocked(ctx, draft) {
+		return true
+	}
+	e.banner = &statusBanner{Title: tr(en, "保存配置失败", "Failed to Save"), Tone: "critical"}
+	if after != nil {
+		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if err := store.SaveProviderSecrets(rollback, e.host, providerID, before); err != nil {
+			e.banner.Title = tr(en, "保存中断，请重新打开后核对服务。", "Save interrupted. Reopen to check the service.")
+		}
+	}
+	return false
+}
+
+func (e *Engine) retireProbeLocked(id string) {
+	delete(e.credentialOrders, id)
+	delete(e.busyCredIDs, id)
+}
+
+// Evidence belongs to one exact URL and credential, even when two keys
+// display the same masked hint. Preserve only deliberate user choices.
+func resetReadings(c *store.CredentialRecord) {
+	*c = store.CredentialRecord{ID: c.ID, Label: c.Label, Enabled: c.Enabled, MaskedHint: c.MaskedHint, SelectedModel: c.SelectedModel, ConnectionState: "untested"}
+}
+
 func (e *Engine) handleFocusSet(ctx context.Context, p actionPayload) {
 	e.mu.Lock()
+	draft := cloneState(e.state)
 	switch p.FocusKind {
 	case "codex":
-		e.state.Focus = store.FocusTarget{Kind: "codex"}
+		draft.Focus = store.FocusTarget{Kind: "codex"}
 	case "local":
 		if p.LocalID != "" {
-			e.state.Focus = store.FocusTarget{
+			draft.Focus = store.FocusTarget{
 				Kind:    "local",
 				LocalID: p.LocalID,
 			}
 		}
 	case "provider", "credential":
 		if p.ProviderID != "" {
-			e.state.Focus = store.FocusTarget{
+			draft.Focus = store.FocusTarget{
 				Kind:       "provider",
 				ProviderID: p.ProviderID,
 			}
 		}
 	}
-	snapshot := cloneState(e.state)
+	ok := e.commitLegacyLocked(ctx, draft, "", nil, nil)
 	e.mu.Unlock()
-	_ = e.saveState(ctx, snapshot)
+	if !ok {
+		return
+	}
 	e.pushAfterSyncPageAction()
 }
 
 func (e *Engine) handleFocusNext(ctx context.Context) {
 	e.mu.Lock()
+	draft := cloneState(e.state)
 	var targets []store.FocusTarget
 	if e.options.EnableCodex && isCodexVisible(e.state.Codex) {
 		targets = append(targets, store.FocusTarget{Kind: "codex"})
@@ -2167,11 +2268,12 @@ func (e *Engine) handleFocusNext(ctx context.Context) {
 		}
 	}
 	next := targets[(curIdx+1)%len(targets)]
-	e.state.Focus = next
-	snapshot := cloneState(e.state)
+	draft.Focus = next
+	ok := e.commitLegacyLocked(ctx, draft, "", nil, nil)
 	e.mu.Unlock()
-
-	_ = e.saveState(ctx, snapshot)
+	if !ok {
+		return
+	}
 	e.pushAfterSyncPageAction()
 }
 
@@ -2183,17 +2285,17 @@ func (e *Engine) handleSetPageFilter(ctx context.Context, raw string) {
 		filter = ""
 	}
 	e.mu.Lock()
-	changed := e.state.PageFilter != filter
-	e.state.PageFilter = filter
-	snapshot := cloneState(e.state)
-	e.mu.Unlock()
-	if changed {
-		_ = e.saveState(ctx, snapshot)
+	if e.state.PageFilter != filter {
+		draft := cloneState(e.state)
+		draft.PageFilter = filter
+		e.commitLegacyLocked(ctx, draft, "", nil, nil)
 	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) focusProvider(ctx context.Context, providerID string) {
 	e.mu.Lock()
+	draft := cloneState(e.state)
 	pIdx := e.state.FindProviderByID(providerID)
 	if pIdx < 0 {
 		e.mu.Unlock()
@@ -2210,16 +2312,17 @@ func (e *Engine) focusProvider(ctx context.Context, providerID string) {
 		})
 		return
 	}
-	e.state.Focus = store.FocusTarget{
+	draft.Focus = store.FocusTarget{
 		Kind:       "provider",
 		ProviderID: providerID,
 	}
 	providerName := p.Name
 	keyCount := len(p.Credentials)
-	snapshot := cloneState(e.state)
+	ok := e.commitLegacyLocked(ctx, draft, "", nil, nil)
 	e.mu.Unlock()
-
-	_ = e.saveState(ctx, snapshot)
+	if !ok {
+		return
+	}
 	_ = keyCount
 	_ = providerName
 	e.setBanner(nil)
@@ -2318,7 +2421,7 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 
 	switch op {
 	case "deleteProvider":
-		e.handleDeleteProvider(ctx, providerID, nil)
+		e.handleDeleteProvider(ctx, providerID, values)
 		return
 	case "deleteKey":
 		if credID == "" {
@@ -2336,13 +2439,18 @@ func (e *Engine) handleManageSubscription(ctx context.Context, values map[string
 		return
 	case "toggleBreakdown":
 		e.mu.Lock()
-		if idx := e.state.FindProviderByID(providerID); idx >= 0 {
-			e.state.Providers[idx].ShowKeyBreakdown = !e.state.Providers[idx].ShowKeyBreakdown
+		draft := cloneState(e.state)
+		idx := draft.FindProviderByID(providerID)
+		if idx < 0 {
+			e.mu.Unlock()
+			return
 		}
-		snapshot := cloneState(e.state)
+		draft.Providers[idx].ShowKeyBreakdown = !draft.Providers[idx].ShowKeyBreakdown
+		ok := e.commitLegacyLocked(ctx, draft, "", nil, nil)
 		e.mu.Unlock()
-		_ = e.saveState(ctx, snapshot)
-		e.pushLiveUpdates()
+		if ok {
+			e.pushLiveUpdates()
+		}
 		return
 	case "focus":
 		e.focusProvider(ctx, providerID)
@@ -2479,16 +2587,6 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 		secretMap[cid] = rawKey
 	}
 
-	// Write encrypted secrets to host AES-GCM vault FIRST; never commit metadata if vault write fails.
-	if err := store.SaveProviderSecrets(ctx, e.host, providerID, secretMap); err != nil {
-		e.setBanner(&statusBanner{
-			Title:   tr(en, "保存凭据失败", "Failed to Save Credentials"),
-			Message: err.Error(),
-			Tone:    "critical",
-		})
-		return
-	}
-
 	newProvider := store.ProviderRecord{
 		ID:          providerID,
 		Name:        name,
@@ -2500,23 +2598,16 @@ func (e *Engine) handleAddProvider(ctx context.Context, values map[string]any) {
 	}
 
 	e.mu.Lock()
-	e.state.Providers = append(e.state.Providers, newProvider)
-	e.clearScanSessionLocked()
-	snapshot := cloneState(e.state)
+	draft := cloneState(e.state)
+	draft.Providers = append(draft.Providers, newProvider)
+	saved := e.commitLegacyLocked(ctx, draft, providerID, nil, secretMap)
+	if saved {
+		e.clearScanSessionLocked()
+	}
 	e.mu.Unlock()
-
-	if err := e.saveState(ctx, snapshot); err != nil {
-		// Rollback encrypted vault on storage failure.
-		_ = store.DeleteProviderSecrets(ctx, e.host, providerID)
-		e.mu.Lock()
-		if idx := e.state.FindProviderByID(providerID); idx >= 0 {
-			e.state.Providers = append(e.state.Providers[:idx], e.state.Providers[idx+1:]...)
-		}
-		e.mu.Unlock()
-		e.setBanner(&statusBanner{Title: tr(en, "保存配置失败", "Failed to Save"), Message: err.Error(), Tone: "critical"})
+	if !saved {
 		return
 	}
-
 	if dupInBatch > 0 {
 		e.setBanner(&statusBanner{
 			Title: tr(en, "已添加服务", "Service Added"),
@@ -2580,6 +2671,7 @@ func (e *Engine) appendKeysToProvider(
 		return
 	}
 	provider := e.state.Providers[pIdx]
+	provider.Credentials = append([]store.CredentialRecord(nil), provider.Credentials...)
 	totalKeys := e.state.TotalCredentialCount()
 	e.mu.RUnlock()
 
@@ -2650,29 +2742,22 @@ func (e *Engine) appendKeysToProvider(
 		updatedSecrets[cid] = rawKey
 	}
 
-	if err := store.SaveProviderSecrets(ctx, e.host, providerID, updatedSecrets); err != nil {
-		e.setBanner(&statusBanner{Title: tr(en, "保存凭据失败", "Failed to Save Credentials"), Message: err.Error(), Tone: "critical"})
-		return
-	}
-
 	e.mu.Lock()
-	pIdx = e.state.FindProviderByID(providerID)
+	draft := cloneState(e.state)
+	pIdx = draft.FindProviderByID(providerID)
 	if pIdx < 0 {
 		e.mu.Unlock()
 		return
 	}
-	e.state.Providers[pIdx].Credentials = append(e.state.Providers[pIdx].Credentials, newCreds...)
-	e.state.Providers[pIdx].Expanded = true
-	providerName := e.state.Providers[pIdx].Name
-	snapshot := cloneState(e.state)
+	p := &draft.Providers[pIdx]
+	p.Credentials = append(p.Credentials, newCreds...)
+	p.Expanded = true
+	providerName := p.Name
+	saved := e.commitLegacyLocked(ctx, draft, providerID, existingSecrets, updatedSecrets)
 	e.mu.Unlock()
-
-	if err := e.saveState(ctx, snapshot); err != nil {
-		_ = store.SaveProviderSecrets(ctx, e.host, providerID, existingSecrets)
-		e.setBanner(&statusBanner{Title: tr(en, "保存配置失败", "Failed to Save"), Message: err.Error(), Tone: "critical"})
+	if !saved {
 		return
 	}
-
 	totalDups := dupInBatch + dupExisting
 	if mergedBySameURL || totalDups > 0 {
 		var msgZH, msgEN string
@@ -2698,9 +2783,11 @@ func (e *Engine) appendKeysToProvider(
 	e.pushLiveUpdates()
 
 	e.launchBackground(func(bgCtx context.Context) {
+		ids := make([]string, 0, len(newCreds))
 		for _, c := range newCreds {
-			e.probeSingleCredential(bgCtx, providerID, c.ID, updatedSecrets[c.ID])
+			ids = append(ids, c.ID)
 		}
+		e.refreshProviderWithMode(bgCtx, providerID, false, ids...)
 	})
 }
 
@@ -2719,6 +2806,7 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 
 	urlChanged := false
 	e.mu.Lock()
+	draft := cloneState(e.state)
 	pIdx := e.state.FindProviderByID(providerID)
 	if pIdx < 0 {
 		e.mu.Unlock()
@@ -2735,7 +2823,7 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 			return
 		}
 	}
-	target := &e.state.Providers[pIdx]
+	target := &draft.Providers[pIdx]
 	target.Name = name
 	if target.BaseURL != baseURL || target.Protocol != proto {
 		urlChanged = true
@@ -2744,31 +2832,19 @@ func (e *Engine) handleEditProvider(ctx context.Context, providerID string, valu
 		// Clear stale catalog/quota/invocation evidence after URL change.
 		for i := range target.Credentials {
 			c := &target.Credentials[i]
-			c.Models = nil
-			c.Quotas = nil
-			c.QuotaError = ""
-			c.QuotaHintBackend = 0
-			c.LastBalance, c.LastBalanceAt = nil, ""
-			c.QuotaUnsupported, c.QuotaNotEntitled = false, false
-			c.QuotaHintPath = ""
-			c.ModelsCheckedAt = ""
-			c.ConnectionState = "untested"
-			c.ConnectionError = ""
-			c.InvocationState = ""
-			c.InvocationDetail = ""
-			c.History = nil
-			c.HistoryAt = nil
-			c.BalanceHistory = nil
-			c.BalanceHistoryAt = nil
-			c.ConsecutiveFailures = 0
-			c.BackoffUntil = ""
+			resetReadings(c)
 		}
 	}
-	snapshot := cloneState(e.state)
+	ok := e.commitLegacyLocked(ctx, draft, "", nil, nil)
+	if ok && urlChanged {
+		for _, c := range target.Credentials {
+			e.retireProbeLocked(c.ID)
+		}
+	}
 	e.mu.Unlock()
-
-	_ = e.saveState(ctx, snapshot)
-	_ = name
+	if !ok {
+		return
+	}
 	e.setBanner(nil)
 	e.pushLiveUpdates()
 
@@ -2792,31 +2868,36 @@ func (e *Engine) handleSetProviderAggregation(ctx context.Context, providerID st
 	}
 
 	e.mu.Lock()
+	draft := cloneState(e.state)
 	pIdx := e.state.FindProviderByID(providerID)
 	if pIdx < 0 {
 		e.mu.Unlock()
 		return
 	}
-	e.state.Providers[pIdx].QuotaAggregation = mode
-	if mode == store.QuotaAggShared {
+	draft.Providers[pIdx].QuotaAggregation = mode
+	ok := e.commitLegacyLocked(ctx, draft, "", nil, nil)
+	if ok && mode == store.QuotaAggShared {
 		delete(e.popoverExpandedProviders, providerID)
 	}
-	snapshot := cloneState(e.state)
 	e.mu.Unlock()
-
-	_ = e.saveState(ctx, snapshot)
+	if !ok {
+		return
+	}
 	e.setBanner(nil)
 	e.pushLiveUpdates()
 }
 
 func (e *Engine) handleToggleExpand(ctx context.Context, providerID string) {
 	e.mu.Lock()
+	draft := cloneState(e.state)
 	if idx := e.state.FindProviderByID(providerID); idx >= 0 {
-		e.state.Providers[idx].Expanded = !e.state.Providers[idx].Expanded
+		draft.Providers[idx].Expanded = !e.state.Providers[idx].Expanded
 	}
-	snapshot := cloneState(e.state)
+	ok := e.commitLegacyLocked(ctx, draft, "", nil, nil)
 	e.mu.Unlock()
-	_ = e.saveState(ctx, snapshot)
+	if !ok {
+		return
+	}
 	e.pushLiveUpdates()
 }
 
@@ -2855,40 +2936,10 @@ func (e *Engine) snapshotPopoverExpandedLocked() map[string]bool {
 }
 
 func (e *Engine) handleDeleteProvider(ctx context.Context, providerID string, values map[string]any) {
-	if values != nil {
-		if confirmed, ok := values["confirm"].(bool); ok && !confirmed {
-			en := e.isEnglish()
-			e.setBanner(&statusBanner{
-				Title:   tr(en, "已取消移除", "Removal Cancelled"),
-				Message: tr(en, "未勾选确认，服务已保留。", "Not confirmed; service was kept."),
-				Tone:    "neutral",
-			})
-			return
-		}
-	}
-	e.mu.Lock()
-	idx := e.state.FindProviderByID(providerID)
-	if idx < 0 {
-		e.mu.Unlock()
+	if confirmed, _ := values["confirm"].(bool); !confirmed {
 		return
 	}
-	removedName := e.state.Providers[idx].Name
-	e.state.Providers = append(e.state.Providers[:idx], e.state.Providers[idx+1:]...)
-	if isProviderFocused(e.state.Focus, providerID) {
-		e.state.Focus = store.FocusTarget{Kind: "codex"}
-	}
-	if e.editingTarget != nil && e.editingTarget.Kind == "provider" && e.editingTarget.ProviderID == providerID {
-		e.editingTarget = nil
-	}
-	delete(e.popoverExpandedProviders, providerID)
-	snapshot := cloneState(e.state)
-	e.mu.Unlock()
-
-	_ = store.DeleteProviderSecrets(ctx, e.host, providerID)
-	_ = e.saveState(ctx, snapshot)
-	_ = removedName
-	e.setBanner(nil)
-	e.pushLiveUpdates()
+	e.removeLegacyCredential(ctx, providerID, "")
 }
 
 func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID string, values map[string]any) {
@@ -2908,7 +2959,10 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 		e.setBanner(&statusBanner{Title: tr(en, "模型名称无效", "Invalid Model"), Message: err.Error(), Tone: "warning"})
 		return
 	}
-	chosenModel := strings.TrimSpace(stringField(values, "selectedModel"))
+	chosenModel, err := store.ValidateOptionalModel(stringField(values, "selectedModel"))
+	if err != nil {
+		return
+	}
 	finalModel := chosenModel
 	if manualModel != "" {
 		finalModel = manualModel
@@ -2921,6 +2975,7 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 	}
 
 	e.mu.Lock()
+	draft := cloneState(e.state)
 	pIdx := e.state.FindProviderByID(providerID)
 	if pIdx < 0 {
 		e.mu.Unlock()
@@ -2931,7 +2986,7 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 		e.mu.Unlock()
 		return
 	}
-	target := &e.state.Providers[pIdx].Credentials[cIdx]
+	target := &draft.Providers[pIdx].Credentials[cIdx]
 	if enabledProvided {
 		target.Enabled = enabledVal
 	}
@@ -2944,7 +2999,7 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 		target.InvocationCheckedAt = ""
 	}
 	if op == "focus" {
-		e.state.Focus = store.FocusTarget{
+		draft.Focus = store.FocusTarget{
 			Kind:       "provider",
 			ProviderID: providerID,
 		}
@@ -2952,10 +3007,14 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 	credLabel := target.Label
 	providerName := e.state.Providers[pIdx].Name
 	keyCount := len(e.state.Providers[pIdx].Credentials)
-	snapshot := cloneState(e.state)
+	ok := e.commitLegacyLocked(ctx, draft, "", nil, nil)
+	if ok && !target.Enabled {
+		e.retireProbeLocked(credID)
+	}
 	e.mu.Unlock()
-
-	_ = e.saveState(ctx, snapshot)
+	if !ok {
+		return
+	}
 
 	switch op {
 	case "focus":
@@ -2966,10 +3025,7 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 	case "refresh":
 		e.setBanner(nil)
 		e.launchBackground(func(bgCtx context.Context) {
-			secrets, err := store.LoadProviderSecrets(bgCtx, e.host, providerID)
-			if err == nil {
-				e.probeSingleCredential(bgCtx, providerID, credID, secrets[credID])
-			}
+			e.refreshProviderWithMode(bgCtx, providerID, false, credID)
 			e.pushLiveUpdates()
 		})
 	case "verify":
@@ -2996,34 +3052,64 @@ func (e *Engine) handleManageCredential(ctx context.Context, providerID, credID 
 }
 
 func (e *Engine) deleteSingleCredential(ctx context.Context, providerID, credID string) {
-	secrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
-	if err == nil {
-		delete(secrets, credID)
-		_ = store.SaveProviderSecrets(ctx, e.host, providerID, secrets)
+	if credID != "" {
+		e.removeLegacyCredential(ctx, providerID, credID)
 	}
+}
 
+// Older hosts do not have undo. Keep credentials intact until metadata commits
+// and restore the old record if the vault refuses the removal.
+func (e *Engine) removeLegacyCredential(ctx context.Context, providerID, credID string) {
 	e.mu.Lock()
-	pIdx := e.state.FindProviderByID(providerID)
-	if pIdx < 0 {
+	next := cloneState(e.state)
+	idx := next.FindProviderByID(providerID)
+	if idx < 0 || ctx.Err() != nil {
 		e.mu.Unlock()
 		return
 	}
-	creds := e.state.Providers[pIdx].Credentials
-	cIdx := findCredIndex(creds, credID)
-	if cIdx < 0 {
+	var secrets map[string]string
+	if credID == "" {
+		next.Providers = append(next.Providers[:idx], next.Providers[idx+1:]...)
+		if isProviderFocused(next.Focus, providerID) {
+			next.Focus = store.FocusTarget{Kind: "codex"}
+		}
+	} else {
+		creds := next.Providers[idx].Credentials
+		ci := findCredIndex(creds, credID)
+		if ci < 0 {
+			e.mu.Unlock()
+			return
+		}
+		var err error
+		secrets, err = store.LoadProviderSecrets(ctx, e.host, providerID)
+		if err != nil {
+			e.mu.Unlock()
+			return
+		}
+		delete(secrets, credID)
+		next.Providers[idx].Credentials = append(creds[:ci], creds[ci+1:]...)
+	}
+	before := e.state
+	if !e.commitServicesLocked(ctx, next) {
 		e.mu.Unlock()
 		return
 	}
-	removedLabel := creds[cIdx].Label
-	providerName := e.state.Providers[pIdx].Name
-	e.state.Providers[pIdx].Credentials = append(creds[:cIdx], creds[cIdx+1:]...)
-	snapshot := cloneState(e.state)
+	if err := store.SaveProviderSecrets(ctx, e.host, providerID, secrets); err != nil {
+		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		before.ServiceRevision = e.state.ServiceRevision
+		e.commitServicesLocked(rollback, before)
+		cancel()
+		e.mu.Unlock()
+		return
+	}
+	if credID == "" {
+		if e.editingTarget != nil && e.editingTarget.Kind == "provider" && e.editingTarget.ProviderID == providerID {
+			e.editingTarget = nil
+		}
+		delete(e.popoverExpandedProviders, providerID)
+	}
+	e.banner = nil
 	e.mu.Unlock()
-
-	_ = e.saveState(ctx, snapshot)
-	_ = providerName
-	_ = removedLabel
-	e.setBanner(nil)
 	e.pushLiveUpdates()
 }
 
@@ -3077,7 +3163,7 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 	var replacementKey string
 	if newKeyRaw != "" {
 		parsed, _, err := store.ParseAPIKeys(newKeyRaw, "")
-		if err != nil || len(parsed) == 0 {
+		if err != nil || len(parsed) != 1 || strings.ContainsAny(newKeyRaw, "\r\n") {
 			msg := tr(en, "请输入有效的 API Key。", "Please enter a valid API Key.")
 			if err != nil {
 				msg = err.Error()
@@ -3099,7 +3185,7 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 		enabledVal = v
 	}
 
-	var prevSecrets map[string]string
+	var prevSecrets, updatedSecrets map[string]string
 	keyReplaced := false
 	if replacementKey != "" {
 		existingSecrets, err := store.LoadProviderSecrets(ctx, e.host, providerID)
@@ -3122,20 +3208,12 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 			}
 		}
 		prevSecrets = make(map[string]string, len(existingSecrets))
-		updatedSecrets := make(map[string]string, len(existingSecrets)+1)
+		updatedSecrets = make(map[string]string, len(existingSecrets)+1)
 		for k, v := range existingSecrets {
 			prevSecrets[k] = v
 			updatedSecrets[k] = v
 		}
 		updatedSecrets[credID] = replacementKey
-		if err := store.SaveProviderSecrets(ctx, e.host, providerID, updatedSecrets); err != nil {
-			e.setBanner(&statusBanner{
-				Title:   tr(en, "保存凭据失败", "Failed to Save Credentials"),
-				Message: err.Error(),
-				Tone:    "critical",
-			})
-			return
-		}
 		keyReplaced = true
 	}
 
@@ -3150,7 +3228,8 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 		e.mu.Unlock()
 		return
 	}
-	target := &e.state.Providers[pIdx].Credentials[cIdx]
+	draft := cloneState(e.state)
+	target := &draft.Providers[pIdx].Credentials[cIdx]
 	if newLabelRaw != "" {
 		target.Label = newLabelRaw
 	}
@@ -3159,46 +3238,21 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 	}
 	if keyReplaced {
 		target.MaskedHint = store.MaskAPIKey(replacementKey)
-		target.ConnectionState = "untested"
-		target.ConnectionError = ""
-		target.Quotas = nil
-		target.QuotaError = ""
-		target.QuotaHintBackend = 0
-		target.LastBalance, target.LastBalanceAt = nil, ""
-		target.QuotaHintPath = ""
-		target.ModelsCheckedAt = ""
-		target.QuotaUnsupported = false
-		target.QuotaNotEntitled = false
-		target.InvocationState = ""
-		target.InvocationDetail = ""
-		target.InvocationCheckedAt = ""
-		target.History = nil
-		target.HistoryAt = nil
-		target.BalanceHistory = nil
-		target.BalanceHistoryAt = nil
-		target.ConsecutiveFailures = 0
-		target.BackoffUntil = ""
+		resetReadings(target)
 	} else if enabledProvided && enabledVal {
 		target.ConsecutiveFailures = 0
 		target.BackoffUntil = ""
 	}
 	credLabel := target.Label
 	providerName := e.state.Providers[pIdx].Name
-	snapshot := cloneState(e.state)
+	saved := e.commitLegacyLocked(ctx, draft, providerID, prevSecrets, updatedSecrets)
+	if saved && (keyReplaced || !target.Enabled) {
+		e.retireProbeLocked(credID)
+	}
 	e.mu.Unlock()
-
-	if err := e.saveState(ctx, snapshot); err != nil {
-		if keyReplaced {
-			_ = store.SaveProviderSecrets(ctx, e.host, providerID, prevSecrets)
-		}
-		e.setBanner(&statusBanner{
-			Title:   tr(en, "保存配置失败", "Failed to Save"),
-			Message: err.Error(),
-			Tone:    "critical",
-		})
+	if !saved {
 		return
 	}
-
 	if op == "verify" {
 		detail, ok := e.VerifyCredential(ctx, providerID, credID)
 		if ok {
@@ -3221,9 +3275,9 @@ func (e *Engine) handleEditCredential(ctx context.Context, providerID, credID st
 	e.setBanner(nil)
 	e.pushLiveUpdates()
 	if keyReplaced {
-		newKeyCopy := replacementKey
+
 		e.launchBackground(func(bgCtx context.Context) {
-			e.probeSingleCredential(bgCtx, providerID, credID, newKeyCopy)
+			e.refreshProviderWithMode(bgCtx, providerID, false, credID)
 			e.pushLiveUpdates()
 		})
 	}

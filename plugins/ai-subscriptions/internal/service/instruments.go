@@ -88,7 +88,7 @@ func (e *Engine) setQuotaAlerts(ctx context.Context, values map[string]any) {
 	e.mu.Lock()
 	prev, muted := e.state.QuotaThreshold, e.state.MuteQuotaAlerts
 	e.state.QuotaThreshold, e.state.MuteQuotaAlerts = v, !enabled
-	snapshot := cloneState(e.state)
+	snapshot := e.snapshotForSaveLocked()
 	e.mu.Unlock()
 	if err := e.saveState(ctx, snapshot); err != nil {
 		e.mu.Lock()

@@ -26,7 +26,7 @@ enum UsageValue {
     static func date(_ value: Any?, scale: Double? = nil) throws -> Date {
         if let number = value as? NSNumber {
             let raw = number.doubleValue
-            guard raw.isFinite, raw > 0 else { throw UsageReadError.incompatible }
+            guard CFGetTypeID(number) != CFBooleanGetTypeID(), raw.isFinite, raw > 0 else { throw UsageReadError.incompatible }
             let result = Date(timeIntervalSince1970: raw / (scale ?? (raw >= 1_000_000_000_000 ? 1000 : 1)))
             guard result.timeIntervalSince1970 < 253_402_300_800 else { throw UsageReadError.incompatible }
             return result

@@ -57,6 +57,7 @@ final class SpyAIStorageGovernor: AIStorageGoverning, @unchecked Sendable {
     }
     func cleanItem(
         itemID: String,
+        confirmationID: String?,
         retention: AIStorageRetentionPolicy,
         deleteMode: AIStorageDeleteMode,
         now: Date,
@@ -465,7 +466,7 @@ final class ScanningPhaseAIStorageSpy: AIStorageGoverning, @unchecked Sendable {
         onStateChange(AIStorageGovernanceUIState(items: [], isScanning: true))
         onStateChange(AIStorageGovernanceUIState(items: [], isScanning: false, lastScannedAt: now))
     }
-    func cleanItem(itemID: String, retention: AIStorageRetentionPolicy, deleteMode: AIStorageDeleteMode, now: Date, onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void) {}
+    func cleanItem(itemID: String, confirmationID: String?, retention: AIStorageRetentionPolicy, deleteMode: AIStorageDeleteMode, now: Date, onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void) {}
     func revealItem(itemID: String, now: Date, onStateChange: @escaping @Sendable (AIStorageGovernanceUIState) -> Void) {}
     func dismissNotice() {}
     func cancel() {}

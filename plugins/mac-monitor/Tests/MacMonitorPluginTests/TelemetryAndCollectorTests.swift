@@ -538,7 +538,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.7.1")
+    #expect(obj["version"] as? String == "2.7.3")
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
     #expect(obj["icon"] as? String == "cpu")
@@ -948,4 +948,47 @@ func appManagementPermissionDeniedDetection() {
     #expect(AtomicAppBundleInstaller.isAppManagementPermissionDenied(wrapped, targetAppURL: appURL))
     #expect(!AtomicAppBundleInstaller.isAppManagementPermissionDenied(enoent, targetAppURL: appURL))
     #expect(!AtomicAppBundleInstaller.isAppManagementPermissionDenied(posixEperm, targetAppURL: tempURL))
+}
+
+@Test("Invalid model sizes cannot become huge unsigned memory values")
+func ollamaTelemetryRequiresMeasuredMemory() {
+    let data = Data(#"{"models":[{"name":"example","size":-1,"size_vram":-2},{"name":"tiny","size":true,"size_vram":8}]}"#.utf8)
+    let models = TelemetryAlgorithms.parseOllamaPSResponse(data)
+    #expect(models.first { $0.name == "example" }?.sizeBytes == 0)
+    #expect(models.first { $0.name == "example" }?.vramBytes == 0)
+    #expect(models.first { $0.name == "tiny" }?.sizeBytes == 0)
+    #expect(models.first { $0.name == "tiny" }?.vramBytes == 8)
+}
+
+@Test("Model release must be observed, and earlier reads cannot overwrite newer state")
+func modelReleaseRequiresFreshInventory() throws {
+    let present = Data(#"{"models":[{"name":"small"}]}"#.utf8)
+    let gone = Data(#"{"models":[]}"#.utf8)
+    for after in [present, Data("{}".utf8), nil, Data(#"{"models":[{}]}"#.utf8), gone] {
+        var reads: [Data?] = [present, after]
+        var sent = [String]()
+        let result = ProcessAndMCPAnalyzer.unloadVerified(["small", "small"],
+            read: { reads.removeFirst() }, stop: { sent.append($0); return true })
+        #expect(sent == ["small"])
+        #expect(result.unloadedCount == (after == gone ? 1 : 0))
+    }
+    let stale = ProcessAndMCPAnalyzer.unloadVerified(["unknown"], read: { present },
+        stop: { _ in Issue.record("Stale model was stopped"); return true })
+    #expect(stale.failedNames == ["unknown"])
+    let invalid = URLRequest(url: try #require(URL(string: "https://example.invalid/api/ps")))
+    #expect(LocalRuntimeRequest.send(invalid, seconds: 0.1) == nil)
+    var state = ModelProbeState()
+    let initial = state.start(force: false)
+    let first = try #require(initial)
+    let duplicate = state.start(force: false)
+    #expect(duplicate == nil)
+    state = ModelProbeState()
+    let replacement = state.start(force: false)
+    let next = try #require(replacement)
+    let staleAccepted = state.finish(first)
+    let freshAccepted = state.finish(next)
+    let throttled = state.start(force: false)
+    #expect(!staleAccepted)
+    #expect(freshAccepted)
+    #expect(throttled == nil)
 }

@@ -116,6 +116,20 @@ final class CustomTriggersPluginTests: XCTestCase {
         }
     }
 
+    func testScriptOutputOmitsCredentialLinesBeforeTruncation() throws {
+        let marker = "fixture-only-private-value"
+        for line in ["Authorization: Bearer \(marker)", "OPENAI_API_KEY=\(marker)",
+                     #"{"access_token": "\#(marker)"}"#, "https://example.invalid/?token=\(marker)",
+                     "Cookie: session=\(marker)", "password = \(marker)"] {
+            let output = "done\n\(line)\nfailed"
+            for message in [TriggerOutputSanitizer.summarize(output), TriggerOutputSanitizer.cleanTail(output)] {
+                let text = try XCTUnwrap(message)
+                XCTAssertFalse(text.contains(marker))
+                XCTAssertTrue(text.contains("failed"))
+            }
+        }
+    }
+
     func testArgumentTokenizerAndOutputSanitizer() {
         XCTAssertEqual(
             TriggerArgumentParser.tokenize("--env prod \"my folder/file.txt\" 'a b' foo\\ bar"),
@@ -518,6 +532,66 @@ final class CustomTriggersPluginTests: XCTestCase {
 
     /// A damaged config must never be silently replaced: the original bytes are
     /// preserved beside the new file so the user's triggers stay recoverable.
+    func testTimedActionRequiresDurableSlotAndRetriesOnlyOnce() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("triggers.json")
+        let due = makeDate(year: 2026, month: 12, day: 8, hour: 15, minute: 30)
+        let start = due.addingTimeInterval(-60)
+        let fixture = CustomScriptTrigger(id: "fixture", name: "Fixture", targetKind: .shellCommand,
+            commandOrURL: "echo fixture", schedule: TriggerSchedule(kind: .once, enabled: true,
+                onceAt: due, updatedAt: start))
+        let initial = CustomTriggersConfig(scripts: [fixture])
+        let runner = StubScriptRunner()
+        let server = TriggerServer(calendar: fixedCalendar, runner: runner, initialConfig: initial,
+                                   writer: { _ in }, enableTimers: false)
+        defer { server.shutdownSync() }
+        server.handleMessageSync(["id": "start", "method": "plugin.handshake",
+            "params": ["dataDirectory": dir.path]], now: start)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        server.runTickSync(now: due)
+        XCTAssertNil(runner.lastContext)
+        XCTAssertTrue(server.currentConfigSnapshot().firedSlots.isEmpty)
+        XCTAssertTrue(server.currentConfigSnapshot().scripts[0].schedule.enabled)
+        try FileManager.default.removeItem(at: file)
+        server.runTickSync(now: due.addingTimeInterval(1))
+        XCTAssertEqual(runner.lastContext?.source, .scheduled)
+        let reloaded = TriggerStore()
+        XCTAssertNil(reloaded.configure(dataDirectory: dir.path, now: due))
+        XCTAssertFalse(reloaded.config.scripts.first?.schedule.enabled ?? true)
+        XCTAssertEqual(reloaded.config.firedSlots.count, 1)
+        let afterRestart = TriggerScheduleEngine.evaluateTick(config: reloaded.config, now: due.addingTimeInterval(2),
+                                                              calendar: fixedCalendar)
+        XCTAssertTrue(afterRestart.eventsToRun.isEmpty)
+    }
+
+    func testUnwritableTriggerChangesAndUnknownVersionsNeverReplaceOriginal() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("triggers.json")
+        let store = TriggerStore()
+        XCTAssertNil(store.configure(dataDirectory: dir.path))
+        let prior = store.config
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        let added = store.addScript(nameRaw: "Fixture", pathRaw: dir.appendingPathComponent("fixture.sh").path,
+            runModeRaw: "auto", argumentsRaw: "", workingDirectoryModeRaw: "scriptDir", showInMenuBar: false,
+            verifyNotDirectory: false)
+        if case .success = added { XCTFail("A failed edit must not be reported as saved") }
+        _ = store.toggleGlobalPaused()
+        XCTAssertEqual(store.config, prior)
+        try FileManager.default.removeItem(at: file)
+        let future = Data(#"{"schemaVersion":99,"scripts":[],"future":"preserve"}"#.utf8)
+        try future.write(to: file)
+        let reopened = TriggerStore()
+        XCTAssertNotNil(reopened.configure(dataDirectory: dir.path))
+        let futureEdit = reopened.addScript(nameRaw: "Fixture", pathRaw: dir.appendingPathComponent("fixture.sh").path,
+            runModeRaw: "auto", argumentsRaw: "", workingDirectoryModeRaw: "scriptDir", showInMenuBar: false,
+            verifyNotDirectory: false)
+        if case .success = futureEdit { XCTFail("Unknown schema must remain read only") }
+        reopened.flushIfDirty(force: true)
+        XCTAssertEqual(try Data(contentsOf: file), future)
+    }
+
     func testCorruptConfigIsBackedUpBeforeReset() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

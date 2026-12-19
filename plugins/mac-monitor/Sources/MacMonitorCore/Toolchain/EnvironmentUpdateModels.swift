@@ -282,10 +282,8 @@ public enum EnvironmentUpdateAlgorithms {
 
     public static func isCuratedAICLI(_ name: String) -> Bool {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if curatedAICLIPackageNames.contains(lower) {
-            return true
-        }
-        return curatedAICLIPackageNames.contains(canonicalCLIName(fromPackage: lower))
+        // Binary aliases are for grouping only. The entire package scope identifies its publisher.
+        return curatedAICLIPackageNames.contains(lower)
     }
 
     /// Maps scoped/aliased package names (e.g. `@anthropic-ai/claude-code`, `opencode-ai`) to canonical binary names
@@ -330,9 +328,24 @@ public enum EnvironmentUpdateAlgorithms {
         return s
     }
 
+    static func measuredVersion(_ raw: String?) -> String? {
+        guard let raw, raw.utf8.count <= 128 else { return nil }
+        let text = normalizeVersion(raw)
+        guard text.range(of: #"^[0-9]+(?:\.[0-9]+)*(?:[a-zA-Z_+\-][0-9a-zA-Z_+.\-]*)?$"#,
+                         options: .regularExpression) != nil,
+              text.split(whereSeparator: { !$0.isNumber }).allSatisfy({ Int($0) != nil }) else { return nil }
+        return text
+    }
+
+    static func verifiedUpgrade(from previous: String, target: String?, measured: String?) -> String? {
+        guard let old = measuredVersion(previous), let target = measuredVersion(target),
+              let actual = measuredVersion(measured), isUpdateAvailable(installed: old, candidate: actual),
+              !isUpdateAvailable(installed: actual, candidate: target) else { return nil }
+        return actual
+    }
+
     public static func isPrerelease(_ version: String) -> Bool {
         let lower = normalizeVersion(version).lowercased()
-        guard lower.contains("-") || lower.contains("_") else { return false }
         return prereleaseMarkers.contains { marker in
             lower.contains("-\(marker)") || lower.contains("_\(marker)") || lower.contains(".\(marker)")
         }
@@ -436,6 +449,10 @@ public enum EnvironmentUpdateAlgorithms {
             return "\(name) self-update failed"
         }
         switch raw {
+        case "未能确认新版本": return "Could not verify the new version"
+        case "软件已变化，请重新检查": return "Software changed. Check again."
+        case "无法确认应用已退出": return "Could not confirm the app has quit"
+        case "无法替换应用": return "Could not replace the app"
         case "目标应用路径不存在": return "Target app not found"
         case "应用目录无写入权限": return "No write permission to app folder"
         case "安装包 Bundle ID 不匹配，已中止替换": return "Bundle ID mismatch; aborted"
@@ -717,6 +734,18 @@ public enum EnvironmentUpdateAlgorithms {
         return results
     }
 
+    static func installedBunVersion(package: String, home: URL) -> String? {
+        guard package.range(of: #"^(?:@[a-zA-Z0-9][\w.-]*/)?[a-zA-Z0-9][\w.-]*$"#,
+                            options: .regularExpression) != nil else { return nil }
+        let url = home.appendingPathComponent(".bun/install/global/node_modules")
+            .appendingPathComponent(package).appendingPathComponent("package.json")
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 2 * 1_024 * 1_024,
+              let data = try? Data(contentsOf: url),
+              let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              metadata["name"] as? String == package else { return nil }
+        return measuredVersion(metadata["version"] as? String)
+    }
+
     /// Parses `~/.bun/install/global/package.json` `dependencies` into `[(package, version)]`.
     public static func parseBunGlobalPackageJSON(_ data: Data) -> [(package: String, version: String)] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -747,7 +776,8 @@ public enum EnvironmentUpdateAlgorithms {
 
     /// Parses `npm ls -g --depth=0 --json`, skipping core `npm` and `corepack` packages to protect Node runtime compatibility.
     public static func parseNpmGlobalListJSON(_ data: Data) -> [(package: String, version: String)] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let json = try? JSONSerialization.jsonObject(with: data),
+              let root = (json as? [String: Any]) ?? (json as? [[String: Any]])?.first,
               let deps = root["dependencies"] as? [String: Any] else {
             return []
         }

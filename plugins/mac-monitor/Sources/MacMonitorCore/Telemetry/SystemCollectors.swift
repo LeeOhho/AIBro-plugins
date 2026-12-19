@@ -180,14 +180,12 @@ public final class MacTelemetryCollector: @unchecked Sendable {
 
     // Slow async cache: Local Ollama loaded models via loopback `127.0.0.1:11434/api/ps` (15s TTL, only when `ollama` is running)
     private var cachedOllamaModels: [LocalAIModelSnapshot] = []
-    private var lastOllamaFetch: Date = .distantPast
-    private var isFetchingOllama = false
+    private var ollamaProbe = ModelProbeState()
     private var lastOllamaActiveAt: Date = .now
 
     // Slow async cache: OpenAI-compatible local inference endpoints (`:1234` LM Studio, `:8080` llama.cpp/MLX, `:1337` Jan)
     private var cachedExtraRuntimeModels: [String: [LocalAIModelSnapshot]] = [:]
-    private var lastExtraModelsFetch: Date = .distantPast
-    private var isFetchingExtraModels = false
+    private var extraProbe = ModelProbeState()
 
     // MCP process topology & orphan age tracker
     private var cachedMCPTopology: MCPTopologySnapshot = .empty
@@ -247,8 +245,10 @@ public final class MacTelemetryCollector: @unchecked Sendable {
             lastBluetoothCollectAt = .distantPast
             lastSMCCollectAt = .distantPast
             lastDoctorFetch = .distantPast
-            lastOllamaFetch = .distantPast
-            lastExtraModelsFetch = .distantPast
+            ollamaProbe = ModelProbeState()
+            extraProbe = ModelProbeState()
+            cachedOllamaModels = []
+            cachedExtraRuntimeModels = [:]
         }
         triggerPmsetRefreshIfNeeded(force: true)
         triggerSPBluetoothRefreshIfNeeded(force: true)
@@ -415,8 +415,11 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 effectiveOllamaIdleSeconds = max(0, now.timeIntervalSince(ollamaLastActive))
             }
             triggerOllamaPSRefreshIfNeeded(force: false)
-        } else if !ollamaModels.isEmpty {
-            lock.withLock { cachedOllamaModels = [] }
+        } else {
+            lock.withLock {
+                cachedOllamaModels = []
+                ollamaProbe = ModelProbeState()
+            }
         }
         let effectiveOllamaModels = hasOllamaRunning ? ollamaModels : []
 
@@ -424,8 +427,11 @@ public final class MacTelemetryCollector: @unchecked Sendable {
         let activeOpenAIEndpoints = summary.endpoints
         if !activeOpenAIEndpoints.isEmpty {
             triggerExtraRuntimeModelsRefreshIfNeeded(endpoints: activeOpenAIEndpoints, force: false)
-        } else if !extraModels.isEmpty {
-            lock.withLock { cachedExtraRuntimeModels = [:] }
+        } else {
+            lock.withLock {
+                cachedExtraRuntimeModels = [:]
+                extraProbe = ModelProbeState()
+            }
         }
 
         let localAIRuntimes = TelemetryAlgorithms.runtimeDetails(
@@ -1628,93 +1634,30 @@ public final class MacTelemetryCollector: @unchecked Sendable {
     }
 
     private func triggerOllamaPSRefreshIfNeeded(force: Bool) {
-        let shouldStart = lock.withLock { () -> Bool in
-            if isFetchingOllama { return false }
-            if !force && Date.now.timeIntervalSince(lastOllamaFetch) < 15.0 { return false }
-            isFetchingOllama = true
-            return true
-        }
-        guard shouldStart else { return }
-
+        guard let id = lock.withLock({ ollamaProbe.start(force: force) }) else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            var parsed: [LocalAIModelSnapshot] = []
-            if let url = URL(string: "http://127.0.0.1:11434/api/ps") {
-                var request = URLRequest(url: url)
-                request.httpMethod = "GET"
-                request.timeoutInterval = 0.6
-                let cfg = URLSessionConfiguration.ephemeral
-                cfg.timeoutIntervalForRequest = 0.6
-                cfg.timeoutIntervalForResource = 1.0
-                cfg.connectionProxyDictionary = [:] // Strictly loopback, never route 127.0.0.1 through system proxy
-                let session = URLSession(configuration: cfg)
-                let sem = DispatchSemaphore(value: 0)
-                final class Box: @unchecked Sendable { var data: Data? }
-                let box = Box()
-                session.dataTask(with: request) { data, response, _ in
-                    if let http = response as? HTTPURLResponse, http.statusCode == 200 {
-                        box.data = data
-                    }
-                    sem.signal()
-                }.resume()
-                _ = sem.wait(timeout: .now() + 0.8)
-                session.invalidateAndCancel()
-                if let data = box.data {
-                    parsed = TelemetryAlgorithms.parseOllamaPSResponse(data)
-                }
-            }
-            self?.lock.withLock {
-                self?.cachedOllamaModels = parsed
-                self?.lastOllamaFetch = Date.now
-                self?.isFetchingOllama = false
+            let models = TelemetryAlgorithms.verifiedOllamaModels(LocalRuntimeRequest.ollamaModels())
+            guard let self else { return }
+            self.lock.withLock {
+                if self.ollamaProbe.finish(id) { self.cachedOllamaModels = models ?? [] }
             }
         }
     }
 
     private func triggerExtraRuntimeModelsRefreshIfNeeded(endpoints: [(id: String, port: Int)], force: Bool) {
-        let shouldStart = lock.withLock { () -> Bool in
-            if isFetchingExtraModels { return false }
-            if !force && Date.now.timeIntervalSince(lastExtraModelsFetch) < 15.0 { return false }
-            isFetchingExtraModels = true
-            return true
-        }
-        guard shouldStart else { return }
-
+        guard let id = lock.withLock({ extraProbe.start(force: force) }) else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var map: [String: [LocalAIModelSnapshot]] = [:]
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 0.5
-            cfg.timeoutIntervalForResource = 0.8
-            cfg.connectionProxyDictionary = [:]
-            let session = URLSession(configuration: cfg)
-            defer { session.invalidateAndCancel() }
-
             for ep in endpoints {
                 guard LocalDoctorProbe.isLoopbackPortListening(ep.port, timeoutMs: 20),
-                      let url = URL(string: "http://127.0.0.1:\(ep.port)/v1/models") else {
-                    continue
-                }
-                let sem = DispatchSemaphore(value: 0)
-                final class Box: @unchecked Sendable { var data: Data? }
-                let box = Box()
-                session.dataTask(with: url) { data, resp, _ in
-                    if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                        box.data = data
-                    }
-                    sem.signal()
-                }.resume()
-                _ = sem.wait(timeout: .now() + 0.6)
-                if let data = box.data {
-                    let models = ProcessAndMCPAnalyzer.parseOpenAIModelsResponse(data)
-                    if !models.isEmpty {
-                        map[ep.id] = models
-                    }
-                }
+                      let url = URL(string: "http://127.0.0.1:\(ep.port)/v1/models"),
+                      let data = LocalRuntimeRequest.send(URLRequest(url: url), seconds: 0.6) else { continue }
+                let models = ProcessAndMCPAnalyzer.parseOpenAIModelsResponse(data)
+                if !models.isEmpty { map[ep.id] = models }
             }
-
-            self?.lock.withLock {
-                self?.cachedExtraRuntimeModels = map
-                self?.lastExtraModelsFetch = Date.now
-                self?.isFetchingExtraModels = false
+            guard let self else { return }
+            self.lock.withLock {
+                if self.extraProbe.finish(id) { self.cachedExtraRuntimeModels = map }
             }
         }
     }

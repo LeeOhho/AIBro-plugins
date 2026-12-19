@@ -1,12 +1,14 @@
 # AI 订阅开发手册
 
-核对日期为 2026-12-18。对应 `ai-subscriptions` 1.15.3 和基座 3.4.3。本文记录厂商如何计量、插件读到了什么、哪些读数可以交给用户。适用于额度解析、聚合、主窗、菜单栏和回归测试。
+核对日期为 2026-12-19。对应 `ai-subscriptions` 1.15.5 和基座 3.4.5。本文记录厂商如何计量、插件读到了什么、哪些读数可以交给用户。适用于额度解析、聚合、主窗、菜单栏和回归测试。
 
 **先让用户看清当前套餐还剩多少。** Factory 的 Standard 和 Core 放在同一张卡。即使接口同时给出额外消费金额，也不在「余额与积分」列出 Factory。这个判断同时适用于 `$0` 和正数。
 
 [服务速查](#services) · [读数判定](#rules) · [厂商记录](#details) · [回归用例](#checks) · [来源与维护](#sources)
 
 <a id="services"></a>
+
+新增验收覆盖[本机导入与回滚](../plugins/ai-subscriptions/internal/service/service_import_test.go)和[已保存账号的恢复](../plugins/ai-subscriptions/internal/service/saved_accounts_test.go)。
 
 ## 服务速查
 
@@ -23,7 +25,7 @@
 | [OpenDesign Cloud](#opendesign) | 调研 | Coding Plan 的适用窗口 | 会员赠额、API 钱包和自带 Key |
 | [Command Code](#commandcode) | 调研 | 月含额度及 5H、周消耗上限 | 购买额、赠额和纯按量账户 |
 | [Google BigQuery](#bigquery) | 调研 | 项目或用户的每日输入、输出限制 | 数据查询费、计算容量与模型用量 |
-| [Claude Code](#claude) | 本机 | 账号的 5H、周额度和可识别的模型周额度 | 额外消费和其他模型的限额 |
+| [Claude Code](#claude) | 本机 | 按返回值显示 5H、周和模型周额度。Verified Ultra 无 5H | 额外消费和其他模型的限额 |
 | [Kimi Code](#kimi) | 本机 | 对应套餐返回的短周期、周或月额度 | 新旧套餐、总计、加油包 |
 | [GitHub Copilot](#copilot) | 本机 | 可识别的月剩余比例 | AI Credits、旧高级请求和组织共享额度 |
 | [Grok Build](#grok) | 本机 | 所属账号的共享额度 | 额外消费和单工具消耗 |
@@ -41,6 +43,23 @@
 3. **核对方向和分母。** 已给剩余百分比时直接使用。已用百分比在 0 到 100 之间时用 `100 − 已用`。用量计数要求同一窗口、同一单位、正的总额。`已用 25 / 限额 100` 对应剩余 75%。如果返回的是 `剩余 25 / 限额 100`，结果是 25%。分母随套餐加赠变化时沿用实际总额。互相矛盾的字段不选一个凑数。
 4. **识别缺失状态。** 真实 0% 表示该窗口耗尽。没有窗口、无限额、未登录、未订阅、缺字段、请求失败不能补成 0% 或 100%。查询失败后继续自动重试，不用历史缓存补当前读数。共享账户还有成功读数时使用它。没有可信读数的已添加服务仍可从主窗移除，不在菜单栏生成错误提示。缺少重置时间只省略时间。接口返回的重置点优先，区分秒、毫秒、相对时长与时区。只在有依据时把相对时长加到采样时间。过期时间、下次扣费时间不能代替重置时间。
 5. **决定显示位置。** 先在菜单栏直接给出可用额度、对应周期及最近有效的重置时间。半宽卡最多三个表盘，四个表盘占满一行。五项并存时把账号额度与模型周额度或请求次数分组显示，无需点开。低额度标记跟随对应组。主窗和弹层使用同一份选择。没有可展示的余额或积分时连同区标题一起省略。未识别的内部字段不增加设置、解释或提示。
+
+### 从本机导入
+
+主窗点「添加服务 → 从本机导入」。要求宿主同时支持 `ui.metric.selection` 和 `ui.form.alternative`，不支持后一项时保留手填。日常订阅识别与自定义 API 查找分开，只有主动点击才读取工具配置。工具覆盖以[既有适配器](../plugins/ai-subscriptions/internal/localsubs/apis_scanner.go)为准，不扩展到任意项目或系统钥匙串。
+
+1. 扫描仅在本机进行。按规范化地址和 Key 去重，排除已录入的组合、回环及非 HTTPS 地址。主窗只显示地址、工具名和掩码，菜单栏不显示候选。返回、超时、重新扫描或退出即清除。
+2. 点一行的「导入」只提交当次随机标识。插件从内存匹配原地址和 Key，对该地址查询目录和额度，不调用模型。保留可识别的配置模型，缺失或与目录不符时留空。同一地址可追加不同 Key。
+3. 主窗显示真实保存结果。失败允许原处重试，写入失败回滚凭据。成功后移除对应候选，全部导入后回到订阅页。禁止通过旧动作跳过选择或自动探测候选。
+
+旧基座按地址导入时也只做离线发现，确认所选地址后才能查询该地址下的候选。每次扫描重建随机标识。退出、过期、返回或重新扫描后，旧标识不能导入、发起请求或恢复已清除的内容。
+
+### 采集和保存的先后顺序
+
+- 读取本机配置前后核对同一普通文件及其大小和修改时间。单个配置最多 4 MiB，Factory 元数据与登录快照另有更小上限。厂商响应最多 2 MiB，超限、拼接文档、错误应答和回显本次 Key 的模型名一律舍弃。
+- 发起读取凭据前先记录本次刷新顺序。单项刷新只覆盖所属工具或 Key，较晚返回的旧请求不得改写新值。取消、停用、退出后也要重新判断请求是否有效。
+- 基座每条配置最多 256 KiB。容量不足时去掉可重新获取的模型目录和检查时间，保留用户选择、服务与撤销记录。旧版编辑先构造副本，提交失败回退凭据，下一次刷新不能写入失败草稿。
+- Factory 旧格式先保存新记录和待清理标志，再删除已迁移的旧密钥。中断后再次执行。未知版本、重复身份或读取失败时保留原记录。
 
 ### 多把 Key 如何计算
 
@@ -78,9 +97,11 @@
 
 读取本机或已保存的 Droid 会话时，按会话选择全球或欧洲区域。每次仅用该会话指定的活动组织，兼容 `active_organization_id` 和 `activeOrganizationId`。WorkOS 的组织声明和 Factory 活动组织可能不同。刷新与重试都沿用当前会话的归属，同时查询多个账号不能共用组织头。[Droid 组织请求](https://github.com/magpie-community/plugins/blob/020ecc61a5e47439c06957cbaba7ebad77ab86c6/packages/factory/index.mjs#L455-L501) · [已保存登录](../plugins/ai-subscriptions/internal/service/factory.go)
 
-#### Factory 自动续期
+当已保存的账号没有可用周期，主窗仍保留脱敏账号。其余账号正常时，菜单栏只列有读数的项。全部缺失时可标识已保存账号，不提示尚未添加，不补零。只在自动恢复结束、确认授权失效且没有可用替代时，主窗提示在 Droid 登录。网络失败或首次 401 不触发登录提示。
 
-Droid 的访问凭据和续期凭据各有用途。额度接口返回 401 只说明本次访问没有通过。只有续期服务明确拒绝当前授权、又找不到同一账号的新登录，才能按登录失效处理。续期不改变套餐，不调用模型，不启动登录窗口。
+#### Factory 登录授权自动刷新
+
+只刷新登录授权，不涉及订阅续费。Droid 的访问凭据和刷新凭据各有用途。额度接口返回 401 只说明本次访问没有通过。只有续期服务明确拒绝当前授权、又找不到同一账号的新登录，才能按登录失效处理。续期不改变套餐，不调用模型，不启动登录窗口。
 
 | 情况 | 自动处理 |
 | --- | --- |
@@ -173,9 +194,9 @@ BigQuery 按处理的数据量或预留计算容量等方式计费。使用特�
 
 ### Claude Code
 
-Claude Code 与网页、桌面客户端共享同一账号的使用限制。5 小时窗口从首次消息起算，周重置点由账号决定。某些模型另有独立周限额，付费额外使用也是独立权益。[限制与周期](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work) · [额外消费](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)
+Claude Code 与网页、桌面客户端共享同一账号的使用限制。有 5 小时限制的账号从首次消息起算。Verified Ultra 账号没有 5 小时限制，周重置点由账号决定。某些模型另有独立周限额，付费额外使用也是独立权益。[限制与周期](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work) · [额外消费](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)
 
-[本机解析](../plugins/ai-subscriptions/internal/localsubs/cli_tools.go)分别读取 `five_hour`、`seven_day` 和已识别的模型周窗口，按 `100 − utilization` 计算，逐项取 `resets_at`。Opus、Sonnet、Fable 分别标注，缺少某个模型的读数不影响账号额度。`extra_usage` 不产生余额行。Anthropic API Key 与本机订阅分开处理。[Magpie 模型窗口归类](https://github.com/yetone/magpie/blob/2cf5f35ef09add4d86eb5d5bdf613897b12688be/internal/provider/claude_limits.go#L51-L92)
+[本机解析](../plugins/ai-subscriptions/internal/localsubs/cli_tools.go)分别读取 `five_hour`、`seven_day` 和已识别的模型周窗口，按 `100 − utilization` 计算，逐项取 `resets_at`。Opus、Sonnet、Fable 分别标注，缺少某个模型的读数不影响账号额度。缺失、为 `null` 或不含有效用量的 `five_hour` 不画表盘。仅凭字段缺失不能认定套餐。`extra_usage` 不产生余额行。Anthropic API Key 与本机订阅分开处理。[Magpie 模型窗口归类](https://github.com/yetone/magpie/blob/2cf5f35ef09add4d86eb5d5bdf613897b12688be/internal/provider/claude_limits.go#L51-L92)
 
 <a id="kimi"></a>
 
@@ -269,7 +290,7 @@ SuperGrok 的共享周额度可同时被聊天、Build 等功能消耗，重置�
 | MiniMax Code | 带百分号、仅周窗、加赠、冲突读数及个人工作区，两个接口分别验证。 | [TestMiniMaxPlanReadingMatrix](../plugins/ai-subscriptions/internal/reading/values_test.go) · [TestMiniMaxCurrentPlanLocal](../plugins/ai-subscriptions/internal/localsubs/localsubs_test.go) · [TestMiniMaxPersonalWorkspaceMembership](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) · [TestMiniMaxPlanEndpointCompatibility](../plugins/ai-subscriptions/internal/probe/quota_test.go) |
 | OpenCode Go | 只读存在的窗口，未用、缺读与已限流可区分。 | [TestOpenCodeGoPartialWindowsAndResets](../plugins/ai-subscriptions/internal/probe/quota_test.go) |
 | OpenKodo | 缺成本时不报满额，模型次数与消费限制可以同时出现。 | [TestOpenKodoScopeAndCompleteness](../plugins/ai-subscriptions/internal/probe/quota_test.go) |
-| Claude Code | 模型周限额逐项标记，额外消费不生成钱包。 | [TestClaudeModelWindowsAndUnknownBilling](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |
+| Claude Code | 模型周限额逐项标记，额外消费不生成钱包。缺少 5H 时不补表盘。 | [TestClaudeWeeklyWithoutFiveHourWindow](../plugins/ai-subscriptions/internal/localsubs/claude_quota_periods_test.go) · [TestClaudeModelWindowsAndUnknownBilling](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |
 | Kimi Code | 计数、比例、旧总量及新套餐分别核对，单个短窗口不添周。 | [TestKimiCountedAndSharedWindows](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |
 | Copilot | 小数积分、组织共享与旧版计数按不同口径处理。 | [TestCopilotPersonalManagedAndLegacy](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |
 | Grok Build | 账期不同于重置周期，未知时不推测。 | [TestGrokNoInferredPeriodOrBillingReset](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |

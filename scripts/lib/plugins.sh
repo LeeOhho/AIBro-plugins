@@ -20,11 +20,11 @@ aibro_archive_slugs() {
 }
 
 aibro_is_catalog_slug() {
-  [[ -n "${1:-}" && -f "${ROOT}/plugins/$1/manifest.json" ]]
+  [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]*$ && ! -L "${ROOT}/plugins/$1" && -f "${ROOT}/plugins/$1/manifest.json" ]]
 }
 
 aibro_is_known_slug() {
-  aibro_is_catalog_slug "$1" || [[ -n "${1:-}" && -f "${ROOT}/_archive/$1/manifest.json" ]]
+  aibro_is_catalog_slug "$1" || [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]*$ && ! -L "${ROOT}/_archive/$1" && -f "${ROOT}/_archive/$1/manifest.json" ]]
 }
 
 aibro_plugin_source_dir() {

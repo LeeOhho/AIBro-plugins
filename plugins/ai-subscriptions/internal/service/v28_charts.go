@@ -14,6 +14,7 @@ import (
 // All v2.8.0 visual enhancements are strictly gated behind these flags for seamless degradation
 // on v2.2.0–v2.7.3 hosts.
 type renderCapabilities struct {
+	localImport   bool
 	metricTabs    bool
 	instrument    bool
 	rings         bool
@@ -25,6 +26,7 @@ type renderCapabilities struct {
 
 func (e *Engine) snapshotCapabilitiesLocked() renderCapabilities {
 	return renderCapabilities{
+		localImport:   e.hostCapabilities["ui.form.alternative"] && e.localAPIScanner != nil,
 		metricTabs:    e.hostCapabilities["ui.metric.tabs"],
 		instrument:    e.hostCapabilities["ui.instrument"],
 		rings:         e.hostCapabilities["ui.rings"],

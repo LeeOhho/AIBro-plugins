@@ -236,32 +236,19 @@ public final class AITasksServer: @unchecked Sendable {
             )
 
         case "page.action":
+            guard let requestID else { return }
             let actionID = (params["actionId"] as? String) ?? (params["actionID"] as? String) ?? (params["id"] as? String) ?? ""
             let inMenu = actionID.hasPrefix("menu.filter:")
             let prefix = inMenu ? "menu.filter:" : "filter:"
-            if actionID.hasPrefix(prefix), let selected = TaskFilter(rawValue: String(actionID.dropFirst(prefix.count))) {
-                stateLock.withLock {
-                    if inMenu { menuFilter = selected } else { activeFilter = selected }
-                }
-                let snapshot = snapshotForUI(now: now)
-                let (current, caps, filter, history) = stateLock.withLock {
-                    (options, hostCapabilities, activeFilter, concurrencyHistory)
-                }
-                sendResponse(
-                    id: requestID,
-                    result: TaskPresenter.pageDocument(
-                        snapshot: snapshot,
-                        options: current,
-                        capabilities: caps,
-                        filter: filter,
-                        concurrencyHistory: history
-                    )
-                )
-                return
+            guard actionID.hasPrefix(prefix), let selected = TaskFilter(rawValue: String(actionID.dropFirst(prefix.count))) else {
+                return sendError(id: requestID, code: -32602, message: "Invalid action")
             }
-            refreshAndPush(now: now, forcePush: true)
-            let (snapshot, current, caps, filter, history) = stateLock.withLock {
-                (latest, options, hostCapabilities, activeFilter, concurrencyHistory)
+            stateLock.withLock {
+                if inMenu { menuFilter = selected } else { activeFilter = selected }
+            }
+            let snapshot = snapshotForUI(now: now)
+            let (current, caps, filter, history) = stateLock.withLock {
+                (options, hostCapabilities, activeFilter, concurrencyHistory)
             }
             sendResponse(
                 id: requestID,
@@ -286,7 +273,8 @@ public final class AITasksServer: @unchecked Sendable {
 
     private func snapshotForUI(now: Date, forceRefresh: Bool = false) -> AITaskSnapshot {
         let cached = stateLock.withLock { latest }
-        if !forceRefresh, cached.collectedAt != .distantPast, now.timeIntervalSince(cached.collectedAt) <= Self.freshness {
+        if !forceRefresh, cached.collectedAt != .distantPast, now >= cached.collectedAt,
+           now.timeIntervalSince(cached.collectedAt) <= Self.freshness {
             return cached
         }
         return collect(now: now) ?? cached
@@ -295,13 +283,15 @@ public final class AITasksServer: @unchecked Sendable {
     private func refreshAndPush(now: Date, forcePush: Bool) {
         guard !stateLock.withLock({ isShuttingDown }) else { return }
         _ = collect(now: now)
+        guard !stateLock.withLock({ isShuttingDown }) else { return }
         pushCurrent(force: forcePush)
         updateTimerCadence(now: now)
     }
 
     private func pushBadge(_ snapshot: AITaskSnapshot, english: Bool) {
         let count = snapshot.tasks.filter { TaskFilter.attention.matches($0.phase) }.count
-        let label = count == 0 ? "" : (english ? "Check \(count)" : "待处理 \(count)")
+        let title = TaskPresenter.attentionLabel(hasFailure: snapshot.tasks.contains { $0.phase == .failed }, english: english)
+        let label = count == 0 ? "" : "\(title) \(count)"
         let changed = stateLock.withLock {
             guard label != lastBadge else { return false }
             lastBadge = label
@@ -342,7 +332,8 @@ public final class AITasksServer: @unchecked Sendable {
             hasOpenAIHosts: snapshot.hasOpenAIHosts
         )
         let activeCount = Double(tasks.filter { $0.phase != .done }.count)
-        stateLock.withLock {
+        return stateLock.withLock {
+            guard !isShuttingDown, showProject == options.showProject else { return nil }
             lifecycleState = state
             if hostCapabilities.instrument { stamped.observe(after: latest) }
             latest = stamped
@@ -367,8 +358,8 @@ public final class AITasksServer: @unchecked Sendable {
             if activeFilter != .all, !tasks.contains(where: { activeFilter.matches($0.phase) }) {
                 activeFilter = .all
             }
+            return stamped
         }
-        return stamped
     }
 
     private func desiredPollInterval(now: Date) -> TimeInterval {
@@ -441,6 +432,7 @@ public final class AITasksServer: @unchecked Sendable {
     }
 
     private func writeLine(_ object: [String: Any]) {
+        guard !stateLock.withLock({ isShuttingDown }) else { return }
         if let customWriter {
             customWriter(object)
             return

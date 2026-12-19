@@ -431,6 +431,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             )
 
         case "page.action":
+            guard reqID != nil else { return }
             handlePageAction(reqID: reqID, params: params, now: now)
 
         case "plugin.scheduleTick":
@@ -482,7 +483,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         // Old bulk, maintenance and diagnostic action IDs cannot be replayed.
         if currentHostUICapabilities().supportsInstruments &&
             !["unload-model","clean-build-cache","update-item"].contains(actionID) {
-            replyCurrentPageAndInvalidatePopover(reqID:reqID,now:now)
+            if let reqID { sendError(id: reqID, code: -32602, message: "Invalid action") }
             return
         }
         switch actionID {
@@ -490,13 +491,14 @@ public final class MacMonitorServer: @unchecked Sendable {
             guard let payload = params["payload"] as? [String:Any], payload["values"] is [String:Any],
                   let id = payload["cache"] as? String,
                   let item = aiStorage.currentState(now:now).items.first(where:{ $0.id == id }),
-                  BuildCacheCatalog.accepts(item), String(item.bytes) == payload["bytes"] as? String,
+                  BuildCacheCatalog.accepts(item), let confirmation = payload["confirmation"] as? String,
+                  confirmation == item.cacheConfirmationID, String(item.bytes) == payload["bytes"] as? String,
                   item.itemCount == payload["count"] as? Int else {
                 sendResponse(id:reqID,result:["title":loc.text("AI 环境","AI Environment"),"blocks":[],
                     "formError":loc.text("缓存已变化，请重新选择。","Cache changed. Select it again.")])
                 return
             }
-            aiStorage.cleanItem(itemID:id, retention:.all, deleteMode:.permanent, now:now) { [weak self] state in
+            aiStorage.cleanItem(itemID:id, confirmationID:confirmation, retention:.all, deleteMode:.permanent, now:now) { [weak self] state in
                 guard let self, state.isCleaningItemID == nil else { return }
                 self.collector.triggerSlowCacheRefresh()
                 self.workQueue.async { [weak self] in
@@ -834,6 +836,7 @@ public final class MacMonitorServer: @unchecked Sendable {
                 let deleteMode = AIStorageDeleteMode(raw: rawDeleteMode)
                 aiStorage.cleanItem(
                     itemID: itemID,
+                    confirmationID: nil,
                     retention: retention,
                     deleteMode: deleteMode,
                     now: now
@@ -863,14 +866,16 @@ public final class MacMonitorServer: @unchecked Sendable {
                 replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
                 return
             }
-            if actionID == "toggle-sort" {
-                let updatedSort: String = stateLock.withLock {
-                    options.processSort = options.processSort == "memory" ? "cpu" : "memory"
-                    userPinnedProcessSort = true
-                    return options.processSort
-                }
-                persistUIPrefs(processSort: updatedSort)
+            guard actionID == "toggle-sort" else {
+                if let reqID { sendError(id: reqID, code: -32602, message: "Invalid action") }
+                return
             }
+            let updatedSort: String = stateLock.withLock {
+                options.processSort = options.processSort == "memory" ? "cpu" : "memory"
+                userPinnedProcessSort = true
+                return options.processSort
+            }
+            persistUIPrefs(processSort: updatedSort)
             let opts = currentOptions()
             let existing = currentSnapshot()
             let procAge = collector.processSnapshotAge(now: now)

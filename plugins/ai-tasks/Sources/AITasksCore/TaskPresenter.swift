@@ -104,7 +104,7 @@ struct TaskRenderFingerprint: Equatable, Sendable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.5.0"
+    static let pluginVersion = "1.5.2"
 
     private static let shortToolCodes: [String: String] = [
         "AntiGravity": "AG",
@@ -213,7 +213,7 @@ enum TaskPresenter {
         } else {
             let count = active.count
             if needsDecision {
-                compact = english ? "Ask \(attentionCount)" : "待决 \(attentionCount)"
+                compact = english ? "Needs input \(attentionCount)" : "待确认 \(attentionCount)"
             } else if hasFailed {
                 compact = english ? "Err \(failedCount)" : "出错 \(failedCount)"
             } else {
@@ -221,7 +221,7 @@ enum TaskPresenter {
             }
             if needsDecision || hasFailed {
                 let count = attentionCount + failedCount
-                standard = english ? "\(count) need attention" : "\(count) 个需处理"
+                standard = attentionLabel(hasFailure: hasFailed, english: english) + " \(count)"
             } else {
                 standard = english ? "\(count) tasks" : "\(count) 个任务"
             }
@@ -317,11 +317,11 @@ enum TaskPresenter {
                 subtitle = english ? "Live local AI agents" : "实时监测本机 AI 代理"
             }
         } else if attentionCount > 0 {
-            subtitle = english ? "\(attentionCount) need a decision" : "\(attentionCount) 个待决定"
+            subtitle = english ? "\(attentionCount) need a decision" : "\(attentionCount) 个待确认"
         } else if failedCount > 0 {
             subtitle = english ? "\(failedCount) failed" : "\(failedCount) 个出错"
         } else if runningCount > 0 {
-            subtitle = english ? "\(runningCount) running" : "\(runningCount) 个进行中"
+            subtitle = english ? "\(runningCount) running" : "\(runningCount) 个运行中"
         } else {
             subtitle = english ? "\(active.count) waiting" : "\(active.count) 个等待中"
         }
@@ -483,19 +483,19 @@ enum TaskPresenter {
         } else if attentionCount > 0 && runningCount > 0 {
             countDetail = english
                 ? "\(attentionCount) to decide · \(runningCount) running"
-                : "\(attentionCount) 待决定 · \(runningCount) 进行中"
+                : "\(attentionCount) 待确认 · \(runningCount) 运行中"
         } else if attentionCount > 0 {
-            countDetail = english ? "\(attentionCount) to decide" : "\(attentionCount) 个待决定"
+            countDetail = english ? "\(attentionCount) to decide" : "\(attentionCount) 个待确认"
         } else if runningCount > 0 && failedCount > 0 {
             countDetail = english
                 ? "\(failedCount) failed · \(runningCount) running"
-                : "\(failedCount) 出错 · \(runningCount) 进行中"
+                : "\(failedCount) 出错 · \(runningCount) 运行中"
         } else if runningCount > 0 && waitingCount > 0 {
             countDetail = english
                 ? "\(runningCount) running · \(waitingCount) waiting"
-                : "\(runningCount) 进行中 · \(waitingCount) 等待中"
+                : "\(runningCount) 运行中 · \(waitingCount) 等待中"
         } else if runningCount > 0 {
-            countDetail = english ? "\(runningCount) running" : "\(runningCount) 个进行中"
+            countDetail = english ? "\(runningCount) running" : "\(runningCount) 个运行中"
         } else if failedCount > 0 {
             countDetail = english ? "\(failedCount) failed" : "\(failedCount) 个出错"
         } else {
@@ -646,8 +646,8 @@ enum TaskPresenter {
     ) -> [String: Any] {
         let items: [(TaskFilter, String)] = [
             (.all, english ? "All \(totalCount)" : "全部 \(totalCount)"),
-            (.running, english ? "Running \(runningCount)" : "进行中 \(runningCount)"),
-            (.attention, english ? "Attention \(alertCount)" : "待处理 \(alertCount)"),
+            (.running, english ? "Running \(runningCount)" : "运行中 \(runningCount)"),
+            (.attention, english ? "Needs attention \(alertCount)" : "需处理 \(alertCount)"),
         ]
         let actions: [[String: Any]] = items.map { filter, title in
             [
@@ -888,7 +888,7 @@ enum TaskPresenter {
 
     private static func compactSingleText(task: AITask, elapsed: String?, english: Bool) -> String {
         if task.phase == .attention {
-            return english ? "Ask 1" : "待决 1"
+            return english ? "Needs input 1" : "待确认 1"
         }
         if task.phase == .failed {
             return english ? "Err 1" : "出错 1"
@@ -962,11 +962,15 @@ enum TaskPresenter {
         }
     }
 
+    static func attentionLabel(hasFailure: Bool, english: Bool) -> String {
+        hasFailure ? (english ? "Needs attention" : "需处理") : phaseLabel(.attention, english: english)
+    }
+
     private static func phaseLabel(_ phase: AITaskPhase, english: Bool) -> String {
         switch phase {
-        case .running: english ? "Running" : "进行中"
+        case .running: english ? "Running" : "运行中"
         case .waiting: english ? "Waiting" : "等待中"
-        case .attention: english ? "Ask" : "待决定"
+        case .attention: english ? "Needs input" : "待确认"
         case .failed: english ? "Error" : "出错"
         case .done: english ? "Done" : "已完成"
         }
@@ -995,8 +999,8 @@ extension TaskPresenter {
             blocks.append(["id": id, "type": "instrument", "panel": panel])
         }
         let groups: [(TaskFilter, String, String)] = [
-            (.attention, tasks.contains { $0.phase == .failed } ? t("需处理", "Needs attention") : t("待确认", "Needs input"), "hand.raised"),
-            (.running, t("运行中", "Running"), "waveform"),
+            (.attention, attentionLabel(hasFailure: tasks.contains { $0.phase == .failed }, english: en), "hand.raised"),
+            (.running, phaseLabel(.running, english: en), "waveform"),
             (.waiting, t("等待中", "Waiting"), "clock"),
             (.done, t("刚刚完成", "Just finished"), "checkmark.circle"),
         ]
@@ -1025,11 +1029,7 @@ extension TaskPresenter {
             for task in matching.prefix(max(0, 128 - rows.count)) {
                 let name = resolvedRowTitle(for: task, options: options, indent: 0)
                 let phase = task.phase
-                let status: String = switch phase {
-                case .attention: t("待确认", "Needs input")
-                case .running: t("运行中", "Running")
-                default: phaseLabel(phase, english: en)
-                }
+                let status = phaseLabel(phase, english: en)
                 var item: [String: Any] = [
                     "id": task.id, "systemImage": toolSymbol(for: task.toolName, phase: nil),
                     "title": String(name.prefix(110)), "status": status, "value": duration(task.elapsedSeconds),

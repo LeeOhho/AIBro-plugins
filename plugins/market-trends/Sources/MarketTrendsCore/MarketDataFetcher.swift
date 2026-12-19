@@ -116,12 +116,7 @@ public final class MarketDataFetcher: @unchecked Sendable {
         let cacheBust = Int64(now.timeIntervalSince1970 * 1000)
 
         // 1. Sina batch (covers Gold XAU/AU9999 + US/CN/HK indices & stocks + auxiliary 23x5 US futures in 1 request).
-        let sinaInstruments: [MarketInstrument] = {
-            let needsUSFutures = instruments.contains { $0.id == "ndx" || $0.id == "spx" }
-            guard needsUSFutures else { return instruments }
-            let existing = Set(instruments.map(\.id))
-            return instruments + CoreInstruments.auxiliaryFutures.filter { !existing.contains($0.id) }
-        }()
+        let sinaInstruments = CoreInstruments.quoteBatch(instruments)
         let sinaCodes = sinaInstruments.map(\.sinaCode).joined(separator: ",")
         if let sinaURL = URL(string: "https://hq.sinajs.cn/rn=\(cacheBust)&list=\(sinaCodes)") {
             do {

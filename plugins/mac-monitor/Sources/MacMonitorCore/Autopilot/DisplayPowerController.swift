@@ -853,6 +853,8 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     private var lastDisabledAt: Date?
     private var lastEnabledAt: Date?
     private var persistenceFileURL: URL?
+    private let displayActionLock = NSLock()
+    private let persistenceLock = NSLock()
 
     // Short-TTL topology cache eliminates ~15–18ms synchronous CoreGraphics/IORegistry scans on every
     // `menubar.render`, `popover.render`, `page.render`, and `page.action` call while staying fresh
@@ -1187,13 +1189,15 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func toggleOrSleepExternalDisplay(now: Date = .now) -> DisplayPowerActionResult {
+        displayActionLock.lock()
+        defer { displayActionLock.unlock() }
         invalidateTopologyCache()
         let trackedSnapshot = lock.withLock { Set(sessionDisabledExternalIDs) }
         let topology = backend.inspectTopology(trackedDisabledIDs: trackedSnapshot)
 
         // Step 1: Restore any session-disabled or zero-state-discovered disabled physical external display(s) first.
         // Do NOT filter tracked IDs by `allOnlineIDs` because disabled displays often drop out of CGGetOnlineDisplayList.
-        let (toRestore, hadTrackedIDs): ([CGDirectDisplayID], Bool) = lock.withLock {
+        let toRestore = lock.withLock {
             var combined: [CGDirectDisplayID] = []
             for id in sessionDisabledExternalIDs where !combined.contains(id) {
                 combined.append(id)
@@ -1201,23 +1205,29 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
             for id in topology.inactiveExternalIDs where !combined.contains(id) {
                 combined.append(id)
             }
-            return (combined, !sessionDisabledExternalIDs.isEmpty)
+            return combined
         }
 
         if !toRestore.isEmpty {
-            let restored = backend.setDisplaysEnabled(toRestore, enabled: true)
-            lock.withLock {
-                sessionDisabledExternalIDs.removeAll()
-                sessionDisabledNames.removeAll()
-                expectedTotalExternalCount = 0
-                lastDisabledAt = nil
-                if !restored.isEmpty {
-                    lastEnabledAt = now
+            let restored = Set(backend.setDisplaysEnabled(toRestore, enabled: true))
+            let complete = lock.withLock {
+                sessionDisabledExternalIDs.removeAll { restored.contains($0) }
+                let complete = !restored.isEmpty && sessionDisabledExternalIDs.isEmpty
+                let unplugged = topology.inactiveExternalIDs.isEmpty && topology.activeExternalIDs.isEmpty
+                    && topology.unmatchedHardwareExternalCount == 0 && persistenceFileURL == nil
+                if complete || unplugged {
+                    sessionDisabledExternalIDs.removeAll()
+                    sessionDisabledNames.removeAll()
+                    expectedTotalExternalCount = 0
+                    lastDisabledAt = nil
                 }
+                lastEnabledAt = complete ? now : nil
+                clearTopologyLocked()
+                return complete
             }
             persistDisabledState()
 
-            if !restored.isEmpty {
+            if complete {
                 return DisplayPowerActionResult(
                     success: true,
                     mode: "external_enabled",
@@ -1226,14 +1236,12 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
                 )
             }
 
-            if hadTrackedIDs || (topology.disabledExternalDisplayCountOverride ?? 0) > 0 {
-                return DisplayPowerActionResult(
-                    success: false,
-                    mode: "restore_failed",
-                    messageZh: "未能恢复外接显示器（可能已断开连接，请尝试重新拔插线缆）",
-                    messageEn: "Could not restore external display (it may be disconnected; try re-plugging)"
-                )
-            }
+            return DisplayPowerActionResult(
+                success: false,
+                mode: "restore_failed",
+                messageZh: "未能恢复全部外接显示器，请重新连接后重试",
+                messageEn: "Some displays could not be restored. Reconnect and try again."
+            )
         }
 
         // Step 2: Require a real physical external display
@@ -1260,16 +1268,28 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         }()
 
         if !sessionDisableTargets.isEmpty {
+            // Persist intent before a hardware operation that survives the plugin process.
+            let count = max(sessionDisableTargets.count, topology.activeExternalIDs.count)
+            let recorded = persistenceLock.withLock {
+                writeDisabledState(url: lock.withLock { persistenceFileURL }, ids: sessionDisableTargets,
+                                   names: topology.externalNames, expectedCount: count, disabledAt: now)
+            }
+            guard recorded else {
+                return DisplayPowerActionResult(success: false, mode: "failed",
+                    messageZh: "无法保存恢复信息，未关闭外接显示器",
+                    messageEn: "Could not save recovery data. Display left on.")
+            }
             let disabled = backend.setDisplaysEnabled(sessionDisableTargets, enabled: false)
+            lock.withLock {
+                sessionDisabledExternalIDs = disabled
+                sessionDisabledNames = disabled.isEmpty ? [] : topology.externalNames
+                expectedTotalExternalCount = disabled.isEmpty ? 0 : count
+                lastDisabledAt = disabled.isEmpty ? nil : now
+                lastEnabledAt = nil
+                clearTopologyLocked()
+            }
+            persistDisabledState()
             if !disabled.isEmpty {
-                lock.withLock {
-                    sessionDisabledExternalIDs = disabled
-                    sessionDisabledNames = topology.externalNames
-                    expectedTotalExternalCount = max(disabled.count, topology.activeExternalIDs.count)
-                    lastDisabledAt = now
-                    lastEnabledAt = nil
-                }
-                persistDisabledState()
                 return DisplayPowerActionResult(
                     success: true,
                     mode: "external_disabled",
@@ -1302,6 +1322,8 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     }
 
     public func shutdown() {
+        displayActionLock.lock()
+        defer { displayActionLock.unlock() }
         let shouldUnregister: Bool = lock.withLock {
             let wasRegistered = reconfigCallbackRegistered
             reconfigCallbackRegistered = false
@@ -1319,12 +1341,14 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         // leave a black screen with no in-app way back.
         let tracked = lock.withLock { sessionDisabledExternalIDs }
         if !tracked.isEmpty {
-            _ = backend.setDisplaysEnabled(tracked, enabled: true)
+            let restored = Set(backend.setDisplaysEnabled(tracked, enabled: true))
             lock.withLock {
-                sessionDisabledExternalIDs.removeAll()
-                sessionDisabledNames.removeAll()
-                expectedTotalExternalCount = 0
-                lastDisabledAt = nil
+                sessionDisabledExternalIDs.removeAll { restored.contains($0) }
+                if sessionDisabledExternalIDs.isEmpty {
+                    sessionDisabledNames.removeAll()
+                    expectedTotalExternalCount = 0
+                    lastDisabledAt = nil
+                }
             }
             persistDisabledState()
         }
@@ -1340,13 +1364,24 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
     // MARK: Private Persistence & IOKit Helpers
 
     private func persistDisabledState() {
-        let (url, ids, names, expectedCount, disabledAt) = lock.withLock {
-            (persistenceFileURL, sessionDisabledExternalIDs, sessionDisabledNames, expectedTotalExternalCount, lastDisabledAt)
+        persistenceLock.withLock {
+            let (url, ids, names, expectedCount, disabledAt) = lock.withLock {
+                (persistenceFileURL, sessionDisabledExternalIDs, sessionDisabledNames, expectedTotalExternalCount, lastDisabledAt)
+            }
+            _ = writeDisabledState(url: url, ids: ids, names: names, expectedCount: expectedCount, disabledAt: disabledAt)
         }
-        guard let url else { return }
+    }
+
+    private func writeDisabledState(url: URL?, ids: [CGDirectDisplayID], names: [String],
+                                    expectedCount: Int, disabledAt: Date?) -> Bool {
+        guard let url else { return !(backend is LiveDisplayHardwareBackend) }
         if ids.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return
+            do {
+                guard FileManager.default.fileExists(atPath: url.path) else { return true }
+                guard (try url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else { return false }
+                try FileManager.default.removeItem(at: url)
+                return true
+            } catch { return false }
         }
         let record = PersistedDisabledDisplayRecord(
             bootTimeSeconds: backend.currentBootTimeSeconds(),
@@ -1358,13 +1393,12 @@ public final class LiveDisplayPowerController: DisplayPowerControlling, @uncheck
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(record) {
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try? data.write(to: url, options: .atomic)
-        }
+        do {
+            let data = try encoder.encode(record)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch { return false }
     }
 
     private func acquireAssertionLocked() -> Bool {

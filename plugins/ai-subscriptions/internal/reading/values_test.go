@@ -3,7 +3,7 @@ package reading
 import "testing"
 
 func TestReadingFormats(t *testing.T) {
-	for _, raw := range []any{nil, "", "NaN", "Inf", false, "12,34", "100%%", "12%", "1..1"} {
+	for _, raw := range []any{nil, "", "NaN", "Inf", false, "12,34", "100%%", "12%", "1..1", "1_0", "0x1.8p2"} {
 		if _, ok := Number(raw); ok {
 			t.Errorf("number accepted %v", raw)
 		}

@@ -251,7 +251,7 @@ func pageEmptyAndList() throws {
     #expect(!liveBlocks.contains { ($0["type"] as? String) == "empty" })
     let metrics = try #require(liveBlocks.first { ($0["id"] as? String) == "task-summary" })
     let items = try #require(metrics["items"] as? [[String: Any]])
-    #expect(items[0]["detail"] as? String == "1 个进行中")
+    #expect(items[0]["detail"] as? String == "1 个运行中")
     #expect(items[1]["detail"] as? String == "Claude Code")
     let list = try #require(liveBlocks.first { ($0["type"] as? String) == "list" })
     let rows = try #require(list["rows"] as? [[String: Any]])
@@ -739,7 +739,7 @@ func indexedSessionTitles() {
     let blocks = page["blocks"] as? [[String: Any]]
     let rows = (blocks?.first { ($0["type"] as? String) == "list" }?["rows"] as? [[String: Any]])
     #expect(rows?.first?["title"] as? String == "Approve the edit")
-    #expect(rows?.first?["badge"] as? String == "待决定")
+    #expect(rows?.first?["badge"] as? String == "待确认")
     #expect(rows?.first?["badgeTone"] as? String == "warning")
     let menu = TaskPresenter.menuBarPayload(
         snapshot: AITaskSnapshot(collectedAt: now, tasks: replaced),
@@ -1224,7 +1224,7 @@ private final class ResponseBox: @unchecked Sendable {
         server.pollOnceSync(now:instant)
         return box.messages.filter { $0["method"] as? String == "host.badge" }.compactMap { $0["params"] as? [String:Any] }
     }
-    #expect(poll(.attention,5).first?["text"] as? String == "待处理 1")
+    #expect(poll(.attention,5).first?["text"] as? String == "待确认 1")
     #expect(poll(.attention,10).isEmpty)
     #expect(poll(.running,15).first?.isEmpty == true)
 }
@@ -1320,4 +1320,97 @@ func popoverDuringCollection() throws {
     #expect(updated["title"] as? String == "AI Tasks")
     #expect(box.messages.filter { $0["id"] as? Int == 2 }.count == 1)
     #expect(box.messages.contains { $0["method"] as? String == "host.ui.invalidate" })
+}
+
+@Test func taskSamplingHasNoCrossSessionHistoryOrSyntheticSteps() {
+    let t = Date(timeIntervalSince1970: 1_796_500_000)
+    func job(_ project: String, _ seconds: Int, _ steps: Int?, _ phase: AITaskPhase = .running) -> AITask {
+        AITask(pid: 19, toolName: "Codex", elapsedSeconds: seconds, phase: phase, project: project, resident: true,
+               facts: TaskFacts(stepCount: steps))
+    }
+    let live = job("One", 240, nil)
+    let old = AITaskSnapshot(collectedAt: t, tasks: [live])
+    var next = AITaskSnapshot(collectedAt: t.addingTimeInterval(1), tasks: [job("One",241,404)])
+    next.observe(after: old)
+    #expect(next.activity[live.id] == [0])
+    for replacement in [job("Two", 242, 500), job("One", 2, 5), job("One", 242, 0)] {
+        var snapshot = AITaskSnapshot(collectedAt: t.addingTimeInterval(2), tasks: [replacement])
+        snapshot.observe(after: next)
+        #expect(snapshot.activity[live.id] == nil)
+    }
+    var state = TaskLifecycleState()
+    _ = TaskSession.refineLifecycle(tasks: [live], now: t, state: &state)
+    let fresh = TaskSession.refineLifecycle(tasks: [job("Two", 270, nil)], now: t.addingTimeInterval(30), state: &state)
+    #expect(fresh.first?.elapsedSeconds == 0)
+    #expect(state.previousRunning[live.id]?.project == "Two")
+    #expect(state.previousRunning[live.id]?.elapsedSeconds == 0)
+    let paused = TaskSession.refineLifecycle(tasks: [job("Three", 1, nil, .waiting)], now: t.addingTimeInterval(31), state: &state)
+    #expect(paused.isEmpty)
+}
+
+@Test func taskMetadataExcludesPayloadsAndInvalidClocks() {
+    func parse(_ argv: [String]) -> String? {
+        var data = withUnsafeBytes(of: Int32(argv.count)) { Array($0) }
+        for field in ["/usr/local/bin/fixture"] + argv + ["PRIVATE_ENV"] {
+            data.append(contentsOf: field.utf8)
+            data.append(0)
+        }
+        return AgentProcessCollector.parseProcArgs2(data, byteCount: data.count)
+    }
+    #expect(!AgentProcessCollector.needsArguments("/usr/bin/printf"))
+    #expect(!AgentProcessCollector.needsArguments("/bin/sh"))
+    #expect(AgentProcessCollector.needsArguments("/usr/local/bin/node"))
+    #expect(AgentProcessCollector.needsArguments("/opt/codex"))
+    #expect(AgentProcessCollector.parseProcArgs2([], byteCount: 500) == nil)
+    #expect(parse(["claude", "--prompt=PRIVATE_PROMPT"]) == "claude --non-interactive")
+    #expect(parse(["codex", "exec", "--prompt=PRIVATE_PROMPT", "/private/work", "PRIVATE_VALUE"]) == "codex exec")
+    #expect(parse(["node", "safe.js", "read @openai/codex elsewhere"]) == "node")
+    #expect(parse(["node", "/opt/@openai/codex/bin/codex.js", "exec", "PRIVATE_VALUE"]) == "node /opt/@openai/codex/bin/codex.js exec")
+    #expect(TaskSession.parseEtime("9223372036854775807-10:05:11") == nil)
+    #expect(TaskSession.parseEtime("11::12") == nil)
+    #expect(TaskSession.parseEtime("01:60") == nil)
+    #expect(TaskSession.parseEtime("1-10:59:12") == 125952)
+    #expect(TaskSession.parseUnixTimestamp("infinity") == nil)
+}
+
+@Test func stoppedTaskServerDiscardsLateCollection() {
+    final class StoppingCollector: AgentProcessCollecting, @unchecked Sendable {
+        weak var owner: AITasksServer?
+        func collect(showProject: Bool) -> AITaskSnapshot? {
+            owner?.handleMessageSync(["method": "plugin.shutdown"])
+            return AITaskSnapshot(collectedAt: .now, tasks: [
+                AITask(pid: 1, toolName: "Codex", elapsedSeconds: 33, phase: .attention, project: nil)
+            ])
+        }
+    }
+    let collector = StoppingCollector(), box = ResponseBox()
+    let server = AITasksServer(collector: collector, writer: { box.append($0) }, enableTimer: false)
+    collector.owner = server
+    server.pollOnceSync()
+    #expect(box.messages.isEmpty)
+}
+
+@Test func orphanShmDoesNotCreateOrChangeAnExternalDatabaseSidecar() throws {
+    let dir = try makeScratchDirectory(name: "orphan-shm")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = dir.appendingPathComponent("session.sqlite").path
+    try execSQLite(at: db, sql: "PRAGMA journal_mode=WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ok');")
+    try checkpointAndRemoveWALSidecars(at: db)
+    let shm = URL(fileURLWithPath: db + "-shm"), initial = Data(repeating: 0, count: 32768)
+    try initial.write(to: shm)
+    let rows: [[String]]? = ReadOnlySQLite.withDatabase(path: db) { $0.queryRows("SELECT v FROM t;") }
+    #expect(rows == [["ok"]])
+    #expect(!FileManager.default.fileExists(atPath: db + "-wal"))
+    #expect(try Data(contentsOf: shm) == initial)
+}
+
+@Test func indexedProgressBelongsToOneToolAndOneTurn() {
+    let collector = AgentProcessCollector(), now = Date()
+    var row = IndexedSession(id: "same-id", startedAt: now.addingTimeInterval(-8000), facts: TaskFacts(stepCount: 1))
+    #expect(collector.recordObservedProgress([row], source: "Codex", now: now).isEmpty)
+    row.facts.stepCount = 4
+    #expect(collector.recordObservedProgress([row], source: "zCode", now: now).isEmpty)
+    #expect(collector.recordObservedProgress([row], source: "Codex", now: now)[row.id] == now)
+    row.startedAt = now.addingTimeInterval(-7000)
+    #expect(collector.recordObservedProgress([row], source: "Codex", now: now).isEmpty)
 }

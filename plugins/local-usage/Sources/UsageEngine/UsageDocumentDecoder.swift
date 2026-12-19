@@ -107,11 +107,7 @@ extension UsageMonitor {
     }
 
     func collectDocument(_ file: URL, source: UsageSource, deadline: UInt64 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000) throws -> UsageReadBatch {
-        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let fileFingerprint = "\(attributes[.systemFileNumber] ?? 0)|\(attributes[.size] ?? 0)|\(modified)"
-        try UsageDatabase.checkPath(file)
-        let fingerprint = fileFingerprint + (try companionFingerprint(file, source: source))
+        let fingerprint = try usageFingerprint(file) + companionFingerprint(file, source: source)
         let key = usageHash("document-v2|" + source.rawValue + file.path)
         var cursor = try database.readCursor(key) ?? UsageLogCursor()
         if cursor.signature == fingerprint, cursor.offset == 0 { return UsageReadBatch(incomplete: cursor.incomplete) }
@@ -125,8 +121,7 @@ extension UsageMonitor {
         let data = try readUsageData(file)
         let entries = try UsageDocumentDecoder.entries(JSONSerialization.jsonObject(with: data), source: source, cursor: &cursor)
         var decoded = UsageDecoded()
-        let start = Int(cursor.offset)
-        guard start <= entries.count else { throw UsageReadError.incompatible }
+        guard let start = Int(exactly: cursor.offset), start <= entries.count else { throw UsageReadError.incompatible }
         var end = start
         while end < entries.count {
             try Task.checkCancellation()
@@ -139,6 +134,10 @@ extension UsageMonitor {
         let finished = end == entries.count
         cursor.offset = finished ? 0 : UInt64(end)
         if finished { cursor.signature = fingerprint }
+        try Task.checkCancellation()
+        guard try fingerprint == usageFingerprint(file) + companionFingerprint(file, source: source) else {
+            return UsageReadBatch(pending: true)
+        }
         try database.commit(decoded.records, cursor: cursor, id: key, replace: true, activities: decoded.activities, speed: decoded.speed,
                             sweep: finished && !cursor.incomplete)
         return UsageReadBatch(bytes: data.count, incomplete: cursor.incomplete, pending: !finished, didRead: true)
@@ -146,8 +145,7 @@ extension UsageMonitor {
 
     func usageFingerprint(_ file: URL) throws -> String {
         try UsageDatabase.checkPath(file)
-        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-        return "\(attributes[.systemFileNumber] ?? 0)|\(attributes[.size] ?? 0)|\((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        return try UsageFileVersion(file).fingerprint
     }
 
     nonisolated static func companionFilesStatic(_ file: URL, source: UsageSource) -> [URL] {

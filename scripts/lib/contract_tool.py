@@ -17,11 +17,19 @@ import re
 import sys
 from pathlib import Path
 
+import registry_tool
+
 ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT_DIR = ROOT / "contracts"
 SNAPSHOT_CONTRACT = SNAPSHOT_DIR / "host-contract.json"
 SOURCE_SUFFIXES = {".swift", ".go"}
 SKIPPED_DIRS = {".build", ".cache", "gen", "Tests", "dist", "node_modules"}
+# Official Swift and Go plugins store exactly one handshake release constant.
+# Also inspect direct wire literals to catch an accidental hard-coded reply.
+RELEASE_PATTERN = re.compile(
+    r'^[ \t]*(?:(?:(?:public|private|static|let|const|internal)[ \t]+)*[pP]luginVersion[ \t]*='
+    r'|"pluginVersion"[ \t]*:)[ \t]*"([^"\n]*)"', re.MULTILINE
+)
 PROTOCOL_PATTERNS = [
     re.compile(r"\bprotocolVersion\s*[=:]\s*(\d+)"),
     re.compile(r'"protocolVersion"\s*:\s*(\d+)'),
@@ -41,8 +49,9 @@ def plugin_dir(slug: str) -> Path:
     return ROOT / "plugins" / slug
 
 
-def declared_protocol_versions(directory: Path) -> set[int]:
+def declared_versions(directory: Path) -> tuple[set[int], set[str]]:
     versions: set[int] = set()
+    releases: set[str] = set()
     for path in directory.rglob("*"):
         if path.suffix not in SOURCE_SUFFIXES or path.name.endswith("_test.go"):
             continue
@@ -51,7 +60,8 @@ def declared_protocol_versions(directory: Path) -> set[int]:
         text = path.read_text(encoding="utf-8", errors="replace")
         for pattern in PROTOCOL_PATTERNS:
             versions.update(int(match) for match in pattern.findall(text))
-    return versions
+        releases.update(RELEASE_PATTERN.findall(text))
+    return versions, releases
 
 
 def check(slugs: list[str]) -> list[str]:
@@ -60,21 +70,37 @@ def check(slugs: list[str]) -> list[str]:
     contract = json.loads(SNAPSHOT_CONTRACT.read_text(encoding="utf-8"))
     errors: list[str] = []
 
-    for relative, digest in contract.get("documents", {}).items():
+    required = {"plugin-protocol.md", "plugin-visual-spec.md", "theme-spec.md", "host-changelog.md"}
+    documents = contract.get("documents")
+    if not isinstance(documents, dict) or set(documents) != required:
+        return ["pinned contract document list is missing or changed. Check the host snapshot"]
+    for relative, digest in documents.items():
         file = SNAPSHOT_DIR / relative
         if not file.is_file() or sha256(file) != digest:
             errors.append(f"contracts/{relative} does not match host-contract.json; republish the snapshot instead of editing it")
 
     host_version = semver(contract["hostVersion"])
     protocol_version = contract["pluginProtocol"]["version"]
+    if not host_version or not isinstance(protocol_version, int) or protocol_version <= 0:
+        return errors + ["invalid pinned host or protocol version"]
     for slug in slugs:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
+            errors.append(f"invalid plugin slug: {slug}")
+            continue
         directory = plugin_dir(slug)
         manifest_path = directory / "manifest.json"
         if not manifest_path.is_file():
             errors.append(f"{slug}: plugins/{slug}/manifest.json is missing")
             continue
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        try:
+            registry_tool.validate_manifest(manifest)
+        except registry_tool.ValidationError as exc:
+            errors.append(f"{slug}: {exc}")
+            continue
         minimum = semver(str(manifest.get("minHostVersion", "")))
+        if not minimum:
+            errors.append(f"{slug}: invalid minHostVersion")
         # Pre-1.0 date-based minHostVersion values are satisfied by every SemVer host, matching the host check.
         if minimum and host_version and minimum > host_version:
             errors.append(
@@ -88,18 +114,11 @@ def check(slugs: list[str]) -> list[str]:
             for req in ("manifest.webApp", "ui.webView"):
                 if req not in caps:
                     errors.append(f"{slug}: requires host capability '{req}' missing from pinned contract")
-            web_app = manifest.get("webApp")
-            if not isinstance(web_app, dict) or not str(web_app.get("url", "")).startswith("https://"):
-                errors.append(f"{slug}: webApp runtime requires a valid HTTPS manifest.webApp.url")
-            origins = web_app.get("allowedOrigins") if isinstance(web_app, dict) else None
-            if not isinstance(origins, list) or not origins or not all(isinstance(o, str) and o.startswith("https://") for o in origins):
-                errors.append(f"{slug}: webApp runtime requires non-empty HTTPS manifest.webApp.allowedOrigins")
-            perms = {p.get("kind") for p in (manifest.get("permissions") or []) if isinstance(p, dict)}
-            if "ui.webView" not in perms:
-                errors.append(f"{slug}: webApp runtime must declare 'ui.webView' permission")
             continue
 
-        versions = declared_protocol_versions(directory / "Sources" if (directory / "Sources").is_dir() else directory)
+        versions, releases = declared_versions(directory / "Sources" if (directory / "Sources").is_dir() else directory)
+        if releases != {manifest["version"]}:
+            errors.append(f"{slug}: plugin.handshake pluginVersion must match manifest {manifest['version']}")
         if not versions:
             errors.append(f"{slug}: no plugin.handshake protocolVersion literal found")
         elif versions != {protocol_version}:

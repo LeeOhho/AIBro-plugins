@@ -43,6 +43,14 @@ struct AITask: Equatable, Sendable, Identifiable {
     var indexed: Bool = false
 
     var id: String { "pid-\(pid)" }
+
+    func continues(_ previous: AITask) -> Bool {
+        guard pid == previous.pid, toolName == previous.toolName, project == previous.project,
+              title == previous.title, indexed == previous.indexed, resident == previous.resident else { return false }
+        if let elapsedSeconds, let old = previous.elapsedSeconds, elapsedSeconds < old { return false }
+        if let steps = facts.stepCount, let old = previous.facts.stepCount, steps < old { return false }
+        return true
+    }
 }
 
 struct AITaskSnapshot: Equatable, Sendable {
@@ -76,10 +84,12 @@ struct AITaskSnapshot: Equatable, Sendable {
         for task in tasks.prefix(128) {
             let stage = Stage(task)
             stages[task.id] = [stage]
-            guard let old = earlier[task.id], old.toolName == task.toolName, old.title == task.title,
-                  (old.elapsedSeconds ?? 0) <= (task.elapsedSeconds ?? Int.max) else { continue }
+            guard collectedAt >= previous.collectedAt, let old = earlier[task.id], task.continues(old) else { continue }
             var samples = previous.activity[task.id] ?? []
-            let steps = max(0, (task.facts.stepCount ?? 0) - (old.facts.stepCount ?? 0))
+            var steps = 0
+            if let current = task.facts.stepCount, let prior = old.facts.stepCount, prior >= 0 {
+                steps = current - prior
+            }
             let changes = [old.phase != task.phase, old.facts.currentTool != task.facts.currentTool,
                            old.facts.fileCount != task.facts.fileCount, old.facts.openTodos != task.facts.openTodos]
             let sample = Double(steps) + Double(changes.filter { $0 }.count)
@@ -136,6 +146,7 @@ struct CodexThreadMetadata: Equatable, Sendable {
 }
 
 struct ResidentMemory: Equatable, Sendable {
+    var lastTask: AITask
     var startedAt: Date
     var lastRunningAt: Date
 }
@@ -156,7 +167,6 @@ struct CompletedConfirmation: Equatable, Sendable {
 
 struct TaskLifecycleState: Equatable, Sendable {
     var residentMemory: [Int32: ResidentMemory] = [:]
-    var progressMemory: [String: ProgressRecord] = [:]
     var previousRunning: [String: AITask] = [:]
     var recentlyDone: [String: CompletedConfirmation] = [:]
 }
@@ -291,15 +301,12 @@ enum TaskSession {
             days = parsedDays
             clock = String(raw[raw.index(after: dash)...])
         }
-        let pieces = clock.split(separator: ":").compactMap { Int($0) }
-        guard pieces.count == clock.split(separator: ":").count else { return nil }
-        let seconds: Int
-        switch pieces.count {
-        case 2: seconds = pieces[0] * 60 + pieces[1]
-        case 3: seconds = pieces[0] * 3600 + pieces[1] * 60 + pieces[2]
-        default: return nil
-        }
-        return days * 86_400 + seconds
+        let parts = clock.split(separator: ":", omittingEmptySubsequences: false)
+        guard (2...3).contains(parts.count), let minutes = Int(parts[parts.count - 2]),
+              let seconds = Int(parts[parts.count - 1]), (0..<60).contains(minutes), (0..<60).contains(seconds),
+              let hours = parts.count == 3 ? Int(parts[0]) : 0, (0..<24).contains(hours),
+              days >= 0, days <= (Int.max - 86_399) / 86_400 else { return nil }
+        return days * 86_400 + hours * 3600 + minutes * 60 + seconds
     }
 
     static func antigravityDesktopIsOpen(command: String) -> Bool {
@@ -1087,9 +1094,12 @@ enum TaskSession {
                 refined.append(task)
                 continue
             }
+            let previous = memory[task.pid].flatMap { entry in
+                now >= entry.lastRunningAt && task.continues(entry.lastTask) ? entry : nil
+            }
             if task.phase == .running {
-                let started = memory[task.pid]?.startedAt ?? now
-                next[task.pid] = ResidentMemory(startedAt: started, lastRunningAt: now)
+                let started = previous?.startedAt ?? now
+                next[task.pid] = ResidentMemory(lastTask: task, startedAt: started, lastRunningAt: now)
                 refined.append(AITask(
                     pid: task.pid,
                     toolName: task.toolName,
@@ -1101,7 +1111,7 @@ enum TaskSession {
                     facts: task.facts,
                     indexed: task.indexed
                 ))
-            } else if let previous = memory[task.pid],
+            } else if let previous,
                       now.timeIntervalSince(previous.lastRunningAt) <= residentGrace {
                 next[task.pid] = previous
                 refined.append(AITask(
@@ -1123,8 +1133,7 @@ enum TaskSession {
 
     /// Full lifecycle refinement:
     /// 1. Refines resident helpers & interactive CLI streaks (`residentGrace`).
-    /// 2. Tracks per-task progress advances (`stepCount`, `currentTool`, file counts).
-    /// 3. Emits a brief in-memory `done` green-check confirmation (`doneConfirmationWindow`, 10s)
+    /// 2. Emits a brief in-memory `done` green-check confirmation (`doneConfirmationWindow`, 10s)
     ///    when a verified or sustained running turn cleanly completes, then lets it disappear.
     static func refineLifecycle(
         tasks: [AITask],
@@ -1133,30 +1142,6 @@ enum TaskSession {
     ) -> [AITask] {
         let active = refineResident(tasks: tasks, now: now, memory: &state.residentMemory)
         let activeIDs = Set(active.map(\.id))
-
-        // Update observed progress memory for currently active tasks.
-        var nextProgress: [String: ProgressRecord] = [:]
-        for task in active {
-            let current = ProgressRecord(
-                stepCount: task.facts.stepCount,
-                currentTool: task.facts.currentTool,
-                fileCount: task.facts.fileCount,
-                additions: task.facts.additions,
-                deletions: task.facts.deletions,
-                lastObservedChangeAt: now
-            )
-            if let prev = state.progressMemory[task.id],
-               prev.stepCount == current.stepCount,
-               prev.currentTool == current.currentTool,
-               prev.fileCount == current.fileCount,
-               prev.additions == current.additions,
-               prev.deletions == current.deletions {
-                nextProgress[task.id] = prev
-            } else {
-                nextProgress[task.id] = current
-            }
-        }
-        state.progressMemory = nextProgress
 
         // Detect running turns that just finished cleanly (not replaced by attention/failed).
         for (id, prevTask) in state.previousRunning where !activeIDs.contains(id) {
@@ -1191,7 +1176,7 @@ enum TaskSession {
 
         // Prune expired or restarted `done` confirmations.
         state.recentlyDone = state.recentlyDone.filter { id, entry in
-            !activeIDs.contains(id) && now.timeIntervalSince(entry.completedAt) < doneConfirmationWindow
+            !activeIDs.contains(id) && now >= entry.completedAt && now.timeIntervalSince(entry.completedAt) < doneConfirmationWindow
         }
 
         // Record current running tasks for next tick's transition detection.
@@ -1303,8 +1288,9 @@ enum TaskSession {
 
     static func parseUnixTimestamp(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Double(trimmed), value > 0 else { return nil }
+        guard let value = Double(trimmed), value.isFinite, value > 0 else { return nil }
         let seconds = value > 10_000_000_000 ? value / 1000 : value
+        guard seconds < 253_402_300_800 else { return nil }
         return Date(timeIntervalSince1970: seconds)
     }
 

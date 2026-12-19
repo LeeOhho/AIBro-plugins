@@ -9,10 +9,14 @@ import (
 	"aibro.plugins/ai-subscriptions/internal/store"
 )
 
-func simpleAddAction(en bool) UIAction {
+func (caps renderCapabilities) simpleAddAction(en, mini bool) UIAction {
+	var alternative *UIFormAlternative
+	if caps.localImport && !mini {
+		alternative = &UIFormAlternative{ID: "service.discover", Title: tr(en, "从本机导入", "Import from Mac")}
+	}
 	title := tr(en, "添加服务", "Add service")
 	return UIAction{ID: "service.add", Title: title, Style: "primary", SystemImage: "plus",
-		Form: &UIFormSpec{Title: title, SubmitTitle: tr(en, "添加", "Add"), Fields: []UIFormField{
+		Form: &UIFormSpec{Alternative: alternative, Title: title, SubmitTitle: tr(en, "添加", "Add"), Fields: []UIFormField{
 			{Key: "baseURL", Label: "URL", Kind: "text", Required: true, Placeholder: "https://api.example.com/v1"},
 			{Key: "apiKey", Label: "Key", Kind: "secret", Required: true},
 			{Key: "selectedModel", Label: tr(en, "模型", "Model"), Kind: "text", Required: true},
@@ -83,21 +87,33 @@ func serviceDetail(p store.ProviderRecord, en bool) map[string]any {
 	}
 }
 
-func factoryChoices(accounts []store.FactoryAccount, selected string, en bool) []UIAction {
-	var choices []UIAction
-	labels := map[string]int{}
+// Use the same redacted name in the picker and in saved account rows, even
+// when only one of several accounts with the same name has a reading.
+func factoryViewLabels(accounts []store.FactoryAccount) map[string]string {
+	names := make(map[string]string, len(accounts))
+	seen := map[string]int{}
 	for _, a := range accounts {
-		if a.Status != "available" || len(a.Quotas) == 0 {
-			continue
-		}
 		label := factoryAccountShortHandle(a.Label)
 		if label == "" {
 			label = "Factory"
 		}
-		labels[label]++
-		if labels[label] > 1 {
-			label = fmt.Sprintf("%s · %d", label, labels[label])
+		seen[label]++
+		if seen[label] > 1 {
+			label = fmt.Sprintf("%s · %d", label, seen[label])
 		}
+		names[a.ID] = label
+	}
+	return names
+}
+
+func factoryChoices(accounts []store.FactoryAccount, selected string, en bool) []UIAction {
+	var choices []UIAction
+	labels := factoryViewLabels(accounts)
+	for _, a := range accounts {
+		if a.Status != "available" || len(a.Quotas) == 0 {
+			continue
+		}
+		label := labels[a.ID]
 		style := "quiet"
 		if a.ID == selected {
 			style = "primary"
@@ -324,7 +340,7 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 			cards = append(cards, periodic...)
 		}
 		// A configured endpoint with no measured allowance is still removable
-		// from the app. It has no reading to contribute to the menu or wallet.
+		// from the app. It has no reading to contribute to the wallet.
 		if len(periodic) == 0 && len(numeric) == 0 {
 			if !mini {
 				info, _ := providerModelInfo(p, en)
@@ -350,12 +366,42 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 			}
 		}
 	}
-	if len(cards) == 0 && len(balances) == 0 && len(services) == 0 {
-		doc.Blocks = append(doc.Blocks, UIBlock{Type: "empty", ID: "no-accounts", Title: tr(en, "未发现本机订阅", "No local subscriptions found"), SystemImage: "key.horizontal", Message: "", Action: ptrAction(simpleAddAction(en))})
+	// A missing measurement is not an absent account. The menu stays on live
+	// readings when any exist. Never synthesize a dial, a zero or a balance.
+	var saved []map[string]any
+	noReadings := len(cards) == 0 && len(balances) == 0
+	if !mini || noReadings {
+		labels := factoryViewLabels(view.Accounts)
+		for _, a := range view.Accounts {
+			if a.ID == store.FactoryLocalID || (a.Status == "available" && len(a.Quotas) > 0) {
+				continue
+			}
+			title := "Factory"
+			if label := labels[a.ID]; label != title && label != "" {
+				title += " · " + label
+			}
+			row := map[string]any{"id": "saved-" + a.ID, "title": title, "systemImage": "cpu"}
+			// The refresh path already checks both stores for a replacement
+			// login. A transport failure, a quota 401 or an old status alone
+			// must never trigger a request to sign in.
+			if !mini && a.Status == "session_expired" && activity.factoryAccountState(a.ID) == "" &&
+				(a.Renewal == "invalid_grant" || a.Renewal == "missing_refresh" || syncedFactoryRejection(a.Renewal)) {
+				row["subtitle"] = tr(en, "请在 Droid 登录此账号", "Sign in to this account in Droid")
+			}
+			saved = append(saved, row)
+		}
+		if mini && noReadings {
+			for _, p := range st.Providers {
+				services = append(services, map[string]any{"id": "api-" + p.ID, "title": p.Name, "systemImage": "key.horizontal"})
+			}
+		}
+	}
+	if noReadings && len(services) == 0 && len(saved) == 0 {
+		doc.Blocks = append(doc.Blocks, UIBlock{Type: "empty", ID: "no-accounts", Title: tr(en, "未发现本机订阅", "No local subscriptions found"), SystemImage: "key.horizontal", Message: "", Action: ptrAction(caps.simpleAddAction(en, mini))})
 		return doc
 	}
 	if !mini {
-		doc.HeaderActions = []UIAction{simpleAddAction(en)}
+		doc.HeaderActions = []UIAction{caps.simpleAddAction(en, mini)}
 	}
 	for i := 0; len(cards) > 0; i++ {
 		n := min(12, len(cards))
@@ -380,6 +426,7 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 		rows      []map[string]any
 	}{
 		{"balances", tr(en, "余额与积分", "Balances & credits"), balances},
+		{"saved-accounts", tr(en, "已保存账号", "Saved accounts"), saved},
 		{"services", tr(en, "已添加服务", "Added services"), services},
 	} {
 		for i := 0; len(group.rows) > 0; i++ {

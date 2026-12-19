@@ -2,7 +2,6 @@ package localsubs
 
 import (
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -274,16 +273,7 @@ type factoryMetaReading struct {
 }
 
 func readBoundedJSONFile(path string, maxBytes int64) ([]byte, time.Time, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, time.Time{}, false
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.IsDir() || info.Size() == 0 || info.Size() > maxBytes {
-		return nil, time.Time{}, false
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	data, info, err := readStableFile(path, maxBytes)
 	if err != nil {
 		return nil, time.Time{}, false
 	}

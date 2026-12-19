@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -160,7 +161,7 @@ internal enum SessionActivityResolver {
             while SafeDirectorySweeper.isStrictlyInside(current, base: canonicalRoot) {
                 if preservedPaths.contains(current.path) { break }
                 if let remaining = try? fm.contentsOfDirectory(atPath: current.path), remaining.isEmpty {
-                    try? fm.removeItem(at: current)
+                    guard Darwin.rmdir(current.path) == 0 else { break }
                 } else {
                     break
                 }

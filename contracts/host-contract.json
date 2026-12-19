@@ -5,7 +5,7 @@
     "Host/Sources/AIBroDomain/PluginModels.swift",
     "Host/Resources/Info.plist"
   ],
-  "hostVersion": "3.4.3",
+  "hostVersion": "3.4.5",
   "pluginProtocol": {
     "version": 1,
     "maximumFrameBytes": 4194304,
@@ -19,6 +19,7 @@
       "ui.compactList",
       "ui.form",
       "ui.form.inlineFeedback",
+      "ui.form.alternative",
       "ui.instrument.columns",
       "ui.metric.selection",
       "ui.metric.tabs",
@@ -110,9 +111,9 @@
     }
   },
   "documents": {
-    "plugin-protocol.md": "4e10bd9f2ba29c7fe1ea362fafa28eb5eb76c1f4a0f2edc380dbe4d70d6f4d09",
-    "plugin-visual-spec.md": "008b2b20eb3876f9accb46cda0f884c8d436ac4d73a14d552b9b1e2cc816b1ac",
-    "theme-spec.md": "18489924e64f8112d1e2da8f96d7cef5d6c7b3aa219045f37db4ab72cbe36f04",
-    "host-changelog.md": "2f4845d60eec10508bdb4501e6c05cdab8845c60027dc97d6479ab5eed27ef01"
+    "plugin-protocol.md": "d625db38b748ef5275e6ccc7f2462b3bff981e83a8b69e1efa41dd18d2f0a971",
+    "plugin-visual-spec.md": "fabbd9bedcbff0fd422ce3fe4c63fb6eb58587d79d9f0407851e46132800a156",
+    "theme-spec.md": "d359c8dfa813b98937621434c66c237836f3fddcd70ca93f5295a8ddc2208fa9",
+    "host-changelog.md": "21c469594afb2e7cf89f59a73081e63e4202bcaa34b5acc48ff47d25563cf722"
   }
 }

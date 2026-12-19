@@ -73,9 +73,11 @@ enum BuildCacheCatalog: String, CaseIterable, Sendable {
     }
 
     func item(for plan: Plan) -> AIStorageGovernanceItem {
-        AIStorageGovernanceItem(id:id, category:.buildCache, titleZh:name,titleEn:name,
+        var item = AIStorageGovernanceItem(id:id, category:.buildCache, titleZh:name,titleEn:name,
             detailZh:"构建缓存",detailEn:"Build cache",symbol:"folder",bytes:plan.totalBytes,itemCount:plan.targets.count,
             rootPath:"", actionMode:.cleanableWhole, blockingBundleIDs:Array(owners).sorted())
+        item.cacheConfirmationID = plan.confirmationID
+        return item
     }
 
     func clean(_ offered: Plan, home: URL, now: Date, running: Set<String>?,

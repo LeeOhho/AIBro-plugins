@@ -762,6 +762,7 @@ public enum TriggerArgumentErrorReason: Equatable, Sendable {
 }
 
 public enum TriggerValidationError: Error, Equatable, Sendable {
+    case saveFailed
     case emptyPath
     case invalidPath(TriggerPathErrorReason)
     case directoryNotSupported(String)
@@ -786,6 +787,8 @@ public enum TriggerValidationError: Error, Equatable, Sendable {
 
     public func localizedMessage(locale: TriggerLocale) -> String {
         switch self {
+        case .saveFailed:
+            return locale.t("未能保存，请重试。", "Could not save. Try again.")
         case .emptyPath:
             return locale.t("请选择或填写有效的文件路径。", "Choose or enter a valid file path.")
         case let .invalidPath(reason):
@@ -1265,6 +1268,10 @@ public enum TriggerOutputSanitizer {
         return "…" + String(joined.suffix(maxChars - 1))
     }
 
+    // Discard whole credential lines before clipping. A clipped secret may no
+    // longer have its field name and cannot safely be identified downstream.
+    private static let credentialLine = #"(?i)(?:authorization|(?:set-)?cookie|api[_-]?key|password|secret|token)["']?\s*[:=]|\bbearer\s+\S+|://[^\s/]+:[^\s/]+@"#
+
     private static func cleanedLines(_ raw: String) -> [String] {
         guard !raw.isEmpty else { return [] }
         let stripped = stripANSI(raw)
@@ -1274,6 +1281,7 @@ public enum TriggerOutputSanitizer {
             .split(separator: "\n", omittingEmptySubsequences: true)
             .map { line -> String in
                 let filtered = String(line.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
+                guard filtered.range(of: credentialLine, options: .regularExpression) == nil else { return "" }
                 return filtered.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             .filter { !$0.isEmpty }

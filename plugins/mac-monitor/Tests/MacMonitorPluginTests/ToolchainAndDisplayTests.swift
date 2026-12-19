@@ -236,6 +236,8 @@ final class MockEnvItemUpdater: EnvironmentItemUpdating, @unchecked Sendable {
         return behavior(item, silent)
     }
 
+    func verifyInstalledVersion(for item: EnvironmentSoftwareItem) -> String? { item.latestVersion }
+
     func recordedCalls() -> [(id: String, silent: Bool)] {
         lock.withLock { calls }
     }
@@ -797,3 +799,149 @@ func exhaustiveLayoutMatrixAndAntiBloat() throws {
     #expect((blocksAllLatest[updIdx]["rows"] as? [[String: Any]])?.count == 1)
 }
 
+@Test("Only measured versions at or above the requested update count as installed")
+func environmentUpdatesRequireReadback() throws {
+    struct Fixture: EnvironmentItemUpdating {
+        func update(item: EnvironmentSoftwareItem, silent: Bool) -> AtomicAppBundleInstaller.InstallResult { .installed }
+        func verifyInstalledVersion(for item: EnvironmentSoftwareItem) -> String? {
+            ["same": "1.0.0", "old": "0.8", "partial": "1.0.2", "beta": "1.3.0-beta",
+             "bad": "unknown", "right": " v1.1.0,99 ", "newer": "1.1.1"][item.id]
+        }
+    }
+    let items = ["missing", "same", "old", "partial", "beta", "bad", "right", "newer"].map {
+        EnvironmentSoftwareItem(id: $0, name: $0, kind: .cli, sourceLabel: "npm",
+            installedVersion: "1.0.0", latestVersion: "1.1.0", updateSource: .homebrewFormula(name: $0),
+            status: .updateAvailable)
+    }
+    let coordinator = EnvironmentUpdateCoordinator(scanner: MockEnvScanner(items: items),
+        itemUpdater: Fixture(), minStepDurationSeconds: 0)
+    let done = DispatchSemaphore(value: 0)
+    let started = coordinator.triggerCheck(now: .now, silentAutoUpdateAfterCheck: true, onStateChange: { _ in },
+        onSilentCompleted: { summary in
+            #expect(summary.updatedCount == 2)
+            #expect(summary.failedCount == 6)
+            #expect(Set(summary.updatedNames) == ["right", "newer"])
+            done.signal()
+        })
+    try #require(started)
+    try #require(done.wait(timeout: .now() + 5) == .success)
+    let observed = coordinator.currentState(now: .now).items
+    #expect(observed.first { $0.id == "right" }?.installedVersion == "1.1.0")
+    #expect(observed.first { $0.id == "newer" }?.installedVersion == "1.1.1")
+    for entry in observed where !["right", "newer"].contains(entry.id) {
+        if case .failed = entry.status {} else { Issue.record("Unverified success: \(entry.id)") }
+        #expect(entry.updatedAt == nil)
+    }
+    #expect(observed.first { $0.id == "missing" }?.installedVersion == "1.0.0")
+}
+
+@Test("App replacement rejects wrong, changed, redirected or non-upgrading targets")
+func atomicReplaceProtectsChangedTargets() throws {
+    let root = try makeIsolatedTempDir("identity")
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: root) }
+    let id = "com.example.sample"
+    func fixture(_ name: String, _ version: String, _ identifier: String = "com.example.sample") throws -> URL {
+        let url = root.appendingPathComponent("\(name).app", isDirectory: true)
+        let contents = url.appendingPathComponent("Contents", isDirectory: true)
+        try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+        let info = try PropertyListSerialization.data(fromPropertyList:
+            ["CFBundleIdentifier": identifier, "CFBundleShortVersionString": version], format: .xml, options: 0)
+        try info.write(to: contents.appendingPathComponent("Info.plist"))
+        return url
+    }
+    let next = try fixture("Next", "2.0")
+    let wrongID = try fixture("Other", "1.0", "com.example.other")
+    let same = try fixture("Same", "2.0")
+    let newer = try fixture("Newer", "3.0")
+    let link = root.appendingPathComponent("Link.app")
+    try fm.createSymbolicLink(at: link, withDestinationURL: try fixture("Real", "1.0"))
+    for target in [wrongID, same, newer, link] {
+        let info = target.appendingPathComponent("Contents/Info.plist")
+        let before = try Data(contentsOf: info)
+        let result = AtomicAppBundleInstaller.atomicReplaceApp(stagedAppURL: next,
+            targetAppURL: target, expectedBundleID: id, verifyCodesign: false)
+        #expect(result != .installed)
+        #expect(try Data(contentsOf: info) == before)
+    }
+    let changing = try fixture("Changing", "1.0")
+    let replacement = try fixture("Replacement", "4.0")
+    let marker = replacement.appendingPathComponent("do-not-delete")
+    try Data([1]).write(to: marker)
+    let result = AtomicAppBundleInstaller.atomicReplaceApp(stagedAppURL: next,
+        targetAppURL: changing, expectedBundleID: id, verifyCodesign: false,
+        teamIdentifierProvider: { url in
+            if url == changing, fm.fileExists(atPath: replacement.path) {
+                try? fm.moveItem(at: changing, to: root.appendingPathComponent("before-change"))
+                try? fm.moveItem(at: replacement, to: changing)
+            }
+            return "TEAM"
+        })
+    #expect(result != .installed)
+    #expect(fm.fileExists(atPath: changing.appendingPathComponent("do-not-delete").path))
+    let missingProbe = AtomicAppBundleInstaller.downloadAndInstall(downloadURL: "https://example.invalid/test.pkg",
+        sha256: nil, sha512Base64: nil, targetAppURL: changing, expectedBundleID: id,
+        appName: "Example", silent: true, runningBundleIDsProvider: MockRunningAppsProvider(ids: nil))
+    #expect(missingProbe == .deferredRunning)
+}
+
+@Test("A shared binary name never authorizes a private package for automatic updates")
+func updateEligibilityUsesExactPackage() {
+    #expect(EnvironmentUpdateAlgorithms.isCuratedAICLI("@openai/codex"))
+    #expect(!EnvironmentUpdateAlgorithms.isCuratedAICLI("@private/codex"))
+    #expect(!EnvironmentUpdateAlgorithms.isCuratedAICLI("vendor/claude"))
+}
+
+@Test("A truncated process list or inherited pipe never counts as a complete result")
+func boundedCommandPreservesCompleteness() throws {
+    let truncated = BoundedCommandRunner.run(executable: "/usr/bin/head", arguments: ["-c", "2100000", "/dev/zero"])
+    #expect(truncated == nil)
+    let started = ProcessInfo.processInfo.systemUptime
+    let status = BoundedCommandRunner.runWithResult(executable: "/bin/sh",
+        arguments: ["-c", "sleep 2 & printf ok"], timeoutSeconds: 0.25, captureStderr: true)
+    #expect(ProcessInfo.processInfo.systemUptime - started < 1.6)
+    #expect(status?.timedOut == true || status == nil)
+}
+
+@Test("Read candidate versions only from official HTTPS hosts without local or numeric aliases")
+func environmentRejectsAmbiguousSources() throws {
+    for candidate in ["https://localhost./x", "https://127.1/x", "https://[::ffff:127.0.0.1]/x", "https://user@example.com/file"] {
+        let url = try #require(URL(string: candidate))
+        #expect(!BoundedHTTPSClient.isSafeExternalHTTPSURL(url))
+    }
+    #expect(BoundedHTTPSClient.isSafeExternalHTTPSURL(try #require(URL(string:"https://fc.example.com/x"))))
+}
+
+@Test("Read installed versions from local manager results, without contacting a registry")
+func environmentLocalVersionProbes() throws {
+    let home = try makeIsolatedTempDir("observed-versions")
+    defer { try? FileManager.default.removeItem(at: home) }
+    let probe = LiveEnvironmentItemUpdater(homeDirectory: home)
+    let tool = home.appendingPathComponent("probe")
+    func run(_ source: EnvironmentUpdateSource, _ output: String, exit: Int = 0) throws -> String? {
+        let script = "#!/bin/sh\nprintf '%s\\n' '\(output)'\nexit \(exit)\n"
+        try Data(script.utf8).write(to: tool, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let item = EnvironmentSoftwareItem(id: "a", name: "codex", kind: .cli,
+            sourceLabel: "CLI", installedVersion: "1.0", latestVersion: "2.0", updateSource: source)
+        return probe.verifyInstalledVersion(for: item)
+    }
+    let npm = EnvironmentUpdateSource.npmGlobal(package: "@openai/codex", npmExecutable: tool.path, binDir: home.path)
+    let listing = #"{"dependencies":{"other":{"version":"10"},"@openai/codex":{"version":"1.5.1"}}}"#
+    #expect(try run(npm, listing) == "1.5.1")
+    #expect(try run(npm, listing, exit: 1) == nil)
+    #expect(try run(.pnpmGlobal(package: "@openai/codex", pnpmExecutable: tool.path, binDir: home.path),
+                    "[\(listing)]") == "1.5.1")
+    #expect(try run(.uvTool(package: "aider", uvExecutable: tool.path), "aider v1.9.0") == "1.9.0")
+    #expect(try run(.pipxTool(package: "aider", pipxExecutable: tool.path),
+        #"{"venvs":{"aider":{"metadata":{"main_package":{"package_version":"1.2.5"}}}}}"#) == "1.2.5")
+    #expect(try run(.cargoCrate(crate: "codex", cargoExecutable: tool.path), "codex v1.1.1:") == "1.1.1")
+    let cli = EnvironmentUpdateSource.standaloneCLI(executablePath: tool.path, upgradeArgs: [], extraPathDir: nil)
+    #expect(try run(cli, "codex 1.1.2", exit: 1) == nil)
+    #expect(try run(cli, "codex 1.1.2") == "1.1.2")
+    let url = home.appendingPathComponent(".bun/install/global/node_modules/@openai/codex/package.json")
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(#"{"name":"@openai/codex","version":"1.4.0"}"#.utf8).write(to: url)
+    #expect(try run(.bunGlobal(package: "@openai/codex", bunExecutable: tool.path, binDir: home.path), "") == "1.4.0")
+    #expect(EnvironmentUpdateAlgorithms.installedBunVersion(package: "../../other", home: home) == nil)
+}

@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.local-usage",
   "name": "AI 用量",
   "nameEn": "AI Usage",
-  "version": "1.6.2",
+  "version": "1.6.4",
   "minHostVersion": "2.2.0",
   "category": "本机统计",
   "categoryEn": "Local statistics",
@@ -38,7 +38,8 @@
   "permissions": [
     {
       "kind": "filesystem.localUsageLogs",
-      "reason": "只读增量扫描本机 30 个 AI 工具的用量日志元数据，不读取对话正文或项目源码。"
+      "reason": "只读统计本机 30 个来源的用量元数据，不读取对话正文或项目源码。",
+      "reasonEn": "Read usage metadata from 30 local sources without reading conversation content or project code."
     }
   ],
   "optionsSchema": [

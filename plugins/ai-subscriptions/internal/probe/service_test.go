@@ -358,3 +358,31 @@ func statusJSONResponse(status int, value string) *http.Response {
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
 	}
 }
+
+func TestRejectAmbiguousOrSensitiveResponses(t *testing.T) {
+	for _, body := range []string{`{"balance":6} {}`, `{"balance":6} trailing`, "{\"balance\":1,\"note\":\"\xff\"}"} {
+		if _, err := decodeQuotaObject([]byte(body)); err == nil {
+			t.Error("accepted malformed quota document")
+		}
+	}
+	for _, body := range []string{`{"data":["valid"]} {}`, `{"success":false,"data":["valid"]}`, `{"code":"access_denied","data":["valid"]}`, `{"data":[{"id":"echo-top-secret-value"}]}`, `{"data":[{"id":"echo-top-secret-\u0076alue"}]}`} {
+		client := &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		svc := NewServiceWithClient(client, time.Now)
+		if models, err := svc.readModels(context.Background(), openCodeSource(t)); err == nil || len(models) > 0 {
+			t.Error("untrusted catalog was returned")
+		}
+	}
+}
+
+func TestNumericQuotaInputsMatchLocalReaders(t *testing.T) {
+	for _, invalid := range []string{"1_0", "0x1.8p2"} {
+		if _, ok := parseQuotaNumber(invalid); ok {
+			t.Error("non-decimal quota accepted")
+		}
+	}
+	if _, err := parseOpenKodoQuota([]byte(`{"data":{"success":false,"credits_included_micros":10,"credits_remaining_micros":8}}`)); err == nil {
+		t.Error("failed subscription marked available")
+	}
+}

@@ -236,9 +236,12 @@ func doJSONRequest(ctx context.Context, client *http.Client, req *http.Request) 
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return resp.StatusCode, nil, err
+	}
+	if len(body) > maxResponseBytes {
+		return resp.StatusCode, nil, errors.New("subscription response exceeds limit")
 	}
 	return resp.StatusCode, body, nil
 }
@@ -285,7 +288,7 @@ func localUsageObject(body []byte) map[string]any {
 		return nil
 	}
 	for i := 0; i < 2; i++ {
-		if row["success"] == false || row["ok"] == false || row["error"] != nil && row["error"] != false && row["error"] != "" {
+		if reading.ErrorEnvelope(row) {
 			return nil
 		}
 		if code, ok := reading.Number(row["code"]); ok && code != 0 && code != 200 {

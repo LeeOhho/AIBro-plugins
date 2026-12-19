@@ -65,11 +65,11 @@ public enum WifiControlError: Error, Equatable, Hashable, Sendable {
         case .authorizationRequired:
             return locale.t("系统已锁定 Wi-Fi 开关权限", "Administrator Authorization Required")
         case .privilegedHelperNotInstalled:
-            return locale.t("需启用 AI Bro 基座特权助手", "Enable AI Bro Privileged Helper")
+            return locale.t("Wi-Fi 开关受限", "Wi-Fi control restricted")
         case .privilegedHelperRequiresApproval:
-            return locale.t("待系统批准基座特权助手", "Approve Host Helper in System Settings")
+            return locale.t("需要批准 AI Bro 后台项", "Allow AI Bro in the background")
         case .privilegedHelperPermissionRevoked:
-            return locale.t("已关闭基座特权助手复用权", "Privileged Helper Reuse Disabled")
+            return locale.t("未允许切换 Wi-Fi", "Wi-Fi control disabled")
         case .commandFailed:
             return locale.t("Wi-Fi 切换失败", "Wi-Fi Switch Failed")
         }
@@ -84,23 +84,23 @@ public enum WifiControlError: Error, Equatable, Hashable, Sendable {
             )
         case .authorizationRequired:
             return locale.t(
-                "检测到 macOS 开启了「开关 Wi-Fi 需要管理员密码」。插件绝不弹密码框；请在系统设置中关闭该限制，或升级 AI Bro 至 v3.2.0+ 在「设置 → 权限管理」启用基座特权助手。",
-                "macOS requires administrator authorization to toggle Wi-Fi. Plugins never prompt for passwords—disable this restriction in System Settings, or upgrade AI Bro to v3.2.0+ and enable the Host Privileged Helper in Settings → Permissions."
+                "系统要求管理员授权，请手动切换 Wi-Fi。",
+                "Administrator approval is required. Switch Wi-Fi manually."
             )
         case .privilegedHelperNotInstalled:
             return locale.t(
-                "系统已锁定 Wi-Fi 开关，插件绝不弹密码框。请前往「AI Bro 设置 → 权限管理」一次性安装并启用基座特权助手，即可免密切换 Wi-Fi。",
-                "macOS locks Wi-Fi power toggles, and plugins never prompt for passwords. Open AI Bro Settings → Permissions to install and enable the Host Privileged Helper once for silent Wi-Fi switching."
+                "系统已锁定 Wi-Fi 开关，请手动切换。",
+                "Wi-Fi controls are locked. Switch Wi-Fi manually."
             )
         case .privilegedHelperRequiresApproval:
             return locale.t(
-                "基座特权助手已注册但尚未获系统批准。请在 macOS「系统设置 → 通用 → 登录项与扩展」允许 AI Bro 后台项，或在「AI Bro 设置 → 权限管理」查看状态后重试。",
-                "The Host Privileged Helper is registered but awaiting approval. Allow AI Bro in System Settings → General → Login Items & Extensions, or check AI Bro Settings → Permissions, then retry."
+                "请在系统设置的「通用 → 登录项与扩展」中允许 AI Bro 在后台运行。",
+                "Allow AI Bro to run in the background in System Settings → General → Login Items & Extensions."
             )
         case .privilegedHelperPermissionRevoked:
             return locale.t(
-                "你在「AI Bro 设置 → 权限管理」关闭了本插件的基座特权助手复用权。重新开启后即可免密切换已锁定的 Wi-Fi 开关。",
-                "Privileged Helper reuse is turned off for this plugin in AI Bro Settings → Permissions. Re-enable it there to allow silent Wi-Fi power switching."
+                "请手动切换 Wi-Fi。",
+                "Switch Wi-Fi manually."
             )
         case let .commandFailed(detail):
             return locale.t("系统返回错误：\(detail)", "System returned an error: \(detail)")
@@ -284,16 +284,8 @@ public extension WifiStateProbing {
         guard current.hasWifiInterface else {
             return .failure(.noInterface)
         }
-        let next = AttendanceWifiStatus(
-            interfaceName: current.interfaceName,
-            isPowerOn: enabled,
-            currentSSID: enabled ? current.currentSSID : nil,
-            savedSSIDs: current.savedSSIDs,
-            locationAuthStatus: current.locationAuthStatus,
-            hasActiveEthernet: current.hasActiveEthernet,
-            lastError: nil
-        )
-        return .success(next)
+        // A read-only probe cannot prove a switch occurred.
+        return .failure(.commandFailed("Wi-Fi"))
     }
 }
 
@@ -374,8 +366,8 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
             )
         }
 
-        if let fallbackName = discoverInterfaceNameViaNetworksetup() {
-            let powerOn = readPowerViaNetworksetup(interfaceName: fallbackName) ?? false
+        if let fallbackName = discoverInterfaceNameViaNetworksetup(),
+           let powerOn = readPowerViaNetworksetup(interfaceName: fallbackName) {
             let saved: [String]
             if shouldRefreshSaved {
                 let fresh = listPreferredNetworksViaNetworksetup(interfaceName: fallbackName)
@@ -441,6 +433,7 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
                 try iface.setPower(enabled)
                 lock.withLock { lastError = nil }
                 let isPowerOn = iface.powerOn()
+                guard isPowerOn == enabled else { return .failure(.commandFailed("Wi-Fi")) }
                 let directSSID = isPowerOn ? AttendanceWifiSSIDMatcher.normalize(iface.ssid()) : nil
                 let saved = lock.withLock { cachedSavedSSIDs }
                 return .success(
@@ -610,7 +603,9 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
         let result = runNetworksetup(["-setairportpower", interfaceName, enabled ? "on" : "off"])
         if result.exitCode == 0 {
             lock.withLock { lastError = nil }
-            let actualOn = readPowerViaNetworksetup(interfaceName: interfaceName) ?? enabled
+            guard let actualOn = readPowerViaNetworksetup(interfaceName: interfaceName), actualOn == enabled else {
+                return .failure(.commandFailed("Wi-Fi"))
+            }
             let saved = lock.withLock { cachedSavedSSIDs }
             return .success(
                 AttendanceWifiStatus(
@@ -644,26 +639,48 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
         process.arguments = arguments
 
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
+        return Self.readCommand(process)
+    }
+
+    // Drain both descriptors as the command runs. A long preferred-network list can
+    // fill a pipe before networksetup exits. Never parse partial output as a power state.
+    static func readCommand(_ process: Process, timeout: DispatchTimeInterval = .seconds(3))
+        -> (exitCode: Int32, stdout: String, stderr: String) {
+        let output = Pipe(), error = Pipe(), done = DispatchSemaphore(value: 0)
         process.standardInput = FileHandle.nullDevice
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return (-1, "", error.localizedDescription)
+        process.standardOutput = output
+        process.standardError = error
+        process.terminationHandler = { _ in done.signal() }
+        let deadline = DispatchTime.now() + timeout
+        let failure: (Int32, String, String) = (-1, "", "networksetup")
+        do { try process.run() } catch { return failure }
+        defer {
+            if process.isRunning {
+                process.terminate()
+                if done.wait(timeout: .now() + .milliseconds(200)) == .timedOut, process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+            }
         }
-
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        return (
-            process.terminationStatus,
-            String(data: outData, encoding: .utf8) ?? "",
-            String(data: errData, encoding: .utf8) ?? ""
-        )
+        var fds = [output, error].map { pollfd(fd: $0.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        var chunks = [Data(), Data()], bytes = [UInt8](repeating: 0, count: 8192)
+        while fds.contains(where: { $0.fd >= 0 }) {
+            let now = DispatchTime.now()
+            guard now < deadline else { return failure }
+            let ms = Int32(clamping: (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1)
+            let ready = poll(&fds, 2, ms)
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0 else { return failure }
+            for index in fds.indices where fds[index].revents != 0 {
+                let n = Darwin.read(fds[index].fd, &bytes, bytes.count)
+                if n < 0 && errno == EINTR { continue }
+                guard n >= 0, chunks[index].count + n <= 256 * 1024 else { return failure }
+                if n == 0 { fds[index].fd = -1 } else { chunks[index].append(contentsOf: bytes[..<n]) }
+            }
+        }
+        guard done.wait(timeout: deadline) == .success, process.terminationReason == .exit else { return failure }
+        return (process.terminationStatus, String(data: chunks[0], encoding: .utf8) ?? "",
+                String(data: chunks[1], encoding: .utf8) ?? "")
     }
 
     private func detectActiveEthernet(excluding wifiName: String?) -> Bool {

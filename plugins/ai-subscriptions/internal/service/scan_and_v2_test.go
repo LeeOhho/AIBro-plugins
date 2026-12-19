@@ -156,9 +156,9 @@ func TestLocalAPIScanDedupLiveQuotaAndStrictPerURLNaming(t *testing.T) {
 		},
 	})
 
-	// 1. Trigger scan.localAPIs -> should probe ONLY the 2 new keys (not the 2 already-imported ones!),
-	//    and render URL + masked Key + live quota together in indentLevel tree rows.
-	scanDoc := eng.HandleAction(ctx, "scan.localAPIs", nil)
+	// Probe only the two selected addresses after offline discovery. Existing
+	// credentials must not be sent, even when the URL has a new key.
+	scanDoc := selectLegacyImports(t, eng, prober)
 	if scanDoc.Title != "扫描本机 API" {
 		t.Fatalf("expected scan page title, got %q", scanDoc.Title)
 	}
@@ -662,7 +662,7 @@ func TestScanOptionADedupSharedAccountKeysAndDistinguishDifferentAccounts(t *tes
 		},
 	})
 
-	scanDoc := eng.HandleAction(ctx, "scan.localAPIs", nil)
+	scanDoc := selectLegacyImports(t, eng, prober)
 	rawJSON, _ := json.Marshal(scanDoc)
 	if strings.Contains(string(rawJSON), "31.52") || strings.Contains(string(rawJSON), "$50") {
 		t.Fatalf("shared account balances MUST NEVER be doubled in scan view: %s", string(rawJSON))
@@ -726,7 +726,7 @@ func TestScanOptionADedupSharedAccountKeysAndDistinguishDifferentAccounts(t *tes
 			},
 		},
 	})
-	diffDoc := eng.HandleAction(ctx, "scan.localAPIs", nil)
+	diffDoc := selectLegacyImports(t, eng, prober)
 	var dsDiffCandID string
 	for _, b := range diffDoc.Blocks {
 		if b.ID == "scan-candidates-pending" {
@@ -851,4 +851,23 @@ func TestCodexPlanDisplayAndFreePlanHidden(t *testing.T) {
 	if !sawEditPlanRow {
 		t.Fatalf("expected Plan=Pro row on Codex edit page, got %+v", codexEditDoc.Blocks)
 	}
+}
+
+// Exercise the same per-URL validation step as a submitted import, then
+// inspect the tree before commit to test shared balances and masked rows.
+func selectLegacyImports(t *testing.T, e *Engine, p *fakeAPIProber) PageDocument {
+	t.Helper()
+	ctx := context.Background()
+	before := len(p.probedKeys)
+	e.HandleAction(ctx, "scan.localAPIs", nil)
+	e.wg.Wait()
+	if len(p.probedKeys) != before {
+		t.Fatal("discovery sent a candidate before selection")
+	}
+	for _, c := range e.scanSession.Candidates {
+		if c.hasPendingImport() && !e.prepareLegacyScanImport(ctx, c.CandidateID) {
+			t.Fatal("no result for selected import")
+		}
+	}
+	return e.RenderPage()
 }

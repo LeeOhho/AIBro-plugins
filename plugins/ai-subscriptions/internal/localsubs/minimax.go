@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -137,7 +136,7 @@ func loadMiniMaxLocalAccessToken(env Env) (token string, region string, ok bool)
 	for _, root := range roots {
 		for _, reg := range []string{"cn", "global"} {
 			authPath := filepath.Join(root, "auth", "prod", reg, "mcode-public", "auth.json")
-			raw, err := os.ReadFile(authPath)
+			raw, err := readLocalConfig(authPath)
 			if err != nil {
 				continue
 			}
