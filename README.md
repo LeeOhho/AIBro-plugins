@@ -8,11 +8,28 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。当
 
 ## 官方插件列表
 
-### AI Bro 3.5.0 配套版本
+### AI Bro 3.6.0 配套版本
 
-建议搭配 [AI Bro 3.5.0](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.5.0) 使用。打开「插件管理」，点插件旁的「安装」或「更新」。
+建议搭配 [AI Bro 3.6.0](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.6.0) 使用。在「插件管理」中，点卡片上的「安装」或「更新」。停用插件会保留数据和顺序。
 
 [官方目录](registry.json)包含以下八个插件，ID 前缀为 `com.aibro.plugin.`。各版改动见[变更记录](CHANGELOG.md)。
+
+| 插件 | ID 后缀 | 版本 | 最低基座版本 | 功能与改进 |
+| --- | --- | --- | --- | --- |
+| AI 用量 | `local-usage` | [1.8.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/local-usage-v1.8.1) | 2.2.0 | 按工具展开模型，区分今天和最近 24 小时。 |
+| AI 订阅 | `ai-subscriptions` | [1.17.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-subscriptions-v1.17.1) | 2.2.0 | 按服务和周期查看剩余额度，到期自动补查。 |
+| AI 环境 | `mac-monitor` | [2.9.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/mac-monitor-v2.9.1) | 1.1.0 | 磁盘空间并入本机状态，进程可按 CPU 和内存分别排序。 |
+| AI 任务 | `ai-tasks` | [1.7.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-tasks-v1.7.1) | 1.3.1 | 区分运行中、待确认和失败，短暂漏读不会误报完成。 |
+| 工作助手 | `attendance` | [2.9.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/attendance-v2.9.1) | 3.4.0 | 考勤和月报合页，月历每天显示工时与敲击次数。 |
+| 投资趋势 | `market-trends` | [1.5.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.5.1) | 3.4.0 | 报价、涨幅和基准一致，历史曲线按真实时间显示。 |
+| 自定义触发 | `custom-triggers` | [1.6.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.6.1) | 3.4.0 | 保留菜单栏显示偏好，运行中的任务可随时停止。 |
+| 谷歌翻译 | `google-translate` | [1.7.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.7.1) | 3.4.0 | 替换原文后可撤销，交换语言可直接使用当前译文。 |
+
+## 历史版本
+
+### AI Bro 3.5.0 配套版本
+
+[AI Bro 3.5.0 更新说明](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.5.0)
 
 | 插件 | ID 后缀 | 版本 | 最低基座版本 | 功能与改进 |
 | --- | --- | --- | --- | --- |
@@ -24,8 +41,6 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。当
 | 投资趋势 | `market-trends` | [1.4.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.4.0) | 3.4.0 | 自选行情区分报价时间和休市状态，光标沿用涨跌配色。 |
 | 谷歌翻译 | `google-translate` | [1.6.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.6.1) | 3.4.0 | 在菜单栏查看原文和译文，点「发送至 Google」才送译。 |
 | 自定义触发 | `custom-triggers` | [1.5.0](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.5.0) | 3.4.0 | 区分执行成功、失败和暂无记录，保留运行确认与停止操作。 |
-
-## 历史版本
 
 ### AI Bro 3.4.5 配套版本
 
