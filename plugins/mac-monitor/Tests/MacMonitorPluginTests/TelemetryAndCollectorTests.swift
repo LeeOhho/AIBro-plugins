@@ -278,7 +278,7 @@ final class MockCollector: TelemetryCollecting, @unchecked Sendable {
     func sortCachedProcesses(sortBy: String, limit: Int) -> [ProcessSnapshot] {
         lock.withLock {
             sortCachedCount += 1
-            return snapshotTemplate.topProcesses
+            return ProcessSummary(snapshotTemplate.topProcesses).top(sortBy: sortBy, limit: limit)
         }
     }
 }
@@ -539,7 +539,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.8.0")
+    #expect(obj["version"] as? String == "2.9.1")
     #expect(obj["version"] as? String == MacMonitorPresenter.pluginVersion)
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)
@@ -993,4 +993,25 @@ func modelReleaseRequiresFreshInventory() throws {
     #expect(!staleAccepted)
     #expect(freshAccepted)
     #expect(throttled == nil)
+}
+
+@Test func distinctApplicationPathsCannotStealTheTopSpot() throws {
+    let text = """
+    41 1 S 4.0 0.1 16384 /Applications/A/Editor.app/Contents/MacOS/Editor
+    42 1 S 5.0 0.2 16384 /Applications/B/Editor.app/Contents/MacOS/Editor
+    43 1 S 7.0 0.1 25600 /Applications/Console.app/Contents/MacOS/Console
+    44 1 S 2.0 0.1 4096 /Applications/A/Editor.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper
+    """
+    let samples = TelemetryAlgorithms.parseProcessTable(text,selfPID:9999)
+    for sort in ["cpu","memory"] {
+        let rows = TelemetryAlgorithms.aggregateProcessesByApp(samples,sortBy:sort,limit:5)
+        #expect(rows.map(\.name) == ["Console","Editor","Editor"])
+        let ids = rows.map { MacMonitorPresenter.stableProcessRowID(prefix:"proc",proc:$0) }
+        #expect(Set(ids).count == 3)
+        #expect(ids.allSatisfy { !$0.contains("/") })
+        #expect(rows.map(\.processCount) == [1,2,1])
+        #expect(rows.map(\.cpuPercent) == [7,6,5])
+        #expect(rows.map { $0.rssBytes / 1_048_576 } == [25,20,16])
+        #expect(TelemetryAlgorithms.aggregateProcessesByApp(samples,sortBy:sort,limit:1).first?.name == "Console")
+    }
 }

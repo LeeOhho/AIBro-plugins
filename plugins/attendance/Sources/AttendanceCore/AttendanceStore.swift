@@ -36,15 +36,32 @@ public final class AttendanceStore {
     private var lastLiveSampleWasOn = false
     private var lastLiveSampleSSID: String?
     private var lastKeyboardSampleAt: TimeInterval?
-    // A single volatile histogram for the current session. Never persist hourly activity.
-    private var bucketDate: String?
-    private(set) var observedHours = [Int?](repeating: nil, count: 24)
     var countsKeys: Bool { ledger.keyboardCountingEnabled }
+    var hasCounted: Bool { ledger.approvedCounting == true || countsKeys || !ledger.dailyKeystrokes.isEmpty }
+    var hasScheduled: Bool { ledger.approvedSchedule ?? !ledger.wifiSchedule.rules.isEmpty }
+    var firstCalendarKey: String? {
+        [ledger.installedDateKey,ledger.records.keys.min(),ledger.dailyKeystrokes.keys.min()].compactMap({$0}).min()
+    }
+
+    /// With no confirmed network, an older broad rule stays paused. Its times remain editable.
+    func restrictUnboundRules() {
+        let hasOffice = !effectiveScheduleAllowedSSIDs.isEmpty
+        var changed = false
+        for i in ledger.wifiSchedule.rules.indices {
+            let rule = ledger.wifiSchedule.rules[i]
+            guard rule.enabled, !rule.isOnOnly, rule.networkName == nil, !hasOffice else { continue }
+            ledger.wifiSchedule.rules[i].enabled = false
+            changed = true
+        }
+        if changed { _ = saveNow() }
+    }
+
 
     @discardableResult
     func setKeyCounting(_ enabled: Bool) -> Bool {
         guard enabled != countsKeys else { return true }
         let previous = ledger
+        ledger.approvedCounting = true
         ledger.keyboardCountingEnabled = enabled
         ledger.needsKeyboardBaseline = true
         ledger.keyboardCheckpoint = nil
@@ -59,7 +76,16 @@ public final class AttendanceStore {
     }
 
     func hours(on date: String) -> [Int?] {
-        bucketDate == date ? observedHours : Array(repeating: nil, count: 24)
+        guard let measured = ledger.measuredHours, measured.dateKey == date else {
+            return Array(repeating: nil, count: 24)
+        }
+        return measured.counts
+    }
+
+    func hasCompleteHours(on date: String) -> Bool {
+        guard let measured = ledger.measuredHours, measured.dateKey == date,
+              let total = ledger.dailyKeystrokes[date], total > 0 else { return false }
+        return measured.counts.compactMap { $0 }.reduce(0,+) == total
     }
     private var hasInProcessKeyboardSample = false
     private var screenDirty = false
@@ -408,6 +434,10 @@ public final class AttendanceStore {
                 return "考勤文件暂不能读取，原文件已保留。"
             }
             ledger = decoded
+            if ledger.measuredHours?.dateKey != AttendanceTime.dateKey(for:now, calendar:calendar) {
+                ledger.measuredHours = nil
+            }
+            hasInProcessKeyboardSample = false
             let retentionCutoff = now.timeIntervalSince1970 - Double(Self.retentionDays) * 86_400
             ledger.companySSIDs = AttendanceWifiSSIDMatcher.distinctNames(decoded.companySSIDs)
             let sanitizedWorkdays = ScheduleWeekdays.sanitize(decoded.workdays)
@@ -430,6 +460,7 @@ public final class AttendanceStore {
             )
             if let retentionCutoffDate = calendar.date(byAdding: .day, value: -Self.retentionDays, to: now) {
                 let retentionCutoffKey = AttendanceTime.dateKey(for: retentionCutoffDate, calendar: calendar)
+                ledger.closedScreenDays = ledger.closedScreenDays.filter { $0.key >= retentionCutoffKey }
                 ledger.archivedDailyScreen = ledger.archivedDailyScreen.filter { $0.key >= retentionCutoffKey }
                 ledger.archivedDailyWifiScreen = ledger.archivedDailyWifiScreen.filter { $0.key >= retentionCutoffKey }
             }
@@ -534,7 +565,9 @@ public final class AttendanceStore {
             if change.excluded.contains(key) { ledger.autoFillExcludedDates.insert(key) }
             else { ledger.autoFillExcludedDates.remove(key) }
         }
-        guard saveNow() else {
+        guard change.previous.keys.allSatisfy({ key in
+            ledger.records[key].flatMap { shiftConflict($0) } == nil
+        }), saveNow() else {
             ledger = before
             invalidateViewCaches()
             return false
@@ -542,16 +575,41 @@ public final class AttendanceStore {
         return true
     }
 
+    func isOfficeDay(_ key: String) -> Bool {
+        ledger.closedScreenDays[key]?.office ?? isOfficeWifiScoped
+    }
+
+    private func closeScreenDays(before now: Date) {
+        let start = calendar.startOfDay(for:now)
+        let minimum = calendar.date(byAdding:.day,value:-Self.retentionDays,to:start) ?? start
+        let since = ledger.officeChangedAt.map { calendar.startOfDay(for:$0) }
+            ?? ledger.installedDateKey.flatMap { AttendanceTime.parseDateKey($0,calendar:calendar) }
+        var day = max(minimum,since ?? minimum)
+        guard day <= start else { return }
+        let intervals = effectiveAttendanceScreenIntervals()
+        while day < start {
+            let key = AttendanceTime.dateKey(for:day,calendar:calendar)
+            if let reading = dailyScreenSummary(for:key,intervals:intervals,archivedWifiOnly:isOfficeWifiScoped,now:now),
+               reading.totalSeconds > 0 {
+                ledger.closedScreenDays[key] = .init(reading:reading,office:isOfficeWifiScoped)
+            }
+            guard let next = calendar.date(byAdding:.day,value:1,to:day) else { break }
+            day = next
+        }
+        ledger.officeChangedAt = now
+    }
+
     // Keep a named disconnect rule scoped to its own network. An older unnamed rule
     // which followed the office list must never expand to every network on unlock.
     func saveOfficeNetworks(_ names: [String], now: Date) -> Bool {
         let previous = ledger
-        guard names != previous.companySSIDs else { return true }
+        guard Set(names) != Set(previous.companySSIDs) else { return true }
+        closeScreenDays(before:now)
         ledger.companySSIDs = names
         if ledger.wifiSchedule.respectCompanySSIDs {
             for i in ledger.wifiSchedule.rules.indices where ledger.wifiSchedule.rules[i].networkName == nil
                   && !ledger.wifiSchedule.rules[i].isOnOnly {
-                if names.isEmpty { ledger.wifiSchedule.rules[i].enabled = false }
+                ledger.wifiSchedule.rules[i].enabled = false
                 ledger.wifiSchedule.rules[i].updatedAt = now
             }
             ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys = [:]
@@ -563,14 +621,17 @@ public final class AttendanceStore {
     }
 
     @discardableResult
-    func updatePlans(_ change: (inout [WifiScheduleRule]) -> Bool) -> Bool {
+    func updatePlans(approved: Bool = false, _ change: (inout [WifiScheduleRule]) -> Bool) -> Bool {
         let previous = ledger.wifiSchedule
+        let accepted = ledger.approvedSchedule
+        if approved { ledger.approvedSchedule = true }
         // An older master pause becomes individual pauses. Enabling one plan must not enable the rest.
         if previous.globalPaused {
             for i in ledger.wifiSchedule.rules.indices { ledger.wifiSchedule.rules[i].enabled = false }
             ledger.wifiSchedule.globalPaused = false
         }
         guard change(&ledger.wifiSchedule.rules), saveNow() else {
+            ledger.approvedSchedule = accepted
             ledger.wifiSchedule = previous
             return false
         }
@@ -835,6 +896,38 @@ public final class AttendanceStore {
         return rec
     }
 
+    /// Records use local calendar minutes. Compare adjacent civil dates, never 86400-second offsets.
+    /// A partial punch inside another shift conflicts, but touching endpoints are allowed.
+    func shiftConflict(_ candidate: DailyAttendanceRecord) -> String? {
+        guard let date = AttendanceTime.parseDateKey(candidate.date,calendar:calendar),
+              let start = candidate.clockInMinutes ?? candidate.clockOutMinutes,
+              let stop = candidate.clockOutMinutes ?? candidate.clockInMinutes else { return nil }
+        for offset in [-1, 1] {
+            guard let adjacent = calendar.date(byAdding:.day,value:offset,to:date) else { continue }
+            let key = AttendanceTime.dateKey(for:adjacent,calendar:calendar)
+            guard let prior = ledger.records[key], let first = prior.clockInMinutes ?? prior.clockOutMinutes,
+                  let last = prior.clockOutMinutes ?? prior.clockInMinutes else { continue }
+            let a = first + offset * 1440, b = last + offset * 1440
+            if (start < b && a < stop) || (start == a && (prior.clockInMinutes != nil || candidate.clockInMinutes != nil)) {
+                return key
+            }
+        }
+        return nil
+    }
+
+    func canPunch(at now: Date) -> Bool {
+        let night = activeOvernightShift(at:now)
+        let key = night?.dateKey ?? AttendanceTime.dateKey(for:now,calendar:calendar)
+        var record = ledger.records[key] ?? DailyAttendanceRecord(date:key)
+        guard record.clockOutMinutes == nil else { return false }
+        let minute = AttendanceTime.minutesOfDay(for:now,calendar:calendar) + (night == nil ? 0 : 1440)
+        if let start = record.clockInMinutes {
+            guard minute > start else { return false }
+            record.clockOutMinutes = minute
+        } else { record.clockInMinutes = minute }
+        return shiftConflict(record) == nil
+    }
+
     public func editDay(
         dateRaw: String,
         clockInRaw: String,
@@ -926,6 +1019,7 @@ public final class AttendanceStore {
             clockOutMinutes: clockOutMinutes,
             updatedAt: now.timeIntervalSince1970
         )
+        if let key = shiftConflict(updated) { return .failure(.overlaps(key)) }
         ledger.records[dateKey] = updated
         ledger.autoFillExcludedDates.remove(dateKey)
         saveNow()
@@ -994,7 +1088,11 @@ public final class AttendanceStore {
             }
         }
 
-        guard addedClockIn || addedClockOut else { return nil }
+        guard (addedClockIn || addedClockOut), shiftConflict(updated) == nil else { return nil }
+        if isToday {
+            let limit = AttendanceTime.minutesOfDay(for:now,calendar:calendar)
+            guard (updated.clockInMinutes ?? 0) <= limit, (updated.clockOutMinutes ?? 0) <= limit else { return nil }
+        }
         updated.updatedAt = now.timeIntervalSince1970
         return (updated, addedClockIn, addedClockOut)
     }
@@ -1101,9 +1199,9 @@ public final class AttendanceStore {
     @discardableResult
     public func removeCompanySSID(_ raw: String, now: Date = .now) -> Bool {
         guard let clean = AttendanceWifiSSIDMatcher.normalize(raw) else { return false }
-        let target = clean.lowercased()
+        let target = clean
         let before = ledger.companySSIDs.count
-        ledger.companySSIDs.removeAll { AttendanceWifiSSIDMatcher.normalize($0)?.lowercased() == target }
+        ledger.companySSIDs.removeAll { AttendanceWifiSSIDMatcher.normalize($0) == target }
         guard ledger.companySSIDs.count != before else { return false }
         if effectiveScheduleAllowedSSIDs.isEmpty {
             ledger.wifiSchedule.pendingAllowedWifiRecoveryKeys = [:]
@@ -1558,7 +1656,7 @@ public final class AttendanceStore {
         let normalizedSSID = isScreenOn ? AttendanceWifiSSIDMatcher.normalize(wifiSSID) : nil
         let hadPrevious = (prevDate != nil)
         let stateTransitioned = !hadPrevious || (prevWasOn != isScreenOn)
-        let ssidTransitioned = isScreenOn && (prevSSID?.lowercased() != normalizedSSID?.lowercased())
+        let ssidTransitioned = isScreenOn && (prevSSID != normalizedSSID)
         lastLiveSampleAt = now
         lastLiveSampleWasOn = isScreenOn
         lastLiveSampleSSID = normalizedSSID
@@ -1629,7 +1727,7 @@ public final class AttendanceStore {
             let wifiStartTS: TimeInterval
             if prevWasOn,
                let prevDate,
-               prevSSID?.lowercased() == ssid.lowercased() {
+               prevSSID == ssid {
                 let delta = nowTS - prevDate.timeIntervalSince1970
                 wifiStartTS = (delta >= 0 && delta <= maxBridgeGap) ? prevDate.timeIntervalSince1970 : nowTS
             } else {
@@ -1639,7 +1737,7 @@ public final class AttendanceStore {
             let addedWifi = WifiScreenInterval(start: wifiStartTS, end: nowTS, ssid: ssid)
             var nextWifi = ledger.wifiScreenIntervals
             if let last = nextWifi.last,
-               last.ssid.lowercased() == ssid.lowercased(),
+               last.ssid == ssid,
                addedWifi.start <= last.end + Self.intervalMergeGapSeconds,
                addedWifi.end >= last.start - Self.intervalMergeGapSeconds {
                 nextWifi[nextWifi.count - 1] = WifiScreenInterval(
@@ -1741,16 +1839,18 @@ public final class AttendanceStore {
             delta = 0
             ledger.needsKeyboardBaseline = false
         }
-        if bucketDate != todayKey {
-            bucketDate = todayKey
-            observedHours = Array(repeating: nil, count: 24)
+        if ledger.measuredHours?.dateKey != todayKey {
+            ledger.measuredHours = .init(dateKey: todayKey)
         }
         // Never attribute a launch total or an unknown interval across hours to one column.
         if wasInProcess, let prior = lastKeyboardSampleAt, nowTS >= prior,
            let previous, previous.lastBootTime == reading.bootTimeSeconds, previous.lastDateKey == todayKey,
            calendar.isDate(Date(timeIntervalSince1970: prior), equalTo: now, toGranularity: .hour) {
             let hour = calendar.component(.hour, from: now)
-            if observedHours.indices.contains(hour) { observedHours[hour] = (observedHours[hour] ?? 0) + delta }
+            if (0..<24).contains(hour) {
+                let count = ledger.measuredHours?.counts[hour] ?? 0
+                ledger.measuredHours?.counts[hour] = count + delta
+            }
         }
         lastKeyboardSampleAt = nowTS
 
@@ -1925,7 +2025,7 @@ public final class AttendanceStore {
             var groupedBySSID: [String: (display: String, intervals: [ScreenOnInterval])] = [:]
             for item in oldWifi {
                 guard let clean = AttendanceWifiSSIDMatcher.normalize(item.ssid) else { continue }
-                let lower = clean.lowercased()
+                let lower = clean
                 var bucket = groupedBySSID[lower] ?? (clean, [])
                 bucket.intervals.append(item.asScreenInterval)
                 groupedBySSID[lower] = bucket
@@ -1942,7 +2042,7 @@ public final class AttendanceStore {
                         hasFreshStartOnDay: summary.hasFreshStartOnDay
                     )
                     var existingEntries = ledger.archivedDailyWifiScreen[dateKey] ?? []
-                    if let idx = existingEntries.firstIndex(where: { $0.ssid.lowercased() == bucket.display.lowercased() }) {
+                    if let idx = existingEntries.firstIndex(where: { $0.ssid == bucket.display }) {
                         let prev = existingEntries[idx]
                         let merged = Self.mergeArchivedDaily(
                             ArchivedDailyScreen(totalSeconds: prev.totalSeconds, firstOnTS: prev.firstOnTS, lastOnTS: prev.lastOnTS, hasFreshStartOnDay: prev.hasFreshStartOnDay),
@@ -2120,7 +2220,7 @@ public final class AttendanceStore {
                   let cleanSSID = AttendanceWifiSSIDMatcher.normalize(item.ssid) else {
                 continue
             }
-            let key = cleanSSID.lowercased()
+            let key = cleanSSID
             var entry = groupedByLowerSSID[key] ?? (cleanSSID, [])
             entry.intervals.append(ScreenOnInterval(start: item.start, end: item.end))
             groupedByLowerSSID[key] = entry
@@ -2136,7 +2236,7 @@ public final class AttendanceStore {
         result.sort { lhs, rhs in
             if lhs.start != rhs.start { return lhs.start < rhs.start }
             if lhs.end != rhs.end { return lhs.end < rhs.end }
-            return lhs.ssid.lowercased() < rhs.ssid.lowercased()
+            return lhs.ssid < rhs.ssid
         }
         return result
     }
@@ -2151,10 +2251,10 @@ public final class AttendanceStore {
         if ledger.companySSIDs.isEmpty {
             resolved = ledger.screenIntervals
         } else {
-            let lowerAllowed = Set(ledger.companySSIDs.compactMap { AttendanceWifiSSIDMatcher.normalize($0)?.lowercased() })
+            let allowedNames = Set(ledger.companySSIDs.compactMap { AttendanceWifiSSIDMatcher.normalize($0) })
             let matched = ledger.wifiScreenIntervals.compactMap { item -> ScreenOnInterval? in
-                guard let clean = AttendanceWifiSSIDMatcher.normalize(item.ssid)?.lowercased(),
-                      lowerAllowed.contains(clean) else {
+                guard let clean = AttendanceWifiSSIDMatcher.normalize(item.ssid),
+                      allowedNames.contains(clean) else {
                     return nil
                 }
                 return item.asScreenInterval
@@ -2183,9 +2283,9 @@ public final class AttendanceStore {
     private func archivedSummary(for dateKey: String, wifiOnly: Bool) -> ArchivedDailyScreen? {
         if wifiOnly {
             guard let entries = ledger.archivedDailyWifiScreen[dateKey], !entries.isEmpty else { return nil }
-            let lowerAllowed = Set(ledger.companySSIDs.compactMap { AttendanceWifiSSIDMatcher.normalize($0)?.lowercased() })
+            let allowedNames = Set(ledger.companySSIDs.compactMap { AttendanceWifiSSIDMatcher.normalize($0) })
             var merged: ArchivedDailyScreen?
-            for entry in entries where lowerAllowed.contains(entry.ssid.lowercased()) {
+            for entry in entries where allowedNames.contains(entry.ssid) {
                 let candidate = ArchivedDailyScreen(
                     totalSeconds: entry.totalSeconds,
                     firstOnTS: entry.firstOnTS,
@@ -2305,7 +2405,11 @@ public final class AttendanceStore {
         now: Date
     ) -> DailyScreenSummary? {
         let isToday = (dateKey == todayKey)
-        let dayStartTS = dayStart.timeIntervalSince1970
+        var dayStartTS = dayStart.timeIntervalSince1970
+        if archivedWifiOnly == isOfficeWifiScoped, let changed = ledger.officeChangedAt {
+            if nextMidnight <= changed { return ledger.closedScreenDays[dateKey]?.reading }
+            if isOfficeWifiScoped { dayStartTS = max(dayStartTS,changed.timeIntervalSince1970) }
+        }
         let hardEndTS = isToday ? min(nextMidnight.timeIntervalSince1970, now.timeIntervalSince1970) : nextMidnight.timeIntervalSince1970
         guard hardEndTS >= dayStartTS else { return nil }
 
@@ -2331,7 +2435,7 @@ public final class AttendanceStore {
                 ClippedSegment(
                     start: segStart,
                     end: segEnd,
-                    startedFreshOnDay: interval.start >= dayStartTS
+                    startedFreshOnDay: interval.start >= dayStart.timeIntervalSince1970
                 )
             )
         }
@@ -2454,7 +2558,7 @@ public final class AttendanceStore {
         var completedDays = 0
         var totalWorkMinutes = 0
         for (key, rec) in ledger.records where key.hasPrefix(monthPrefix) && key <= todayKey {
-            if let work = rec.completedWorkMinutes {
+            if let work = rec.completedWorkMinutes, shiftConflict(rec) == nil {
                 completedDays += 1
                 totalWorkMinutes += work
             }
@@ -2506,7 +2610,7 @@ public final class AttendanceStore {
             screen: screen,
             fallbackScreen: fallbackScreen,
             liveWorkMinutes: liveMinutes,
-            keystrokes: ledger.dailyKeystrokes[dateKey]
+            keystrokes: ledger.dailyKeystrokes[dateKey], conflict: record.flatMap(shiftConflict)
         )
     }
 
@@ -2593,7 +2697,7 @@ public final class AttendanceStore {
                 screen: screen,
                 fallbackScreen: fallback,
                 liveWorkMinutes: liveMinutes,
-                keystrokes: ledger.dailyKeystrokes[todayKey]
+                keystrokes: ledger.dailyKeystrokes[todayKey], conflict: record.flatMap(shiftConflict)
             )
         } else {
             todaySnapshot = daySnapshot(
@@ -2633,7 +2737,7 @@ public final class AttendanceStore {
         var keystrokesSparklineLabels: [String] = []
 
         let minAutoFillDateKey = ledger.installedDateKey ?? todayKey
-        for entry in monthDays {
+        for entry in monthDays where entry.day <= lastChartDay {
             let key = entry.dateKey
             let isToday = (key == todayKey)
             let record = ledger.records[key]
@@ -2652,7 +2756,7 @@ public final class AttendanceStore {
                 screen: screen,
                 fallbackScreen: fallbackScreen,
                 liveWorkMinutes: liveMinutes,
-                keystrokes: ledger.dailyKeystrokes[key]
+                keystrokes: ledger.dailyKeystrokes[key], conflict: record.flatMap(shiftConflict)
             )
 
             if let work = snap.completedWorkMinutes {
@@ -2846,7 +2950,7 @@ public final class AttendanceStore {
             let rec = ledger.records[key]
             let live = offset == 0 && rec?.clockOutMinutes == nil ? rec?.clockInMinutes.map { max(0,AttendanceTime.minutesOfDay(for: now, calendar: calendar) - $0) } : nil
             let day = DayAttendanceSnapshot(dateKey:key,date:date,isToday:offset == 0,record:rec,screen:screens[key],
-                                            fallbackScreen:nil,liveWorkMinutes:live,keystrokes:ledger.dailyKeystrokes[key])
+                                            fallbackScreen:nil,liveWorkMinutes:live,keystrokes:ledger.dailyKeystrokes[key],conflict:rec.flatMap(shiftConflict))
             let missing = !compact && offset <= 0 && calendar.isDate(date, equalTo: now, toGranularity: .month) && screens[key] != nil && proposedAutoFillRecord(
                 dateKey:key,dayDate:date,screen:screens[key],isToday:offset == 0,activeOvernightDateKey:overnight,
                 minAllowedDateKey:earliest,now:now) != nil

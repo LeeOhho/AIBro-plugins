@@ -966,8 +966,9 @@ func hostV280ChartsCompositionWashAndQuantization() throws {
     )
 
     // 1. Stable row ID survives helper PID changes for multi-process `.app` bundles
-    #expect(MacMonitorPresenter.stableProcessRowID(prefix: "proc", proc: cursorA) == "proc-app-cursor")
-    #expect(MacMonitorPresenter.stableProcessRowID(prefix: "proc", proc: cursorB) == "proc-app-cursor")
+    let cursorID = MacMonitorPresenter.stableProcessRowID(prefix: "proc", proc: cursorA)
+    #expect(cursorID.hasPrefix("proc-app-") && !cursorID.contains("/"))
+    #expect(MacMonitorPresenter.stableProcessRowID(prefix: "proc", proc: cursorB) == cursorID)
 
     // 2. Host v2.8.0 pageDocument emits mirror raw net trace, raw CPU/GPU/power scales, auto disk segments, composition, wash rows, and skyline raw CPU bars
     let page280 = MacMonitorPresenter.pageDocument(
@@ -1008,7 +1009,7 @@ func hostV280ChartsCompositionWashAndQuantization() throws {
 
     let procBlock = try #require(blocks280.first { ($0["id"] as? String) == "page-processes" })
     let firstProcRow = try #require((procBlock["rows"] as? [[String: Any]])?.first)
-    #expect(firstProcRow["id"] as? String == "proc-app-cursor")
+    #expect(firstProcRow["id"] as? String == cursorID)
     #expect((firstProcRow["visual"] as? [String: Any])?["form"] as? String == "wash")
 
     let localAIRow = try #require((blocks280[idxLocalAI]["rows"] as? [[String: Any]])?.first)

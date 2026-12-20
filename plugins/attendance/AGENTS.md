@@ -28,3 +28,16 @@
 
 - 打包回归 `scripts/lib/verify_runtime.py` 验证未知及缺失的操作标识返回 `-32602`。无效操作不能被当作打卡或日程已保存。
 - 近期考勤只给已结算的行使用绿色勾。未打卡和缺卡保持各自状态，避免将记录误读成已结算。
+
+- 回归 `stopSnapshotCannotPauseNewWifiPlans` 停用和卸载只能暂停用户确认的那组计划。确认过期、对象变化、已消费都拒绝，恢复插件不恢复自动执行。
+
+- 回归 `shortMonthKeepsIndependentKeystrokeAndShiftDenominatorsAcrossFill` 考勤合并月报与键盘。按日历月给出完成工时和活跃敲击日两个独立分母，补卡不改变敲击，暂停不丢历史。旧宿主仍按其能力给出原有布局。
+- 回归 `recordedFactsDoNotLeakFromTomorrowIntoAnEarlierReport` 首末卡、亮屏与键盘计数均不得带入未来日期。
+- 回归 `adjacentShiftsNeverDoubleCountAcrossEditFillOrUndo` 相邻日期首末卡、单卡、补卡和撤销共享冲突校验。手动填写的次日按自然时刻允许 08:45，05:00 截止只限制快捷打卡。
+- 回归 `previouslyObservedDaysSurviveChangesOfOfficeScopeAcrossRestart` 公司网络按完整名称匹配。更换或解锁不改写历史日期的可补资格。旧名单绑定的断开计划先暂停，空名单不能放宽为任意网络。
+- 回归 `wifiConflictUsesActualWeekdaysNetworksRestoresAndWrapAround` 保存、恢复和撤销按实际周历检查配置，恢复计划跨周需保留原断开日。仅断开限定网络，开启不要求网络仍连接。
+
+- 回归 `menuOpensCurrentWorkMonthWithoutChangingWifi` 只有从菜单显式打开才回到当月考勤，普通刷新保留 Wi-Fi 页。
+
+- 回归 `reloadRestoresOnlyMeasuredHoursAndPreservesTheRealPeak` 只保留当前自然日已测到的分时次数。重启不改峰值，分时数无法解释日合计时不标峰值。停计后保留月历与月累计、日均。
+- 日志探针等唯一测试事件进入公开日志后再冻结查询上界，精确时间、内容与不完整读取校验仍只执行一次。

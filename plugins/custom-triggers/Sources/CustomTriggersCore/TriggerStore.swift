@@ -629,6 +629,17 @@ public final class TriggerStore: @unchecked Sendable {
         config.lastTickAt = now
     }
 
+    private func conflicts(_ task: CustomScriptTrigger, enabling: Bool) -> Bool {
+        config.scripts.contains { other in
+            guard other.id != task.id, other.targetKind == task.targetKind, other.scriptPath == task.scriptPath,
+                  other.commandOrURL == task.commandOrURL, other.arguments == task.arguments else { return false }
+            let a = task.schedule, b = other.schedule
+            if a.kind == .manual || b.kind == .manual { return a.kind == b.kind }
+            guard enabling, b.isArmed, !config.globalPaused else { return false }
+            return a.overlaps(b,calendar:calendar)
+        }
+    }
+
     func saveTask(id:String?, path:String?, frequency:String, time:String, now:Date, locale l:TriggerLocale) -> String? {
         let i = id.flatMap { key in config.scripts.firstIndex { $0.id == key } }
         let previous = i.map { config.scripts[$0] }
@@ -664,10 +675,8 @@ public final class TriggerStore: @unchecked Sendable {
             }
             item.schedule = previous.schedule
         }
-        if config.scripts.contains(where:{ $0.id != id && $0.targetKind == item.targetKind && $0.scriptPath == item.scriptPath
-            && $0.commandOrURL == item.commandOrURL && $0.schedule.kind == item.schedule.kind
-            && $0.schedule.timeMinutes == item.schedule.timeMinutes && $0.arguments == item.arguments }) {
-            return l.t("已有相同的触发任务。","That trigger already exists.")
+        if conflicts(item, enabling: item.schedule.isArmed) {
+            return l.t("此操作已有相同或重叠的触发时间。","This action already has a matching or overlapping schedule.")
         }
         item.updatedAt = now
         let saved = writeChange { config in
@@ -689,7 +698,12 @@ public final class TriggerStore: @unchecked Sendable {
 
     func restoreTask(_ removal:(CustomScriptTrigger, Int), now:Date) -> Bool {
         var (entry,index) = removal
-        guard !config.scripts.contains(where:{ $0.id == entry.id }), config.scripts.count < Self.maxScripts else { return false }
+        // Undo restores the entry, not an opportunity to backfill a missed one-shot run.
+        if entry.schedule.kind == .once, (entry.schedule.onceAt ?? .distantPast) <= now {
+            entry.schedule.enabled = false
+        }
+        guard !config.scripts.contains(where:{ $0.id == entry.id }), config.scripts.count < Self.maxScripts,
+              !conflicts(entry, enabling: entry.schedule.isArmed && !config.globalPaused) else { return false }
         entry.schedule.updatedAt = now
         if entry.schedule.kind == .interval { entry.schedule.lastScheduledAt = now }
         return writeChange { $0.scripts.insert(entry,at:min(index,$0.scripts.count)) }
@@ -701,6 +715,7 @@ public final class TriggerStore: @unchecked Sendable {
               config.scripts[i].schedule.kind != .manual else { return false }
         var item = config.scripts[i]
         if (item.schedule.enabled && !config.globalPaused) == enabled { return true }
+        if enabled && conflicts(item, enabling:true) { return false }
         if enabled, item.schedule.kind == .once, (item.schedule.onceAt ?? .distantPast) <= now { return false }
         // Retain fired slots so toggling cannot re-run the current slot.
         item.schedule.enabled = enabled
@@ -940,5 +955,46 @@ public final class TriggerStore: @unchecked Sendable {
 
     private func generateShortID() -> String {
         String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())
+    }
+}
+
+private extension TriggerSchedule {
+    var weekdaysForClock: Set<Int>? {
+        switch kind {
+        case .daily: Set(1...7)
+        case .workdays: Set(1...5)
+        case .weekly: Set(weekdays)
+        default: nil
+        }
+    }
+
+    func overlaps(_ other: TriggerSchedule, calendar: Calendar) -> Bool {
+        if let days = weekdaysForClock, let repeatDays = other.weekdaysForClock {
+            return timeMinutes == other.timeMinutes && !days.isDisjoint(with:repeatDays)
+        }
+        if kind == .once {
+            guard let at = onceAt else { return false }
+            if other.kind == .once, let second = other.onceAt { return calendar.isDate(at,equalTo:second,toGranularity:.minute) }
+            guard other.timeMinutes == calendar.component(.hour,from:at)*60 + calendar.component(.minute,from:at) else { return false }
+            if let days = other.weekdaysForClock {
+                return days.contains((calendar.component(.weekday,from:at)+5)%7+1)
+            }
+            if other.kind == .monthly {
+                let day = calendar.component(.day,from:at)
+                return other.monthDays.contains(day) || other.monthDays.contains(-1) && calendar.range(of:.day,in:.month,for:at)?.last == day
+            }
+            return false
+        }
+        if other.kind == .once { return other.overlaps(self, calendar:calendar) }
+        if kind == .monthly || other.kind == .monthly {
+            guard timeMinutes == other.timeMinutes else { return false }
+            if kind != other.kind { return weekdaysForClock != nil || other.weekdaysForClock != nil }
+            func dates(_ days:[Int]) -> Set<Int> {
+                days.contains(-1) ? Set(days).union(28...31) : Set(days)
+            }
+            return !dates(monthDays).isDisjoint(with:dates(other.monthDays))
+        }
+        guard kind == other.kind else { return false }
+        return intervalMinutes == other.intervalMinutes && cronExpression == other.cronExpression && watchPath == other.watchPath
     }
 }

@@ -170,6 +170,8 @@
 
 提供自动执行的插件可在清单和握手声明 `plugin.removalProtection`。用户点击卸载后，支持 `host.removalProtection` 的宿主对运行中的此类插件发送 `plugin.removal.status`（无参数），返回 JSON 布尔值表示当前是否有启用的自动计划。查询不得改写任何配置。若为真，宿主先询问用户，取消时不执行任何变更。确认后发送 `plugin.removal.pause`（无参数），插件先持久化暂停，再返回 `true`。处理失败、返回值无效或超时都保留安装，禁止把失败计作卸载成功。手动执行、恢复安装或重新启动均不得重新激活被暂停的计划。旧插件继续原有生命周期。
 
+3.6 对停用与卸载共用这一约束。握手含 `host.removalProtection.snapshot` 时，插件也可以返回 `{"count":1,"running":false,"revision":"本次标识"}`。count 只计生效中的计划。running 为真时保留插件并等待操作结束后重试。需暂停时，宿主只在用户确认后将本次 revision 传给 `plugin.removal.pause`。插件在同一临界区内比对生效中的计划、运行状态和修订号，单次消费标识，不一致返回 false。标识不得包含用户数据。老插件返回布尔值时不推断数量。停用后保留记录，重新启用或撤销卸载不恢复已暂停的自动化。
+
 ## 3. 声明式 UI Block 与菜单栏载荷契约（向后兼容，逐块容错解码）
 
 `PluginPageDocument.blocks`（上限 24 块）与 `PluginPopoverDocument.blocks`（上限 8 块）均采用逐元素容错解码（未知 `type` 自动跳过，不影响同页其他合法块）。
@@ -473,3 +475,67 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 - [ ] 文案已精简：无重复选项含义的副标题、无营销长句、无重复信息徽章。
 - [ ] 已逐项核对 [plugin-visual-spec.md](./plugin-visual-spec.md)（主窗及菜单栏视觉规范）：单卡有色语义 ≤ 2 种、每页 `primary` 按钮 ≤ 1 个、纯数值卡自动居中不填伪造进度、`optionsSchema` 遵循零配置优先（≤ 2 项，无刷新秒数或重复默认项）。
 - [ ] 零明文凭据落盘，权限描述精准克制，停用/退出可立即退出整个进程组。
+
+## 3.6 三列读数排序
+
+`ui.instrument.month`（3.6.0）支持 `month`。周日开头，每行 7 项，1–6 行，空日期用独立 ID 和空标题占位。`title` 为完整日期，`badge` 是当日数字，`value`、`subtitle` 为主读数和起止，`detail` 为当日辅助读数，`selected` 标记今天，`progress` 仅映射已结算结果。点击或按回车直接调用 `action`，方向键按日或周移动。`summary` 最多 5 个只读标题和数字，`actions` 最多 3 项。`calendar` 带 5 项 `columnTitles` 时为可直接编辑的双行格，标题为各档标尺，保留旧单行格兼容。`readings` 可通过面板动作的 `enabled=false` 暂时禁用操作，插件仍须再次校验。
+
+`ui.form.review`（3.6.0）表单可声明 `reviewTitle`。首次需要确认的动作只在用户提交后由宿主列出当前填写的非敏感值和选中项名称，取消回到原草稿。限 1–6 个普通文本、多行文本或选项字段，不接受敏感字段、自动提交和替代动作。此交互本身不授予系统权限。
+
+`ui.instrument.sortColumns` 仅配合 `ui.instrument.threeColumns`。`rows` 的 `columnTitles` 为三项时，可用 `columnActions` 依次为后两列给出两个标题与列名相同、ID 不同的直接动作。当前降序列的样式为 `primary`，另一列为 `quiet`。没有表单、文件选择或跳窗，不与 `choices` 或面板 `actions` 混用。点击直接指定列，重复点选不反转。宿主依返回文档绘制箭头和读屏选中态。未声明时只发静态表头。四列与旧文档保持原状。
+
+## 3.6 媒体工作区和本机图像处理
+
+`manifest.media` 只用于 `minHostVersion` 至少 3.6.0 的独立、按需原生可执行插件。`media.actions` 声明动作，`tools` 和 `toolbar` 控制原生画布和预览。旧宿主按最低版本拒绝安装，现有插件的服务方法、帧大小与标准输入输出不变。一个最小示例是以下清单片段，仍需提供完整的双语清单、入口与槽位。
+
+```json
+{
+  "minHostVersion":"3.6.0",
+  "runtime":{"kind":"executable","entry":"bin/capture","lifecycle":"on-demand"},
+  "capabilities":["ui.page","ui.popover"],
+  "permissions":[
+    {"kind":"ui.media","reason":"显示当前图片"},
+    {"kind":"system.screenCapture","reason":"框选后获取当前选区"},
+    {"kind":"clipboard.write","reason":"点击后复制当前图片"}
+  ],
+  "media":{
+    "actions":[{"id":"area","title":"区域截图","titleEn":"Capture area","symbol":"viewfinder"}],
+    "tools":["move","mask","crop"],
+    "toolbar":["copy","edit","save"]
+  }
+}
+```
+
+| 握手能力 | 清单权限与约束 |
+|---|---|
+| `host.hotkeys` | `system.hotkeys`，按插件和动作保存用户选定组合。保留键、已占用和新注册失败都保留旧键。关闭、停用、卸载、退出时注销。 |
+| `host.screenCapture` | `system.screenCapture`。基座的可见按钮或已绑定热键发起一次选择。窗口、单屏和区域在用户确定后才采集。 |
+| `host.screenSequence` | 额外声明 `system.screenSequence`。固定区域由用户手动滚动，帧间隔至少 260 ms，会话最长 120 秒，有可见停止入口。 |
+| `host.screenRecording` | 额外声明 `system.screenRecording`。`system.audio`、`system.microphone` 分别控制系统声音和麦克风，二者每次缺省关闭。单次会话最长一小时，暂停时停止采集。 |
+| `host.assets.v1` | `media.process`。基座持有图像，只有本次选定的处理器收到本次操作所需的像素。录屏视频不传给插件。 |
+| `host.clipboard` | `clipboard.read` 和 `clipboard.write` 分开。只在用户明确导入时读取。复制图片写入 PNG，满足预算时同时提供 TIFF。复制文件或绝对路径才建立私有临时文件。插件休眠仍可使用，停用、卸载和退出后回收。用户另存的文件不属于临时文件。 |
+| `host.content.open` | `content.share`。接收端在清单顶层声明 `acceptsContent`。`text` 要求可编辑查询草稿，`image` 要求宿主管理的媒体视图。目标由用户选择，交接前复查启用状态，接收端获得副本，不能按来源路径回读。|
+
+`host.permissions.status` 分开报告清单内的系统授权状态和用户复用许可。首次捕获前不探测屏幕，状态为 `notDetermined`。实际采集仍需本次操作和实时系统许可。普通 `host.permissions.request` 不能请求捕获和麦克风，即使来自通用 `page.action` 也返回 -32004。未声明权限按 -32003 拒绝，已关闭复用按 -32006 拒绝。系统拒绝只影响该动作。取消、忙碌、过期、来源丢失在原生交互内结束，绝不转为其他捕获方式。未提供任意后台调用的捕获、热键注入、键盘监听、剪贴板读写或跨插件 RPC。
+
+### 二进制帧
+
+`plugin.handshake` 和 `page.render` / `popover.render` 仍走原协议。声明处理器的插件另获一个由宿主继承给该子进程的匿名双向描述符 `AIBRO_ASSET_FD`。无监听端口或共享目录。禁止继承给后代。宿主发起，每次只允许一帧在途，双方使用两个大端 UInt32（元数据字节、图像字节），接 UTF-8 JSON 和可选 PNG。元数据最多 1 MiB，图像最多 96 MiB。控制面 JSON-RPC 单帧上限仍是 4 MiB。不得把图片、识别文字、剪贴板内容写入普通日志或自动发送。
+
+- 请求含 `id` 和 `session` 两个 UUID、`operation`、`source`、`scale` 和 Unix 秒 `capturedAt`。`read` 只处理一图。`begin` / `append` 处理固定区域首帧和后续帧。`finish` 取扁平长图，`cancel` 回收。无逐帧 JSON-RPC 消息。
+- 回复需原样返回两个标识。`status` 取 `ok / same / gap / limit / empty / failed / expired`，可附 `width / height / frames`、`text / table / formula / codes` 和最多 512 个以左上角为原点的归一化 `sensitive` 矩形（x、y、width、height）。只有 `finish` 可附二进制结果。畸形帧、超时、请求错配和中断关闭通道。迟到结果不得覆盖当前图或剪贴板。
+- 点击或热键是一次性的用户意图，不能被安装、后台刷新、插件回调、失败重试或普通 payload 伪造。识字、编辑、另存为、送到其他插件各自核对对象。停止捕获和取消录制不依赖插件响应。
+
+
+
+### 从弹层打开主窗（3.6）
+
+宿主广告 `ui.page.fromPopover` 时，`popover.render` 可返回 `alignPageOnOpen: true`。仅在用户从该弹层显式打开同一插件且通过导航检查后，宿主发一次 `page.render` 并带 `params.fromPopover: true`。插件据此取弹层对应的只读范围，如全部任务或今日用量。此标志不代表刷新数据、提交表单、授权、运行操作或访问剪贴板。旧宿主、普通导航、被动预热、定时刷新均可缺省。显式打开优先于较早的读写结果，用户随后做的新选择继续优先。
+
+### 临时页面
+
+当基座声明 `ui.page.transient`，主窗的 `PluginPageDocument.transientSession` 可带 32 个十六进制字符的随机标识，只关联本次页面，不放地址、路径、凭据或用户标识。用户切换侧栏或关闭主窗时立即丢弃文档，基座仅给仍在运行的同一插件发无 id 的 `page.dismiss` 通知，参数 `{"session":"…"}`。即使该插件的菜单栏仍在展示也要清理，异步返回的已离页文档不能复活候选。插件只释放匹配的一轮，仍须实现主动返回、到期与退出回收。没有临时标识的常驻页面不产生新事件。
+
+带 `ui.page.transient` 的宿主还支持由弹层 `openInWindow: true` 配合普通 `form` 打开同一插件的主窗表单。只在用户明确点击、同一运行版本和主窗能接纳编辑时执行。原按钮不提交，保存才走主窗 `page.action`，不允许混用文件选择或破坏性按钮。`ui.metric.periodDetails` 的可用字段和约束见视觉规范。
+
+`ui.form.fileNotice`（3.6.0）允许表单字段附加 `fileNotices`，按前方唯一且常显的 `file` 字段的最后一个扩展名更新说明。只读文件名，不访问文件。最多 24 个小写字母数字后缀，每个 1–16 字符，文案 1–160 字符。未选择、无匹配和旧宿主使用必填的 `notice`。无输入的确认框默认聚焦取消，回车不会提交。

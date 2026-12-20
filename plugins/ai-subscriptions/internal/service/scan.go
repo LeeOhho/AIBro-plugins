@@ -23,6 +23,7 @@ type LocalAPIScanner interface {
 }
 
 type scanKeyCandidate struct {
+	Issue          string
 	KeyID          string
 	RawKey         string // strictly in-memory only; never written to UI, logs, or host.storage
 	MaskedHint     string
@@ -410,9 +411,13 @@ func (e *Engine) collectLocalAPIs(ctx context.Context, perKey bool) {
 	e.banner = nil
 	sess.expiryTimer = time.AfterFunc(scanSessionTTL, func() {
 		e.mu.Lock()
-		defer e.mu.Unlock()
-		if e.scanSession == sess {
+		expired := e.scanSession == sess
+		if expired {
 			e.clearScanSessionLocked()
+		}
+		e.mu.Unlock()
+		if expired {
+			e.invalidateUI("page", false)
 		}
 	})
 	e.scanSession = sess

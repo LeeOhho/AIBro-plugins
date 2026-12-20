@@ -168,6 +168,10 @@ private actor LocalUsageCoordinator {
     private var activeWindow: UsageDashboardWindow = .hours24
     private var selectedDay: Date?
     private var usesProbe: Bool { hostCapabilities.contains("ui.linkedProbe") }
+    private var localTime: Bool { usesProbe && resolvedHostCapabilities().supportsCivilTime }
+    private var menuWindow: UsageDashboardWindow { localTime ? .hours24 : activeWindow }
+    private var lastFirstDay: Date?
+    private var scopeRevision = 0
     private var focusedTool: UsageSource?
     private var modelsExpanded = false
     private var toolsExpanded = false
@@ -312,7 +316,8 @@ private actor LocalUsageCoordinator {
             return false
         }
         if window == .hours24 {
-            return now.timeIntervalSince(entry.cachedAt) < rolling24hCacheTTL
+            return now >= entry.cachedAt && now.timeIntervalSince(entry.cachedAt) < rolling24hCacheTTL
+                && Calendar.current.isDate(now, equalTo: entry.cachedAt, toGranularity: .hour)
         }
         return true
     }
@@ -335,7 +340,7 @@ private actor LocalUsageCoordinator {
         }
         // Both workspaces use one civil-day boundary. A menu bar reading never changes the selected day.
         let timeline = usesProbe
-        let probeDay = timeline ? (window == .hours24 ? selectedDay ?? today : today)
+        let probeDay = timeline ? (window == .hours24 && !(menu && localTime) ? selectedDay ?? today : today)
             : (menu && window == .hours24 ? today : nil)
         let key = SummaryCacheKey(window: window, source: source, includeProjects: includeProjects, probeDay: probeDay)
         let todayKey = Self.localDayKey(for: now)
@@ -517,14 +522,24 @@ private actor LocalUsageCoordinator {
         }
     }
 
+    private func menuReading(_ summary: UsageDashboardSummary) -> [String: Any] {
+        var payload = UsageDeclarativePresenter.menuBarPayload(summary: summary, options: options,
+                                                              locale: locale, scanState: scanState)
+        if localTime {
+            let amount = summary.totalTokens.total
+            payload["sidebarText"] = summary.hasRecord ? UsageDeclarativePresenter.ledgerAmount(amount) : ""
+            payload["sidebarAttention"] = false
+            if summary.hasRecord {
+                let label = locale.hasPrefix("en") ? "Today" : "今天"
+                payload["tooltip"] = "\(label) \(UsageDeclarativePresenter.formatInteger(amount)) tokens"
+            }
+        }
+        return payload
+    }
+
     private func pushMenuBarIfChanged(summary: UsageDashboardSummary, force: Bool = false) {
-        guard !isShuttingDown, !Task.isCancelled, reads.canPublish(summary, window: activeWindow) else { return }
-        let payload = UsageDeclarativePresenter.menuBarPayload(
-            summary: summary,
-            options: options,
-            locale: locale,
-            scanState: scanState
-        )
+        guard !isShuttingDown, !Task.isCancelled, reads.canPublish(summary, window: menuWindow) else { return }
+        let payload = menuReading(summary)
         let signature = UsageDeclarativePresenter.menuBarSignature(for: payload)
         if force || signature != lastMenuBarSignature {
             writer.writeNotification(method: "host.menubar.push", params: payload)
@@ -556,7 +571,7 @@ private actor LocalUsageCoordinator {
 
     private func pushCurrentState(target: String = "all", forceMenuBar: Bool = false) async {
         guard !isShuttingDown, let owner = try? await ensureMonitor(dataDirectory: nil) else { return }
-        if let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil) {
+        if let summary = try? await cachedSummary(monitor: owner, window: menuWindow, source: nil) {
             pushMenuBarAndInvalidate(target: target, summary: summary, forceMenuBar: forceMenuBar)
         }
     }
@@ -638,7 +653,7 @@ private actor LocalUsageCoordinator {
         }
 
         guard !isShuttingDown, let owner = try? await ensureMonitor(dataDirectory: nil) else { return }
-        let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil)
+        let summary = try? await cachedSummary(monitor: owner, window: menuWindow, source: nil)
         let checkedAt = summary?.lastCheckedAt
         let isFresh = checkedAt.map { Date.now.timeIntervalSince($0) < 90 } ?? false
         let hasPending = summary?.sources.contains(where: { $0.enabled && $0.pending == true }) ?? false
@@ -666,7 +681,7 @@ private actor LocalUsageCoordinator {
         defer { isRefreshing = false }
         completedLockTask?.cancel()
         completedLockTask = nil
-        let beforeSummary = try? await cachedSummary(monitor: monitor, window: activeWindow, source: nil)
+        let beforeSummary = try? await cachedSummary(monitor: monitor, window: menuWindow, source: nil)
         let beforeTokens = beforeSummary?.totalTokens.total ?? 0
         let totalSources = max(1, beforeSummary?.sources.filter(\.enabled).count ?? UsageSource.allCases.count)
 
@@ -701,14 +716,14 @@ private actor LocalUsageCoordinator {
                 completedSources: completed,
                 totalSources: totalSources
             )
-            if let interim = try? await cachedSummary(monitor: monitor, window: activeWindow, source: nil, bypassCache: true) {
+            if let interim = try? await cachedSummary(monitor: monitor, window: menuWindow, source: nil, bypassCache: true) {
                 // Respect Host v2.7.1 180ms invalidate coalescing while keeping progress responsive.
                 pushMenuBarAndInvalidate(target: "all", summary: interim, minInvalidateInterval: 0.22)
             }
         }
 
         invalidateSummaryCache()
-        let afterSummary = try await cachedSummary(monitor: monitor, window: activeWindow, source: nil, bypassCache: true)
+        let afterSummary = try await cachedSummary(monitor: monitor, window: menuWindow, source: nil, bypassCache: true)
         let added = beforeSummary?.window == afterSummary.window
             ? max(0, afterSummary.totalTokens.total - beforeTokens) : 0
         let verifiedCount = max(1, (latestSnap?.sources ?? afterSummary.sources).filter(\.enabled).count)
@@ -764,7 +779,7 @@ private actor LocalUsageCoordinator {
         }
         let nowPending = !(latestSnap?.pendingSources.isEmpty ?? true)
         hadPendingSources = nowPending
-        if let summary = try? await cachedSummary(monitor: owner, window: activeWindow, source: nil, bypassCache: true) {
+        if let summary = try? await cachedSummary(monitor: owner, window: menuWindow, source: nil, bypassCache: true) {
             let revChanged = summary.dataRevision != lastPushedRevision
             let drainedPending = wasPending && !nowPending
             if !hasPushedInitial || revChanged || drainedPending {
@@ -890,14 +905,9 @@ private actor LocalUsageCoordinator {
 
             case "menubar.render":
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let summary = try await cachedSummary(monitor: owner, window: activeWindow, source: nil)
-                guard reads.canPublish(summary, window: activeWindow) else { throw CancellationError() }
-                let payload = UsageDeclarativePresenter.menuBarPayload(
-                    summary: summary,
-                    options: options,
-                    locale: locale,
-                    scanState: scanState
-                )
+                let summary = try await cachedSummary(monitor: owner, window: menuWindow, source: nil)
+                guard reads.canPublish(summary, window: menuWindow) else { throw CancellationError() }
+                let payload = menuReading(summary)
                 lastMenuBarSignature = UsageDeclarativePresenter.menuBarSignature(for: payload)
                 lastPushedRevision = summary.dataRevision
                 hasPushedInitial = true
@@ -906,7 +916,7 @@ private actor LocalUsageCoordinator {
             case "popover.render":
                 lastUserInteractionAt = .now
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let summary = try await cachedSummary(monitor: owner, window: activeWindow, source: nil)
+                let summary = try await cachedSummary(monitor: owner, window: menuWindow, source: nil)
                 let caps = resolvedHostCapabilities()
                 let doc = UsageDeclarativePresenter.popoverDocument(
                     summary: summary,
@@ -923,6 +933,12 @@ private actor LocalUsageCoordinator {
             case "page.render":
                 lastUserInteractionAt = .now
                 let owner = try await ensureMonitor(dataDirectory: nil)
+                if localTime && params["fromPopover"] as? Bool == true {
+                    scopeRevision &+= 1
+                    activeWindow = .hours24
+                    selectedDay = nil
+                    persistPreferences()
+                }
                 let forceRefresh = (params["forceRefresh"] as? Bool) == true
                 if forceRefresh {
                     try await runManualRefresh(monitor: owner, returningPageDocument: true)
@@ -1026,7 +1042,7 @@ private actor LocalUsageCoordinator {
 
     private func pushInitialMenuBarIfUnrendered(monitor: UsageMonitor) async {
         guard !isShuttingDown, !hasPushedInitial else { return }
-        if let summary = try? await cachedSummary(monitor: monitor, window: activeWindow, source: nil) {
+        if let summary = try? await cachedSummary(monitor: monitor, window: menuWindow, source: nil) {
             pushMenuBarIfChanged(summary: summary, force: true)
         }
     }
@@ -1037,9 +1053,13 @@ private actor LocalUsageCoordinator {
     ) async throws -> [String: Any]? {
         var windowChanged = false
         var popoverStateChanged = false
+        if localTime && !actionID.hasPrefix("date.") && !actionID.hasPrefix("window.") && actionID != "probe.day" {
+            return nil
+        }
         switch actionID {
         case let id where id.hasPrefix("date.") && hostCapabilities.contains("ui.linkedProbe"):
             guard let day = UsageDashboardSummary.selectedDay(actionID: id) else { return nil }
+            if localTime, let lastFirstDay, day < lastFirstDay { return nil }
             selectedDay = Calendar.current.isDateInToday(day) ? nil : day
             activeWindow = .hours24
             invalidateSummaryCache()
@@ -1047,7 +1067,7 @@ private actor LocalUsageCoordinator {
         case "probe.day" where hostCapabilities.contains("ui.linkedProbe"),
              "window.24h", "window.7d", "window.30d", "window.90d", "window.all",
              "menu.today", "menu.7d", "menu.30d", "menu.90d", "menu.all":
-            if actionID == "probe.day" || actionID == "menu.today" {
+            if localTime || actionID == "probe.day" || actionID == "menu.today" {
                 selectedDay = nil
             }
             if actionID.hasPrefix("menu.") {
@@ -1086,8 +1106,9 @@ private actor LocalUsageCoordinator {
             return nil
         }
 
-        if windowChanged {
-            let popSummary = try await cachedSummary(monitor: monitor, window: activeWindow, source: nil)
+        if windowChanged { scopeRevision &+= 1 }
+        if windowChanged && !localTime {
+            let popSummary = try await cachedSummary(monitor: monitor, window: menuWindow, source: nil)
             // Host v2.7.3+ automatically increments `popoverRevisions` on `page.action` return;
             // skip emitting a redundant `host.ui.invalidate("popover")` that caused a second 180ms-delayed render.
             if UsageDeclarativePresenter.hostAutoRefreshesPopoverAfterAction(hostVersion: hostVersion) {
@@ -1104,13 +1125,29 @@ private actor LocalUsageCoordinator {
 
     private func makePage(monitor: UsageMonitor) async throws -> [String: Any] {
         let timeline = usesProbe
-        let pageSummary = try await cachedSummary(
+        let requestedWindow = activeWindow
+        let requestedRevision = scopeRevision
+        var pageSummary = try await cachedSummary(
             monitor: monitor,
-            window: activeWindow,
+            window: requestedWindow,
             source: timeline ? nil : focusedTool,
             includeProjects: !timeline && distributionMode == .projects && activeWindow != .allTime,
             menu: false
         )
+        if localTime {
+            guard activeWindow == requestedWindow, scopeRevision == requestedRevision else {
+                throw CancellationError()
+            }
+            if !pageSummary.offersWindow {
+                activeWindow = .allTime
+                pageSummary = try await cachedSummary(monitor: monitor, window: .allTime, source: nil, menu: false)
+            } else if let selectedDay, let first = pageSummary.firstDay, selectedDay < first {
+                self.selectedDay = nil
+                pageSummary = try await cachedSummary(monitor: monitor, window: .hours24, source: nil, menu: false)
+            }
+            guard scopeRevision == requestedRevision else { throw CancellationError() }
+            lastFirstDay = pageSummary.firstDay
+        }
         let caps = resolvedHostCapabilities()
         let needsHeatmap = !timeline && (activeWindow == .days30 || activeWindow == .days90)
         let heatmapDays = needsHeatmap ? await cachedHeatmap(monitor: monitor, source: focusedTool) : []

@@ -519,7 +519,12 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 netRxHistory.append(netRxBytesPerSec)
                 netTxHistory.append(netTxBytesPerSec)
                 cpuHistory.append(cpuPercent)
-                gpuHistory.append(gpuPercent ?? 0)
+                if let gpuPercent, gpuPercent.isFinite {
+                    gpuHistory.append(gpuPercent)
+                } else {
+                    // A missing GPU reading breaks this series. Never draw it as a measured zero.
+                    gpuHistory = TelemetryRingBuffer(capacity: gpuHistory.capacity)
+                }
                 diskReadHistory.append(diskReadBytesPerSec)
                 diskWriteHistory.append(diskWriteBytesPerSec)
                 if let watts = systemPowerWatts, watts.isFinite, watts >= 0 {
@@ -565,6 +570,7 @@ public final class MacTelemetryCollector: @unchecked Sendable {
                 rawCPUPercent: rawCPU,
                 rawGPUPercent: rawGPU,
                 rawPowerWatts: rawWatts,
+                sampledAt: tsValues,
                 sampleSpanSeconds: spanSeconds
             )
         }

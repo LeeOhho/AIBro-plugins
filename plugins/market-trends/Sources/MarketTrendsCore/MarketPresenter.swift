@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.4.0"
+    public static let pluginVersion = "1.5.1"
 
     // MARK: - Menu Bar Payload
 
@@ -10,12 +10,12 @@ public enum MarketPresenter {
         state: PersistedMarketState,
         options: MarketOptions,
         locale: MarketLocale,
-        now: Date = .now, missed: Set<String> = []
+        now: Date = .now, missed: Set<String> = [], timeAxis: Bool = false
     ) -> [String: Any] {
         let pluginName = locale.t("投资趋势", "Market Trends")
         if state.visibleCharts.isEmpty {
             return ["pluginID":pluginID, "pluginName":pluginName,"symbol":"chart.line.uptrend.xyaxis",
-                    "compactText":"—","standardText":"—","detailedText":"—","tone":"neutral","tooltip":pluginName]
+                    "sidebarText":"","compactText":"—","standardText":"—","detailedText":"—","tone":"neutral","tooltip":pluginName]
         }
         let pinned = resolvePinnedInstrument(state: state, options: options)
         let target = state.visibleCharts.first { $0.id == pinned.id } ?? state.visibleCharts[0]
@@ -41,7 +41,7 @@ public enum MarketPresenter {
             tone = "neutral"
         }
 
-        let tooltip = buildTooltip(state: state, locale: locale, missed: missed)
+        let tooltip = buildTooltip(state: state, locale: locale, missed: missed, timeAxis: timeAxis)
         let failed = missed.contains(target.id)
         let cached = quote != nil ? locale.t("缓存", "Cached") : locale.t("暂无报价", "No quote")
 
@@ -49,6 +49,7 @@ public enum MarketPresenter {
             "pluginID": pluginID,
             "pluginName": pluginName,
             "symbol": "chart.line.uptrend.xyaxis",
+            "sidebarText": "",
             "compactText": failed ? shortName + " " + cached : compact,
             "standardText": failed ? shortName + " " + cached : standard,
             "detailedText": failed ? shortName + " " + cached : detailed,
@@ -81,10 +82,16 @@ public enum MarketPresenter {
         return base
     }
 
+    private static func cachedDetail(_ quote: MarketQuote, locale: MarketLocale, stamp: DateFormatter) -> String {
+        let source = formatQuoteMonthDayTime(quote.quoteTimeText)
+        let time = source.flatMap { $0.contains("-") ? $0 : nil } ?? stamp.string(from:quote.fetchedAt)
+        return locale.t("缓存 ", "Cached ") + time
+    }
+
     private static func buildTooltip(
         state: PersistedMarketState,
         locale: MarketLocale,
-        missed: Set<String>
+        missed: Set<String>, timeAxis: Bool
     ) -> String {
         // Quotes can come from different sessions. Redrawing is never a new observation.
         let stamp = DateFormatter()
@@ -97,6 +104,10 @@ public enum MarketPresenter {
             }
             let price = formatPrice(q.price, market: inst.market, compact: false)
             let change = q.changePercent.map { " (\(formatPercent($0, compact: false)))" } ?? ""
+            if timeAxis && !missed.contains(inst.id) {
+                let time = formatQuoteMonthDayTime(q.quoteTimeText)
+                return "\(name) \(price)\(change)" + (time.map { " · " + $0 } ?? "")
+            }
             let time = missed.contains(inst.id)
                 ? locale.t("缓存", "Cached") + " · " + stamp.string(from: q.fetchedAt)
                 : formatQuoteMonthDayTime(q.quoteTimeText) ?? stamp.string(from: q.fetchedAt)
@@ -110,10 +121,10 @@ public enum MarketPresenter {
         state: PersistedMarketState,
         options: MarketOptions,
         locale: MarketLocale,
-        now: Date = .now, instruments: Bool = false, selected: String? = nil, missed: Set<String> = []
+        now: Date = .now, instruments: Bool = false, selected: String? = nil, missed: Set<String> = [], timeAxis: Bool = false
     ) -> [String: Any] {
         if instruments {
-            return chartDocument(state, options, locale, selected, compact: true, source: "", initial: [], now: now, missed:missed)
+            return chartDocument(state, options, locale, selected, compact: true, initial: [], missed:missed, timeAxis:timeAxis)
         }
         var blocks: [[String: Any]] = [
             rangeActionBar(selected: state.selectedRange, locale: locale, id: "market-popover-range"),
@@ -192,7 +203,7 @@ public enum MarketPresenter {
         banner: MarketStatusBanner?,
         locale: MarketLocale,
         lastSyncAt: Date?,
-        now: Date = .now, instruments: Bool = false, undoChart: (id: String, name: String)? = nil, selected: String? = nil, missed: Set<String> = []
+        now: Date = .now, instruments: Bool = false, undoChart: (id: String, name: String)? = nil, selected: String? = nil, missed: Set<String> = [], timeAxis: Bool = false
     ) -> [String: Any] {
         let subtitle: String
         let sourceText = localizedSourceLabel(sourceLabel, locale: locale)
@@ -227,8 +238,8 @@ public enum MarketPresenter {
         }
 
         if instruments {
-            return chartDocument(state, options, locale, selected, compact: false, source: sourceText,
-                                 initial: blocks, now: now, missed: missed, undo: undoChart)
+            return chartDocument(state, options, locale, selected, compact: false, initial: blocks,
+                                 missed: missed, timeAxis:timeAxis, undo: undoChart)
         }
 
         // Block 1: Sliding period selector (Intraday / 5D / 30D)
@@ -328,9 +339,10 @@ public enum MarketPresenter {
     private static func rangeActionBar(
         selected: MarketRange,
         locale: MarketLocale,
-        id: String
+        id: String,
+        ranges: [MarketRange] = MarketRange.allCases
     ) -> [String: Any] {
-        let items: [[String: Any]] = MarketRange.allCases.map { range in
+        let items: [[String: Any]] = ranges.map { range in
             [
                 "id": "set-range-\(range.rawValue)",
                 "title": range.title(locale: locale),
@@ -356,7 +368,7 @@ public enum MarketPresenter {
         let other = state.goldMode == .xau ? CoreInstruments.au9999 : CoreInstruments.xau
         let quote = state.cachedQuotes[active.id]
         let otherQuote = state.cachedQuotes[other.id]
-        let trend = state.cachedTrends[PersistedMarketState.trendKey(instrumentID: active.id, range: state.selectedRange)]
+        let trend = state.observations(active.id, state.selectedRange)
 
         let effectiveChange = effectiveChangePercent(range: state.selectedRange, quote: quote, trend: trend)
         let pctSuffix = effectiveChange.map { "  \(formatPercent($0, compact: false))" } ?? ""
@@ -452,7 +464,7 @@ public enum MarketPresenter {
         now: Date
     ) -> [String: Any] {
         let quote = state.cachedQuotes[instrument.id]
-        let trend = state.cachedTrends[PersistedMarketState.trendKey(instrumentID: instrument.id, range: state.selectedRange)]
+        let trend = state.observations(instrument.id, state.selectedRange)
         let effectiveChange = effectiveChangePercent(range: state.selectedRange, quote: quote, trend: trend)
 
         let value = quote.map { formatPrice($0.price, market: instrument.market, compact: false) } ?? "—"
@@ -884,9 +896,9 @@ public enum MarketPresenter {
 
 extension MarketPresenter {
     private static func chartDocument(_ state: PersistedMarketState, _ options: MarketOptions, _ loc: MarketLocale,
-                                      _ selected: String?, compact: Bool, source: String, initial: [[String: Any]],
-                                      now: Date, missed: Set<String>, undo: (id: String, name: String)? = nil) -> [String: Any] {
-        let range = state.selectedRange
+                                      _ selected: String?, compact: Bool, initial: [[String: Any]],
+                                      missed: Set<String>, timeAxis: Bool, undo: (id: String, name: String)? = nil) -> [String: Any] {
+        let range = timeAxis ? state.visibleRange : state.selectedRange
         let symbols = state.visibleCharts
         let selectedID = symbols.first(where: { $0.id == selected })?.id ?? symbols.first?.id
         let formatter = NumberFormatter()
@@ -902,11 +914,18 @@ extension MarketPresenter {
         stamp.dateFormat = "MM-dd HH:mm"
         let lines: [[String: Any]] = symbols.map { inst in
             let q = state.cachedQuotes[inst.id].flatMap { $0.price.isFinite && $0.price > 0 ? $0 : nil }
-            let trend = state.cachedTrends[PersistedMarketState.trendKey(instrumentID: inst.id, range: range)]
-            let change = range == .intraday ? q?.changePercent ?? trend?.periodChangePercent : trend?.periodChangePercent
-            let price = q?.price ?? trend?.prices.last(where: { $0.isFinite && $0 > 0 })
+            let trend = state.observations(inst.id, range)
+            let timeline = trend.flatMap { MarketTimeline($0, market: inst.market, limit:limit) }
+            // The headline shows a quote. Its change must end at that same price,
+            // even if the last observation on the chart is older or newer.
+            let change = q.flatMap { quote -> Double? in
+                if range == .intraday { return quote.changePercent }
+                guard let base = timeline?.base else { return nil }
+                let delta = (quote.price / base - 1) * 100
+                return delta.isFinite ? delta : nil
+            }
+            let price = q?.price
             let isCached = missed.contains(inst.id)
-            let delayed = MarketSchedule.sessionState(for:inst.market,at:now)
             let name = chartName(inst, loc)
             var item: [String: Any] = [
                 "id": inst.id, "title": name, "subtitle": inst.symbol,
@@ -917,54 +936,54 @@ extension MarketPresenter {
                     loc.t("该周期暂无曲线","No series for this period"),
                 "action": ["id": "inspect-series", "title": name, "payload": ["instrumentId": inst.id]] as [String: Any]
             ]
-            if !compact {
+            if !compact && (inst.id == selectedID || !timeAxis) {
                 item["actions"] = [["id":"chart-remove","title":loc.t("移出自选","Remove from watchlist"),
                                     "style":"quiet","systemImage":"star.fill","payload":["instrumentId":inst.id]] as [String:Any]]
             }
             if let q {
                 if isCached {
-                    item["detail"] = loc.t("缓存","Cached") + " · " + stamp.string(from:q.fetchedAt)
+                    item["detail"] = cachedDetail(q, locale:loc, stamp:stamp)
+                } else if timeAxis {
+                    item["detail"] = formatQuoteMonthDayTime(q.quoteTimeText)
                 } else {
-                    let time = formatQuoteMonthDayTime(q.quoteTimeText) ?? stamp.string(from:q.fetchedAt)
-                    item["detail"] = time
+                    item["detail"] = formatQuoteMonthDayTime(q.quoteTimeText) ?? stamp.string(from:q.fetchedAt)
                 }
-            } else if let trend, price != nil {
-                item["detail"] = loc.t("曲线末值","Last sample") + " · " + stamp.string(from:trend.fetchedAt)
             } else {
                 item["detail"] = loc.t("暂无报价","No quote")
             }
-            item["badge"] = price == nil ? nil : change.map { formatPercent($0, compact: false) }
-            guard let trend, !trend.prices.isEmpty else { return item }
-            let base = trend.referencePrice ?? trend.prices.first
-            let size = min(limit, trend.prices.count)
-            let labels = trend.sampleLabels
-            var points = [[String: Any]]()
-            for i in 0..<size {
-                // Keep actual observed pairs, including both endpoints. Do not synthesize ticks.
-                let k = i * (trend.prices.count-1) / max(1,size-1)
-                let price = trend.prices[k]
-                guard price.isFinite, price > 0, price < 1e24 else { continue }
-                var label = labels?.count == trend.prices.count ? labels?[k] ?? "" : ""
-                if label.isEmpty { label = "#\(k+1)" }
-                else if label.count == 4 && label.allSatisfy(\.isNumber) { label.insert(":", at: label.index(label.startIndex, offsetBy: 2)) }
-                else if range == .intraday && label.count >= 16 && label.contains(":") {
-                    label = String(label.dropFirst(11).prefix(5))
-                } else if label.count >= 10 && label.prefix(10).contains("-") {
-                    label = String(label.dropFirst(5).prefix(11))
-                }
-                let text = formatter.string(from: NSNumber(value: price)) ?? String(format: "%.2f", price)
-                var point: [String: Any] = ["label": String(label.prefix(20)), "amount": price, "text": inst.market.currencyPrefix+text]
-                if let base, base > 0 {
-                    let delta = (price/base-1)*100
-                    point["change"] = formatPercent(delta, compact: false)
-                    point["tone"] = semanticTone(changePercent: delta, convention: options.colorConvention)
-                }
-                points.append(point)
+            func reference(_ base: Double?) -> String? {
+                guard let base, base.isFinite, base > 0 else { return nil }
+                let tag = range == .intraday ? loc.t("昨收 ","Prev. ") : loc.t("期初 ","Start ")
+                return tag + (formatter.string(from: NSNumber(value:base)) ?? String(format:"%.2f",base))
             }
-            if !points.isEmpty && delayed == .closed && !isCached {
-                item["status"] = loc.t("非交易时段","Off hours")
+            if timeAxis {
+                switch inst.market {
+                case .goldCN: item["unit"] = loc.t("元/克","CNY/g")
+                case .goldGlobal: item["unit"] = loc.t("美元/盎司","USD/oz")
+                case .usIndex, .cnIndex, .hkIndex: item["unit"] = loc.t("点","pts")
+                default: break
+                }
+                if q != nil { item["reference"] = reference(range == .intraday ? q?.previousClose : timeline?.base) }
+                item["pointReference"] = reference(timeline?.base)
             }
-            item["points"] = points
+            item["badge"] = change.map { formatPercent($0, compact: false) }
+            guard let timeline else { return item }
+            item["points"] = timeline.points.map { sample -> [String:Any] in
+                let text = formatter.string(from:NSNumber(value:sample.amount)) ?? String(format:"%.2f",sample.amount)
+                var point: [String:Any] = ["label":sample.label, "amount":sample.amount,
+                                           "text":inst.market.currencyPrefix + text]
+                if timeAxis {
+                    point["position"] = sample.position
+                    point["axisLabel"] = sample.axis
+                    if sample.breakBefore { point["breakBefore"] = true }
+                }
+                if let base = timeline.base {
+                    let delta = (sample.amount/base-1)*100
+                    point["change"] = formatPercent(delta, compact:false)
+                    point["tone"] = semanticTone(changePercent:delta, convention:options.colorConvention)
+                }
+                return point
+            }
             return item
         }
         var panel: [String: Any] = ["layout": "series", "items": lines, "title": loc.t("自选行情","Watchlist")]
@@ -984,20 +1003,22 @@ extension MarketPresenter {
             }
             let field = ["key":"symbol","kind":"choice","label":add,"choices":choices] as [String:Any]
             let form = ["title":add,"submitOnChoice":true,"fields":[field]] as [String:Any]
-            let action = ["id":"chart-add","title":add,"style":symbols.isEmpty ? "primary":"quiet",
+            var action = ["id":"chart-add","title":add,"style":symbols.isEmpty ? "primary":"quiet",
                           "systemImage":"plus","form":form] as [String:Any]
+            if compact && timeAxis { action["openInWindow"] = true }
             if symbols.isEmpty {
                 blocks.append(["id":"chart-empty","type":"actions","items":[action]])
             } else { panel["actions"] = [action] }
         }
         if !symbols.isEmpty {
-            if compact {
-                blocks.append(rangeActionBar(selected: range, locale: loc, id: "market-popover-range"))
-            } else {
-                panel["choices"] = rangeActionBar(selected: range, locale: loc, id: "ranges")["items"]
+            let ranges = timeAxis ? state.availableRanges : MarketRange.allCases
+            if ranges.count > 1 {
+                let control = rangeActionBar(selected: range, locale: loc, id: "market-popover-range", ranges:ranges)
+                if compact { blocks.append(control) }
+                else { panel["choices"] = control["items"] }
             }
             let failures = symbols.filter { missed.contains($0.id) }
-            if !failures.isEmpty {
+            if !timeAxis && !failures.isEmpty {
                 let hasHistory = failures.contains { state.cachedQuotes[$0.id] != nil }
                 let message = hasHistory ? loc.t("行情未更新，显示上次行情。","Quotes delayed. Showing last available prices.")
                                          : loc.t("暂时无法获取行情","Quotes temporarily unavailable")

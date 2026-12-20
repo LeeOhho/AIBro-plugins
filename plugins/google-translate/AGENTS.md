@@ -9,3 +9,5 @@
 - 回归 `test_manifest_only` 保持 380pt 宽、367pt 有效内容区的弹层、零可执行文件、无额外权限。
 
 - 回归 `test_styles_reject_external_resources_and_invalid_structure` 打包前拒绝会加载外部资源的样式、空字节与错配括号，保留引号内的合法文本。
+- 回归 `test_result_can_be_selected_without_an_extra_source_or_clipboard_prompt` 两端共用原生输入区，网页只展示可选取的结果。识字交接只更新草稿，不读剪贴板，不发送。
+- 回归 `test_translation_result_selectors_and_two_directions` 选择区域限定在译文容器内。两个方向须与实际提交参数一致，换向不发出请求，替换未发送的草稿可撤销。

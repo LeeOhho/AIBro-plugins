@@ -16,7 +16,7 @@ const (
 	PluginID      = "com.aibro.plugin.ai-subscriptions"
 	PluginName    = "AI 订阅"
 	PluginNameEn  = "AI Subscriptions"
-	PluginVersion = "1.16.0"
+	PluginVersion = "1.17.1"
 )
 
 func tr(en bool, zh, enStr string) string {
@@ -33,6 +33,8 @@ func pluginTitle(en bool) string {
 // MARK: - AI Bro v1.2.2 Declarative UI & Menu Bar Wire Models
 
 type MenuBarPayload struct {
+	SidebarText            string   `json:"sidebarText"`
+	SidebarAttention       bool     `json:"sidebarAttention"`
 	PluginID               string   `json:"pluginID"`
 	PluginName             string   `json:"pluginName"`
 	Symbol                 string   `json:"symbol,omitempty"`
@@ -83,12 +85,13 @@ type UIFormSpec struct {
 }
 
 type UIAction struct {
-	ID          string      `json:"id"`
-	Title       string      `json:"title"`
-	SystemImage string      `json:"systemImage,omitempty"`
-	Style       string      `json:"style"` // primary | secondary | quiet | destructive
-	Payload     any         `json:"payload,omitempty"`
-	Form        *UIFormSpec `json:"form,omitempty"`
+	OpenInWindow bool        `json:"openInWindow,omitempty"`
+	ID           string      `json:"id"`
+	Title        string      `json:"title"`
+	SystemImage  string      `json:"systemImage,omitempty"`
+	Style        string      `json:"style"` // primary | secondary | quiet | destructive
+	Payload      any         `json:"payload,omitempty"`
+	Form         *UIFormSpec `json:"form,omitempty"`
 }
 
 type UIRingItem struct {
@@ -147,6 +150,8 @@ const (
 )
 
 type UIMetricItem struct {
+	Expanded           map[string]any `json:"expanded,omitempty"`
+	specialized        bool
 	Tabs               []UIAction   `json:"tabs,omitempty"`
 	Choices            []UIAction   `json:"choices,omitempty"`
 	Disclosure         *UIAction    `json:"disclosure,omitempty"`
@@ -220,12 +225,13 @@ type UIBlock struct {
 }
 
 type PageDocument struct {
-	FormError     string     `json:"formError,omitempty"`
-	Title         string     `json:"title"`
-	Subtitle      string     `json:"subtitle,omitempty"`
-	HeaderActions []UIAction `json:"headerActions"`
-	Blocks        []UIBlock  `json:"blocks"`
-	RefreshedAt   string     `json:"refreshedAt,omitempty"`
+	TransientSession string     `json:"transientSession,omitempty"`
+	FormError        string     `json:"formError,omitempty"`
+	Title            string     `json:"title"`
+	Subtitle         string     `json:"subtitle,omitempty"`
+	HeaderActions    []UIAction `json:"headerActions"`
+	Blocks           []UIBlock  `json:"blocks"`
+	RefreshedAt      string     `json:"refreshedAt,omitempty"`
 }
 
 type PopoverDocument struct {
@@ -637,14 +643,22 @@ func resolveProviderQuotaShared(p store.ProviderRecord, withQuota []store.Creden
 func liveProviderQuota(p store.ProviderRecord, en bool) ProviderAggregation {
 	cloned := false
 	for i, c := range p.Credentials {
-		if len(c.Quotas) == 0 || (c.QuotaError == "" && c.ConnectionState != "failed" && !c.QuotaNotEntitled && !c.QuotaUnsupported) {
+		if len(c.Quotas) == 0 {
+			continue
+		}
+		failed := c.QuotaError != "" || c.ConnectionState == "failed" || c.QuotaNotEntitled || c.QuotaUnsupported
+		if !failed && !slices.ContainsFunc(c.Quotas, legacyCounter) {
 			continue
 		}
 		if !cloned {
 			p.Credentials = slices.Clone(p.Credentials)
 			cloned = true
 		}
-		p.Credentials[i].Quotas = nil
+		if failed {
+			p.Credentials[i].Quotas = nil
+		} else {
+			p.Credentials[i].Quotas = slices.DeleteFunc(slices.Clone(c.Quotas), legacyCounter)
+		}
 	}
 	return AggregateProviderLocalized(p, en)
 }

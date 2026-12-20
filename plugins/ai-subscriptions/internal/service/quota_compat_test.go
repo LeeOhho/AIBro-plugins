@@ -59,7 +59,7 @@ func TestSubscriptionAPIToMenuAndPage(t *testing.T) {
 		name, base, path, body string
 		count                  int
 	}{
-		{"OpenKodo", "https://api.openkodo.dev/v1", "/api/plugin/usage", `{"credits_per_5h_micros":100,"cost_5h_micros":20,"credits_per_week_micros":100,"cost_7d_micros":40,"credits_included_micros":200,"credits_remaining_micros":150,"model_window":{"limit":100,"used":47,"reset_at":1798761600000}}`, 4},
+		{"OpenKodo", "https://api.openkodo.dev/v1", "/api/plugin/usage", `{"credits_per_5h_micros":100,"cost_5h_micros":20,"credits_per_week_micros":100,"cost_7d_micros":40,"credits_included_micros":200,"credits_remaining_micros":150,"model_window":{"limit":100,"used":47,"reset_at":1798761600000}}`, 3},
 		{"OpenCode Go", "https://opencode.ai/zen/go/v1", "/zen/go/v1/usage", `{"usage":{"rolling":{"percent":0,"status":"ok","resetsAt":"2026-12-18T06:00:00Z"},"weekly":{"percent":10,"status":"ok","resetsAt":"2026-12-21T00:00:00Z"},"monthly":{"percent":56,"status":"ok","resetsAt":"2027-01-07T01:00:00Z"}}}`, 3},
 		{"MiniMax", "https://api.minimax.cn/v1", "/v1/token_plan/remains", `{"model_remains":[{"model_name":"general","current_interval_status":3,"current_weekly_used_percent":"8%","current_weekly_total_percent":"100%","weekly_end_time":1798761600000}]}`, 1},
 		{"Sub2API", "https://relay.example/v1", "/v1/usage", `{"rate_limits":[{"window":"daily","remaining_percent":"82%","reset_at":1798761600000},{"window":"weekly","remaining_percent":"92%","reset_at":"2027-01-04T00:00:00Z"}]}`, 2},
@@ -94,7 +94,7 @@ func TestSubscriptionAPIToMenuAndPage(t *testing.T) {
 		if !decoded.GetReachable() || len(readings) != tc.count {
 			t.Fatalf("%s readings=%+v code=%s", tc.name, readings, decoded.GetQuotaErrorCode())
 		}
-		if tc.name == "OpenKodo" && (readings[3].Scope != "modelRequests" || readings[3].ResetAt == "" || *fractionFromQuota(readings) != 0.6) {
+		if tc.name == "OpenKodo" && (len(decoded.GetQuota()) != 4 || decoded.GetQuota()[3].GetScope() != "modelRequests" || decoded.GetQuota()[3].GetResetAt() == "" || readings[2].Window != "monthly" || readings[2].Amount != 75 || *fractionFromQuota(readings) != 0.6) {
 			t.Fatalf("bad model isolation: %+v", readings)
 		}
 		if tc.name == "OpenCode Go" && (readings[0].ResetAt != "" || readings[1].ResetAt != "2026-12-21T00:00:00Z") {
@@ -119,7 +119,7 @@ func TestSubscriptionAPIToMenuAndPage(t *testing.T) {
 				}
 			}
 			doc := string(mustJSON(t, page))
-			if len(cards) != 5 || cards[0].Rings[0].Value != "80%" || cards[0].Badge != "" || cards[1].Visual.DialStyle != "ring360" || len(facts) != 11 || !strings.Contains(doc, "¥14.71") || !strings.Contains(doc, "$12.84") || !strings.Contains(doc, tr(en, "模型次数", "Model req")) || cards[2].Detail != tr(en, "周", "7D")+" · "+formatResetClockLocalized("2026-12-21T00:00:00Z", en) {
+			if len(cards) != 5 || cards[0].Rings[0].Value != "80%" || cards[0].Badge != "" || cards[1].Visual.DialStyle != "arc270" || len(facts) != 10 || !strings.Contains(doc, "¥14.71") || !strings.Contains(doc, "$12.84") || strings.Contains(doc, tr(en, "模型次数", "Model req")) || cards[2].Detail != tr(en, "周", "7D")+" · "+formatResetClockLocalized("2026-12-21T00:00:00Z", en) {
 				t.Fatalf("wrong projection: %v", facts)
 			}
 			if mini && strings.Join(facts, ",") != strings.Join(before, ",") {
@@ -245,11 +245,11 @@ func TestFiveDialsAreGroupedByScope(t *testing.T) {
 		for _, mini := range []bool{false, true} {
 			page := tabHost.simpleServices(st, DefaultOptions(), renderActivity{}, "", nil, mini, en, now)
 			cards := subscriptionCards(page)
-			if len(cards) != 4 {
+			if len(cards) != 3 {
 				t.Fatalf("count %d", len(cards))
 			}
 			seen := map[string]bool{}
-			for i, want := range []int{2, 3, 3, 2} {
+			for i, want := range []int{2, 3, 3} {
 				c := cards[i]
 				if len(c.Rings) != want || seen[c.Label] || (c.Badge != "") != (i == 1) {
 					t.Fatalf("group %d: %+v", i, c)
@@ -261,7 +261,7 @@ func TestFiveDialsAreGroupedByScope(t *testing.T) {
 					t.Fatal("model separated from family")
 				}
 			}
-			if !strings.Contains(cards[1].Label, tr(en, "每周", "Weekly")) || cards[1].Rings[2].Value != "10%" || cards[3].Rings[1].Value != "53%" {
+			if !strings.Contains(cards[1].Label, tr(en, "每周", "Weekly")) || cards[1].Rings[2].Value != "10%" || cards[2].Rings[2].Value != "75%" || strings.Contains(string(mustJSON(t, page)), "53%") || strings.Contains(string(mustJSON(t, page)), "23%") {
 				t.Fatal("family scope or amount")
 			}
 			writeServiceFixture(t, "quota-groups"+tr(mini, "", "-mini")+tr(en, "", "-en"), page)

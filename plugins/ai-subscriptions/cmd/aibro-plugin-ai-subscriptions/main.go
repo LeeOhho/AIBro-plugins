@@ -246,6 +246,16 @@ func main() {
 				rpcClient.SendResponse(reqID, map[string]bool{"ok": true}, nil)
 			}
 
+		case "page.dismiss":
+			var notice struct {
+				Session string `json:"session"`
+			}
+			if reqID == "" && json.Unmarshal(msg.Params, &notice) == nil && len(notice.Session) == 32 {
+				// A reverse vault RPC can still be awaiting its reply on this input loop.
+				wg.Add(1)
+				go func() { defer wg.Done(); engine.DismissPage(notice.Session) }()
+			}
+
 		case "page.render":
 			if reqID == "" {
 				continue
@@ -256,6 +266,8 @@ func main() {
 				var rp pageRenderParams
 				if len(rawParams) > 0 && json.Unmarshal(rawParams, &rp) == nil && rp.ForceRefresh {
 					engine.RefreshAllQuickWait(ctx, 1000*time.Millisecond)
+				} else {
+					engine.RecheckExpiredReadings()
 				}
 				rpcClient.SendResponse(reqID, engine.RenderPage(), nil)
 			})
@@ -270,6 +282,8 @@ func main() {
 				var rp pageRenderParams
 				if len(rawParams) > 0 && json.Unmarshal(rawParams, &rp) == nil && rp.ForceRefresh {
 					engine.RefreshAllQuickWait(ctx, 1000*time.Millisecond)
+				} else {
+					engine.RecheckExpiredReadings()
 				}
 				rpcClient.SendResponse(reqID, engine.RenderPopover(), nil)
 			})
@@ -280,6 +294,7 @@ func main() {
 			}
 			runAsync(reqID, 6*time.Second, func(ctx context.Context) {
 				engine.EnsureLoaded(ctx)
+				engine.RecheckExpiredReadings()
 				rpcClient.SendResponse(reqID, engine.RenderMenuBar(), nil)
 			})
 

@@ -574,6 +574,7 @@ public struct HostUICapabilities: Sendable, Equatable {
     public let supportsMirrorTrace: Bool
     public let supportsInstruments: Bool
     public let supportsThreeColumns: Bool
+    public let supportsSortableColumns: Bool
     public let supportsActivityState: Bool
 
     public static let legacy = HostUICapabilities(
@@ -605,6 +606,7 @@ public struct HostUICapabilities: Sendable, Equatable {
         supportsMirrorTrace: Bool = false,
         supportsInstruments: Bool = false,
         supportsThreeColumns: Bool = false,
+        supportsSortableColumns: Bool = false,
         supportsActivityState: Bool = false
     ) {
         self.supportsBarsBlock = supportsBarsBlock
@@ -615,6 +617,7 @@ public struct HostUICapabilities: Sendable, Equatable {
         self.supportsMirrorTrace = supportsMirrorTrace
         self.supportsInstruments = supportsInstruments
         self.supportsThreeColumns = supportsThreeColumns
+        self.supportsSortableColumns = supportsThreeColumns && supportsSortableColumns
         self.supportsActivityState = supportsActivityState
     }
 
@@ -631,6 +634,7 @@ public struct HostUICapabilities: Sendable, Equatable {
             supportsMirrorTrace: caps.contains("ui.mirrorTrace"),
             supportsInstruments: caps.contains("ui.instrument"),
             supportsThreeColumns: caps.contains("ui.instrument.threeColumns"),
+            supportsSortableColumns: caps.contains("ui.instrument.sortColumns"),
             supportsActivityState: caps.contains("ui.activityState")
         )
     }
@@ -651,6 +655,7 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
     public let rawGPUPercent: [Double]
     public let rawPowerWatts: [Double]
     public let sampleSpanSeconds: TimeInterval
+    public let sampledAt: [TimeInterval]
 
     public static let empty = TelemetryHistorySnapshot(
         netRx: [],
@@ -675,6 +680,7 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
         rawCPUPercent: [Double] = [],
         rawGPUPercent: [Double] = [],
         rawPowerWatts: [Double] = [],
+        sampledAt: [TimeInterval] = [],
         sampleSpanSeconds: TimeInterval = 0
     ) {
         self.netRx = netRx
@@ -689,6 +695,7 @@ public struct TelemetryHistorySnapshot: Sendable, Equatable {
         self.rawCPUPercent = rawCPUPercent
         self.rawGPUPercent = rawGPUPercent
         self.rawPowerWatts = rawPowerWatts
+        self.sampledAt = sampledAt
         self.sampleSpanSeconds = max(0, sampleSpanSeconds)
     }
 }

@@ -129,6 +129,9 @@ func (e *Engine) displayStateSummaryLocked() store.State {
 }
 
 func (e *Engine) applyEndpointDisplayMask(st store.State, en bool) store.State {
+	if e.hostCapabilities["ui.metric.periodDetails"] {
+		scopeCurrentReadings(&st, e.now(), e.options)
+	}
 	for i := range st.Providers {
 		p := &st.Providers[i]
 		urlPolicy, urlBlocked := e.endpointPolicyForURL(p.BaseURL)
@@ -196,6 +199,9 @@ func (e *Engine) RenderPage() PageDocument {
 	if e.hostCapabilities["ui.metric.selection"] {
 		if caps.localImport && e.scanSession != nil && e.scanSession.perKey && e.now().Before(e.scanSession.ExpiresAt) {
 			page := localServicePicker(cloneScanSessionForRender(e.scanSession), bannerCopy, en)
+			if caps.transient {
+				page.TransientSession = e.scanSession.ID
+			}
 			e.mu.RUnlock()
 			return page
 		}
@@ -2817,6 +2823,10 @@ func renderLocalSubMenuBar(ls store.LocalSubSnapshot, en bool) MenuBarPayload {
 // ComputeBadge counts visible subscriptions/services needing attention for the sidebar badge.
 func (e *Engine) ComputeBadge() *BadgePayload {
 	e.mu.RLock()
+	if e.hostCapabilities["host.menubar.sidebar"] {
+		e.mu.RUnlock()
+		return nil // A window-specific warning belongs beside its own value.
+	}
 	st := e.displayStateSummaryLocked()
 	enableCodex := e.options.EnableCodex
 	opts := e.options

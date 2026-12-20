@@ -31,6 +31,10 @@ func localServicePicker(session *scanSession, banner *statusBanner, en bool) Pag
 			row := map[string]any{"id": k.KeyID, "title": title, "subtitle": hint, "systemImage": "key.horizontal",
 				"actions": []UIAction{{ID: "service.import", Title: tr(en, "导入", "Import"), Style: "secondary",
 					Payload: map[string]string{"candidateId": k.KeyID}}}}
+			if k.Issue != "" {
+				row["subtitle"] = hint + " · " + k.Issue
+				row["tone"] = "warning"
+			}
 			rows = append(rows, row)
 		}
 	}

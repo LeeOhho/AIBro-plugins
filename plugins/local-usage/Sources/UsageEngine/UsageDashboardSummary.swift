@@ -320,8 +320,7 @@ extension UsageDatabase {
         return buckets.count >= 2 ? buckets : nil
     }
 
-    private func lifetimeAxis(now: Date, calendar: Calendar, source: UsageSource?, useWeeks: Bool) throws
-        -> (Calendar.Component, [UsageTrendBucket]) {
+    private func earliestReading(now: Date, source: UsageSource?) throws -> Date {
         let condition = " WHERE source<>?" + (source == nil ? "" : " AND source=?")
         let args = [UsageSource.cindy.rawValue] + (source.map { [$0.rawValue] } ?? [])
         let statement = try prepare("""
@@ -331,7 +330,11 @@ extension UsageDatabase {
             """, args + args)
         defer { sqlite3_finalize(statement) }
         guard sqlite3_step(statement) == SQLITE_ROW else { throw UsageReadError.storage }
-        let first = sqlite3_column_type(statement, 0) == SQLITE_NULL ? now : min(now, Date(timeIntervalSince1970: sqlite3_column_double(statement, 0)))
+        return sqlite3_column_type(statement, 0) == SQLITE_NULL ? now : min(now, Date(timeIntervalSince1970: sqlite3_column_double(statement, 0)))
+    }
+
+    private func lifetimeAxis(now: Date, calendar: Calendar, first: Date, useWeeks: Bool) throws
+        -> (Calendar.Component, [UsageTrendBucket]) {
         if useWeeks, (calendar.dateComponents([.day], from: calendar.startOfDay(for: first), to: now).day ?? 0) >= 30,
            let weeks = weeklyAxis(from: first, through: now, calendar: calendar) { return (.weekOfYear, weeks) }
         for unit in [Calendar.Component.day, .month, .year] {
@@ -376,7 +379,9 @@ extension UsageDatabase {
         // Only the opt-in instrument uses a local civil day. Analysis and old hosts stay rolling.
         let day = window == .hours24 ? probeDay.flatMap { calendar.dateInterval(of: .day, for: $0) } : nil
         let startTs = window == .allTime ? 0 : max(historyFloor, (day?.start ?? bounds.start).timeIntervalSince1970)
-        let endTs = min(now.timeIntervalSince1970 + 0.001, (day?.end.timeIntervalSince1970 ?? .infinity) - 0.001)
+        let first = try (probeDay != nil || window == .allTime) ? earliestReading(now: now, source: sourceFilter) : now
+        let cutoff = min(now.timeIntervalSince1970, day?.end.timeIntervalSince1970 ?? .infinity)
+        let endTs = probeDay == nil ? now.timeIntervalSince1970 + 0.001 : cutoff.nextDown
         let hasExcludedFiles = (window == .hours24 && day == nil) ? (try hasExcludedFileSelections()) : false
 
         struct Accum {
@@ -430,7 +435,7 @@ extension UsageDatabase {
         var trendUnit: Calendar.Component = .day
         switch window {
         case .allTime:
-            (trendUnit, buckets) = try lifetimeAxis(now: now, calendar: calendar, source: sourceFilter, useWeeks: probeDay != nil)
+            (trendUnit, buckets) = try lifetimeAxis(now: now, calendar: calendar, first: first, useWeeks: probeDay != nil)
             dayStarts = buckets.map(\.start.timeIntervalSince1970)
             nextDayBoundary = now.timeIntervalSince1970 + 0.001
         case .hours24:
@@ -441,7 +446,7 @@ extension UsageDatabase {
                 let sliceStart = rolling24StartTs + Double(idx) * 3_600.0
                 let sliceEnd = min(sliceStart + 3_600.0, day?.end.timeIntervalSince1970 ?? .infinity)
                 let startDate = Date(timeIntervalSince1970: sliceStart)
-                let endDate = Date(timeIntervalSince1970: sliceEnd)
+                let endDate = Date(timeIntervalSince1970: day != nil && cutoff > sliceStart ? min(sliceEnd, cutoff) : sliceEnd)
                 let startComps = calendar.dateComponents([.hour, .minute], from: startDate)
                 let endComps = calendar.dateComponents([.hour, .minute], from: endDate)
                 let label = String(format: "%02d", (day == nil ? endComps : startComps).hour ?? 0)
@@ -484,8 +489,12 @@ extension UsageDatabase {
             nextDayBoundary = (calendar.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86_400)).timeIntervalSince1970
         }
 
-        // Execute exact SQL aggregation
-        var probe = probeDay.map { _ in UsageProbeData(calendar: calendar, count: buckets.count, hourly: day != nil) }
+        // Rollups are keyed to the start of a quarter. At the open right edge, only
+        // contributions timestamped before this snapshot belong in the current bucket.
+        let partial = floor(cutoff / 900) * 900
+        let beyond = probeDay != nil && cutoff > partial && cutoff > startTs
+            ? try excludedAtCutoff(cutoff, end: partial + 900) : [:]
+        var probe = probeDay.map { _ in UsageProbeData(calendar: calendar, count: buckets.count, hourly: day != nil, first: first) }
         let statement: OpaquePointer
         if window == .hours24 && day == nil {
             let sourceTable = hasExcludedFiles ? "usage_selected_events" : "usage_events"
@@ -508,7 +517,7 @@ extension UsageDatabase {
                 """, [String(endTs), UsageSource.cindy.rawValue, String(endTs), UsageSource.cindy.rawValue])
         } else {
             let startBucket = floor(startTs / 900.0) * 900.0
-            let endBucket = floor((day == nil ? now.timeIntervalSince1970 : endTs) / 900.0) * 900.0
+            let endBucket = floor(endTs / 900.0) * 900.0
             statement = try prepare("""
                 SELECT source, model, bucket,
                        SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),
@@ -529,13 +538,16 @@ extension UsageDatabase {
             let rawModel = text(statement, 1).trimmingCharacters(in: .whitespacesAndNewlines)
             let model = rawModel.isEmpty ? "unknown" : rawModel
             let bucketColumn = sqlite3_column_double(statement, 2)
-            let input = sqlite3_column_int64(statement, 3)
-            let output = sqlite3_column_int64(statement, 4)
-            let cacheRead = sqlite3_column_int64(statement, 5)
-            let cacheWrite = sqlite3_column_int64(statement, 6)
-            let reasoning = sqlite3_column_int64(statement, 7)
-            let known = sqlite3_column_int64(statement, 8)
-            let count = sqlite3_column_int64(statement, 9)
+            let remove = bucketColumn == partial ? beyond[.init(source: source, model: model)] : nil
+            func adjusted(_ i: Int32) -> Int64 {
+                let amount = sqlite3_column_int64(statement, i)
+                guard let remove, amount >= 0 else { return amount }
+                return max(0, amount - remove[Int(i) - 3])
+            }
+            let input = adjusted(3), output = adjusted(4)
+            let cacheRead = adjusted(5), cacheWrite = adjusted(6)
+            let reasoning = adjusted(7), known = adjusted(8)
+            let count = adjusted(9)
             let posInput = max(0, input)
             let posOutput = max(0, output)
             let total = posInput &+ posOutput
@@ -582,7 +594,7 @@ extension UsageDatabase {
                 buckets[idx].requests &+= max(0, count)
                 buckets[idx].cacheRead &+= max(0, cacheRead)
                 buckets[idx].cacheWrite &+= max(0, cacheWrite)
-                probe?.include(source: source, model: model, total: total, at: idx,
+                probe?.include(source: source, model: model, total: total, requests: count, at: idx,
                                offset: bucketColumn - buckets[idx].start.timeIntervalSince1970)
             }
         }

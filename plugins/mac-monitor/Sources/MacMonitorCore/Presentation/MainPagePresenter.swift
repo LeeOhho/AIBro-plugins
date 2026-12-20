@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 extension MacMonitorPresenter {
@@ -948,6 +949,11 @@ extension MacMonitorPresenter {
     /// Produces a stable row ID for process lists so multi-process `.app` bundles (whose lead Renderer PID
     /// swaps frequently) keep identical IDs across ticks, enabling Host v2.8.0's `230ms` in-place damped transitions.
     public static func stableProcessRowID(prefix: String, proc: ProcessSnapshot) -> String {
+        if let bundle = TelemetryAlgorithms.outerBundlePath(proc.command) {
+            // Never include an installation path in a UI document.
+            let token = SHA256.hash(data: Data(bundle.utf8)).prefix(12).map { String(format:"%02x",$0) }.joined()
+            return "\(prefix)-app-\(token)"
+        }
         if proc.processCount > 1 || TelemetryAlgorithms.extractAppBundleName(fromCommand: proc.command) != nil {
             let slug = proc.name.lowercased().replacingOccurrences(of: " ", with: "-")
             return "\(prefix)-app-\(slug)"

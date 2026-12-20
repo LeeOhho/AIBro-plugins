@@ -170,7 +170,7 @@ public final class MarketStore: @unchecked Sendable {
     }
 
     public func trend(for id: String, range: MarketRange) -> MarketTrendSeries? {
-        state.cachedTrends[PersistedMarketState.trendKey(instrumentID: id, range: range)]
+        state.observations(id, range)
     }
 
     public func flushIfDirty(now: Date = .now, minInterval: TimeInterval = 0, force: Bool = false) {

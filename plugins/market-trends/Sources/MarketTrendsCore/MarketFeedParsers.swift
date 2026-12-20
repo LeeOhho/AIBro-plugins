@@ -395,7 +395,7 @@ public enum MarketFeedParsers {
             instrumentID: instrumentID,
             range: .intraday,
             prices: prices, sampleLabels: labels,
-            referencePrice: ref ?? prices.first,
+            referencePrice: ref,
             source: "tencent",
             fetchedAt: now
         )
@@ -549,7 +549,7 @@ public enum MarketFeedParsers {
         let prices = filtered.map(\.close)
         let ref: Double?
         if range == .intraday {
-            ref = fallbackPrevClose ?? filtered.first?.open ?? prices.first
+            ref = fallbackPrevClose
         } else {
             ref = filtered.first?.open ?? prices.first
         }
@@ -600,63 +600,18 @@ public enum MarketFeedParsers {
             instrumentID: instrumentID,
             range: .intraday,
             prices: prices, sampleLabels: labels,
-            referencePrice: prevClose ?? prices.first,
+            referencePrice: prevClose,
             source: "sina",
             fetchedAt: now
         )
     }
 
-    /// Parses Sina Inner Futures intraday (`InnerFuturesNewService.getMinLine?symbol=AU0`).
-    /// When `anchorLivePrice` is supplied (e.g., SGE AU9999 live quote), aligns the last point cleanly
-    /// while preserving intraday shape.
-    public static func parseSinaInnerGoldMinLine(
-        _ text: String,
-        instrumentID: String,
-        anchorLivePrice: Double?,
-        fallbackPrevClose: Double?,
-        now: Date = .now
-    ) -> MarketTrendSeries? {
-        guard let jsonData = stripJSONP(text),
-              let rows = try? JSONSerialization.jsonObject(with: jsonData) as? [[Any]],
-              rows.count >= 2 else {
-            return nil
-        }
-        var prices: [Double] = []
-        var labels: [String] = []
-        var prevFromFeed: Double?
-        for (idx, row) in rows.enumerated() {
-            guard row.count >= 2, let p = jsonDouble(row[1]), p > 0 else { continue }
-            prices.append(p)
-            labels.append(row[0] as? String ?? "")
-            if idx == 0 && row.count >= 6 {
-                prevFromFeed = jsonDouble(row[5]).flatMap { $0 > 0 ? $0 : nil }
-            }
-        }
-        guard prices.count >= 2 else { return nil }
-        // Shift basis gently if AU0 futures vs AU9999 spot differ slightly so curve matches live readout scale.
-        if let anchorLivePrice, anchorLivePrice > 0, let last = prices.last {
-            let delta = anchorLivePrice - last
-            if abs(delta) / anchorLivePrice < 0.05 {
-                prices = prices.map { max(0.01, $0 + delta) }
-            }
-        }
-        return MarketTrendSeries(
-            instrumentID: instrumentID,
-            range: .intraday,
-            prices: prices, sampleLabels: labels,
-            referencePrice: fallbackPrevClose ?? prevFromFeed ?? prices.first,
-            source: "sina",
-            fetchedAt: now
-        )
-    }
-
-    /// Parses Sina Global/Inner futures daily K-lines (`close`/`c`, `high`/`h`, `low`/`l`).
+    /// Parses Sina XAU daily K-lines (`close`/`c`, `high`/`h`, `low`/`l`).
     public static func parseSinaFuturesDailyKline(
         _ text: String,
         instrumentID: String,
         range: MarketRange,
         barsCount: Int,
-        anchorLivePrice: Double? = nil,
         now: Date = .now
     ) -> MarketTrendSeries? {
         guard let jsonData = stripJSONP(text),
@@ -684,12 +639,6 @@ public enum MarketFeedParsers {
             if let l = lowVal { lows.append(l) }
         }
         guard closes.count >= 2 else { return nil }
-        if let anchorLivePrice, anchorLivePrice > 0, let last = closes.last {
-            let delta = anchorLivePrice - last
-            if abs(delta) / anchorLivePrice < 0.05 {
-                closes[closes.count - 1] = anchorLivePrice
-            }
-        }
         return MarketTrendSeries(
             instrumentID: instrumentID,
             range: range,
@@ -697,27 +646,33 @@ public enum MarketFeedParsers {
             referencePrice: firstOpen ?? closes.first,
             periodHigh: highs.max(),
             periodLow: lows.min(),
-            source: "sina",
+            source: "sina-xau",
             fetchedAt: now
         )
     }
 
-    /// Parses Eastmoney `trends2/get` (backup intraday / 5-day trends).
+    /// An SGE spot series must identify the same instrument as the quote. Never rebase futures.
     public static func parseEastmoneyTrends(
         _ data: Data,
         instrumentID: String,
         range: MarketRange,
+        expectedSecurity: String? = nil,
+        daily: Bool = false,
         now: Date = .now
     ) -> MarketTrendSeries? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let payload = root["data"] as? [String: Any],
-              let rows = payload["trends"] as? [String],
+              let rows = payload[daily ? "klines" : "trends"] as? [String],
               rows.count >= 2 else {
             return nil
         }
+        if let expectedSecurity {
+            guard let code = payload["code"] as? String, let market = payload["market"] as? Int,
+                  "\(market).\(code)".caseInsensitiveCompare(expectedSecurity) == .orderedSame else { return nil }
+        }
         var labels: [String] = []
         let prices = rows.compactMap { row -> Double? in
-            let parts = row.split(separator: ",")
+            let parts = row.split(separator: ",", omittingEmptySubsequences: false)
             guard parts.count >= 3 else { return nil }
             guard let price = positiveDouble(String(parts[2])) else { return nil }
             labels.append(String(parts[0]))
@@ -729,7 +684,7 @@ public enum MarketFeedParsers {
             instrumentID: instrumentID,
             range: range,
             prices: prices, sampleLabels: labels,
-            referencePrice: preClose ?? prices.first,
+            referencePrice: range == .intraday ? preClose : prices.first,
             source: "eastmoney",
             fetchedAt: now
         )

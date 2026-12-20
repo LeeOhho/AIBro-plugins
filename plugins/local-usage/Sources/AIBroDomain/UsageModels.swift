@@ -8,7 +8,7 @@ public enum UsageSource: String, Codable, CaseIterable, Sendable, Identifiable {
     public var id: String { rawValue }
     public var title: String {
         switch self {
-        case .codex: "Codex"; case .zcode: "zCode"; case .openclaw: "OpenClaw"; case .pi: "PI"; case .antigravity: "AntiGravity"
+        case .codex: "Codex"; case .zcode: "zCode"; case .openclaw: "OpenClaw"; case .pi: "Pi"; case .antigravity: "AntiGravity"
         case .claudeCode: "Claude Code / Cowork"; case .grok: "Grok"; case .copilot: "Copilot CLI"; case .craftAgent: "CraftAgent"
         case .gemini: "Gemini CLI"; case .opencode: "OpenCode"; case .omp: "Oh My Pi"; case .qwen: "Qwen Code"; case .kimi: "Kimi Code"
         case .amp: "Amp"; case .alma: "Alma"; case .droid: "Droid"; case .dsh: "DSH"; case .trae: "Trae CLI"

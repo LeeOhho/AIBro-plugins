@@ -15,7 +15,7 @@ SLUG = re.compile(r"[a-z0-9][a-z0-9-]*")
 # Only production code. Fixture strings describing a forbidden operation must
 # remain testable. Real authorization is still enforced by the host.
 FORBIDDEN = re.compile(
-    r"\b(?:SecItem\w+|CLLocationManager|UNUserNotificationCenter|WKWebView|NWListener)\b"
+    r"\b(?:SecItem\w+|CLLocationManager|UNUserNotificationCenter|WKWebView|NWListener|SCStream|SCScreenshotManager|CGRequestScreenCaptureAccess|CGDisplayCreateImage|CGWindowListCreateImage|RegisterEventHotKey|NSPasteboard)\b"
     r"|(?:^|\s)import\s+(?:CoreLocation|UserNotifications|WebKit)\b"
     r"|/usr/bin/(?:security|sudo)\b|[\"']sudo[\"']|\bwith\s+administrator\s+privileges\b"
     r"|\b(?:net\.Listen(?:TCP|UDP)?|(?:http\.)?ListenAndServe(?:TLS)?)\s*\("

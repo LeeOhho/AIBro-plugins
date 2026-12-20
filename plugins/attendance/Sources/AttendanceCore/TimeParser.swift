@@ -91,10 +91,11 @@ public enum AttendanceTime {
             return nil
         }
 
-        guard (0...59).contains(minute), hour >= 0 else { return nil }
+        guard (0...59).contains(minute), (0...30).contains(hour) else { return nil }
         let total = extraDayMinutes + hour * 60 + minute
         if allowOvernight {
-            guard total >= 0 && total <= maxOvernightMinutes else { return nil }
+            // Explicit next-day notation is a civil clock, distinct from a legacy elapsed-hour entry.
+            guard extraDayMinutes > 0 ? hour < 24 : total <= maxOvernightMinutes else { return nil }
         } else {
             guard extraDayMinutes == 0 && total >= 0 && total < 24 * 60 else { return nil }
         }

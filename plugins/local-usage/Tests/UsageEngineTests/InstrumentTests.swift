@@ -147,7 +147,12 @@ import AIBroDomain
             expected += Int64(30*base)
         }
     }
-    let day = try db.dashboardSummary(window:.hours24,now:now,calendar:calendar,probeDay:start)
+    // The final quarter starts at exactly 16:45. It enters the next snapshot only.
+    let boundary = try db.dashboardSummary(window:.hours24,now:now,calendar:calendar,probeDay:start)
+    let last = tools.enumerated().filter { (31 + 2*$0.offset) % 4 != 0 }
+        .map { Int64(30 * $0.element.2 * rates[31]) }.reduce(0, +)
+    #expect(boundary.totalTokens.total == expected - last)
+    let day = try db.dashboardSummary(window:.hours24,now:now.addingTimeInterval(1),calendar:calendar,probeDay:start)
     #expect(day.totalTokens.total == expected)
     let caps = UsageHostCapabilities.resolve(
         hostCapabilities:["ui.instrument","ui.linkedProbe","ui.linkedProbe.compactHierarchy"],hostVersion:"3.5.0")
@@ -251,4 +256,159 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     guard let path = ProcessInfo.processInfo.environment["AIBRO_REVIEW_DIR"] else { return }
     let root = URL(fileURLWithPath: path, isDirectory: true)
     try bytes.write(to: root.appendingPathComponent(key + ".json"), options: .atomic)
+}
+
+@Test func localHourLedgerUsesTheSameCutoffAndLeavesMissingHoursUnknown() throws {
+    let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
+        .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 8*3600)!
+    let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 19))!
+    let cutoff = start.addingTimeInterval(23 * 3600)
+    let db = try UsageDatabase(url: root.appendingPathComponent("native.sqlite"), clock: { cutoff })
+    func insert(_ source: String, _ hour: Int, _ input: Int, _ output: Int, _ read: Int, _ n: Int) throws {
+        let stamp = start.addingTimeInterval(TimeInterval(hour*3600))
+        try db.execute("INSERT INTO usage_model_rollups VALUES(?,?,?,?,?,?,0,0,0,?)",
+            [source,String(stamp.timeIntervalSince1970),"gpt-6.3-astra",String(input),String(output),String(read),String(n)])
+    }
+    try insert("codex",-65*24,1,0,0,1)
+    for hour in 4...17 { try insert("codex", hour, 20_000_000, 0, 20_000_000, 130) }
+    try insert("codex", 18, 63_053_271,566_188, 58_649_056, 406)
+    try insert("codex", 19, 70_000_000,520_473, 69_000_000, 452)
+    try insert("codex", 22, 83_472_093,193_856,82_539_741,570)
+    try insert("pi", 2, 0,0,0,1)
+    try insert("codex", 23, 100_000_000, 0, 0, 1)
+    let summary = try db.dashboardSummary(window: .hours24, now: cutoff, calendar: cal, probeDay: start)
+    #expect(summary.totalTokens.total == 497_805_881)
+    #expect(summary.totalTokens.cacheRead == 490_188_797)
+    #expect(summary.totalRequests == 3249)
+    let caps = UsageHostCapabilities.resolve(hostCapabilities:[
+        "ui.linkedProbe", "ui.linkedProbe.compactHierarchy", "ui.linkedProbe.localTime", "ui.page.fromPopover"
+    ],hostVersion:"3.6.0")
+    for mini in [false,true] {
+        let doc = mini ? UsageDeclarativePresenter.popoverDocument(summary: summary, capabilities: caps)
+                       : UsageDeclarativePresenter.pageDocument(summary: summary, capabilities: caps)
+        try capture(mini ? "usage-cutoff-mini" : "usage-cutoff", doc)
+        let blocks = try #require(doc["blocks"] as? [[String:Any]])
+        #expect(blocks.count == 1)
+        let probe = try #require(blocks.last?["probe"] as? [String:Any])
+        let points = try #require(probe["points"] as? [[String:Any]])
+        #expect(points.count == 24)
+        #expect(points.allSatisfy { $0["samples"] == nil })
+        #expect(points[2]["hasRecord"] as? Bool == true)
+        #expect(points[3]["hasRecord"] as? Bool == false)
+        #expect(points[23]["available"] as? Bool == false)
+        #expect(points[22]["value"] as? Int64 == 83_665_949)
+        #expect(points[22]["title"] as? String == "22:00–23:00")
+        let stats = try #require(probe["summaryMetrics"] as? [[String:Any]])
+        #expect(stats.compactMap { $0["value"] as? String } == ["3,249","98.7%","496.53M / 1.28M"])
+        let hour = try #require(points[22]["summaryMetrics"] as? [[String:Any]])
+        #expect(hour.compactMap { $0["value"] as? String } == ["570","98.9%","83.47M / 193.86k"])
+        #expect((stats.first?["help"] as? String)?.contains("Pi") == true)
+        if mini {
+            #expect(probe["periods"] == nil)
+            #expect(doc["alignPageOnOpen"] as? Bool == true)
+        } else {
+            let options = try #require(probe["periods"] as? [[String:Any]])
+            #expect(options.compactMap { $0["title"] as? String } == ["今天","7 天","30 天","全部"])
+            #expect((probe["dates"] as? [[String:Any]])?.count == 66)
+        }
+    }
+}
+
+@Test func openQuarterUsesRawCountsAndPreservesModelOverflow() throws {
+    let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
+        .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 8*3600)!
+    let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 22, minute: 7))!
+    let db = try UsageDatabase(url: root.appendingPathComponent("open.sqlite"), clock: { now })
+    var records = [UsageRecord]()
+    for i in 0..<68 {
+        records.append(UsageRecord(source: .codex, eventID: "v\(i)", date: now.addingTimeInterval(-3),
+            model: "m\(i)", tokens: UsageTokens(input: 100, output: 1)))
+    }
+    for i in 0...1 {
+        records.append(UsageRecord(source: .codex, eventID: "f\(i)", date: now.addingTimeInterval(Double(i)),
+            model: "m0", tokens: UsageTokens(input: 800, output: 2)))
+    }
+    try db.commit(records, cursor: UsageLogCursor(), id: "events")
+    for window in [UsageDashboardWindow.hours24,.days7,.allTime] {
+        let summary = try db.dashboardSummary(window: window, now: now, calendar: cal, probeDay: now)
+        #expect(summary.totalRequests == 68)
+        #expect(summary.totalTokens.total == 6868)
+        let probe = try #require(summary.probe?.payload(summary, locale: "zh-Hans", local: true))
+        let series = try #require(probe["series"] as? [[String:Any]])
+        #expect(series.count == 64)
+        #expect(series.flatMap { $0["values"] as? [Int64] ?? [] }.reduce(0, +) == 6868)
+        let tail = try #require(series.last?["values"] as? [Int64])
+        #expect(tail.reduce(0, +) == 505)
+        if window == .hours24 {
+            let points = try #require(probe["points"] as? [[String:Any]])
+            #expect(points[22]["title"] as? String == "22:00–22:07")
+        }
+    }
+}
+
+@Test func emptyLocalDayOmitsUnavailableRequestHelpOnBothSurfaces() throws {
+    let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
+        .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 8*3600)!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 19))!
+    let now = start.addingTimeInterval(4*3600)
+    let db = try UsageDatabase(url: root.appendingPathComponent("clean.sqlite"), clock: { now })
+    let summary = try db.dashboardSummary(window: .hours24, now: now, calendar: calendar, probeDay: start)
+    let caps = UsageHostCapabilities.resolve(hostCapabilities: [
+        "ui.linkedProbe", "ui.linkedProbe.compactHierarchy", "ui.linkedProbe.localTime", "ui.page.fromPopover"
+    ], hostVersion: "3.6.0")
+    for locale in ["zh-Hans", "en"] {
+        for mini in [false,true] {
+            let doc = mini ? UsageDeclarativePresenter.popoverDocument(summary: summary, locale: locale, capabilities: caps)
+                           : UsageDeclarativePresenter.pageDocument(summary: summary, locale: locale, capabilities: caps)
+            try capture("usage-empty" + (mini ? "-mini" : "") + (locale == "en" ? "-en" : ""), doc)
+            let blocks = try #require(doc["blocks"] as? [[String:Any]])
+            let probe = try #require(blocks.last?["probe"] as? [String:Any])
+            let stats = try #require(probe["summaryMetrics"] as? [[String:Any]])
+            #expect(stats.first?["value"] as? String == "0")
+            #expect(stats.first?["help"] == nil)
+            let points = try #require(probe["points"] as? [[String:Any]])
+            #expect(points.count == 24)
+            #expect(points.allSatisfy { $0["hasRecord"] as? Bool == false })
+        }
+    }
+}
+
+@Test func noReadingAndARecordedZeroHaveDistinctMenuLabels() throws {
+    let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
+        .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+    defer { try? FileManager.default.removeItem(at:root) }
+    var calendar = Calendar(identifier:.gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT:8*3600)!
+    let start = calendar.date(from: DateComponents(year:2026,month:12,day:19))!
+    let now = start.addingTimeInterval(4*3600)
+    let db = try UsageDatabase(url:root.appendingPathComponent("usage.sqlite"),clock:{now})
+    for recorded in [false,true] {
+        if recorded {
+            try db.execute("INSERT INTO usage_model_rollups VALUES(?,?,?,?,?,?,0,0,0,?)",
+                           ["codex",String(start.timeIntervalSince1970),"m","0","0","0","1"])
+        }
+        let summary = try db.dashboardSummary(window:.hours24,now:now,calendar:calendar,probeDay:start)
+        #expect(summary.hasRecord == recorded)
+        for locale in ["zh-Hans","en"] {
+            let menu = UsageDeclarativePresenter.menuBarPayload(summary:summary,options:.init(),locale:locale)
+            for key in ["compactText","standardText","detailedText","tooltip"] {
+                let text = try #require(menu[key] as? String)
+                #expect(text.contains("0") == recorded)
+            }
+            if !recorded { #expect(menu["gaugeFraction"] == nil) }
+        }
+    }
 }

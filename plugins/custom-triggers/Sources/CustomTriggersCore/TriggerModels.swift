@@ -564,18 +564,12 @@ public struct CustomScriptTrigger: Codable, Equatable, Hashable, Sendable, Ident
             if let parsed = URL(string: commandOrURL), let host = parsed.host, !host.isEmpty {
                 return host
             }
-            return String(commandOrURL.prefix(28))
+            return "URL"
         case .shortcut:
             return commandOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
         case .shellCommand:
-            let firstLine = commandOrURL
-                .split(whereSeparator: \.isNewline)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .first { !$0.isEmpty && !$0.hasPrefix("#") } ?? commandOrURL
-            if firstLine.count <= 28 {
-                return firstLine
-            }
-            return String(firstLine.prefix(27)) + "…"
+            // An unnamed command may contain arguments or inline data. Never use those as a label.
+            return "Shell"
         }
     }
 
@@ -747,6 +741,7 @@ public struct ActiveScriptRunInfo: Equatable, Sendable {
     public let scriptName: String
     public let source: TriggerRunSource
     public let startedAt: Date
+    public var stopping = false
 }
 
 // MARK: - Validation Errors (Fully Bilingual, Zero Hardcoded Chinese)

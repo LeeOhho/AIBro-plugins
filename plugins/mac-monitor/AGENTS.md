@@ -31,3 +31,7 @@
 - 回归 `retiredActionsAndStaleConfirmationsCannotRun` 对退役命令明确返回拒绝，页面仍能读取，过期的释放请求不执行。
 - `usesMeasuredValuesAndSeparatesReviewFromCleanup` 校验两端读数顺序和小环，风扇无已知上限时不显示百分比。只向声明 `ui.instrument.threeColumns` 的基座返回三列表格。
 - 高占用应用先按进程全名匹配图标，再按类别匹配。用 Xcode 和 Codex 覆盖两者都含 code 的情况。
+
+- 回归 `eachMetricChoosesItsOwnLeaders` 两端按同一完整候选各取前五并声明对应的降序列。压力变化不改选择，可用空间环与数值同向。
+
+- 回归 `distinctApplicationPathsCannotStealTheTopSpot` 按最外层应用包路径合并，嵌套辅助进程归入原应用。同名异路径的应用和行标识分开，不外显路径。

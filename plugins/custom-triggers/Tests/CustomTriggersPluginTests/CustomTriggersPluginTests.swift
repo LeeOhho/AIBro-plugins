@@ -812,6 +812,32 @@ final class CustomTriggersPluginTests: XCTestCase {
 
     // MARK: - End-to-End Server Tests (.app, Events, Protocol Cap, Bilingual Audit)
 
+    func testStopConsentRejectsReplayedOrForeignRevisions() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let recorder = MessageRecorder()
+        let server = TriggerServer(calendar: fixedCalendar, homeDirectory: dir.path, runner: StubScriptRunner(),
+            writer: { recorder.append($0) }, enableTimers: false)
+        func call(_ method: String, _ params: [String: Any] = [:]) -> Any? {
+            let id = UUID().uuidString
+            server.handleMessageSync(["jsonrpc": "2.0", "id": id, "method": method, "params": params], now: .now)
+            return recorder.first(id: id)?["result"]
+        }
+        _ = call("plugin.handshake", ["dataDirectory": dir.path,
+            "hostCapabilities": ["ui.instrument", "host.removalProtection.snapshot"]])
+        let first = try XCTUnwrap(call("plugin.removal.status") as? [String: Any])
+        XCTAssertEqual(first["count"] as? Int, 0)
+        XCTAssertEqual(first["running"] as? Bool, false)
+        let revision = try XCTUnwrap(first["revision"] as? String)
+        XCTAssertEqual(call("plugin.removal.pause", ["revision": "foreign"]) as? Bool, false)
+        XCTAssertEqual(call("plugin.removal.pause", ["revision": revision]) as? Bool, false)
+        let renewed = try XCTUnwrap(call("plugin.removal.status") as? [String: Any])
+        let current = try XCTUnwrap(renewed["revision"] as? String)
+        XCTAssertNotEqual(revision, current)
+        XCTAssertEqual(call("plugin.removal.pause", ["revision": current]) as? Bool, true)
+        XCTAssertEqual(call("plugin.removal.pause", ["revision": current]) as? Bool, false)
+    }
+
     func testServerAppBundleEnrollmentEventsOrderingLogInspectionAndBilingualZeroCJK() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

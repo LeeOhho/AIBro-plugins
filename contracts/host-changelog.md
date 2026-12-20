@@ -35,6 +35,9 @@
 | 事件型插件动态浮起、通知/顶栏直达、空闲隐身与受控聚焦 | `host.surface.promote` / `host.notify.route` / `host.menubar.hideWhenIdle` / `host.app.activate`（权限 `system.appFocus`）+ `PluginMenuBarPayload.activityLevel` / `hideWhenIdle` + `host.notify.target` | `v3.1.0` | 协议仍为 v1；旧宿主忽略新增可选字段，未广播 `host.app.activate` 时不得调用聚焦 RPC |
 | 权限全量收归基座、`ui.linkedProbe` 区间总览态与声明式图表渲染精修 | `host.permissions`（`host.permissions.status` / `request`）、`host.keychain.importOnce`（`system.keychainImport`）、`host.privilegedHelper`（`system.privilegedHelper`）、`PluginUILinkedProbe.initialSelectionMode`（`"range" \| "point"`） | `v3.2.0` | 协议仍为 v1；插件禁止直连 macOS 钥匙串/管理员提权；旧宿主忽略 `initialSelectionMode` 按单点态展示 |
 | 权限中心统一托管钥匙串一键同步、`plugin.vaultUpdated`、Wi-Fi 实时同步与 App 管理引导 | `host.keychain.managedInSettings`、`plugin.vaultUpdated`、`host.permissions.status`（`managedInSettings` / `profiles`）、`host.keychain.importOnce`（`profile: "all"` / `profiles`） | `v3.2.1` | 协议仍为 v1，零破坏性变更；旧插件可继续使用原有单项 RPC，新插件可直接移除导入按钮并监听 `plugin.vaultUpdated` |
+| 随所选文件显示影响 | `ui.form.fileNotice` | `v3.6.0` | 只匹配已选文件的扩展名，缺省沿用 notice |
+| 逐日月历和确认计划 | `ui.instrument.month` / `ui.form.review` | `v3.6.0` | 月历格直接提交其对应操作。确认只列非敏感输入 |
+| 交互排序列 | `ui.instrument.sortColumns` | `v3.6.0` | 旧宿主只发送静态表头 |
 | 紧凑三列读数 | `ui.instrument.threeColumns` | `v3.5.0` | 未声明时沿用列表或原四列 |
 | 弹层两级构成 | `ui.linkedProbe.compactHierarchy` | `v3.4.2` | 省略 `compactHierarchy`，保留两维选择器 |
 | 读数卡双项切换 | `ui.metric.tabs` | `v3.4.1` | 缺少该能力时沿用查看对象选择器 |
@@ -42,6 +45,24 @@
 | 非阻塞通知权限申请与插件管理详情页去噪 | 基座通知横幅非阻塞调度与插件详情页移除底层工程字段 | `v3.2.2` | 协议仍为 v1，零破坏性变更，所有插件零改动受益 |
 
 ---
+
+## v3.6.0（2026-12-20）
+
+- `ui.instrument.timeAxis` 支持真实时间位置、断线与独立的报价及观测基准。旧宿主只识别等距点。
+- `ui.linkedProbe.localTime` 支持独立弹层与页面选点、已过空时段和真实零计量的区分、按时段提供的精确读数提示、重算峰值。
+- `ui.page.transient` 绑定一次性页面和 `page.dismiss`，`ui.metric.periodDetails` 允许把只读元信息与一个操作展开在所属周期行下，主窗可分列显示各周期时间。旧宿主沿用手动返回、自动失效和单独详情。
+- `ui.page.fromPopover` 允许弹层按需声明显式打开时对齐主窗的只读范围。预热和普通切页不带该标志。
+
+- 新增 `manifest.media`、`host.hotkeys`、`host.screenCapture`、`host.screenSequence`、`host.screenRecording`、`host.assets.v1`、`host.clipboard`、`host.content.open` 及原生图片工作区。参见协议的媒体章节。仅有明确手势才可启动。图片限时交接，文字先到草稿，复制路径不转交用户原始文件。带媒体清单的插件最低要求 3.6.0。
+
+- `host.menubar.sidebar` 独立声明导航尾标和关注点。空串隐藏孤立读数，未提供时沿用原有状态。
+
+- `host.removalProtection.snapshot` 使停用和卸载共享同一检查。可返回生效计划数、运行中标志和一次性修订号。暂停前原子复核计划，旧插件仍返回布尔值。
+
+- `ui.form.fileNotice` 允许按用户选择的文件扩展名更新就地提示，零额外读盘。
+- `ui.instrument.month` 由插件提供自然周日期格、月汇总和热力图标尺。`ui.form.review` 允许提交前核对具体计划。旧表单不变。
+- `ui.instrument.sortColumns` 在原三列表头上声明两个独立降序动作。选中列仅由已返回文档决定，旧宿主仍可用静态三列表。
+- 管理页恢复启停，保留安装、更新、卸载和原偏好。协议仍为 v1。
 
 ## v3.5.0（2026-12-19）
 

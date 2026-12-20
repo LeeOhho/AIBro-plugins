@@ -37,12 +37,33 @@ public final class TriggerServer: @unchecked Sendable {
     private var notifyMode: TriggerNotifyMode = .failuresOnly
     private var hostSupportsFilePicker = false
     private var instruments = false
+    private var currentForms = false
+    private var commands: [String:(task:CustomScriptTrigger, id:String)] = [:]
+
+    // Issued actions are good for the target and result shown. The binding never leaves memory.
+    private func commandIDsLocked() -> [String:String]? {
+        guard currentForms else { return nil }
+        commands = commands.filter { store.script(id:$0.key) != nil }
+        for task in store.config.scripts where commands[task.id]?.task != task {
+            commands[task.id] = (task,UUID().uuidString)
+        }
+        return commands.mapValues(\.id)
+    }
+
+    private func matchesLocked(_ id:String, _ payload:[String:Any]) -> Bool {
+        guard currentForms else { return true }
+        guard let command = commands[id] else { return false }
+        return payload["revision"] as? String == command.id && store.script(id:id) == command.task
+    }
     private var banner: TriggerStatusBanner?
     private var removal: (CustomScriptTrigger, Int)?
     private var activeRuns: [String: ActiveScriptRunInfo] = [:]
     private var activeHandles: [String: any ScriptRunHandle] = [:]
     private var lastEventFireByScriptID: [String: Date] = [:]
     private var useHostClock = false
+    private var usesPlanSnapshot = false
+    private var pendingStop: (id: String, plans: [CustomScriptTrigger])?
+    private var activePlans: [CustomScriptTrigger] { store.config.globalPaused ? [] : store.config.scripts.filter { $0.schedule.isArmed } }
     private var scheduledByHost = false
     private var scheduleTimer: (any DispatchSourceTimer)?
     private var runningPulseTimer: (any DispatchSourceTimer)?
@@ -211,7 +232,11 @@ public final class TriggerServer: @unchecked Sendable {
                 notifyMode = incomingNotify
                 hostSupportsFilePicker = supportsPicker
                 instruments = hostCaps.contains("ui.instrument")
+                currentForms = instruments && hostCaps.contains("ui.form.fileNotice") && hostCaps.contains("ui.action.openInWindow")
+                commands.removeAll()
                 useHostClock = hostCaps.contains("host.schedule.live")
+                usesPlanSnapshot = hostCaps.contains("host.removalProtection.snapshot")
+                pendingStop = nil
                 let warning = store.configure(dataDirectory: dataDirectory, now: now, locale: incomingLocale)
                 return (warning, store.config.scripts.count)
             }
@@ -274,10 +299,23 @@ public final class TriggerServer: @unchecked Sendable {
             handlePageAction(requestID: requestID, params: params, now: now)
 
         case "plugin.removal.status":
-            let active = stateLock.withLock { store.hasActiveSchedules }
-            sendResponse(id: requestID, result: active)
+            let status = stateLock.withLock { () -> Any in
+                guard usesPlanSnapshot else { return store.hasActiveSchedules }
+                let revision = UUID().uuidString
+                let plans = activePlans
+                pendingStop = (revision, plans)
+                return ["count": plans.count, "running": !activeRuns.isEmpty, "revision": revision] as [String: Any]
+            }
+            sendResponse(id: requestID, result: status)
         case "plugin.removal.pause":
-            let saved = stateLock.withLock { store.pauseForRemoval(now: now) }
+            let saved = stateLock.withLock { () -> Bool in
+                defer { pendingStop = nil }
+                if usesPlanSnapshot {
+                    guard let pendingStop, params["revision"] as? String == pendingStop.id,
+                          activeRuns.isEmpty, activePlans == pendingStop.plans else { return false }
+                }
+                return store.pauseForRemoval(now: now)
+            }
             if saved {
                 armScheduleTimer(delaySeconds: nil)
                 syncEventMonitors()
@@ -306,9 +344,11 @@ public final class TriggerServer: @unchecked Sendable {
                 let t = locale.t
                 let id = payload["scriptId"] as? String
                 if let id, activeRuns[id] != nil { return t("任务正在运行","Task is running") }
+                if let id, !matchesLocked(id,payload) { return t("操作已更改，请重新打开。","The action changed. Reopen it.") }
                 switch actionID {
                 case "remove-task":
                     guard let id, let saved = store.removeTask(id:id) else { return t("未能删除","Could not delete") }
+                    commands.removeValue(forKey:id)
                     removal = saved
                     banner = TriggerStatusBanner(title:t("已删除触发任务","Trigger deleted"),message:"",tone:"success",
                                                  actionID:"undo-task",actionTitle:t("撤销","Undo"))
@@ -347,6 +387,7 @@ public final class TriggerServer: @unchecked Sendable {
         case "set-schedule-enabled":
             stateLock.withLock {
                 guard let id = payload["scriptId"] as? String, let enabled = payload["enabled"] as? Bool,
+                      activeRuns[id] == nil, matchesLocked(id,payload),
                       !enabled || !instruments || store.script(id:id)?.needsRunConsent != true || payload["values"] != nil,
                       store.setScheduleEnabled(id: id, enabled: enabled, now: now) else {
                     banner = TriggerStatusBanner(title: locale.t("未更改", "Not changed"),
@@ -380,7 +421,11 @@ public final class TriggerServer: @unchecked Sendable {
 
         case "stop-all":
             let (handles, loc) = stateLock.withLock { () -> ([any ScriptRunHandle], TriggerLocale) in
-                let all = Array(activeHandles.values)
+                let all = activeHandles.compactMap { entry -> (any ScriptRunHandle)? in
+                    guard activeRuns[entry.key]?.stopping == false else { return nil }
+                    activeRuns[entry.key]?.stopping = true
+                    return entry.value
+                }
                 banner = nil
                 return (all, locale)
             }
@@ -414,7 +459,7 @@ public final class TriggerServer: @unchecked Sendable {
                 handleManualRun(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
             } else if actionID.hasPrefix("stop-") {
                 let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("stop-".count))
-                handleStopScript(scriptID: scriptID, requestID: requestID, now: now)
+                handleStopScript(scriptID: scriptID, runID:payload["runId"] as? String, requestID: requestID, now: now)
             } else if actionID.hasPrefix("edit-script-") {
                 let scriptID = (payload["scriptId"] as? String) ?? String(actionID.dropFirst("edit-script-".count))
                 handleEditTrigger(scriptID: scriptID, payload: payload, requestID: requestID, now: now)
@@ -716,7 +761,7 @@ public final class TriggerServer: @unchecked Sendable {
     private func handleManualRun(scriptID: String, payload: [String: Any], requestID: Any?, now: Date) {
         let values = (payload["values"] as? [String: Any]) ?? payload
         let permitted = stateLock.withLock {
-            guard let task = store.script(id:scriptID) else { return false }
+            guard let task = store.script(id:scriptID), matchesLocked(scriptID,payload) else { return false }
             if instruments { return !task.needsRunConsent || payload["values"] as? [String:Any] != nil }
             return (!task.confirmBeforeRun && values["confirmed"] == nil) || boolValue(values["confirmed"])
         }
@@ -739,17 +784,16 @@ public final class TriggerServer: @unchecked Sendable {
         rearmAndRespond(now: now, requestID: requestID)
     }
 
-    private func handleStopScript(scriptID: String, requestID: Any?, now: Date) {
-        let (handle, name, loc) = stateLock.withLock { () -> ((any ScriptRunHandle)?, String?, TriggerLocale) in
-            let h = activeHandles[scriptID]
-            let n = activeRuns[scriptID]?.scriptName ?? store.script(id: scriptID)?.displayName
+    private func handleStopScript(scriptID: String, runID: String?, requestID: Any?, now: Date) {
+        let handle: (any ScriptRunHandle)? = stateLock.withLock {
+            guard let active = activeRuns[scriptID], !active.stopping,
+                  active.runID == runID || (!currentForms && runID == nil),
+                  let handle = activeHandles[scriptID] else { return nil }
+            activeRuns[scriptID]?.stopping = true
             banner = nil
-            return (h, n, locale)
+            return handle
         }
         handle?.stop()
-        if let name {
-            sendLog(level: "info", message: loc.t("已停止：\(name)", "Stopped: \(name)"))
-        }
         rearmAndRespond(now: now, requestID: requestID)
     }
 
@@ -890,6 +934,7 @@ public final class TriggerServer: @unchecked Sendable {
                 return nil
             }
             let runID = UUID().uuidString
+            commands.removeValue(forKey:scriptID)
             activeRuns[scriptID] = ActiveScriptRunInfo(
                 runID: runID,
                 scriptID: script.id,
@@ -950,6 +995,7 @@ public final class TriggerServer: @unchecked Sendable {
             // A late or repeated callback cannot consume another run's handle or log.
             guard activeRuns[scriptID]?.runID == runID else { return (false, locale, notifyMode, !activeRuns.isEmpty) }
             activeRuns.removeValue(forKey: scriptID)
+            commands.removeValue(forKey:scriptID)
             activeHandles.removeValue(forKey: scriptID)
             guard store.script(id: scriptID) != nil else { return (false, locale, notifyMode, !activeRuns.isEmpty) }
             store.recordExecutionResult(
@@ -1165,7 +1211,7 @@ public final class TriggerServer: @unchecked Sendable {
                 homeDirectory: store.homeDirectory,
                 locale: locale,
                 now: now,
-                calendar: store.calendar, instruments: instruments
+                calendar: store.calendar, instruments: instruments, commandIDs:commandIDsLocked()
             )
         }
     }
@@ -1182,7 +1228,7 @@ public final class TriggerServer: @unchecked Sendable {
                 homeDirectory: store.homeDirectory,
                 locale: locale,
                 now: now,
-                calendar: store.calendar, instruments: instruments
+                calendar: store.calendar, instruments: instruments, commandIDs:commandIDsLocked()
             )
         }
     }
