@@ -1,151 +1,30 @@
-/* 03-layout.css
- * Responsive layout strictly aligned with Google Translate's 725px desktop threshold,
- * single-source card min-heights (no 04-components cascade conflict), and v2.8.1 dual-canvas balance.
- */
-.MOkH4e,
-.ToWKne,
-.OlSOob,
-.ccvoYb,
-.n4sEPd {
+/* The native editor owns the draft and the two language choices. Only collapse
+ * Google's controls when its result container exists. Keep service errors visible. */
+.MOkH4e, .ToWKne, .OlSOob, .ccvoYb, .n4sEPd, .OPPzxe {
   max-width: 100% !important;
   margin: 0 !important;
   padding: 0 !important;
+  border: 0 !important;
+  gap: 0 !important;
 }
-
-.ccvoYb {
-  border: none !important;
+body:has(c-wiz.sciAJc) .zXU7Rb:not(:has(c-wiz.sciAJc)),
+body:has(c-wiz.sciAJc) .EO28P:not(:has(c-wiz.sciAJc)),
+body:has(c-wiz.sciAJc) c-wiz.rm1UF:not(:has(c-wiz.sciAJc)) {
+  display: none !important;
 }
-
-c-wiz.kHGNJd,
-.akczyd {
-  border: none !important;
+.OPPzxe:has(c-wiz.sciAJc) {
+  display: block !important;
 }
-
-.OPPzxe {
-  border: none !important;
-  border-radius: 0 !important;
-  padding: 6px 8px 8px !important;
+c-wiz.sciAJc {
+  display: block !important;
+  width: 100% !important;
+  max-width: none !important;
+  min-width: 0 !important;
   margin: 0 !important;
-  gap: 6px !important;
-  box-sizing: border-box !important;
 }
-
-/* Narrow / compact single-column mode (360..724pt — matches Google keycap bar) */
-@media (max-width: 724px) {
-  .zXU7Rb {
-    border-bottom: none !important;
-    padding: 0 !important;
-  }
-
-  .EO28P {
-    padding: 0 8px !important;
-    align-items: center !important;
-    box-sizing: border-box !important;
-  }
-
-  .OPPzxe {
-    display: flex !important;
-    flex-direction: column !important;
-    gap: 6px !important;
-    padding: 2px 8px 8px !important;
-  }
-
-  .n4sEPd,
-  c-wiz.sciAJc {
-    width: 100% !important;
-    margin: 0 !important;
-    padding: 0 !important;
-  }
-
-  /* Empty source card breathes comfortably; contracts once typing starts to give space to result & dictionary */
-  c-wiz.rm1UF:not(.dHeVVb) {
-    min-height: 136px !important;
-  }
-
-  c-wiz.rm1UF.dHeVVb {
-    min-height: 84px !important;
-  }
-
-  c-wiz.sciAJc > .QcsUad.sMVRZe {
-    min-height: 80px !important;
-  }
-
-  c-wiz.sciAJc > .QcsUad.sMVRZe:not(.BDJ8fb) {
-    display: none !important;
-  }
-
-  c-wiz.bvzp8c.DlHcnf {
-    border: none !important;
-    border-radius: 0 !important;
-    box-shadow: none !important;
-  }
-
-  .dykxn {
-    margin-top: 40px !important;
-  }
-}
-
-/* Wide two-column mode (725pt+ — matches Google desktop tab bar to avoid 720-724pt tear) */
-@media (min-width: 725px) {
-  .zXU7Rb {
-    border-bottom: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
-    padding: 0 10px !important;
-    box-sizing: border-box !important;
-  }
-
-  .zXU7Rb .akczyd {
-    padding-left: 0 !important;
-  }
-
-  .OPPzxe {
-    display: flex !important;
-    flex-direction: row !important;
-    align-items: stretch !important;
-    gap: 8px !important;
-    padding: 8px 10px 10px !important;
-  }
-
-  .n4sEPd,
-  c-wiz.sciAJc {
-    flex: 1 1 50% !important;
-    min-width: 0 !important;
-    margin: 0 !important;
-    padding: 0 !important;
-  }
-
-  /* Row Weight Parity: identical baseline height for Source & Target cards */
-  c-wiz.rm1UF,
-  c-wiz.sciAJc > .QcsUad.sMVRZe {
-    min-height: 132px !important;
-  }
-}
-
-/* v2.7.2 / v2.8.1 host surface context refinements (Glance popover vs Inspect sidebar) */
-html[data-aibro-surface="popover"][data-aibro-pinned="true"] c-wiz.rm1UF:not(.dHeVVb) {
-  min-height: 96px !important;
-}
-
-html[data-aibro-surface="popover"][data-aibro-pinned="true"] c-wiz.rm1UF.dHeVVb {
-  min-height: 74px !important;
-}
-
-html[data-aibro-surface="sidebar"] .ccvoYb {
-  max-width: 1120px !important;
-  margin: 0 auto !important;
-}
-
-html[data-aibro-surface="sidebar"] .zXU7Rb {
-  padding: 0 !important;
-}
-
-html[data-aibro-surface="sidebar"] .OPPzxe {
-  padding: 10px 0 14px !important;
-  gap: 10px !important;
-}
-
-@media (min-width: 725px) {
-  html[data-aibro-surface="sidebar"] c-wiz.rm1UF,
-  html[data-aibro-surface="sidebar"] c-wiz.sciAJc > .QcsUad.sMVRZe {
-    min-height: clamp(210px, 36vh, 340px) !important;
-  }
+c-wiz.sciAJc .ryNqvb, c-wiz.sciAJc .lRu31 {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+  cursor: text !important;
+  overflow-wrap: anywhere !important;
 }

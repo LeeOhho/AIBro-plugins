@@ -991,7 +991,8 @@ public enum WifiScheduleEngine {
         )
 
         func match(_ event: ScheduledWifiEvent) -> AttendanceWifiMatchStatus {
-            guard event.action == .turnOff, let name = state.rules.first(where: { $0.id == event.ruleID })?.networkName else {
+            guard event.action == .turnOff else { return .unrestricted }
+            guard let name = state.rules.first(where: { $0.id == event.ruleID })?.networkName else {
                 return wifiMatchStatus
             }
             guard hardware.locationAuthStatus == .authorized else { return .unavailable(authStatus: hardware.locationAuthStatus) }
@@ -1064,7 +1065,7 @@ public enum WifiScheduleEngine {
                   !hardware.isPowerOn {
             if isAllowedByWifiFilter(
                 event: recoveryOn,
-                wifiMatchStatus: wifiMatchStatus,
+                wifiMatchStatus: match(recoveryOn),
                 state: state,
                 hardware: hardware,
                 now: now
@@ -1078,7 +1079,7 @@ public enum WifiScheduleEngine {
 
         let firedSet = Set(state.firedEventKeys.keys).union(keysToMarkFired)
         let upcomingEvents = events.filter { $0.scheduledAt > now && !firedSet.contains($0.key) }
-        let nextTurnOff = upcomingEvents.first { $0.action == .turnOff }
+        let nextTurnOff = upcomingEvents.first { $0.action == .turnOff && match($0).isAllowedForScheduledOff }
 
         var warningEvent: ScheduledWifiEvent?
         if alertMode.warnsBeforeDisconnect,

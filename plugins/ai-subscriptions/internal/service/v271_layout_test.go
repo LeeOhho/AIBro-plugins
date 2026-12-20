@@ -161,8 +161,8 @@ func TestScheduledCatchUpDoesNotAlsoStartAnIndependentRefresh(t *testing.T) {
 	}}
 	eng := NewEngine(host, nil, &fakeAPIProber{})
 	eng.ApplyHostCapabilities([]string{"host.schedule"})
-	if active, refresh := eng.syncHostScheduleOnStartup(context.Background()); !active || refresh {
-		t.Fatalf("queued periodic catch-up should be the sole refresh, active=%t refresh=%t", active, refresh)
+	if active, refresh := eng.syncHostScheduleOnStartup(context.Background()); !active || refresh != refreshNothing {
+		t.Fatalf("queued periodic catch-up should be the sole refresh, active=%t refresh=%v", active, refresh)
 	}
 	if len(host.scheduleSets) != 0 {
 		t.Fatal("pending delivery must keep the original registration and slot")

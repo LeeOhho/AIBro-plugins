@@ -57,8 +57,6 @@ public final class MacMonitorServer: @unchecked Sendable {
     private let minUIInvalidateSpacing: TimeInterval
 
     private var options = MonitorOptions()
-    private var userPinnedProcessSort = false
-    private var consecutiveHighMemoryTicks = 0
     private var locale: MonitorLocale = .zhHans
     private var hostVersion: String?
     private var hostCapabilities: Set<String> = []
@@ -218,11 +216,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                 if let rawOpts {
                     options.apply(raw: rawOpts)
                 }
-                if explicitSort != nil {
-                    userPinnedProcessSort = true
-                } else if let saved = persistedPrefs?.processSort, saved == "cpu" || saved == "memory" {
+                if explicitSort == nil, let saved = persistedPrefs?.processSort, saved == "cpu" || saved == "memory" {
                     options.processSort = saved
-                    userPinnedProcessSort = true
                 }
             }
             let result: [String: Any] = [
@@ -386,6 +381,9 @@ public final class MacMonitorServer: @unchecked Sendable {
             )
 
         case "page.render":
+            if params["fromPopover"] as? Bool == true, currentHostUICapabilities().supportsSortableColumns {
+                stateLock.withLock { mainEnvironmentPage = .system }
+            }
             let opts = currentOptions()
             let loc = currentLocale()
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
@@ -393,7 +391,8 @@ public final class MacMonitorServer: @unchecked Sendable {
                 collector.triggerSlowCacheRefresh()
                 displayPower.invalidateTopologyCache()
             }
-            if enableTimer && stateLock.withLock({ mainEnvironmentPage == .storage }) {
+            let showCaches = currentHostUICapabilities().supportsSortableColumns
+            if enableTimer && stateLock.withLock({ mainEnvironmentPage == .storage || (showCaches && mainEnvironmentPage == .system) }) {
                 aiStorage.refreshIfNeeded(now: now, force: forceRefresh) { [weak self] state in
                     guard let self, !state.isScanning, !self.stateLock.withLock({ self.isShuttingDown }) else { return }
                     self.requestUIInvalidate(target: "all")
@@ -465,7 +464,7 @@ public final class MacMonitorServer: @unchecked Sendable {
 
         if actionID.hasPrefix("pop-env-"), currentHostUICapabilities().supportsInstruments,
            let rawPage = EnvironmentPage(rawValue: String(actionID.dropFirst("pop-env-".count))) {
-            let page: EnvironmentPage = [.advanced,.progress].contains(rawPage) ? .system : rawPage
+            let page: EnvironmentPage = [.advanced,.progress].contains(rawPage) || (rawPage == .storage && currentHostUICapabilities().supportsSortableColumns) ? .system : rawPage
             stateLock.withLock { popoverEnvironmentPage = page }
             triggerLazyScanForEnvironmentTab(page, now: now)
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
@@ -473,7 +472,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
         if actionID.hasPrefix("environment-"), currentHostUICapabilities().supportsInstruments,
            let rawPage = EnvironmentPage(rawValue: String(actionID.dropFirst("environment-".count))) {
-            let page: EnvironmentPage = [.advanced,.progress].contains(rawPage) ? .system : rawPage
+            let page: EnvironmentPage = [.advanced,.progress].contains(rawPage) || (rawPage == .storage && currentHostUICapabilities().supportsSortableColumns) ? .system : rawPage
             stateLock.withLock { mainEnvironmentPage = page }
             triggerLazyScanForEnvironmentTab(page, now: now)
             replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
@@ -481,7 +480,9 @@ public final class MacMonitorServer: @unchecked Sendable {
         }
         // The current product exposes only operations on an identified item.
         // Old bulk, maintenance and diagnostic action IDs cannot be replayed.
-        if currentHostUICapabilities().supportsInstruments &&
+        let caps = currentHostUICapabilities()
+        let ranking = caps.supportsSortableColumns && ["rank-cpu","rank-memory"].contains(actionID)
+        if caps.supportsInstruments && !ranking &&
             !["unload-model","clean-build-cache","update-item"].contains(actionID) {
             if let reqID { sendError(id: reqID, code: -32602, message: "Invalid action") }
             return
@@ -866,13 +867,16 @@ public final class MacMonitorServer: @unchecked Sendable {
                 replyCurrentPageAndInvalidatePopover(reqID: reqID, now: now)
                 return
             }
-            guard actionID == "toggle-sort" else {
+            guard ranking || actionID == "toggle-sort" else {
                 if let reqID { sendError(id: reqID, code: -32602, message: "Invalid action") }
                 return
             }
             let updatedSort: String = stateLock.withLock {
-                options.processSort = options.processSort == "memory" ? "cpu" : "memory"
-                userPinnedProcessSort = true
+                if ranking {
+                    options.processSort = actionID == "rank-memory" ? "memory" : "cpu"
+                } else {
+                    options.processSort = options.processSort == "memory" ? "cpu" : "memory"
+                }
                 return options.processSort
             }
             persistUIPrefs(processSort: updatedSort)
@@ -881,7 +885,7 @@ public final class MacMonitorServer: @unchecked Sendable {
             let procAge = collector.processSnapshotAge(now: now)
             // Zero-blocking stale-while-revalidate on live UI clicks: always resort cached processes in <0.1ms
             // when live timer mode has cached processes, refreshing `/bin/ps` asynchronously if stale (>= 5s).
-            if procAge < 5.0 || (enableTimer && !existing.topProcesses.isEmpty) {
+            if procAge < 5.0 || !existing.topProcesses.isEmpty {
                 let resorted = collector.sortCachedProcesses(sortBy: opts.processSort, limit: 8)
                 let snap = MacSystemSnapshot(
                     timestamp: existing.timestamp,
@@ -1345,22 +1349,6 @@ public final class MacMonitorServer: @unchecked Sendable {
             }
         )
 
-        // Smart Adaptive Process Sorting (2-tick hysteresis; yields permanently once user explicitly toggles sort)
-        stateLock.withLock {
-            guard options.autopilotEnabled && !userPinnedProcessSort else { return }
-            if snap.memory.pressureLevel >= 2 {
-                consecutiveHighMemoryTicks += 1
-                if consecutiveHighMemoryTicks >= 2 && options.processSort != "memory" {
-                    options.processSort = "memory"
-                }
-            } else {
-                consecutiveHighMemoryTicks = 0
-                if options.processSort != "cpu" {
-                    options.processSort = "cpu"
-                }
-            }
-        }
-
         let dispState = uiRecentlyViewed || busy || forceInvalidate
             ? displayPower.currentState(now: now) : displayPower.backgroundState(now: now)
         let primaryAlert = MacMonitorPresenter.evaluatePrimaryAlert(snapshot: snap, options: opts, locale: loc)
@@ -1550,6 +1538,7 @@ public final class MacMonitorServer: @unchecked Sendable {
         let menuBarSig = [
             menuBarPayload["symbol"] as? String ?? "",
             menuBarPayload["compactText"] as? String ?? "",
+            menuBarPayload["sidebarText"] as? String ?? "",
             menuBarPayload["standardText"] as? String ?? "",
             menuBarPayload["detailedText"] as? String ?? "",
             menuBarPayload["tone"] as? String ?? "",

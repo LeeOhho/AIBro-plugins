@@ -83,7 +83,7 @@ func serviceDetail(p store.ProviderRecord, en bool) map[string]any {
 	// Use the full normalized address as the secondary label. No key, partial key, or local auth data reaches the view.
 	return map[string]any{
 		"id": "detail-" + p.ID, "title": models, "subtitle": address,
-		"actions": []UIAction{{ID: "service.remove", Title: tr(en, "移除", "Remove"), SystemImage: "trash", Style: "quiet", Payload: map[string]string{"providerId": p.ID}}},
+		"actions": []UIAction{{ID: "service.remove", Title: removeLabel(len(p.Credentials), en), SystemImage: "trash", Style: "quiet", Payload: map[string]string{"providerId": p.ID, "keyCount": fmt.Sprint(len(p.Credentials))}}},
 	}
 }
 
@@ -132,27 +132,18 @@ func serviceCards(id, name, symbol string, qs []store.QuotaItem, threshold float
 	var cards []UIMetricItem
 	for len(periods) > 0 {
 		n := min(len(periods), 4)
-		// Four dials fit on one card. On overflow keep account windows
-		// together and all model or request limits together.
-		if len(periods) > 4 {
-			for i := 1; i < n; i++ {
-				if periods[i].Scope != "" {
-					n = i
-					break
-				}
+		modelWeek := modelAllowance(periods[0].Scope)
+		for i := 1; i < n; i++ {
+			if modelAllowance(periods[i].Scope) != modelWeek {
+				n = i
+				break
 			}
 		}
 		key := fmt.Sprintf("%s-%d", id, len(cards))
 		card := UIMetricItem{ID: key, Label: name, Symbol: symbol, Tone: "neutral", Visual: &UIVisual{DialStyle: "arc270", ShowsValue: boolPtr(false), InteractiveProbe: boolPtr(false)}}
-		modelWeek := false
-		if len(cards) > 0 {
-			switch periods[0].Scope {
-			case "opus", "sonnet", "fable":
-				card.Label = tr(en, "Claude · 每周", "Claude · Weekly")
-				modelWeek = true
-			case "requests", "modelRequests":
-				card.Label = name + tr(en, " · 次数", " · Requests")
-			}
+		if modelWeek {
+			card.specialized = true
+			card.Label = tr(en, "Claude · 每周", "Claude · Weekly")
 		}
 		var firstReset time.Time
 		for i, q := range periods[:n] {
@@ -160,7 +151,7 @@ func serviceCards(id, name, symbol string, qs []store.QuotaItem, threshold float
 			if modelWeek {
 				label = strings.TrimSuffix(label, tr(en, " 周", " 7D"))
 			}
-			// Keep model and request labels below the dial, clear of the arc.
+			// Preserve scoped labels on earlier hosts.
 			if q.Scope != "" {
 				card.Visual.DialStyle = "ring360"
 			}
@@ -172,6 +163,9 @@ func serviceCards(id, name, symbol string, qs []store.QuotaItem, threshold float
 				fraction = 1
 			} else if fraction < threshold {
 				tone = "critical"
+				if math.Round(q.Amount) >= math.Round(threshold*100) {
+					value = fmt.Sprintf("<%.0f%%", threshold*100)
+				}
 				card.Badge, card.BadgeTone = tr(en, "告急", "Low"), "critical"
 			}
 			var detail string
@@ -320,11 +314,22 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 			if numeric[0].Scope == "seat" {
 				origin = tr(en, "企业个人额度", "Seat allowance")
 			}
+			if caps.periodDetails && numeric[0].Scope != "seat" {
+				origin = ""
+			}
 			balances = append(balances, map[string]any{"id": id, "title": s.Name, "systemImage": s.Symbol, "subtitle": origin, "value": formatQuotaListLocalized(numeric, en)})
 		}
 	}
 	for _, p := range st.Providers {
 		agg := liveProviderQuota(p, en)
+		scope := keyPoolLabel(agg, en)
+		detail := func() map[string]any {
+			if !caps.periodDetails {
+				return serviceDetail(p, en)
+			}
+			content := expandedService(p, scope, en)
+			return map[string]any{"id": "detail-" + p.ID, "title": content["title"], "subtitle": content["subtitle"], "actions": []UIAction{content["action"].(UIAction)}}
+		}
 		periodic := serviceCards("api-"+p.ID, p.Name, "gauge.with.dots.needle.67percent", agg.CombinedQuotas, threshold, en, now)
 		numeric := extractNumericQuotas(agg.CombinedQuotas)
 		isOpen := p.ID == expanded && !mini
@@ -334,7 +339,11 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 			if !mini && len(numeric) == 0 {
 				periodic[0].Disclosure = &toggle
 				if isOpen {
-					details = append(details, serviceDetail(p, en))
+					if caps.periodDetails {
+						periodic[0].Expanded = expandedService(p, scope, en)
+					} else {
+						details = append(details, serviceDetail(p, en))
+					}
 				}
 			}
 			cards = append(cards, periodic...)
@@ -347,13 +356,20 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 				row := map[string]any{"id": "api-" + p.ID, "title": p.Name, "systemImage": "key.horizontal", "subtitle": info, "action": toggle, "selected": isOpen}
 				services = append(services, row)
 				if isOpen {
-					services = append(services, serviceDetail(p, en))
+					services = append(services, detail())
 				}
 			}
 			continue
 		}
 		if len(numeric) > 0 {
 			info, _ := providerModelInfo(p, en)
+			if caps.periodDetails {
+				if mini {
+					info = scope
+				} else if scope != "" {
+					info += " · " + scope
+				}
+			}
 			value := formatQuotaListLocalized(numeric, en)
 			row := map[string]any{"id": "api-" + p.ID, "title": p.Name, "systemImage": "creditcard", "subtitle": info, "value": value}
 			if !mini {
@@ -362,7 +378,7 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 			}
 			balances = append(balances, row)
 			if isOpen {
-				balances = append(balances, serviceDetail(p, en))
+				balances = append(balances, detail())
 			}
 		}
 	}
@@ -370,7 +386,7 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 	// readings when any exist. Never synthesize a dial, a zero or a balance.
 	var saved []map[string]any
 	noReadings := len(cards) == 0 && len(balances) == 0
-	if !mini || noReadings {
+	if !mini || noReadings || caps.periodDetails {
 		labels := factoryViewLabels(view.Accounts)
 		for _, a := range view.Accounts {
 			if a.ID == store.FactoryLocalID || (a.Status == "available" && len(a.Quotas) > 0) {
@@ -384,36 +400,69 @@ func (caps renderCapabilities) simpleServices(st store.State, opts Options, acti
 			// The refresh path already checks both stores for a replacement
 			// login. A transport failure, a quota 401 or an old status alone
 			// must never trigger a request to sign in.
-			if !mini && a.Status == "session_expired" && activity.factoryAccountState(a.ID) == "" &&
+			if (!mini || caps.periodDetails) && a.Status == "session_expired" && activity.factoryAccountState(a.ID) == "" &&
 				(a.Renewal == "invalid_grant" || a.Renewal == "missing_refresh" || syncedFactoryRejection(a.Renewal)) {
 				row["subtitle"] = tr(en, "请在 Droid 登录此账号", "Sign in to this account in Droid")
 			}
-			saved = append(saved, row)
+			if !mini || row["subtitle"] != nil || (!caps.periodDetails && noReadings) {
+				saved = append(saved, row)
+			}
 		}
-		if mini && noReadings {
+		if mini && noReadings && !caps.periodDetails {
 			for _, p := range st.Providers {
 				services = append(services, map[string]any{"id": "api-" + p.ID, "title": p.Name, "systemImage": "key.horizontal"})
 			}
 		}
 	}
 	if noReadings && len(services) == 0 && len(saved) == 0 {
+		if mini && caps.periodDetails {
+			if len(view.Accounts) > 0 || len(st.Providers) > 0 {
+				doc.Blocks = append(doc.Blocks, UIBlock{Type: "empty", ID: "no-quota", Title: tr(en, "暂无额度", "No current quota"), SystemImage: "key.horizontal"})
+			} else {
+				add := caps.simpleAddAction(en, false)
+				add.OpenInWindow = true
+				doc.Blocks = append(doc.Blocks, UIBlock{Type: "empty", ID: "no-accounts", Title: tr(en, "未发现本机订阅", "No local subscriptions found"), SystemImage: "key.horizontal", Action: &add})
+			}
+			return doc
+		}
 		doc.Blocks = append(doc.Blocks, UIBlock{Type: "empty", ID: "no-accounts", Title: tr(en, "未发现本机订阅", "No local subscriptions found"), SystemImage: "key.horizontal", Message: "", Action: ptrAction(caps.simpleAddAction(en, mini))})
 		return doc
 	}
 	if !mini {
 		doc.HeaderActions = []UIAction{caps.simpleAddAction(en, mini)}
 	}
-	for i := 0; len(cards) > 0; i++ {
-		n := min(12, len(cards))
-		if mini {
-			layoutPopoverCards(cards[:n])
+	var base, special []UIMetricItem
+	for _, c := range cards {
+		if caps.periodDetails {
+			periodCaptions(&c, mini)
+			// The tone belongs to that window. Avoid duplicating a whole-service warning.
+			c.Badge, c.BadgeTone = "", ""
+			if c.specialized {
+				special = append(special, c)
+				continue
+			}
 		}
-		title := ""
-		if i == 0 {
-			title = tr(en, "剩余额度", "Remaining quota")
+		base = append(base, c)
+	}
+	for _, group := range []struct {
+		id, title string
+		rows      []UIMetricItem
+	}{
+		{"periods", tr(en, "剩余额度", "Remaining quota"), base},
+		{"special", tr(en, "专项额度", "Special allowances"), special},
+	} {
+		for i := 0; len(group.rows) > 0; i++ {
+			n := min(12, len(group.rows))
+			if mini {
+				layoutPopoverCards(group.rows[:n])
+			}
+			title := ""
+			if i == 0 {
+				title = group.title
+			}
+			doc.Blocks = append(doc.Blocks, UIBlock{Type: "metrics", ID: fmt.Sprintf("%s-%d", group.id, i), Title: title, Style: "bento", Items: group.rows[:n]})
+			group.rows = group.rows[n:]
 		}
-		doc.Blocks = append(doc.Blocks, UIBlock{Type: "metrics", ID: fmt.Sprintf("periods-%d", i), Title: title, Style: "bento", Items: cards[:n]})
-		cards = cards[n:]
 	}
 	if len(details) > 0 {
 		doc.Blocks = append(doc.Blocks, UIBlock{Type: "instrument", ID: "service-detail", Panel: map[string]any{"layout": "rows", "items": details}})

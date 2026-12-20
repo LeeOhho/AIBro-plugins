@@ -221,10 +221,10 @@ public enum AttendanceWifiSSIDMatcher {
     // Stored SSIDs are individual names. Punctuation inside a name is significant.
     static func distinctNames(_ names: [String]) -> [String] {
         var result: [String] = []
-        var seenLower: Set<String> = []
+        var seen: Set<String> = []
         for segment in names {
             guard let clean = normalize(segment) else { continue }
-            if seenLower.insert(clean.lowercased()).inserted {
+            if seen.insert(clean).inserted {
                 result.append(clean)
             }
         }
@@ -233,8 +233,7 @@ public enum AttendanceWifiSSIDMatcher {
 
     public static func contains(ssid: String, in list: [String]) -> Bool {
         guard let clean = normalize(ssid) else { return false }
-        let target = clean.lowercased()
-        return list.contains { normalize($0)?.lowercased() == target }
+        return list.contains { normalize($0) == clean }
     }
 
     public static func evaluate(
@@ -549,7 +548,7 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
         var seen: Set<String> = []
         for profile in profiles {
             guard let ssid = AttendanceWifiSSIDMatcher.normalize(profile.ssid) else { continue }
-            if seen.insert(ssid.lowercased()).inserted {
+            if seen.insert(ssid).inserted {
                 result.append(ssid)
             }
             if result.count >= 25 { break }
@@ -582,7 +581,7 @@ public final class CoreWLANWifiProbe: WifiStateProbing, @unchecked Sendable {
         var seen: Set<String> = []
         for rawLine in result.stdout.split(whereSeparator: \.isNewline).dropFirst() {
             guard let clean = AttendanceWifiSSIDMatcher.normalize(String(rawLine)) else { continue }
-            if seen.insert(clean.lowercased()).inserted {
+            if seen.insert(clean).inserted {
                 out.append(clean)
             }
             if out.count >= 25 { break }

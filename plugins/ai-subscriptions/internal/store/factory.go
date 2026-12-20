@@ -67,6 +67,7 @@ func (s FactoryState) Clone() FactoryState {
 	accounts := make([]FactoryAccount, len(s.Accounts))
 	for i, a := range s.Accounts {
 		cp := a
+		cp.Quotas = append([]QuotaItem(nil), a.Quotas...)
 		cp.HistoryStandard = append([]float64(nil), a.HistoryStandard...)
 		cp.HistoryCore = append([]float64(nil), a.HistoryCore...)
 		cp.HistoryAt = append([]string(nil), a.HistoryAt...)

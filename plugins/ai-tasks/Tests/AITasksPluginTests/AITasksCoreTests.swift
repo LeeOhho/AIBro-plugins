@@ -974,7 +974,9 @@ func doneConfirmationLifecycle() {
     #expect(step1.map(\.phase) == [.running])
 
     // Turn finishes cleanly at t0 + 3s -> enters 10s `.done` green-check state.
-    let step2 = TaskSession.refineLifecycle(tasks: [], now: t0.addingTimeInterval(3), state: &state)
+    let finished = AITask(pid: -101, toolName: "Codex", elapsedSeconds: 98, phase: .done, project: "AIBro",
+                          title: "Fix Bug", indexed: true, completedAt: t0.addingTimeInterval(3))
+    let step2 = TaskSession.refineLifecycle(tasks: [finished], now: t0.addingTimeInterval(3), state: &state)
     #expect(step2.count == 1)
     #expect(step2[0].phase == .done)
     #expect(step2[0].title == "Fix Bug")
@@ -984,6 +986,7 @@ func doneConfirmationLifecycle() {
     #expect(menu["compactText"] as? String == "空闲")
 
     // Still present at +12s (9s since completion), gone at +14s (11s since completion).
+    _ = TaskSession.refineLifecycle(tasks: [finished], now: t0.addingTimeInterval(10), state: &state)
     let step3 = TaskSession.refineLifecycle(tasks: [], now: t0.addingTimeInterval(12), state: &state)
     #expect(step3.map(\.phase) == [.done])
     let step4 = TaskSession.refineLifecycle(tasks: [], now: t0.addingTimeInterval(14), state: &state)
@@ -1329,21 +1332,24 @@ func popoverDuringCollection() throws {
                facts: TaskFacts(stepCount: steps))
     }
     let live = job("One", 240, nil)
-    let old = AITaskSnapshot(collectedAt: t, tasks: [live])
-    var next = AITaskSnapshot(collectedAt: t.addingTimeInterval(1), tasks: [job("One",241,404)])
-    next.observe(after: old)
-    #expect(next.activity[live.id] == [0])
+    let next = job("One",241,404)
+    #expect(next.continues(live))
+    #expect(next.visibleElapsed == nil)
     for replacement in [job("Two", 242, 500), job("One", 2, 5), job("One", 242, 0)] {
-        var snapshot = AITaskSnapshot(collectedAt: t.addingTimeInterval(2), tasks: [replacement])
-        snapshot.observe(after: next)
-        #expect(snapshot.activity[live.id] == nil)
+        #expect(!replacement.continues(next))
+        let snapshot = AITaskSnapshot(collectedAt: t.addingTimeInterval(2), tasks: [replacement])
+        let page = TaskPresenter.pageDocument(snapshot: snapshot, options: .init(),
+                                               capabilities: HostCapabilities(rawList: ["ui.instrument"]))
+        #expect(!String(describing: page).contains("samples"))
+        #expect(!String(describing: page).contains("404"))
     }
     var state = TaskLifecycleState()
     _ = TaskSession.refineLifecycle(tasks: [live], now: t, state: &state)
     let fresh = TaskSession.refineLifecycle(tasks: [job("Two", 270, nil)], now: t.addingTimeInterval(30), state: &state)
     #expect(fresh.first?.elapsedSeconds == 0)
-    #expect(state.previousRunning[live.id]?.project == "Two")
-    #expect(state.previousRunning[live.id]?.elapsedSeconds == 0)
+    #expect(state.residentMemory[live.pid]?.lastTask.project == "Two")
+    #expect(state.residentMemory[live.pid]?.startedAt == t.addingTimeInterval(30))
+    #expect(fresh.first?.id == live.id)
     let paused = TaskSession.refineLifecycle(tasks: [job("Three", 1, nil, .waiting)], now: t.addingTimeInterval(31), state: &state)
     #expect(paused.isEmpty)
 }
@@ -1413,4 +1419,69 @@ func popoverDuringCollection() throws {
     #expect(collector.recordObservedProgress([row], source: "Codex", now: now)[row.id] == now)
     row.startedAt = now.addingTimeInterval(-7000)
     #expect(collector.recordObservedProgress([row], source: "Codex", now: now).isEmpty)
+}
+
+@Test func openingTasksFromMenuOverridesOnlyThePreviousWindowFilter() throws {
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let collector = StubCollector(), box = ResponseBox()
+    let waiting = AITask(pid: 9, toolName: "Codex", elapsedSeconds: 43, phase: .waiting, project: nil)
+    let blocked = AITask(pid: 3, toolName: "Cursor", elapsedSeconds: nil, phase: .attention, project: nil)
+    collector.snapshot = AITaskSnapshot(collectedAt: now, tasks: [waiting, blocked, blocked])
+    let server = AITasksServer(collector: collector, writer: { box.append($0) }, enableTimer: false)
+    func read(_ method: String, _ params: [String: Any] = [:]) throws -> [String: Any] {
+        box.clear()
+        server.handleMessageSync(["method":method,"id":36,"params":params], now: now)
+        let message = try #require(box.messages.first { $0["id"] as? Int == 36 })
+        return try #require(message["result"] as? [String: Any])
+    }
+    func count(_ result: [String: Any]) throws -> Int {
+        let blocks = try #require(result["blocks"] as? [[String: Any]])
+        let panel = try #require(blocks.last?["panel"] as? [String: Any])
+        return try #require(panel["items"] as? [[String: Any]]).count
+    }
+    _ = try read("plugin.handshake", ["protocolVersion":1, "hostCapabilities":["ui.instrument", "ui.page.fromPopover"]])
+    #expect(try count(read("page.action", ["actionId":"filter:waiting"])) == 1)
+    #expect(try read("menubar.render")["sidebarText"] as? String == "2")
+    #expect(try read("menubar.render")["sidebarAttention"] as? Bool == true)
+    #expect(try count(read("popover.render")) == 2)
+    #expect(try read("popover.render")["alignPageOnOpen"] as? Bool == true)
+    #expect(try count(read("page.render")) == 1)
+    #expect(try count(read("page.render", ["fromPopover":true])) == 2)
+    #expect(try count(read("page.render")) == 2)
+}
+
+@Test func terminalTurnElapsedCannotGrowWhenMetadataIsTouched() throws {
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    let rows = TaskSession.parseCodexTurnRows([["thread-1234567890A", "1796499900", "failed", "", "9", "", "1796499923"]])
+    let meta = CodexThreadMetadata(threadID:"thread-1234567890A", archived:false, updatedAt:now, facts:.empty)
+    let merged = TaskSession.mergeCodexMetadata(rows, byThreadID: ["thread-1234567890A":meta], stateIndexAvailable: true)
+    for seconds in [0, 10] {
+        let live = TaskSession.applyingCodexSessions(tasks: [], sessions: merged, now: now.addingTimeInterval(Double(seconds)))
+        #expect(live.first?.elapsedSeconds == 23)
+    }
+    let never = TaskSession.applyingCodexSessions(tasks: [], sessions: merged, now: now.addingTimeInterval(850))
+    #expect(never.isEmpty)
+    #expect(TaskSession.sessionTitle("/Users/example/private") == nil)
+    #expect(TaskSession.sessionTitle("sh -c 'echo hello'") == nil)
+}
+
+@Test func absentTurnIsNotProofOfCompletion() {
+    let now = Date(timeIntervalSince1970: 1_796_500_000)
+    for indexed in [false,true] {
+        var state = TaskLifecycleState()
+        func snapshot(_ offset: Int, _ phase: AITaskPhase?) -> [AITaskPhase] {
+            let rows = phase.map { [AITask(pid: 18, toolName:"Runner", elapsedSeconds:90, phase:$0,
+                                          project:nil, indexed:indexed)] } ?? []
+            return TaskSession.refineLifecycle(tasks:rows,now:now.addingTimeInterval(Double(offset)),state:&state).map(\.phase)
+        }
+        #expect(snapshot(0, .running) == [.running])
+        #expect(snapshot(3, nil).isEmpty)
+        #expect(snapshot(6, .running) == [.running])
+        #expect(snapshot(7, .failed) == [.failed])
+        #expect(snapshot(8, nil).isEmpty)
+        #expect(snapshot(9, .running) == [.running])
+        #expect(snapshot(10, .done) == [.done])
+        #expect(snapshot(11, .running) == [.running])
+        #expect(snapshot(12, nil).isEmpty)
+    }
 }

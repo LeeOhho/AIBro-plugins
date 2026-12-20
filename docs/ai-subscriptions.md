@@ -1,6 +1,6 @@
 # AI 订阅开发手册
 
-核对日期为 2026-12-19。对应 `ai-subscriptions` 1.16.0 和基座 3.5.0。本文记录厂商如何计量、插件读到了什么、哪些读数可以交给用户。适用于额度解析、聚合、主窗、菜单栏和回归测试。
+2026-12-20 核对本机实现，`ai-subscriptions` 1.17.1 和基座 3.6.0。厂商资料沿用 12 月 19 日的查阅记录。本文记录厂商如何计量、插件读到了什么、哪些读数可以交给用户。适用于额度解析、聚合、主窗、菜单栏和回归测试。
 
 **先让用户看清当前套餐还剩多少。** Factory 的 Standard 和 Core 放在同一张卡。即使接口同时给出额外消费金额，也不在「余额与积分」列出 Factory。这个判断同时适用于 `$0` 和正数。
 
@@ -21,7 +21,7 @@
 | [ZCode、BigModel、Z.AI](#zcode) | 本机 | 编程套餐的 5H、周或有效体验权益 | 工具调用、赠送额度与个人、团队席位 |
 | [MiniMax Code](#minimax) | 本机、服务 | 模型适用的周额度和可选短窗口 | 另购积分包、不同地区和 API 版本 |
 | [OpenCode Go](#opencode) | 服务 | Go 的 5H、周和账单月 | 工作区按量余额、其他接入厂商 |
-| [OpenKodo](#openkodo) | 服务 | 套餐 5H、7 天、月额度及单独的请求限制 | 模型次数、消费上限和独立钱包 |
+| [OpenKodo](#openkodo) | 服务 | 套餐 5H、7 天、月额度 | 模型次数、消费上限和独立钱包 |
 | [OpenDesign Cloud](#opendesign) | 调研 | Coding Plan 的适用窗口 | 会员赠额、API 钱包和自带 Key |
 | [Command Code](#commandcode) | 调研 | 月含额度及 5H、周消耗上限 | 购买额、赠额和纯按量账户 |
 | [Google BigQuery](#bigquery) | 调研 | 项目或用户的每日输入、输出限制 | 数据查询费、计算容量与模型用量 |
@@ -42,15 +42,16 @@
 2. **再认单位。** 周期内还可用多少用百分比。独立可消费的余额用原币种，点数用原单位。成交费用、已用 tokens、充值额、赠送明细、速率、并发数和有效期不能直接填入剩余额度。金额字段要先回答「能买什么」及「是否独立消费」。
 3. **核对方向和分母。** 已给剩余百分比时直接使用。已用百分比在 0 到 100 之间时用 `100 − 已用`。用量计数要求同一窗口、同一单位、正的总额。`已用 25 / 限额 100` 对应剩余 75%。如果返回的是 `剩余 25 / 限额 100`，结果是 25%。分母随套餐加赠变化时沿用实际总额。互相矛盾的字段不选一个凑数。
 4. **识别缺失状态。** 真实 0% 表示该窗口耗尽。没有窗口、无限额、未登录、未订阅、缺字段、请求失败不能补成 0% 或 100%。查询失败后继续自动重试，不用历史缓存补当前读数。共享账户还有成功读数时使用它。没有可信读数的已添加服务仍可从主窗移除，不在菜单栏生成错误提示。缺少重置时间只省略时间。接口返回的重置点优先，区分秒、毫秒、相对时长与时区。只在有依据时把相对时长加到采样时间。过期时间、下次扣费时间不能代替重置时间。
-5. **决定显示位置。** 先在菜单栏直接给出可用额度、对应周期及最近有效的重置时间。3.5 每个服务逐行列出可读周期数字，按实际标签对齐。四项并列不拆行，更多项目按账号额度、模型周额度或请求次数分组显示。低额度标记跟随对应组。主窗和弹层使用同一份选择。没有可展示的余额或积分时连同区标题一起省略。未识别的内部字段不增加设置、解释或提示。
+5. **决定显示位置。** 3.6 主窗同一服务一行，已知重置时间分别紧跟窗口，相同时间合用。菜单只写最近已知时刻及所属周期。独立的模型周限列入「专项额度」，不和公共额度共取最低值。侧栏不展示孤立百分比或低额角标。依据未舍入读数判定，默认严格小于 20% 才标色，保留旧设置与静音。19.9% 读作 <20%，真实 0% 和显式 ∞ 可辨。
+6. **核对时效。** 3.6 每一账号、本机来源、API Key 分别使用自己的成功检查时间。时间缺失、在未来、超过当前刷新周期或对应重置点已到，不展示为当前读数。启动和打开界面时[按失效来源补查](../plugins/ai-subscriptions/internal/service/period_refresh.go)，同一账号多个窗口只读一次，复用已排队的基座刷新。尊重已关闭的来源、请求退避和在途查询。局部刷新不延长其他读数的有效期。已保存连接留在主窗口。手动添加的服务只在所属行展开，移除时核对 Key 数，保留 30 秒撤销窗口，过期再清理本服务的凭据。确认必须本人登录的账号才显示 Droid 方向，网络问题不触发登录提示。
 
 ### 从本机导入
 
 主窗点「添加服务 → 从本机导入」。要求宿主同时支持 `ui.metric.selection` 和 `ui.form.alternative`，不支持后一项时保留手填。日常订阅识别与自定义 API 查找分开，只有主动点击才读取工具配置。工具覆盖以[既有适配器](../plugins/ai-subscriptions/internal/localsubs/apis_scanner.go)为准，不扩展到任意项目或系统钥匙串。
 
-1. 扫描仅在本机进行。按规范化地址和 Key 去重，排除已录入的组合、回环及非 HTTPS 地址。主窗只显示地址、工具名和掩码，菜单栏不显示候选。返回、超时、重新扫描或退出即清除。
+1. 扫描仅在本机进行。按规范化地址和 Key 去重，排除已录入的组合、回环及非 HTTPS 地址。主窗只显示地址、工具名和掩码，菜单栏不显示候选。返回、切离主窗页面、15 分钟到期、重新扫描或退出即清除。`page.dismiss` 仅作用于原会话。
 2. 点一行的「导入」只提交当次随机标识。插件从内存匹配原地址和 Key，对该地址查询目录和额度，不调用模型。保留可识别的配置模型，缺失或与目录不符时留空。同一地址可追加不同 Key。
-3. 主窗显示真实保存结果。失败允许原处重试，写入失败回滚凭据。成功后移除对应候选，全部导入后回到订阅页。禁止通过旧动作跳过选择或自动探测候选。
+3. 主窗显示真实保存结果。失败在对应候选旁允许重试，写入失败回滚凭据。成功后移除对应候选，全部导入后回到订阅页。禁止通过旧动作跳过选择或自动探测候选。
 
 旧基座按地址导入时也只做离线发现，确认所选地址后才能查询该地址下的候选。每次扫描重建随机标识。退出、过期、返回或重新扫描后，旧标识不能导入、发起请求或恢复已清除的内容。
 
@@ -162,7 +163,7 @@ OpenCode 能连接多家供应商。只有识别到 Go 服务才应用这套规�
 | `cost_7d_micros / credits_per_week_micros` | 周已用比例，取补数 |
 | `credits_remaining_micros / credits_included_micros` | 包含量为正时取月剩余比例，直接使用 |
 | 只有 `credits_remaining_micros`，套餐包含量缺失或为零 | 以 1,000,000 微单位折算 1 点。没有月额度分母，不标成钱或月百分比 |
-| `model_window.used / limit`、`requests_5h / requests_limit_5h` | 分别标记模型次数与 5H 请求次数。即使同周期已有消费限制也保留，模型窗口未指定周期时不推断为 5H |
+| `model_window.used / limit`、`requests_5h / requests_limit_5h` | 探测器单独标识单位，只作解析兼容测试。服务层不存入本轮额度。3.5 旧缓存同样剔除，两端、状态、辅助功能、聚合、低额判断和重置时间都不能包含次数 |
 
 消费上限和成本必须同时存在。已用 0 可以得到 100%，缺少成本则跳过该窗口。只用对应窗口明确返回的重置点，例如 `reset_5h_at`、`reset_7d_at`、`monthly_reset_at` 和 `model_window.reset_at`。[AI Bro 测试样本](../plugins/ai-subscriptions/internal/probe/quota_test.go)覆盖孤立读数与并存情形。OpenKodo 和 OpenCode Go 分别维护。
 
@@ -289,7 +290,7 @@ SuperGrok 的共享周额度可同时被聊天、Build 等功能消耗，重置�
 | ZCode | 时长单位、团队 5H、零分母及生效中的体验权益分开验证。 | [TestZCodeUnitsAndLiveBalances](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |
 | MiniMax Code | 带百分号、仅周窗、加赠、冲突读数及个人工作区，两个接口分别验证。 | [TestMiniMaxPlanReadingMatrix](../plugins/ai-subscriptions/internal/reading/values_test.go) · [TestMiniMaxCurrentPlanLocal](../plugins/ai-subscriptions/internal/localsubs/localsubs_test.go) · [TestMiniMaxPersonalWorkspaceMembership](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) · [TestMiniMaxPlanEndpointCompatibility](../plugins/ai-subscriptions/internal/probe/quota_test.go) |
 | OpenCode Go | 只读存在的窗口，未用、缺读与已限流可区分。 | [TestOpenCodeGoPartialWindowsAndResets](../plugins/ai-subscriptions/internal/probe/quota_test.go) |
-| OpenKodo | 缺成本时不报满额，模型次数与消费限制可以同时出现。 | [TestOpenKodoScopeAndCompleteness](../plugins/ai-subscriptions/internal/probe/quota_test.go) |
+| OpenKodo | 缺成本时不报满额。原响应同时含次数和消费上限时只展示消费额度。 | [TestOpenKodoScopeAndCompleteness](../plugins/ai-subscriptions/internal/probe/quota_test.go) |
 | Claude Code | 模型周限额逐项标记，额外消费不生成钱包。缺少 5H 时不补表盘。 | [TestClaudeWeeklyWithoutFiveHourWindow](../plugins/ai-subscriptions/internal/localsubs/claude_quota_periods_test.go) · [TestClaudeModelWindowsAndUnknownBilling](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |
 | Kimi Code | 计数、比例、旧总量及新套餐分别核对，单个短窗口不添周。 | [TestKimiCountedAndSharedWindows](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |
 | Copilot | 小数积分、组织共享与旧版计数按不同口径处理。 | [TestCopilotPersonalManagedAndLegacy](../plugins/ai-subscriptions/internal/localsubs/compatibility_test.go) |

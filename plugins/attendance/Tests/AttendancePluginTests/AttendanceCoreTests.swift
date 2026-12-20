@@ -750,7 +750,7 @@ struct AttendanceCoreTests {
         #expect(manifest["id"] as? String == "com.aibro.plugin.attendance")
         #expect(manifest["name"] as? String == "工作助手")
         #expect(manifest["nameEn"] as? String == "Work Assistant")
-        #expect(manifest["version"] as? String == "2.8.0")
+        #expect(manifest["version"] as? String == "2.9.1")
         #expect(manifest["version"] as? String == AttendancePresenter.pluginVersion)
         #expect((manifest["summaryEn"] as? String)?.isEmpty == false)
         let replaces = try #require(manifest["replaces"] as? [String])
@@ -2798,7 +2798,7 @@ struct AttendanceCoreTests {
         let note = store.configure(dataDirectory: attendanceDir.path, now: now)
         #expect(note?.contains("迁移") == true)
         #expect(store.workdays == [1, 2, 3, 4, 5, 6])
-        #expect(store.companySSIDs == ["Office-Legacy", "Transsion-5G"]) // case-insensitive union
+        #expect(store.companySSIDs == ["Office-Legacy", "Transsion-5G", "office-legacy"]) // Case-sensitive network identities survive migration.
         #expect(store.wifiSchedule.rules.count == 1)
         #expect(store.wifiSchedule.rules[0].id == "legacy-rule-1")
         #expect(store.wifiSchedule.respectCompanySSIDs == true)
@@ -4201,4 +4201,56 @@ func workSchedulesAreIsolatedAndStayPaused() throws {
     #expect(!after.hasActiveSchedules)
     #expect(after.wifiSchedule.rules.first?.id == id)
     #expect(after.wifiSchedule.rules.first?.networkName == "Desk")
+}
+
+@Test("A stop request only pauses the schedules presented to the user")
+func stopSnapshotCannotPauseNewWifiPlans() throws {
+    let cal = makeShanghaiCalendar(), box = MessageRecorder()
+    let now = makeDate(2026,12,17,9,0,cal:cal)
+    let wifi = StubWifiProbe(.init(interfaceName:"en0",isPowerOn:true,currentSSID:"Desk",savedSSIDs:["Desk"],locationAuthStatus:.authorized))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:root) }
+    let server = AttendanceServer(calendar:cal,screenProbe:StubScreenProbe(false),keyboardProbe:StubKeyboardProbe(nil),
+        wifiProbe:wifi,logBackfiller:StubBackfiller(intervals:[]),writer:{box.append($0)},enableTimers:false,now:now)
+    func request(_ method: String,_ params:[String:Any] = [:]) -> Any? {
+        box.clear()
+        server.handleMessageSync(["id":10,"method":method,"params":params],now:now)
+        return box.all().last { $0["id"] as? Int == 10 }?["result"]
+    }
+    _ = request("plugin.handshake",["dataDirectory":root.path,"hostCapabilities":["ui.instrument","host.removalProtection","host.removalProtection.snapshot"]])
+    _ = request("page.action",["actionId":"save-plan","payload":["values":["networkName":"Desk","offTime":"18:00","dayScope":"workdays"]]])
+    let first = try #require(request("plugin.removal.status") as? [String: Any])
+    #expect(first["count"] as? Int == 1)
+    let token = try #require(first["revision"] as? String)
+    _ = request("page.action",["actionId":"save-plan","payload":["values":["networkName":"Studio","offTime":"19:15","dayScope":"workdays"]]])
+    #expect(request("plugin.removal.pause",["revision":token]) as? Bool == false)
+    let current = try #require(request("plugin.removal.status") as? [String:Any])
+    #expect(current["count"] as? Int == 2)
+    let fresh = try #require(current["revision"] as? String)
+    #expect(request("plugin.removal.pause",["revision":fresh]) as? Bool == true)
+    #expect(request("plugin.removal.pause",["revision":fresh]) as? Bool == false)
+}
+
+@Test func menuOpensCurrentWorkMonthWithoutChangingWifi() throws {
+    let cal = makeShanghaiCalendar(), box = MessageRecorder()
+    let now = makeDate(2026,12,17,9,0,cal:cal)
+    let wifi = StubWifiProbe(.init(interfaceName:"en0",isPowerOn:true,currentSSID:"Desk",savedSSIDs:["Desk"],locationAuthStatus:.authorized))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:root) }
+    let server = AttendanceServer(calendar:cal,screenProbe:StubScreenProbe(false),keyboardProbe:StubKeyboardProbe(nil),
+        wifiProbe:wifi,logBackfiller:StubBackfiller(intervals:[]),writer:{box.append($0)},enableTimers:false,now:now)
+    func request(_ method: String,_ params:[String:Any] = [:]) -> Any? {
+        box.clear()
+        server.handleMessageSync(["id":10,"method":method,"params":params],now:now)
+        return box.all().last { $0["id"] as? Int == 10 }?["result"]
+    }
+    _ = request("plugin.handshake",["dataDirectory":root.path,
+        "hostCapabilities":["ui.instrument","ui.instrument.month","ui.form.review","ui.page.fromPopover"]])
+    _ = request("page.action",["actionId":"work-tab-wifi"])
+    let pop = request("popover.render") as? [String:Any]
+    #expect(pop?["alignPageOnOpen"] as? Bool == true)
+    #expect(String(describing:request("page.render")).contains("lock-office-wifi"))
+    let opened = String(describing:request("page.render",["fromPopover":true]))
+    #expect(!opened.contains("lock-office-wifi"))
+    #expect(opened.contains("2026-12-17"))
 }

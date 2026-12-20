@@ -43,7 +43,21 @@ func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPay
 			e.handleScanClose()
 		case "service.import":
 			if msg := e.importSelectedService(ctx, p.CandidateID, en); msg != "" {
-				e.setBanner(&statusBanner{Title: msg, Tone: "warning"})
+				e.mu.Lock()
+				if e.hostCapabilities["ui.page.transient"] {
+					if session := e.scanSession; session != nil && session.perKey {
+						for _, c := range session.Candidates {
+							for i := range c.Keys {
+								if c.Keys[i].KeyID == p.CandidateID {
+									c.Keys[i].Issue = msg
+								}
+							}
+						}
+					}
+				} else {
+					e.banner = &statusBanner{Title: msg, Tone: "warning"}
+				}
+				e.mu.Unlock()
 			}
 		}
 	case "service.add":
@@ -62,7 +76,7 @@ func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPay
 		e.mu.Unlock()
 	case "service.remove":
 		e.setBanner(nil)
-		failed = !e.removeService(ctx, p.ProviderID)
+		failed = !e.removeService(ctx, p.ProviderID, p.KeyCount)
 	case "service.undo":
 		e.setBanner(nil)
 		failed = !e.undoService(ctx, p.Receipt)
@@ -73,7 +87,7 @@ func (e *Engine) handleServiceAction(ctx context.Context, id string, p actionPay
 		e.setBanner(nil)
 		// This branch calls only the account-view selection handler. No bind, login, logout or CLI writes.
 		e.mu.RLock()
-		choices := resolveFactoryView(e.state, e.options, en).Accounts
+		choices := resolveFactoryView(e.displayStateSummaryLocked(), e.options, en).Accounts
 		e.mu.RUnlock()
 		for _, account := range choices {
 			if account.ID == p.AccountID && account.Status == "available" && len(account.Quotas) > 0 {
@@ -100,7 +114,7 @@ func (e *Engine) viewFactoryPool(ctx context.Context, id, pool string, en bool) 
 	e.factoryMu.Lock()
 	defer e.factoryMu.Unlock()
 	e.mu.RLock()
-	a := readableFactoryView(e.state, e.options, en).Selected
+	a := readableFactoryView(e.displayStateSummaryLocked(), e.options, en).Selected
 	next := e.state.Factory.Clone()
 	e.mu.RUnlock()
 	if id == "" || a.ID != id || a.Status != "available" || next.ViewedPool == pool {
@@ -198,7 +212,7 @@ func (e *Engine) addService(ctx context.Context, data map[string]any, en, fromCo
 		ID: id, DisplayName: provider.Name, BaseURL: target, APIKey: key, UpstreamModel: model, Protocol: toConfigProtocol(protocol),
 	}, true, nil)
 	if response == nil || !response.GetReachable() || probeCtx.Err() != nil {
-		return tr(en, "连接失败，请检查 URL 和 Key。", "Connection failed. Check the URL and key.")
+		return tr(en, "未能连接，请重试。", "Could not connect. Try again.")
 	}
 	if names := response.GetModels(); len(names) > 0 && !slices.Contains(names, model) {
 		if !fromConfig {
@@ -258,11 +272,11 @@ func (e *Engine) addService(ctx context.Context, data map[string]any, en, fromCo
 	return ""
 }
 
-func (e *Engine) removeService(ctx context.Context, id string) bool {
+func (e *Engine) removeService(ctx context.Context, id, keyCount string) bool {
 	e.mu.Lock()
 	next := cloneState(e.state)
 	i := next.FindProviderByID(id)
-	if i < 0 || e.expandedService != id {
+	if i < 0 || e.expandedService != id || (e.hostCapabilities["ui.metric.periodDetails"] && keyCount != fmt.Sprint(len(next.Providers[i].Credentials))) {
 		e.mu.Unlock()
 		return false
 	}

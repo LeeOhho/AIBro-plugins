@@ -35,6 +35,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
     public var supportsHeatmap: Bool
     public var supportsInspector: Bool
     public var supportsMirrorTrace: Bool
+    public var supportsCivilTime = false
     public var supportsCompactHierarchy: Bool
 
     public init(
@@ -75,7 +76,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
     )
 
     public static func resolve(hostCapabilities: Set<String>, hostVersion: String?) -> UsageHostCapabilities {
-        UsageHostCapabilities(
+        var caps = UsageHostCapabilities(
             supportsBarsBlock: hostCapabilities.isEmpty || hostCapabilities.contains("ui.bars"),
             supportsRowIndent: UsageDeclarativePresenter.supportsHierarchicalListRows(hostVersion: hostVersion),
             supportsChartStyles: hostCapabilities.contains("ui.chartStyles"),
@@ -88,6 +89,8 @@ public struct UsageHostCapabilities: Equatable, Sendable {
             supportsMirrorTrace: hostCapabilities.contains("ui.mirrorTrace"),
             supportsCompactHierarchy: hostCapabilities.contains("ui.linkedProbe.compactHierarchy")
         )
+        caps.supportsCivilTime = caps.supportsCompactHierarchy && hostCapabilities.contains("ui.linkedProbe.localTime")
+        return caps
     }
 }
 
@@ -123,7 +126,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.7.0"
+    public static let pluginVersion = "1.8.1"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -163,6 +166,15 @@ public enum UsageDeclarativePresenter {
     /// Pick the unit from the original count before rounding. Adaptive precision keeps
     /// every readout crisp and prevents overflow in narrow 380pt popovers and 980pt cards:
     /// `< 10` up to 2 decimals, `10..<100` up to 1 decimal, `>= 100` integer (trailing zeros stripped).
+    public static func ledgerAmount(_ value: Int64) -> String {
+        guard value >= 1_000 else { return String(max(0, value)) }
+        let (unit, scale): (String, Int64) = value >= 1_000_000_000 ? ("B",1_000_000_000)
+            : value >= 1_000_000 ? ("M",1_000_000) : ("k",1_000)
+        let centi = value / scale * 100 + (value % scale * 100 + scale / 2) / scale
+        let scaled = min(centi, scale == 1_000_000_000 ? Int64.max : 99_999)
+        return (Decimal(scaled) / 100).description + unit
+    }
+
     public static func formatCompactTokens(_ count: Int64) -> String {
         let magnitude = max(0, count)
         guard magnitude >= 1_000 else { return String(magnitude) }
@@ -292,6 +304,7 @@ public enum UsageDeclarativePresenter {
             payload["symbol"] as? String ?? "",
             payload["compactText"] as? String ?? "",
             payload["standardText"] as? String ?? "",
+            payload["sidebarText"] as? String ?? "",
             payload["detailedText"] as? String ?? "",
             payload["tone"] as? String ?? "",
             String(quantizedGauge),
@@ -1062,6 +1075,15 @@ public enum UsageDeclarativePresenter {
             break
         }
 
+        if !summary.hasRecord {
+            return [
+                "pluginID": pluginID, "pluginName": name, "symbol": "chart.bar",
+                "compactText": "—", "standardText": "—", "detailedText": "—",
+                "tooltip": t("暂无用量记录", "No usage recorded", locale:locale),
+                "tone": "neutral", "needsAttention": false
+            ]
+        }
+
         let total = summary.totalTokens.total
         let compactTotal = total > 0 ? formatCompactTokens(total) : "0"
         let day = summary.probe?.hourly == true ? summary.trendBuckets.first?.start : nil
@@ -1183,7 +1205,7 @@ public enum UsageDeclarativePresenter {
         let total = summary.totalTokens.total
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
         if supportsTimeline, let probe = summary.probe {
-            return timeline(probe, summary, locale, compact: true, hierarchy: capabilities.supportsCompactHierarchy)
+            return timeline(probe, summary, locale, compact: true, hierarchy: capabilities.supportsCompactHierarchy, local: capabilities.supportsCivilTime)
         }
         let effectiveIndent = supportsRowIndent && capabilities.supportsRowIndent
         var blocks: [[String: Any]] = []
@@ -1413,7 +1435,7 @@ public enum UsageDeclarativePresenter {
         let name = t("AI 用量", "AI Usage", locale: locale)
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
         if let probe = summary.probe {
-            return timeline(probe, summary, locale, compact: false, hierarchy: capabilities.supportsCompactHierarchy)
+            return timeline(probe, summary, locale, compact: false, hierarchy: capabilities.supportsCompactHierarchy, local: capabilities.supportsCivilTime)
         }
         var effectiveCaps = capabilities
         effectiveCaps.supportsBarsBlock = supportsBarsBlock && capabilities.supportsBarsBlock
@@ -1457,22 +1479,24 @@ public enum UsageDeclarativePresenter {
 
     private static func timeline(
         _ probe: UsageProbeData, _ summary: UsageDashboardSummary,
-        _ locale: String, compact: Bool, hierarchy: Bool
+        _ locale: String, compact: Bool, hierarchy: Bool, local: Bool
     ) -> [String: Any] {
         var blocks: [[String: Any]] = []
-        if compact { blocks.append(menuPeriods(summary, locale: locale, linked: hierarchy)) }
+        if compact && !local { blocks.append(menuPeriods(summary, locale: locale, linked: hierarchy)) }
         // Source health spans all history. It cannot qualify a particular time range.
         if summary.totalTokens.total == 0 && !summary.pendingSources.isEmpty {
             blocks.append(["type": "callout", "id": "loading", "tone": "neutral", "message": "",
                            "title": t("正在读取用量…", "Reading usage…", locale: locale)])
         }
-        var payload = probe.payload(summary, locale: locale)
+        var payload = probe.payload(summary, locale: locale, local: local)
+        if local && compact { payload["periods"] = nil }
         if hierarchy {
             payload["compactHierarchy"] = true
-            if compact { payload["breakdownTitle"] = t("AGENT / 模型", "AGENT / MODEL", locale: locale) }
+            if compact && !local { payload["breakdownTitle"] = t("AGENT / 模型", "AGENT / MODEL", locale: locale) }
         }
         blocks.append(["type": "linkedProbe", "id": "usage-timeline", "probe": payload])
         var document: [String: Any] = ["title": t("AI 用量", "AI Usage", locale: locale), "blocks": blocks]
+        if local && compact { document["alignPageOnOpen"] = true }
         if !compact { document["refreshedAt"] = formatISO8601UTC(summary.generatedAt) }
         return document
     }

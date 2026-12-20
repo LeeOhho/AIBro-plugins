@@ -169,3 +169,28 @@ func individualEnableDoesNotResumeOthers() {
     #expect(store.script(id:"a")?.schedule.isArmed == false)
     #expect(store.script(id:"b")?.schedule.isArmed == true)
 }
+
+@Test func mainOnlyTriggersAreActionableInMenuOnlyWhileRunning() throws {
+    let now = Date(timeIntervalSince1970:1_797_100_000)
+    let hidden = CustomScriptTrigger(id:"hidden",name:"Only here",scriptPath:"/example/b.sh",showInMenuBar:false)
+    let pinned = CustomScriptTrigger(id:"pinned",name:"Visible",scriptPath:"/example/a.sh")
+    let run = ActiveScriptRunInfo(runID:"r",scriptID:hidden.id,scriptName:hidden.displayName,source:.manual,startedAt:now)
+    for scripts in [[pinned,hidden],[hidden]] {
+        let config = CustomTriggersConfig(scripts:scripts,globalPaused:false,logs:[])
+        let snapshot = TriggerScheduleEngine.buildSnapshot(config:config,now:now,calendar:.current)
+        func popover(_ active: Bool) -> String {
+            String(describing: TriggerPresenter.popoverDocument(config:config,snapshot:snapshot,
+                activeRuns:active ? [hidden.id:run] : [:],hostSupportsFilePicker:true,homeDirectory:"/example",
+                locale:.zhHans,now:now,instruments:true,commandIDs:["hidden":"a","pinned":"b"]))
+        }
+        let resting = popover(false)
+        #expect(!resting.contains("run-hidden"))
+        #expect(!resting.contains("Only here"))
+        #expect(resting.contains("run-pinned") == (scripts.count > 1))
+        #expect(popover(true).contains("stop-hidden"))
+        #expect(!popover(true).contains("run-hidden"))
+        let page = TriggerPresenter.pageDocument(config:config,snapshot:snapshot,activeRuns:[:],banner:nil,
+            hostSupportsFilePicker:true,homeDirectory:"/example",locale:.zhHans,now:now,instruments:true)
+        #expect(String(describing:page).contains("run-hidden"))
+    }
+}

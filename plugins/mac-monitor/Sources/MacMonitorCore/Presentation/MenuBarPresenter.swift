@@ -12,6 +12,17 @@ extension MacMonitorPresenter {
         displayPower: DisplayPowerState = .initial,
         now: Date = .now
     ) -> [String: Any] {
+        var output = statusReading(snapshot: snapshot, options: options, locale: locale, optimization: optimization,
+                                   updates: updates, displayPower: displayPower, now: now)
+        let count = updates.items.filter(\.canOneClickUpdate).count
+        output["sidebarText"] = count > 0 ? locale.text("\(count) 项更新", count == 1 ? "1 update" : "\(count) updates") : ""
+        output["sidebarAttention"] = false
+        return output
+    }
+
+    private static func statusReading(snapshot: MacSystemSnapshot, options: MonitorOptions, locale: MonitorLocale,
+                                      optimization: OptimizationUIState, updates: EnvironmentUpdateUIState,
+                                      displayPower: DisplayPowerState, now: Date) -> [String: Any] {
         // Live update sweep & 3-second green aha-moment pulse in the macOS menu bar
         if updates.shouldShowMenuBarPulse(now: now) {
             switch updates.phase {

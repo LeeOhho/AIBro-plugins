@@ -109,6 +109,14 @@ def check(slugs: list[str]) -> list[str]:
             )
 
         runtime_kind = (manifest.get("runtime") or {}).get("kind", "executable")
+        if "media" in manifest:
+            caps = set(contract["pluginProtocol"]["hostCapabilities"])
+            if not minimum or minimum < (3, 6, 0) or not {"manifest.media", "host.assets.v1", "host.hotkeys",
+                    "host.screenCapture", "host.screenSequence", "host.screenRecording", "host.content.open"} <= caps:
+                errors.append(f"{slug}: native media workspace needs host 3.6 and the media capability snapshot")
+            known = set(contract["pluginProtocol"]["permissions"].values())
+            if not {p["kind"] for p in manifest.get("permissions", [])} <= known:
+                errors.append(f"{slug}: media permission missing from contract")
         if runtime_kind == "webApp":
             caps = set(contract.get("pluginProtocol", {}).get("hostCapabilities") or [])
             for req in ("manifest.webApp", "ui.webView"):

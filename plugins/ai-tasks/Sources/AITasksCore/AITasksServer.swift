@@ -23,7 +23,6 @@ public final class AITasksServer: @unchecked Sendable {
     private var options = TaskOptions()
     private var hostCapabilities = HostCapabilities.none
     private var activeFilter = TaskFilter.all
-    private var menuFilter = TaskFilter.all
     private var latest = AITaskSnapshot.empty
     private var lastCompleted: ContinuousClock.Instant?
     private var pendingChanges = 0
@@ -79,15 +78,15 @@ public final class AITasksServer: @unchecked Sendable {
     func enqueue(_ message: [String: Any]) {
         let method = message["method"] as? String
         if (method == "menubar.render" || method == "popover.render"), let id = message["id"] {
-            let (snapshot, current, caps, selection, completed, changes) = stateLock.withLock {
-                (latest, options, hostCapabilities, menuFilter, lastCompleted, pendingChanges)
+            let (snapshot, current, caps, completed, changes) = stateLock.withLock {
+                (latest, options, hostCapabilities, lastCompleted, pendingChanges)
             }
             if let completed, changes == 0 {
                 if method == "menubar.render" {
                     sendResponse(id: id, result: TaskPresenter.menuBarPayload(snapshot: snapshot, options: current))
                 } else {
                     sendResponse(id: id, result: TaskPresenter.popoverDocument(
-                        snapshot: snapshot, options: current, capabilities: caps, filter: selection
+                        snapshot: snapshot, options: current, capabilities: caps
                     ))
                     if completed.duration(to: .now) > .seconds(Self.freshness) {
                         refreshIfStillNeeded(completed)
@@ -196,13 +195,16 @@ public final class AITasksServer: @unchecked Sendable {
 
         case "popover.render":
             let snapshot = snapshotForUI(now: now)
-            let (current, caps, selection) = stateLock.withLock { (options, hostCapabilities, menuFilter) }
+            let (current, caps) = stateLock.withLock { (options, hostCapabilities) }
             sendResponse(
                 id: requestID,
-                result: TaskPresenter.popoverDocument(snapshot: snapshot, options: current, capabilities: caps, filter: selection)
+                result: TaskPresenter.popoverDocument(snapshot: snapshot, options: current, capabilities: caps)
             )
 
         case "page.render":
+            if params["fromPopover"] as? Bool == true {
+                stateLock.withLock { activeFilter = .all }
+            }
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
             let snapshot = snapshotForUI(now: now, forceRefresh: forceRefresh)
             let (current, caps, filter, history, previousFP) = stateLock.withLock {
@@ -238,14 +240,11 @@ public final class AITasksServer: @unchecked Sendable {
         case "page.action":
             guard let requestID else { return }
             let actionID = (params["actionId"] as? String) ?? (params["actionID"] as? String) ?? (params["id"] as? String) ?? ""
-            let inMenu = actionID.hasPrefix("menu.filter:")
-            let prefix = inMenu ? "menu.filter:" : "filter:"
+            let prefix = "filter:"
             guard actionID.hasPrefix(prefix), let selected = TaskFilter(rawValue: String(actionID.dropFirst(prefix.count))) else {
                 return sendError(id: requestID, code: -32602, message: "Invalid action")
             }
-            stateLock.withLock {
-                if inMenu { menuFilter = selected } else { activeFilter = selected }
-            }
+            stateLock.withLock { activeFilter = selected }
             let snapshot = snapshotForUI(now: now)
             let (current, caps, filter, history) = stateLock.withLock {
                 (options, hostCapabilities, activeFilter, concurrencyHistory)
@@ -326,7 +325,7 @@ public final class AITasksServer: @unchecked Sendable {
         guard let snapshot = collector.collect(showProject: showProject) else { return nil }
         var state = stateLock.withLock { lifecycleState }
         let tasks = TaskSession.refineLifecycle(tasks: snapshot.tasks, now: now, state: &state)
-        var stamped = AITaskSnapshot(
+        let stamped = AITaskSnapshot(
             collectedAt: now,
             tasks: tasks,
             hasOpenAIHosts: snapshot.hasOpenAIHosts
@@ -335,13 +334,12 @@ public final class AITasksServer: @unchecked Sendable {
         return stateLock.withLock {
             guard !isShuttingDown, showProject == options.showProject else { return nil }
             lifecycleState = state
-            if hostCapabilities.instrument { stamped.observe(after: latest) }
             latest = stamped
             lastCompleted = .now
             if !tasks.isEmpty {
                 lastActiveAt = now
             }
-            if activeCount > 0 || !concurrencyHistory.isEmpty {
+            if !hostCapabilities.instrument, activeCount > 0 || !concurrencyHistory.isEmpty {
                 let countChanged = concurrencyHistory.last != activeCount
                 let intervalElapsed = now.timeIntervalSince(lastConcurrencySampleAt) >= Self.concurrencySampleInterval
                 if countChanged || intervalElapsed {
@@ -351,9 +349,6 @@ public final class AITasksServer: @unchecked Sendable {
                     }
                     lastConcurrencySampleAt = now
                 }
-            }
-            if menuFilter != .all, !tasks.contains(where: { menuFilter.matches($0.phase) }) {
-                menuFilter = .all
             }
             if activeFilter != .all, !tasks.contains(where: { activeFilter.matches($0.phase) }) {
                 activeFilter = .all

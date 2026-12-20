@@ -152,3 +152,39 @@ node scripts/contracts.mjs lint-doc path/to/document.json [--surface popover|pag
 - [ ] **信号同向**：同一张卡内无 `critical/warning` 徽章配 `success` 图形的极性冲突；单卡有色语义 ≤ 2 种；零 Emoji 假图标。
 - [ ] **动作归位**：两块卡片之间无孤立悬浮的 1–2 个动作按钮；主窗 `headerActions` 不重复放「刷新」。
 - [ ] **双画布与主题**：380pt 弹层按任务保留所需信息，超出屏幕后仍可查看完整内容；在暖白 / 暖炭 / 纯白 / 毛玻璃主题及 `980×640pt` 最小窗口下均无截断、无重叠；合同校验 `node scripts/contracts.mjs check` 全绿。
+
+## 3.6 三列读数排序
+
+`ui.instrument.month`（3.6.0）支持 `month`。周日开头，每行 7 项，1–6 行，空日期用独立 ID 和空标题占位。`title` 为完整日期，`badge` 是当日数字，`value`、`subtitle` 为主读数和起止，`detail` 为当日辅助读数，`selected` 标记今天，`progress` 仅映射已结算结果。点击或按回车直接调用 `action`，方向键按日或周移动。`summary` 最多 5 个只读标题和数字，`actions` 最多 3 项。`calendar` 带 5 项 `columnTitles` 时为可直接编辑的双行格，标题为各档标尺，保留旧单行格兼容。`readings` 可通过面板动作的 `enabled=false` 暂时禁用操作，插件仍须再次校验。
+
+`ui.form.review`（3.6.0）表单可声明 `reviewTitle`。首次需要确认的动作只在用户提交后由宿主列出当前填写的非敏感值和选中项名称，取消回到原草稿。限 1–6 个普通文本、多行文本或选项字段，不接受敏感字段、自动提交和替代动作。此交互本身不授予系统权限。
+
+`ui.instrument.sortColumns` 仅配合 `ui.instrument.threeColumns`。`rows` 的 `columnTitles` 为三项时，可用 `columnActions` 依次为后两列给出两个标题与列名相同、ID 不同的直接动作。当前降序列的样式为 `primary`，另一列为 `quiet`。没有表单、文件选择或跳窗，不与 `choices` 或面板 `actions` 混用。点击直接指定列，重复点选不反转。宿主依返回文档绘制箭头和读屏选中态。未声明时只发静态表头。四列与旧文档保持原状。
+
+### 3.6 导航状态
+
+`host.menubar.sidebar` 对 `menubar.render` 与 `host.menubar.push` 同时生效。可选 `sidebarText` 是 0–14 字符的单行读数，空串隐藏尾标，缺省依次取徽标和紧凑读数。`sidebarAttention` 只控制侧栏及弹层图标的关注点，缺省沿用紧急级别。不能用单个模型额度代表全部订阅，不能把无对象的涨跌当成投资组合收益。通知与系统状态栏自身数值独立。
+
+### 3.6 原生媒体表面
+
+清单的 `media.actions` 中每项为 `id / title / titleEn / symbol`，可附 `suggestedShortcut`。固定语义取 `area / window / display / recognize / translate / pinClipboard / scroll / record / open / paste`。不得把低权限按钮重定向为连续捕获。建议键不自动注册。`ui.image`、`ui.imageGallery` 仅从宿主管理的对象解码。`ui.savePicker` 和 `ui.dropTarget` 使用系统文件交互。主窗可查看历史和管理热键，菜单栏只放直接行动和最近图片。无用户授权时不探测剪贴板。
+
+`ui.imageEditor` 的 `tools` 可提供 `move / rectangle / oval / arrow / line / pen / text / number / highlight / mosaic / mask / crop`。编辑器本地绘制，输出扁平化。`ui.captureToolbar` 的 `toolbar` 可提供 `copy / path / file / save / edit / recognize / translate / privacy / pin / keep / share`。`ui.imagePin` 悬浮窗由基座持有，启用穿透后须保留恢复入口。编辑中的遮挡必须真实改变输出像素，不能把原始图层附在导出文件或缩略图中。
+
+
+### 本地时间与测量状态（3.6）
+
+宿主提供 `ui.linkedProbe.localTime` 时，使用 `compactHierarchy: true` 和 `initialSelectionMode: "range"` 的时间轴可为全部点提供 `hasRecord`。旧宿主不传。一个点只画一根可命中的柱，不再传分段 `samples`。未来时段 `available: false`、`hasRecord: false`、值 0，鼠标和键盘均跳过。已经过去且无记录的时段可选，用横线。已计请求而用量为零的时段传 `hasRecord: true` 与实际指标。全空无纵轴读数。`summaryMetrics[].help` 可附本地统计原数及来源计数，最多 1536 字节，不含凭据、路径和消息内容。
+
+日期选择限本地可查日。周期或日期变化须更换 `groupID`，同一范围内稳定使用时间戳和来源、模型身份作为各自 ID。弹层与主窗独立选点。弹层只读分组，可点柱。`alignPageOnOpen` 让显式打开主窗带入这一时段。主窗点结构行定位峰值，相同最高值取最早，再点恢复原点。数据版次变化按身份重算，不复用旧列序。组内单一子项省略重复合计。只有一个正数来源不显示单独占比。
+
+### 周期行
+
+`ui.metric.periodDetails` 允许在带 `disclosure.systemImage = chevron.down` 的周期行上传入 `expanded: {title, subtitle?, action}`。主窗在同一行下方展开，标题与副标题最多分别 512、1024 字节，单一 quiet 动作不含表单、文件选择或跳转。弹层只读。重置时间相同的窗口共用 `item.detail`，时间不同时主窗只给有可信时间的 `rings[].detail` 分列，弹层只给最近一项与所属周期，读屏仍可逐窗核对。
+
+
+### 分时及跨日观测
+
+`ui.instrument.timeAxis` 扩展 `series`。`points[].position` 整组给出严格递增的 0…1 横坐标，或整组省略等距展示。`breakBefore` 为 true 表示当前点不与前点相连，单点保留。`label` 为读点时间，`axisLabel` 可选短刻度。`item.unit` 表明标的单位。`item.reference` 用于当前读数，`item.pointReference` 用于观察值，缺失时省略。原始曲线限 512 个点，插件按原始观测抽样并保留极值、间断和相应时间，不允许以报价替换最后一点。悬停与读屏使用同一观察，离开和 Esc 恢复报价。
+
+`ui.form.fileNotice`（3.6.0）允许表单字段附加 `fileNotices`，按前方唯一且常显的 `file` 字段的最后一个扩展名更新说明。只读文件名，不访问文件。最多 24 个小写字母数字后缀，每个 1–16 字符，文案 1–160 字符。未选择、无匹配和旧宿主使用必填的 `notice`。无输入的确认框默认聚焦取消，回车不会提交。

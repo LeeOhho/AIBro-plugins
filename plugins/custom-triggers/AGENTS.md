@@ -14,3 +14,13 @@
 - 回归 `testScriptOutputOmitsCredentialLinesBeforeTruncation` 输出先剔除带凭据字段的行。自动通知和运行日志只发结果，不附脚本输出。
 
 - 打包回归 `scripts/lib/verify_runtime.py` 验证未知及缺失的操作标识返回 `-32602`。未知操作不能变成执行、暂停或停止指令。
+
+- 回归 `testStopConsentRejectsReplayedOrForeignRevisions` 停用和卸载只能暂停用户确认的那组计划。确认过期、对象变化、已消费都拒绝，恢复插件不恢复自动执行。
+
+- 回归 `coverageConflictsIncludeEnableAndUndoButKeepPausedAndDistinctTargets` 新建、编辑、恢复与撤销共同校验生效计划的目标、参数、日期交集和时刻，暂停计划不占时段。
+- 回归 `stopIsOneRequestForThatRunAndLateReceiptsCannotRewriteIt` 运行与重试要确认当前目标。停止以执行 ID 为准，收到回执前不显示已停止。
+- 回归 `stopWaitsForSpawnedChildEvenAfterGroupLeaderExits` 父进程先退出时仍需收回同组子进程，等待超时不得报告已停止。
+- 回归 `expiredOneShotAndChangedTargetsCannotReuseConsentOrOldResults` 过期单次任务只恢复配置，不补跑。旧确认不能批准新目标。命令和参数不作为展示名称。
+- 回归 `createOnlyFromAnEmptyMenuOrAWindowWithSpace` 空菜单去主窗创建。已达 32 条只留已有操作。修改后仍暂停的定时要显示真实状态。
+
+- 回归 `mainOnlyTriggersAreActionableInMenuOnlyWhileRunning` 主窗专属任务只在执行中给弹层停止入口，防止隐藏操作重新出现在快捷列表。

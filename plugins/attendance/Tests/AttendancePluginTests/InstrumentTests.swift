@@ -83,13 +83,28 @@ import Testing
         let document = AttendancePresenter.workDocument(previous,store:store,wifi:office,page:.month,banner:nil,
                                                          compact:false,locale:.zhHans,now:now)
         #expect(String(describing:document).contains("auto-fill-missing") == (month == 11))
-        try capture("work-month-\(month)",document)
+        try capture("work-month-\(month)",AttendancePresenter.workDocument(previous,store:store,wifi:office,
+            page:.attendance,banner:nil,compact:false,locale:.zhHans,now:now,monthlyGrid:true))
     }
     for loc in [AttendanceLocale.zhHans,.en] {
         for (name, page) in [("work",WorkPage.attendance),("work-mini",.attendance),("work-month",.month),("work-keyboard",.keyboard),("work-wifi",.wifi)] {
             let doc = AttendancePresenter.workDocument(summary,store:store,wifi:office,page:page,banner:nil,
                                                         compact:name == "work-mini",locale:loc,now:now)
-            try capture(name+(loc == .en ? "-en" : ""),doc)
+            let updated = AttendancePresenter.workDocument(summary,store:store,wifi:office,page:page,banner:nil,
+                                                         compact:name == "work-mini",locale:loc,now:now,monthlyGrid:true)
+            if name == "work" {
+                let next = try #require(updated["blocks"] as? [[String:Any]])
+                let panels = next.compactMap { $0["panel"] as? [String:Any] }
+                #expect(panels.compactMap { $0["layout"] as? String } == ["readings","month","calendar"])
+                let weeks = try #require(panels.last?["items"] as? [[String:Any]])
+                #expect(weeks.count == 112 && weeks[109]["detail"] as? String == "8,036")
+                #expect(weeks[109]["progress"] == nil && weeks[109]["value"] as? String == "8h 24m")
+                #expect(weeks[109]["action"] != nil)
+                #expect(weeks.suffix(2).allSatisfy { ($0["title"] as? String) == "" && $0["action"] == nil })
+                #expect(String(describing:next).contains("12:00"))
+                #expect(!String(describing:updated).contains("work-tab-month"))
+            }
+            try capture(name+(loc == .en ? "-en" : ""),updated)
             let blocks = try #require(doc["blocks"] as? [[String:Any]])
             if ["work","work-month","work-mini"].contains(name) {
                 let actions = blocks.flatMap { ($0["panel"] as? [String:Any])?["actions"] as? [[String:Any]] ?? [] }
@@ -374,4 +389,47 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     #expect(!keyboard(day.addingTimeInterval(86400)).contains { $0["layout"] as? String == "histogram" })
     store.setKeyCounting(false)
     #expect(bars(later.addingTimeInterval(10)) == nil)
+}
+
+@Test func firstUseReviewsOnlyTheOperationBeingEnabled() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 23)))
+    let store = AttendanceStore(calendar: calendar)
+    let wifi = AttendanceWifiScopeState(companySSIDs: [], hardware: .unavailable)
+    func document(_ page: WorkPage, _ locale: AttendanceLocale) -> [String: Any] {
+        let summary = store.monthlySummary(for: YearMonth(date: now, calendar: calendar), now: now)
+        return AttendancePresenter.workDocument(summary, store: store, wifi: wifi, page: page,
+            banner: nil, compact: false, locale: locale, now: now, monthlyGrid: true)
+    }
+    func forms(_ id: String, _ value: Any) -> [[String: Any]] {
+        if let values = value as? [Any] { return values.flatMap { forms(id, $0) } }
+        guard let object = value as? [String: Any] else { return [] }
+        if object["id"] as? String == id, let result = object["form"] as? [String: Any] { return [result] }
+        return object.values.flatMap { forms(id, $0) }
+    }
+    for locale in [AttendanceLocale.zhHans, .en] {
+        let suffix = locale == .en ? "-en" : ""
+        let hours = document(.attendance, locale)
+        let plans = document(.wifi, locale)
+        let consent = try #require(forms("work-count-keys", hours).first)
+        #expect(consent["title"] as? String == locale.t("开启敲击计数？","Count keystrokes?"))
+        #expect((consent["fields"] as? [Any])?.isEmpty == true)
+        #expect(forms("save-plan", plans).first?["reviewTitle"] as? String ==
+                locale.t("允许按计划控制 Wi-Fi？","Allow scheduled Wi-Fi control?"))
+        #expect(forms("lock-office-wifi", plans).first?["reviewTitle"] as? String ==
+                locale.t("允许识别这些 Wi-Fi 网络？","Allow Wi-Fi identification for these networks?"))
+        #expect(!store.hasScheduled && !store.hasCounted)
+        try capture("work-first" + suffix, hours)
+        try capture("work-first-wifi" + suffix, plans)
+    }
+    store.setKeyCounting(true)
+    store.setKeyCounting(false)
+    #expect(forms("work-count-keys", document(.attendance, .zhHans)).isEmpty)
+    _ = try store.addWifiRule(nameRaw:"",offTimeRaw:"18:45",onTimeRaw:"",dayScopeRaw:"workdays",
+                              customWeekdaysRaw:"",enabled:true,now:now).get()
+    let saved = document(.wifi, .zhHans)
+    #expect(!forms("save-plan", saved).isEmpty)
+    #expect(forms("save-plan", saved).allSatisfy { $0["reviewTitle"] == nil })
+    #expect(forms("lock-office-wifi", saved).first?["reviewTitle"] != nil)
 }

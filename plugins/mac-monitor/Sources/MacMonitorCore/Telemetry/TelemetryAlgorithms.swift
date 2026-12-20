@@ -552,6 +552,13 @@ public enum TelemetryAlgorithms {
         return nil
     }
 
+    /// Keep helpers with the outer bundle. Matching only its title conflates
+    /// independently installed applications. Do not resolve symlinks or touch disk.
+    static func outerBundlePath(_ command: String) -> String? {
+        guard command.hasPrefix("/"), let boundary = command.range(of: ".app/") else { return nil }
+        return String(command[..<boundary.upperBound].dropLast())
+    }
+
     /// Aggregates processes belonging to the same `.app` bundle (summing CPU, memory%, and RSS)
     /// while preserving standalone daemons/CLIs individually, then sorts and returns top `limit`.
     public static func aggregateProcessesByApp(
@@ -578,7 +585,7 @@ public enum TelemetryAlgorithms {
 
         for proc in processes {
             if let appName = extractAppBundleName(fromCommand: proc.command) {
-                let key = appName.lowercased()
+                let key = outerBundlePath(proc.command) ?? "name:" + appName.lowercased()
                 if var existing = buckets[key] {
                     existing.totalCPU += proc.cpuPercent
                     existing.totalMemPercent += proc.memoryPercent

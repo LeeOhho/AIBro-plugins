@@ -59,7 +59,7 @@ const (
 
 // QuotaItem represents one normalized quota reading.
 type QuotaItem struct {
-	Scope     string  `json:"scope,omitempty"` // Optional request or model limit sharing a period with the base allowance.
+	Scope     string  `json:"scope,omitempty"` // Optional entitlement role. Legacy request counters are excluded from live projections.
 	Pool      string  `json:"pool,omitempty"`  // Factory Standard and Droid Core have independent windows
 	Unlimited bool    `json:"unlimited,omitempty"`
 	Kind      string  `json:"kind"`               // percent | money | points | quantity

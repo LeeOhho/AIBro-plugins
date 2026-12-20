@@ -33,6 +33,7 @@ public struct AttendanceHostCapabilities: Equatable, Sendable {
     public var chartRawScale: Bool
     public var composition: Bool
     public var instruments = false
+    public var monthlyGrid = false
     public var heatmap: Bool
 
     public init(
@@ -74,6 +75,7 @@ public struct AttendanceHostCapabilities: Equatable, Sendable {
         self.chartRawScale = set.contains("ui.chartRawScale")
         self.composition = set.contains("ui.composition")
         self.instruments = set.contains("ui.instrument")
+        self.monthlyGrid = set.contains("ui.instrument.month") && set.contains("ui.form.review")
         self.heatmap = set.contains("ui.heatmap")
     }
 
@@ -270,7 +272,7 @@ public struct WifiScreenInterval: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-public struct DailyScreenSummary: Equatable, Hashable, Sendable {
+public struct DailyScreenSummary: Codable, Equatable, Hashable, Sendable {
     public let date: String
     public let totalSeconds: TimeInterval
     public let firstOnDate: Date
@@ -327,9 +329,9 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
     /// Batch one-click auto-fill strictly ignores this field.
     public let fallbackScreen: DailyScreenSummary?
     /// Live elapsed minutes since clock-in while today's workday is active.
-    /// Under Plan A (continuous live tracking with midnight settlement), repeated punches on today
-    /// record the latest punch without stopping live duration tracking.
+    /// Completed shifts settle on the first day. A single continuing shift may span midnight.
     public let liveWorkMinutes: Int?
+    public let conflict: String?
     /// Daily keyboard press count (nil when no sampling occurred on this date).
     public let keystrokes: Int?
 
@@ -341,8 +343,10 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
         screen: DailyScreenSummary?,
         fallbackScreen: DailyScreenSummary? = nil,
         liveWorkMinutes: Int?,
-        keystrokes: Int? = nil
+        keystrokes: Int? = nil,
+        conflict: String? = nil
     ) {
+        self.conflict = conflict
         self.dateKey = dateKey
         self.date = date
         self.isToday = isToday
@@ -359,9 +363,9 @@ public struct DayAttendanceSnapshot: Equatable, Sendable {
     }
 
     /// Settled work duration counted toward monthly totals and averages.
-    /// Today stays live until midnight and settles automatically on the next calendar day.
+    /// A conflicting legacy pair stays editable but contributes no time to summaries.
     public var completedWorkMinutes: Int? {
-        record?.completedWorkMinutes
+        conflict == nil ? record?.completedWorkMinutes : nil
     }
 
     public var effectiveWorkMinutes: Int? {
@@ -660,6 +664,17 @@ public struct AutoFillResult: Equatable, Sendable {
 }
 
 public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
+    /// Keep closed dates under their original coverage, including days with no eligible office time.
+    /// No second list of networks or raw intervals is needed.
+    struct ClosedScreenDay: Codable, Equatable, Sendable {
+        let reading: DailyScreenSummary
+        let office: Bool
+    }
+    var closedScreenDays: [String:ClosedScreenDay] = [:]
+    var officeChangedAt: Date?
+    var approvedSchedule: Bool?
+    var approvedCounting: Bool?
+
     public var schemaVersion: Int
     public var records: [String: DailyAttendanceRecord]
     public var screenIntervals: [ScreenOnInterval]
@@ -672,6 +687,13 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
     public var weekendCleanupVersion: Int
     /// Daily anonymous keyboard press totals (`"YYYY-MM-DD": count`).
     public var dailyKeystrokes: [String: Int]
+    // Only one local day. Missing hours are unknown, not zero. Older ledgers
+    // can still contribute their daily totals without supplying this field.
+    struct MeasuredHours: Codable, Equatable, Sendable {
+        let dateKey: String
+        var counts = [Int?](repeating: nil, count: 24)
+    }
+    var measuredHours: MeasuredHours?
     public var keyboardCountingEnabled = false
     public var needsKeyboardBaseline = true
     /// Last WindowServer counter checkpoint for crash/restart-safe delta accumulation.
@@ -749,9 +771,9 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, records, screenIntervals, liveInactiveIntervals, lastBackfillTimestamp
-        case backfillVersion, weekendCleanupVersion, dailyKeystrokes, keyboardCheckpoint, keyboardCountingEnabled, needsKeyboardBaseline
+        case backfillVersion, weekendCleanupVersion, dailyKeystrokes, measuredHours, keyboardCheckpoint, keyboardCountingEnabled, needsKeyboardBaseline
         case installedDateKey, preInstallCleanupVersion, autoFillExcludedDates
-        case companySSIDs, wifiScreenIntervals
+        case companySSIDs, wifiScreenIntervals, closedScreenDays, officeChangedAt, approvedSchedule, approvedCounting
         case chartMetric, chartRange, archivedDailyScreen, archivedDailyWifiScreen
         case workdays, wifiSchedule, migratedWifiScheduleVersion
     }
@@ -768,10 +790,23 @@ public struct AttendanceLedgerFile: Codable, Equatable, Sendable {
         keyboardCountingEnabled = try c.decodeIfPresent(Bool.self, forKey: .keyboardCountingEnabled) ?? false
         needsKeyboardBaseline = try c.decodeIfPresent(Bool.self, forKey: .needsKeyboardBaseline) ?? !keyboardCountingEnabled
         dailyKeystrokes = try c.decodeIfPresent([String: Int].self, forKey: .dailyKeystrokes) ?? [:]
+        if let saved = try? c.decode(MeasuredHours.self, forKey: .measuredHours),
+           saved.counts.count == 24, let total = dailyKeystrokes[saved.dateKey], total >= 0 {
+            var left = total
+            if saved.counts.compactMap({ $0 }).allSatisfy({ count in
+                guard count >= 0, count <= left else { return false }
+                left -= count
+                return true
+            }) { measuredHours = saved }
+        }
         keyboardCheckpoint = try c.decodeIfPresent(KeyboardCounterCheckpoint.self, forKey: .keyboardCheckpoint)
         installedDateKey = try c.decodeIfPresent(String.self, forKey: .installedDateKey)
         preInstallCleanupVersion = try c.decodeIfPresent(Int.self, forKey: .preInstallCleanupVersion) ?? 0
         autoFillExcludedDates = try c.decodeIfPresent(Set<String>.self, forKey: .autoFillExcludedDates) ?? []
+        closedScreenDays = try c.decodeIfPresent([String:ClosedScreenDay].self,forKey:.closedScreenDays) ?? [:]
+        approvedSchedule = try c.decodeIfPresent(Bool.self,forKey:.approvedSchedule)
+        approvedCounting = try c.decodeIfPresent(Bool.self,forKey:.approvedCounting)
+        officeChangedAt = try c.decodeIfPresent(Date.self,forKey:.officeChangedAt)
         companySSIDs = try c.decodeIfPresent([String].self, forKey: .companySSIDs) ?? []
         wifiScreenIntervals = try c.decodeIfPresent([WifiScreenInterval].self, forKey: .wifiScreenIntervals) ?? []
         chartMetric = try c.decodeIfPresent(AttendanceChartMetric.self, forKey: .chartMetric)
@@ -839,6 +874,7 @@ public enum AttendanceEditError: Error, Equatable, Sendable {
     case invalidClockOut(String)
     case clockOutBeforeClockIn
     case noScreenDataAvailable
+    case overlaps(String)
 
     public func localizedMessage(locale: AttendanceLocale) -> String {
         switch self {
@@ -870,6 +906,8 @@ public enum AttendanceEditError: Error, Equatable, Sendable {
                 "下班时间必须晚于上班时间（跨夜加班请填写 24:30 等格式）。",
                 "Clock-out must be later than clock-in (use 24:30 for overnight shifts)."
             )
+        case .overlaps(let date):
+            return locale.t("与 \(date) 的打卡时间重叠", "Overlaps the shift on \(date)")
         case .noScreenDataAvailable:
             return locale.t(
                 "该日期暂无亮屏记录可供填充。",

@@ -15,3 +15,10 @@
 - 回归 `cachedMarketDataRejectsLateMislabeledAndRemovedSamples` 只让同一品种、仍在跟踪且时间不倒退的报价和走势更新缓存。
 
 - 打包回归 `scripts/lib/verify_runtime.py` 验证未知及缺失的操作标识返回 `-32602`。未知指令不能重新安排轮询或返回更新成功。
+
+- 回归 `timelineKeepsQuoteAndSampleIndependentAcrossSessions` 3.6 菜单和主窗沿用各自来源时间。未知报价和昨收不从曲线推算。横轴跨零点保序，缺样、午休后首点断线。
+- 回归 `periodUsesObservedFirstPriceAndKeepsVisibleExtremes` 多日首个实测值是变化基准。没有跨日数据不放区间选项。降采样保留端点、极值及断档。
+- 回归 `goldUsesOnlyExactInstrumentWithoutAnchoringBarsToLivePrice` AU9999 不得套用 AU0 期货或随报价平移。XAU 日线收盘保持原值，错误来源的旧缓存不再投影。
+- 回归 `chartRemovalUsesNeighbourAndUndoRestoresPositionAndSelection` 只移出当前标的，优先选后一项，撤销恢复原位和选中项。
+
+- 回归 `cachedQuoteKeepsItsAcquisitionTimeOnBothSurfaces` 最新价与主涨幅必须可用同一基准复算。曲线点保留自己的时间、价格与涨幅，沿用缓存要给出日期与时间。

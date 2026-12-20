@@ -40,3 +40,14 @@
 
 - 回归 `internal/service.TestRejectedActionPreservesBannerAndDoesNotEchoPayload` 新旧布局都要拒绝未知或畸形请求，保留正在显示的反馈。
 - 回归 `internal/service.TestPushDeduplicationAndScanPageOnlyCoalescing` 初始数据可用时，首次全局刷新可能尚未完成。采集扫描刷新范围前须等待首次推送完成，不能放宽仅刷新主窗的要求。
+
+- 回归 `internal/service.TestVisibleWindowsKeepTheirOwnReadingAndDeadline` OpenKodo 的消费窗口只看额度。模型次数和请求次数在接入、旧缓存、读屏、聚合及告警一并剔除。
+- 回归 `internal/service.TestServicePoolsAndSpecializedWindowsStayIdentifiable` 模型专项不代替公共额度，独立总和与共享账号不能混用。
+- 回归 `internal/service.TestPickerIsBoundToCurrentVisit` 主窗离开即清除对应轮次候选，不影响新一轮。失败只归属所选行。
+- 回归 `internal/service.TestServiceRemovalRequiresTheShownKeyCount` 旧按钮不移除后来增加的 Key，撤销要还原位置与凭据。
+- 回归 `internal/service.TestPeriodStalenessIsPerAccountWithoutMutatingOriginal` 每账户读数独立到期，过滤副本不能改写原始快照。
+
+- 回归 `internal/service.TestExpiredPeriodIsNotCoveredByFreshGlobalRefresh` 全局刷新不能续期单个失效的额度窗口。复用排队的定时投递，避免同一次启动重复请求。
+- 回归 `internal/service.TestRenderRechecksOnlyTheExpiredAccountOnce` 多个窗口到期只读所属账号一次，不调用模型，不推进全局检查时间。
+- 回归 `internal/service.TestExpiredReadingsStayScopedDuringActivity` 在途请求、退避和限定刷新间隔必须跨界面重绘生效，不能复活过期会话或旧次数项。
+- 回归 `internal/service.TestFreshReadingCanReachAnotherResetBeforeTheNextTick` 同一账号的短周期和周额度可能紧邻重置。成功补查后释放该次去重记录，不依赖中间恰好发生重绘。

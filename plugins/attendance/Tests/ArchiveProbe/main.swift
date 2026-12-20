@@ -58,10 +58,14 @@ func verify() throws {
     Logger(subsystem: "com.aibro.test.attendance.archive", category: category).notice("attendance reader test")
     // Logging is asynchronous. Establish that the public store contains the synthetic
     // notice before the one-shot comparison. Never retry a mismatching indexed read.
-    let end = Date(), deadline = DispatchTime.now() + .seconds(10)
+    // Capture the upper bound only after the asynchronous entry has become visible.
+    // The log's converted timestamp can be slightly later than the return of notice().
+    let deadline = DispatchTime.now() + .seconds(10)
+    var end = Date()
     while try reference(start, end, [category]).count == 0 {
         try require(DispatchTime.now() < deadline, "fresh test row missing in public store")
         Thread.sleep(forTimeInterval: 0.05)
+        end = Date()
     }
     let sample = try compare(start, end, [category])
     guard sample.count == 1, let date = sample.first else { throw VerificationError(message: "fresh test row missing") }

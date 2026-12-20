@@ -1,8 +1,4 @@
-/* 04-components.css
- * Flush 36px language rail, unified 0-padding card shells (exact top/right icon alignment),
- * pure-inline multi-sentence translation flow, disabled-state guardrails, and AIBroMotion timings.
- */
-
+/* Results and actions within the isolated web surface. */
 @keyframes aibro-reveal {
   from {
     opacity: 0;
@@ -33,232 +29,7 @@
   }
 }
 
-/* Compact 36px language bar (flush tab underline, zero vertical offset) */
-.zXU7Rb,
-.EO28P,
-.akczyd,
-.aCQag,
-.X4DQ0,
-.zXU7Rb .VfPpkd-AznF2e-LUERP-vJ7A6b,
-.zXU7Rb .VfPpkd-AznF2e-LUERP-bN97Pc {
-  height: 36px !important;
-  min-height: 36px !important;
-  padding-top: 0 !important;
-  padding-bottom: 0 !important;
-  margin-top: 0 !important;
-  margin-bottom: 0 !important;
-}
-
-/* Wide language tab rail with vibrancyGlass-safe mask fade */
-.X4DQ0 {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%) !important;
-  mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%) !important;
-}
-
-.X4DQ0::after {
-  display: none !important;
-}
-
-.VfPpkd-AznF2e-LUERP-bN97Pc {
-  background: transparent !important;
-}
-
-[role="tab"] {
-  height: 36px !important;
-  min-height: 36px !important;
-  padding: 0 7px !important;
-  color: var(--aibro-secondary-text) !important;
-  font-size: 12.5px !important;
-  font-weight: 500 !important;
-  font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
-  transition: color var(--gt-dur-quick) var(--gt-ease-out) !important;
-}
-
-[role="tab"] .VfPpkd-jY41G-V67aGc {
-  color: var(--aibro-secondary-text) !important;
-  transition: color var(--gt-dur-quick) var(--gt-ease-out) !important;
-}
-
-[role="tab"][aria-selected="true"],
-[role="tab"][aria-selected="true"] .VfPpkd-jY41G-V67aGc {
-  color: var(--aibro-accent) !important;
-  font-weight: 600 !important;
-}
-
-.VfPpkd-AznF2e-wEcVzc-OWXEXe-NowJzb {
-  border-color: var(--aibro-accent) !important;
-  background: transparent !important;
-  transition: border-color var(--gt-dur-panel) var(--gt-ease-out), transform var(--gt-dur-panel) var(--gt-ease-out) !important;
-}
-
-.zXU7Rb .VfPpkd-Bz112c-LgbsSe {
-  margin: 3px 4px 3px 2px !important;
-}
-
-.zXU7Rb button[jsname="dnDxad"] {
-  margin: 3px 2px !important;
-}
-
-/* Narrow language keycaps (tighter horizontal padding gives English labels room) */
-.ooArgc {
-  background: var(--aibro-surface) !important;
-  color: var(--aibro-text) !important;
-  border: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
-  border-radius: var(--aibro-control-radius, 4px) !important;
-  height: 26px !important;
-  min-height: 26px !important;
-  line-height: 24px !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
-  margin: 5px 0 !important;
-  padding: 0 6px !important;
-  box-shadow: none !important;
-  white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  transition: border-color var(--gt-dur-micro) var(--gt-ease-snap), background-color var(--gt-dur-micro) var(--gt-ease-snap), color var(--gt-dur-micro) var(--gt-ease-snap), transform var(--gt-dur-micro) var(--gt-ease-snap) !important;
-}
-
-.ooArgc:hover {
-  border-color: var(--aibro-border) !important;
-  background: var(--aibro-control-hovered, var(--aibro-well)) !important;
-}
-
-.ooArgc:active {
-  background: var(--aibro-control-pressed, var(--aibro-well)) !important;
-  transform: scale(0.97) !important;
-}
-
-.ooArgc.o9YeG {
-  color: var(--aibro-accent) !important;
-}
-
-/* Swap button: genuine disabled affordance + damped rotary detent only when enabled */
-button[jsname="dnDxad"] {
-  border-radius: var(--aibro-control-radius, 4px) !important;
-  color: var(--aibro-secondary-text) !important;
-}
-
-@media (max-width: 724px) {
-  button[jsname="dnDxad"].VfPpkd-Bz112c-LgbsSe {
-    width: 28px !important;
-    min-width: 28px !important;
-    padding: 5px !important;
-  }
-}
-
-button[jsname="dnDxad"] svg,
-button[jsname="dnDxad"] .material-icons-extended {
-  transition: transform var(--gt-dur-panel) var(--gt-ease-out), color var(--gt-dur-micro) var(--gt-ease-snap) !important;
-}
-
-button[jsname="dnDxad"]:disabled,
-button[jsname="dnDxad"][aria-disabled="true"] {
-  opacity: 0.34 !important;
-  cursor: default !important;
-  pointer-events: none !important;
-}
-
-button[jsname="dnDxad"]:not(:disabled):not([aria-disabled="true"]):hover {
-  background: var(--aibro-control-hovered, var(--aibro-well)) !important;
-  color: var(--aibro-accent) !important;
-}
-
-button[jsname="dnDxad"]:not(:disabled):not([aria-disabled="true"]):active {
-  background: var(--aibro-control-pressed, var(--aibro-well)) !important;
-}
-
-button[jsname="dnDxad"]:not(:disabled):not([aria-disabled="true"]):active svg,
-button[jsname="dnDxad"]:not(:disabled):not([aria-disabled="true"]):active .material-icons-extended {
-  transform: rotate(180deg) scale(0.92) !important;
-}
-
-/* Source input card (clear focus-within indicator for v2.8.1 non-focus-stealing WebView) */
-c-wiz.rm1UF {
-  display: flex !important;
-  flex-direction: column !important;
-  background: var(--aibro-field, var(--aibro-surface)) !important;
-  color: var(--aibro-text) !important;
-  border: var(--aibro-border-width, 0.75px) solid var(--aibro-separator) !important;
-  border-radius: var(--aibro-radius, 8px) !important;
-  box-shadow: var(--aibro-shadow, none) !important;
-  overflow: hidden !important;
-  transition: border-color var(--gt-dur-micro) var(--gt-ease-snap) !important;
-}
-
-c-wiz.rm1UF:focus-within {
-  border-color: var(--aibro-accent) !important;
-}
-
-.QFw9Te {
-  position: relative !important;
-  background: transparent !important;
-  border: none !important;
-  border-radius: 0 !important;
-  margin: 0 !important;
-  padding: 8px 38px 0 12px !important;
-  box-sizing: border-box !important;
-  box-shadow: none !important;
-}
-
-/* Keep auto-grow mirrors strictly synced in box model & metrics with textarea.er8xn */
-.D5aOJc {
-  padding: 8px 38px 0 12px !important;
-  box-sizing: border-box !important;
-  font-size: 15px !important;
-  line-height: 1.5 !important;
-  font-weight: 400 !important;
-  letter-spacing: normal !important;
-  font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
-}
-
-/* Pure-CSS empty-state guide with smooth 170ms fade/slide */
-c-wiz.rm1UF .QFw9Te::after {
-  content: "输入文字，或按 ⌘⇧V 翻译剪贴板";
-  position: absolute !important;
-  top: 8px !important;
-  left: 12px !important;
-  right: 38px !important;
-  pointer-events: none !important;
-  font-size: 14px !important;
-  line-height: 1.5 !important;
-  color: var(--aibro-tertiary-text, var(--aibro-secondary-text)) !important;
-  opacity: 0 !important;
-  transform: translateY(-2px) !important;
-  white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  transition: opacity var(--gt-dur-quick) var(--gt-ease-snap), transform var(--gt-dur-quick) var(--gt-ease-snap) !important;
-}
-
-c-wiz.rm1UF:not(.dHeVVb) .QFw9Te::after {
-  opacity: 0.82 !important;
-  transform: translateY(0) !important;
-}
-
-html:not([lang^="zh"]) c-wiz.rm1UF .QFw9Te::after {
-  content: "Type to translate, or press ⌘⇧V for clipboard";
-}
-
-textarea.er8xn,
-textarea[role="combobox"] {
-  background: transparent !important;
-  color: var(--aibro-text) !important;
-  caret-color: var(--aibro-accent) !important;
-  box-sizing: border-box !important;
-  font-size: 15px !important;
-  line-height: 1.5 !important;
-  font-weight: 400 !important;
-  letter-spacing: normal !important;
-  font-family: var(--aibro-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
-}
-
-textarea.er8xn::placeholder {
-  color: var(--aibro-tertiary-text, var(--aibro-secondary-text)) !important;
-}
-
-/* Target output card: 0-padding shell matches rm1UF so top text (8px) & star (4px) align 1:1 with clear (4px) */
+/* Translated text and dictionary. */
 c-wiz.sciAJc > .QcsUad.sMVRZe {
   padding: 0 !important;
   background: var(--aibro-surface) !important;
@@ -283,7 +54,7 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
 /* Eliminate Google's 24px/32px invisible CSS strut on .lRu31 */
 .lRu31 {
   padding: 8px 38px 0 12px !important;
-  font-size: 16.5px !important;
+  font-size: 16px !important;
   line-height: 1.48 !important;
 }
 
@@ -306,7 +77,7 @@ c-wiz.sciAJc > .QcsUad.sMVRZe > .usGWQd {
 .jCAhz,
 .ryNqvb,
 .eyxTib {
-  font-size: 16.5px !important;
+  font-size: 16px !important;
   line-height: 1.48 !important;
 }
 

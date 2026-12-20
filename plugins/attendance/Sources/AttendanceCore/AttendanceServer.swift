@@ -55,9 +55,13 @@ public final class AttendanceServer: @unchecked Sendable {
     private var lastAutoFillUndo: AttendanceStore.RecordChange?
     private var lastRecordUndo: AttendanceStore.RecordChange?
     private var deletedPlan: (WifiScheduleRule, Int)?
+    private var pausedPlan: (id:String,stamp:Date)?
     private var recentlyAutoFilledDates: Set<String> = []
     private var lastQuickAddedCompanySSID: String?
     private var useHostClock = false
+    private var usesPlanSnapshot = false
+    private var pendingStop: (id: String, plans: [WifiScheduleRule])?
+    private var activePlans: [WifiScheduleRule] { store.wifiSchedule.globalPaused ? [] : store.wifiSchedule.rules.filter(\.enabled) }
     private var sampleTimer: DispatchSourceTimer?
     private var currentTimerIntervalSeconds: TimeInterval = 0
     private var nextScheduleWakeupSeconds: TimeInterval = 30.0
@@ -200,6 +204,8 @@ public final class AttendanceServer: @unchecked Sendable {
                 alertMode = incomingAlert
                 hostCapabilities = parsedCaps
                 useHostClock = hostCaps.contains("host.schedule.live")
+                usesPlanSnapshot = hostCaps.contains("host.removalProtection.snapshot")
+                pendingStop = nil
                 hasCompletedInitialWifiRefresh = false
                 lastWifiRefreshAt = .distantPast
                 lastMenuBarSignature = nil
@@ -210,6 +216,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 lastObservedMonth = currentMonth
                 lastObservedDateKey = AttendanceTime.dateKey(for: now, calendar: store.calendar)
                 let note = store.configure(dataDirectory: dataDirectory, now: now)
+                if parsedCaps.monthlyGrid { store.restrictUnboundRules() }
                 if let note, note.hasPrefix("已自动从原「定时断网」插件迁移") {
                     banner = StatusBanner(
                         title: incomingLocale.t("已自动吸收原「定时断网」配置", "Migrated Wi-Fi Schedule Settings"),
@@ -342,7 +349,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 let wifiScope = currentWifiScopeLocked()
                 if hostCapabilities.instruments {
                     return AttendancePresenter.workDocument(summary,store:store,wifi:wifiScope,page:.attendance,
-                        banner:banner,compact:true,locale:locale,now:now)
+                        banner:banner,compact:true,locale:locale,now:now,monthlyGrid:hostCapabilities.monthlyGrid)
                 }
                 let snap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
                 return AttendancePresenter.popoverDocument(
@@ -364,6 +371,14 @@ public final class AttendanceServer: @unchecked Sendable {
             sendResponse(id: requestID, result: doc)
 
         case "page.render":
+            if params["fromPopover"] as? Bool == true {
+                stateLock.withLock {
+                    if hostCapabilities.monthlyGrid {
+                        workPage = .attendance
+                        selectedMonth = YearMonth(date:now,calendar:store.calendar)
+                    }
+                }
+            }
             let forceRefresh = (params["forceRefresh"] as? Bool) == true
             sampleLiveScreen(
                 now: now,
@@ -388,10 +403,23 @@ public final class AttendanceServer: @unchecked Sendable {
             handlePageAction(requestID: requestID, params: params, now: now)
 
         case "plugin.removal.status":
-            let active = stateLock.withLock { store.hasActiveSchedules }
-            sendResponse(id: requestID, result: active)
+            let status = stateLock.withLock { () -> Any in
+                guard usesPlanSnapshot else { return store.hasActiveSchedules }
+                let revision = UUID().uuidString
+                let plans = activePlans
+                pendingStop = (revision, plans)
+                return ["count": plans.count, "running": false, "revision": revision] as [String: Any]
+            }
+            sendResponse(id: requestID, result: status)
         case "plugin.removal.pause":
-            let saved = stateLock.withLock { store.pauseForRemoval(now: now) }
+            let saved = stateLock.withLock { () -> Bool in
+                defer { pendingStop = nil }
+                if usesPlanSnapshot {
+                    guard let pendingStop, params["revision"] as? String == pendingStop.id,
+                          activePlans == pendingStop.plans else { return false }
+                }
+                return store.pauseForRemoval(now: now)
+            }
             if saved {
                 syncWifiHostSchedule(now: now)
             }
@@ -436,13 +464,13 @@ public final class AttendanceServer: @unchecked Sendable {
         if hostCapabilities.instruments {
             switch actionID {
             case "show-current-month":
-                stateLock.withLock { workPage = .month; selectedMonth = YearMonth(date:now,calendar:store.calendar) }
+                stateLock.withLock { workPage = hostCapabilities.monthlyGrid ? .attendance : .month; selectedMonth = YearMonth(date:now,calendar:store.calendar) }
                 sendResponse(id:requestID,result:buildCurrentPageDocument(now:now))
                 return
             case "lock-office-wifi", "unlock-office-wifi":
                 changeOfficeWifi(lock:actionID == "lock-office-wifi",payload:payload,requestID:requestID,now:now)
                 return
-            case "save-plan", "plan-toggle", "remove-plan", "undo-plan":
+            case "save-plan", "plan-toggle", "remove-plan", "undo-plan", "undo-pause":
                 handlePlan(actionID, payload: payload, requestID:requestID, now:now)
                 return
             case "punch", "undo-record", "clear-day":
@@ -637,7 +665,11 @@ public final class AttendanceServer: @unchecked Sendable {
             let current = YearMonth(date: now, calendar: store.calendar)
             stateLock.withLock {
                 switch actionID {
-                case "prev-month": selectedMonth = selectedMonth.previous()
+                case "prev-month":
+                    let earliest = store.firstCalendarKey.flatMap { AttendanceTime.parseDateKey($0,calendar:store.calendar) }
+                    if !hostCapabilities.monthlyGrid || earliest.map({ YearMonth(date:$0,calendar:store.calendar) < selectedMonth }) == true {
+                        selectedMonth = selectedMonth.previous()
+                    }
                 case "next-month":
                     let next = selectedMonth.next()
                     selectedMonth = next <= current ? next : current
@@ -824,6 +856,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 guard date == key, previous?.clockOutMinutes == nil,
                       (payload["clockOut"] as? Bool ?? (previous?.clockInMinutes != nil)) == (previous?.clockInMinutes != nil)
                 else { return nil }
+                guard store.canPunch(at:now) else { return t("请核对相邻打卡时间","Check the adjacent punch times") }
                 guard let (outcome, saved) = store.changeRecords({ store.punch(now:now) }) else { return saveError }
                 guard outcome.kind != .unchanged else { return t("请在上班时间后打卡","Clock out after your start time") }
                 change = saved
@@ -838,7 +871,7 @@ public final class AttendanceServer: @unchecked Sendable {
                 if !clear, start.isEmpty && stop.isEmpty { return AttendanceEditError.emptyTime.localizedMessage(locale:locale) }
                 if let first = AttendanceTime.parseTimeMinutes(start,allowOvernight:false),
                    let end = AttendanceTime.parseTimeMinutes(stop,allowOvernight:false), end < first {
-                    stop = AttendanceTime.formatFormMinutes(end+1440)
+                    stop = AttendanceTime.formatClockMinutes(end+1440,locale:locale)
                 }
                 guard let (result, saved) = store.changeRecords({
                     store.editDay(dateRaw:date,clockInRaw:start,clockOutRaw:stop,clearRecord:clear,now:now)
@@ -888,11 +921,14 @@ public final class AttendanceServer: @unchecked Sendable {
             if lock && wifiHardwareStatus.locationAuthStatus != .authorized {
                 return locale.t("请允许读取 Wi-Fi 名称后再锁定","Allow Wi-Fi name access to lock this network")
             }
+            let before = store.wifiSchedule
             guard store.saveOfficeNetworks(names,now:now) else {
                 return locale.t("未能保存公司 Wi-Fi","Could not save office Wi-Fi")
             }
             lastQuickAddedCompanySSID = nil
-            banner = nil
+            let count = before.globalPaused ? 0 : before.rules.filter(\.enabled).count - store.wifiSchedule.rules.filter(\.enabled).count
+            banner = count > 0 ? StatusBanner(title:locale.t("已暂停 \(count) 条关联计划","Paused \(count) linked schedules"),
+                                               message:"",tone:"neutral") : nil
             return nil
         }
         if error == nil {
@@ -904,11 +940,12 @@ public final class AttendanceServer: @unchecked Sendable {
 
     private func handlePlan(_ action:String, payload:[String:Any], requestID:Any?, now:Date) {
         let values = payload["values"] as? [String:Any] ?? payload
-        let planID = payload["ruleId"] as? String
-        let enabling = action == "plan-toggle" && payload["enabled"] as? Bool == true
+        let restoring = action == "undo-pause"
+        let planID = restoring ? stateLock.withLock { pausedPlan?.id } : payload["ruleId"] as? String
+        let enabling = restoring || (action == "plan-toggle" && payload["enabled"] as? Bool == true)
         let requiresName = stateLock.withLock {
             let rule = store.wifiSchedule.rules.first { $0.id == planID }
-            return (action == "save-plan" && rule?.isOnOnly != true) || (enabling && rule?.networkName != nil)
+            return (action == "save-plan" && rule?.isOnOnly != true) || (enabling && rule?.isOnOnly != true)
         }
         if requiresName {
             refreshWifiStatus(requestAuthorization:true,force:true,includeSavedSSIDs:true,now:now)
@@ -922,6 +959,13 @@ public final class AttendanceServer: @unchecked Sendable {
             if requiresName, wifiHardwareStatus.locationAuthStatus != .authorized {
                 return t("需要允许读取工作网络","Allow access to the work network")
             }
+            if let index, let stamp = payload["revision"] as? Double, abs(rules[index].updatedAt.timeIntervalSince1970 - stamp) > 0.0001 {
+                return t("计划已变化，请重新打开","The schedule changed. Reopen it.")
+            }
+            func problem(_ rule: WifiScheduleRule) -> String? {
+                rule.issue(among:store.wifiSchedule.globalPaused ? [] : rules,
+                           workdays:store.workdays,office:store.effectiveScheduleAllowedSSIDs,locale:locale)
+            }
             if action == "remove-plan" {
                 guard let index else { return failure }
                 var removed = rules[index]
@@ -934,18 +978,27 @@ public final class AttendanceServer: @unchecked Sendable {
                 guard banner?.actionID == "undo-plan", let (rule,position) = deletedPlan else { return nil }
                 var restored = rule
                 restored.updatedAt = now
+                if let issue = problem(restored) { return issue }
                 guard !rules.contains(where:{ $0.id == rule.id }), store.updatePlans({ list in
                     list.insert(restored, at:min(position,list.count)); return true
                 }) else { return failure }
                 deletedPlan = nil
                 banner = nil
-            } else if action == "plan-toggle" {
-                guard let index, let enabled = payload["enabled"] as? Bool, store.updatePlans({ list in
+            } else if action == "plan-toggle" || restoring {
+                guard let index, let enabled = restoring ? true : payload["enabled"] as? Bool else { return failure }
+                if restoring && (banner?.actionID != action || rules[index].updatedAt != pausedPlan?.stamp) { return failure }
+                if enabled == (rules[index].enabled && !store.wifiSchedule.globalPaused) { return nil }
+                var candidate = rules[index]
+                candidate.enabled = enabled
+                if let issue = problem(candidate) { return issue }
+                guard store.updatePlans(approved:enabled,{ list in
                     list[index].enabled = enabled
                     list[index].updatedAt = now
                     return true
                 }) else { return failure }
-                banner = nil
+                pausedPlan = enabled ? nil : (rules[index].id,now)
+                banner = enabled ? nil : StatusBanner(title:t("计划已暂停","Schedule paused"),message:"",tone:"neutral",
+                                                      actionID:"undo-pause",actionTitle:t("撤销","Undo"))
             } else {
                 var rule = index.map { rules[$0] } ?? WifiScheduleRule(name:"",offTimeMinutes:nil,onTimeMinutes:nil,createdAt:now,updatedAt:now)
                 if requiresName {
@@ -970,7 +1023,9 @@ public final class AttendanceServer: @unchecked Sendable {
                 rule.dayScope = scope
                 rule.updatedAt = now
                 if index != nil { rule.enabled = rule.enabled && !store.wifiSchedule.globalPaused }
-                guard store.updatePlans({ list in
+                guard index != nil || rules.count < 128 else { return t("计划已满","Schedule limit reached") }
+                if let issue = problem(rule) { return issue }
+                guard store.updatePlans(approved:rule.enabled,{ list in
                     if let index { list[index] = rule }
                     else { list.append(rule) }
                     return true
@@ -2560,7 +2615,7 @@ public final class AttendanceServer: @unchecked Sendable {
             let wifiScope = currentWifiScopeLocked()
             if hostCapabilities.instruments {
                 return AttendancePresenter.workDocument(summary,store:store,wifi:wifiScope,page:workPage,
-                    banner:banner,compact:false,locale:locale,now:now)
+                    banner:banner,compact:false,locale:locale,now:now,monthlyGrid:hostCapabilities.monthlyGrid)
             }
             let scheduleSnap = store.scheduleSnapshot(hardware: wifiHardwareStatus, now: now, locale: locale)
             let chartMetric = store.chartMetric

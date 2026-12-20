@@ -210,7 +210,7 @@ public final class MarketDataFetcher: @unchecked Sendable {
         case .goldGlobal:
             return fetchGlobalGoldTrend(instrument: instrument, range: range, quote: currentQuote, now: now)
         case .goldCN:
-            return fetchDomesticGoldTrend(instrument: instrument, range: range, quote: currentQuote, now: now)
+            return fetchEastmoneyTrendFallback(instrument: instrument, range: range, now: now)
         case .usIndex, .usStock:
             return fetchUSTrend(instrument: instrument, range: range, quote: currentQuote, now: now)
         case .cnIndex, .cnStock, .hkIndex, .hkStock:
@@ -252,52 +252,6 @@ public final class MarketDataFetcher: @unchecked Sendable {
                     instrumentID: instrument.id,
                     range: range,
                     barsCount: bars,
-                    anchorLivePrice: quote?.price,
-                    now: now
-                ) {
-                    return parsed
-                }
-            }
-            return nil
-        }
-    }
-
-    private func fetchDomesticGoldTrend(
-        instrument: MarketInstrument,
-        range: MarketRange,
-        quote: MarketQuote?,
-        now: Date
-    ) -> MarketTrendSeries? {
-        switch range {
-        case .intraday:
-            if let url = URL(string: "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20t=/InnerFuturesNewService.getMinLine?symbol=AU0"),
-               let res = try? transport.get(url: url, headers: sinaHeaders, timeout: 7),
-               res.statusCode == 200 {
-                let text = MarketFeedParsers.decodeText(res.data)
-                if let parsed = MarketFeedParsers.parseSinaInnerGoldMinLine(
-                    text,
-                    instrumentID: instrument.id,
-                    anchorLivePrice: quote?.price,
-                    fallbackPrevClose: quote?.previousClose,
-                    now: now
-                ) {
-                    return parsed
-                }
-            }
-            return fetchEastmoneyTrendFallback(instrument: instrument, range: .intraday, now: now)
-
-        case .fiveDay, .thirtyDay:
-            let bars = range == .fiveDay ? 5 : 30
-            if let url = URL(string: "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20t=/InnerFuturesNewService.getDailyKLine?symbol=AU0"),
-               let res = try? transport.get(url: url, headers: sinaHeaders, timeout: 8),
-               res.statusCode == 200 {
-                let text = MarketFeedParsers.decodeText(res.data)
-                if let parsed = MarketFeedParsers.parseSinaFuturesDailyKline(
-                    text,
-                    instrumentID: instrument.id,
-                    range: range,
-                    barsCount: bars,
-                    anchorLivePrice: quote?.price,
                     now: now
                 ) {
                     return parsed
@@ -437,13 +391,18 @@ public final class MarketDataFetcher: @unchecked Sendable {
     ) -> MarketTrendSeries? {
         guard let secID = instrument.eastmoneySecID else { return nil }
         let ndays = range == .fiveDay ? 5 : 1
-        let urlStr = "https://push2his.eastmoney.com/api/qt/stock/trends2/get?fields1=f1,f2,f3,f5,f6,f8&fields2=f51,f52,f53&ut=fa5fd1943c7b386f172d6893dbfba10b&ndays=\(ndays)&iscr=0&secid=\(secID)"
+        let daily = range == .thirtyDay || (instrument.market == .goldCN && range == .fiveDay)
+        let count = range == .thirtyDay ? 30 : 5
+        let urlStr = daily
+            ? "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=\(secID)&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53&klt=101&fqt=0&end=20500101&lmt=\(count)"
+            : "https://push2his.eastmoney.com/api/qt/stock/trends2/get?fields1=f1,f2,f3,f5,f6,f8&fields2=f51,f52,f53&ut=fa5fd1943c7b386f172d6893dbfba10b&ndays=\(ndays)&iscr=0&secid=\(secID)"
         guard let url = URL(string: urlStr),
               let res = try? transport.get(url: url, headers: eastmoneyHeaders, timeout: 6),
               res.statusCode == 200 else {
             return nil
         }
-        return MarketFeedParsers.parseEastmoneyTrends(res.data, instrumentID: instrument.id, range: range, now: now)
+        return MarketFeedParsers.parseEastmoneyTrends(res.data, instrumentID: instrument.id, range: range,
+                                                      expectedSecurity: secID, daily: daily, now: now)
     }
 
     // MARK: - Search & Resolve Custom Watchlist Stock

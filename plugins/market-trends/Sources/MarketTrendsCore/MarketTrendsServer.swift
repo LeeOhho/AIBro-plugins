@@ -22,6 +22,8 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
     private var locale: MarketLocale = .zhHans
     private var instrumentsEnabled = false
+    private var timeAxis = false
+    private var visibleRange: MarketRange { timeAxis ? store.state.visibleRange : store.state.selectedRange }
     private struct ChartUndo {
         let id = UUID().uuidString
         let before: [String]
@@ -86,7 +88,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
     /// Runs a synchronous snapshot + active-range trend refresh (used by tests and `forceRefresh`).
     public func refreshAllSync(now: Date = .now, includeTrends: Bool = true) {
         let (instruments, activeRange) = stateLock.withLock {
-            (store.allTrackedInstruments, store.state.selectedRange)
+            (store.allTrackedInstruments, visibleRange)
         }
         let snapshot = fetcher.fetchBatchQuotes(instruments: instruments, now: now)
         stateLock.withLock {
@@ -173,6 +175,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             let loadWarning: String? = stateLock.withLock {
                 let capabilities = params["hostCapabilities"] as? [String] ?? []
                 instrumentsEnabled = capabilities.contains("ui.instrument")
+                timeAxis = instrumentsEnabled && capabilities.contains("ui.instrument.timeAxis")
                 useHostClock = capabilities.contains("host.schedule.live")
                 locale = incomingLocale
                 applyOptionsLocked(incomingOptions, clearPinOverride: false)
@@ -223,7 +226,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
         case "menubar.render":
             let payload = stateLock.withLock {
-                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now, missed: missedQuotes)
+                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now, missed: missedQuotes, timeAxis: timeAxis)
             }
             sendResponse(id: requestID, result: payload)
 
@@ -231,7 +234,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             defer { updateHostInterval(now: now) }
             let (doc, shouldRefresh) = stateLock.withLock { () -> ([String: Any], Bool) in
                 lastUIRequestAt = now
-                let rendered = MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now, instruments: instrumentsEnabled, selected: selectedMarketID, missed: missedQuotes)
+                let rendered = MarketPresenter.popoverDocument(state: store.state, options: options, locale: locale, now: now, instruments: instrumentsEnabled, selected: selectedMarketID, missed: missedQuotes, timeAxis: timeAxis)
                 let stale = lastSnapshotAttemptAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
                 return (rendered, stale)
             }
@@ -323,7 +326,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                           (selectedMarketID ?? current.first?.id) == id else { return false }
                     let after = before.filter { $0 != id }
                     guard store.updateCharts(after, replacing: before) else { return false }
-                    selectedMarketID = after.first
+                    selectedMarketID = after.isEmpty ? nil : after[min(before.firstIndex(of: id) ?? 0, after.count-1)]
                     chartUndo = ChartUndo(before: before, after: after, removed: removed)
                 default:
                     guard let undo = chartUndo, undo.id == payload["undoId"] as? String,
@@ -371,7 +374,8 @@ public final class MarketTrendsServer: @unchecked Sendable {
             default: targetRange = .intraday
             }
             let needsTrendFetch: Bool? = stateLock.withLock {
-                guard store.setRange(targetRange) else { return nil }
+                guard !timeAxis || store.state.availableRanges.contains(targetRange),
+                      store.setRange(targetRange) else { return nil }
                 banner = nil
                 let hasAll = store.allTrackedInstruments.filter(\.isCore).allSatisfy {
                     store.trend(for: $0.id, range: targetRange) != nil
@@ -379,7 +383,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 return !hasAll
             }
             guard let needsTrendFetch else { return rejectChange(requestID) }
-            if needsTrendFetch {
+            if needsTrendFetch && enableTimers {
                 fetchQueue.async { [weak self] in
                     guard let self else { return }
                     self.refreshCoreTrendsSync(range: targetRange, now: now)
@@ -499,7 +503,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
         let (snap, trend) = stateLock.withLock { () -> (Bool, Bool) in
             guard !isShuttingDown else { return (false, false) }
             let instruments = store.allTrackedInstruments
-            let range = store.state.selectedRange
+            let range = visibleRange
             let active = now.timeIntervalSince(lastUIRequestAt) <= 90
             let cadence = MarketSchedule.recommendedSnapshotInterval(for: instruments, isUIActive: active, at: now)
             let trendCadence = MarketSchedule.recommendedTrendInterval(for: instruments, range: range, at: now)
@@ -537,7 +541,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private func triggerAsyncRefresh(includeTrends: Bool, forceTrends: Bool, tickID: String? = nil) {
         let (runSnap, runTrend, instruments, activeRange) = stateLock.withLock { () -> (Bool, Bool, [MarketInstrument], MarketRange) in
             guard !isShuttingDown else { return (false, false, [], .intraday) }
-            let range = store.state.selectedRange
+            let range = visibleRange
             let canSnap = !snapshotInFlight
             if canSnap { snapshotInFlight = true }
             let canTrend = includeTrends
@@ -626,12 +630,13 @@ public final class MarketTrendsServer: @unchecked Sendable {
 
     // Fetch only the selected custom symbol. Pointer movement is entirely host-local.
     private func queueSelectedTrend(now: Date) {
+        guard enableTimers else { return }
         fetchQueue.async { [weak self] in
             guard let self else { return }
             let work: (MarketInstrument, MarketRange, MarketQuote?)? = self.stateLock.withLock {
                 guard !self.isShuttingDown,
                       let item = self.store.state.visibleCharts.first(where: { $0.id == (self.selectedMarketID ?? self.store.state.visibleCharts.first?.id) }) else { return nil }
-                let range = self.store.state.selectedRange
+                let range = self.visibleRange
                 if let trend = self.store.trend(for: item.id, range: range), now.timeIntervalSince(trend.fetchedAt) < 60 { return nil }
                 return (item, range, self.store.quote(for: item.id))
             }
@@ -640,7 +645,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
             let show = self.stateLock.withLock {
                 guard !self.isShuttingDown, self.store.state.visibleCharts.contains(where: { $0.id == item.id }) else { return false }
                 guard self.store.updateTrend(series, now: now) else { return false }
-                return (self.selectedMarketID ?? self.store.state.visibleCharts.first?.id) == item.id && self.store.state.selectedRange == range
+                return (self.selectedMarketID ?? self.store.state.visibleCharts.first?.id) == item.id && self.visibleRange == range
             }
             if show { self.pushUpdates(now: .now, target: "all") }
         }
@@ -656,7 +661,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
                 locale: locale,
                 lastSyncAt: lastSnapshotSyncAt,
                 now: now, instruments: instrumentsEnabled,
-                undoChart: chartUndo.map { ($0.id, MarketPresenter.chartName($0.removed, locale)) }, selected: selectedMarketID, missed: missedQuotes
+                undoChart: chartUndo.map { ($0.id, MarketPresenter.chartName($0.removed, locale)) }, selected: selectedMarketID, missed: missedQuotes, timeAxis: timeAxis
             )
         }
     }
@@ -664,7 +669,7 @@ public final class MarketTrendsServer: @unchecked Sendable {
     private func pushUpdates(now: Date, target: String, forceMenuBarPush: Bool = false) {
         let (payload, isUIActive) = stateLock.withLock {
             (
-                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now, missed: missedQuotes),
+                MarketPresenter.menuBarPayload(state: store.state, options: options, locale: locale, now: now, missed: missedQuotes, timeAxis: timeAxis),
                 now.timeIntervalSince(lastUIRequestAt) <= 90
             )
         }

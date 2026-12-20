@@ -104,7 +104,7 @@ struct TaskRenderFingerprint: Equatable, Sendable {
 
 enum TaskPresenter {
     static let pluginID = "com.aibro.plugin.ai-tasks"
-    static let pluginVersion = "1.6.0"
+    static let pluginVersion = "1.7.1"
 
     private static let shortToolCodes: [String: String] = [
         "AntiGravity": "AG",
@@ -151,7 +151,7 @@ enum TaskPresenter {
                     title: task.title,
                     project: options.showProject ? task.project : nil,
                     phase: task.phase,
-                    formattedElapsed: capabilities.instrument ? duration(task.elapsedSeconds) : TaskSession.formatElapsed(task.elapsedSeconds),
+                    formattedElapsed: capabilities.instrument ? duration(task.visibleElapsed) : TaskSession.formatElapsed(task.elapsedSeconds),
                     facts: task.facts
                 )
             },
@@ -163,7 +163,8 @@ enum TaskPresenter {
     static func menuBarPayload(snapshot: AITaskSnapshot, options: TaskOptions) -> [String: Any] {
         let english = options.english
         let name = english ? "AI Tasks" : "AI 任务"
-        let active = snapshot.tasks.filter { $0.phase != .done }
+        let distinct = TaskSession.uniqueTasks(snapshot.tasks)
+        let active = distinct.filter { $0.phase != .done }
         let lead = active.first
         let runningCount = active.filter { $0.phase == .running }.count
         let attentionCount = active.filter { $0.phase == .attention }.count
@@ -265,6 +266,8 @@ enum TaskPresenter {
             "tone": tone,
             "tooltip": tooltip,
             "needsAttention": needsDecision || hasFailed,
+            "sidebarText": distinct.isEmpty ? "" : String(distinct.count),
+            "sidebarAttention": needsDecision || hasFailed,
         ]
         if let gaugeFraction {
             payload["gaugeFraction"] = gaugeFraction
@@ -282,8 +285,9 @@ enum TaskPresenter {
         filter: TaskFilter = .all
     ) -> [String: Any] {
         if capabilities.instrument {
-            let selection = snapshot.tasks.contains { filter.matches($0.phase) } ? filter : .all
-            return instruments(snapshot, options: options, filter: selection, mini: true)
+            var doc = instruments(snapshot, options: options, filter: .all, mini: true)
+            doc["alignPageOnOpen"] = true
+            return doc
         }
         let english = options.english
         return [
@@ -772,9 +776,7 @@ enum TaskPresenter {
     }
 
     private static func resolvedRowTitle(for task: AITask, options: TaskOptions, indent: Int) -> String {
-        if let title = task.title, !title.isEmpty {
-            return title
-        }
+        if let title = task.title.flatMap(TaskSession.sessionTitle) { return title }
         if indent > 0 {
             if options.showProject, let project = task.project, !project.isEmpty {
                 return project
@@ -991,8 +993,7 @@ extension TaskPresenter {
 
     private static func instruments(_ snapshot: AITaskSnapshot, options: TaskOptions, filter: TaskFilter, mini: Bool) -> [String: Any] {
         let en = options.english
-        var seen = Set<String>()
-        let tasks = snapshot.tasks.filter { seen.insert($0.id).inserted }
+        let tasks = TaskSession.uniqueTasks(snapshot.tasks)
         func t(_ zh: String, _ english: String) -> String { en ? english : zh }
         var blocks = [[String: Any]]()
         func add(_ id: String, _ panel: [String: Any]) {
@@ -1010,19 +1011,20 @@ extension TaskPresenter {
                 "systemImage": "timer", "title": t("暂无本机 AI 任务", "No local AI tasks"), "message": ""]]]
         }
         let selection = tasks.contains { filter.matches($0.phase) } ? filter : TaskFilter.all
-        let prefix = mini ? "menu.filter:" : "filter:"
+        let prefix = "filter:"
         var counters = [[String: Any]]()
         var rows = [[String: Any]]()
         for (kind, label, symbol) in groups {
             let matching = tasks.filter { kind.matches($0.phase) }
-            if kind == .waiting && matching.isEmpty { continue }
+            if matching.isEmpty { continue }
             let target = selection == kind ? TaskFilter.all : kind
             var counter: [String: Any] = [
-                "id": kind.rawValue, "title": label, "systemImage": symbol, "value": String(matching.count),
-                "tone": matching.isEmpty ? "neutral" : (kind == .attention ? "warning" : (kind == .running ? "success" : "neutral")),
+                "id": kind.rawValue, "title": label, "value": String(matching.count),
+                "tone": kind == .attention ? "warning" : (kind == .running ? "success" : "neutral"),
                 "selected": selection == kind,
             ]
-            if !matching.isEmpty {
+            if !mini {
+                counter["systemImage"] = symbol
                 counter["action"] = ["id": prefix + target.rawValue, "title": target == .all ? t("全部", "All") : label, "style": "quiet"]
             }
             counters.append(counter)
@@ -1033,23 +1035,27 @@ extension TaskPresenter {
                 let status = phaseLabel(phase, english: en)
                 var item: [String: Any] = [
                     "id": task.id, "systemImage": toolSymbol(for: task.toolName, phase: nil),
-                    "title": String(name.prefix(110)), "status": status, "value": duration(task.elapsedSeconds),
+                    "title": String(name.prefix(110)), "status": status, "value": duration(task.visibleElapsed),
                     "tone": phase == .running ? "success" : (phase == .done ? "neutral" : badgeTone(phase)),
                 ]
+                let hasTool = name.localizedCaseInsensitiveContains(task.toolName)
                 if phase == .attention {
-                    item["detail"] = t("在 \(task.toolName) 确认", "Confirm in \(task.toolName)")
+                    item["detail"] = hasTool ? t("请在原工具确认", "Confirm in the app") : t("在 \(task.toolName) 确认", "Confirm in \(task.toolName)")
                 } else if phase == .failed {
-                    item["detail"] = t("在 \(task.toolName) 查看出错原因", "Check \(task.toolName) for the error")
-                } else if name != task.toolName {
+                    item["detail"] = hasTool ? t("请在原工具查看原因", "Check the app for details") : t("在 \(task.toolName) 查看出错原因", "Check \(task.toolName) for the error")
+                } else if !hasTool {
                     item["subtitle"] = task.toolName
                 }
-                if !mini { item["samples"] = snapshot.activity[task.id] }
                 rows.append(item)
             }
         }
         add("counts", ["layout": "summary", "items": counters])
         var list: [String: Any] = ["layout": "events", "title": t("本机会话", "Local sessions"),
                                    "subtitle": t("耗时", "Elapsed"), "items": rows]
+        let total = tasks.filter { selection.matches($0.phase) }.count
+        if total > rows.count {
+            list["title"] = t("本机会话 · 前 \(rows.count) 项，共 \(total) 项", "Local sessions · \(rows.count) of \(total)")
+        }
         if selection != .all {
             list["actions"] = [["id": prefix + "all", "title": t("全部", "All"), "style": "quiet"]]
         }

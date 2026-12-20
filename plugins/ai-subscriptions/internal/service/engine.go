@@ -147,6 +147,10 @@ type Engine struct {
 	loadedFlag               atomic.Bool
 	loadingFlag              atomic.Bool
 	refreshing               bool
+	startupChecked           bool
+	pendingIntervalUntil     time.Time
+	intervalReceived         bool
+	recheckAfter             map[quotaSource]time.Time
 	codexBusy                bool
 	localBusy                bool
 	busyCredIDs              map[string]bool
@@ -439,14 +443,20 @@ func (e *Engine) Start(ctx context.Context) {
 		defer e.wg.Done()
 		e.loadInitialState(runCtx)
 		e.maybeMigrateLegacyProviders(runCtx)
-		scheduled, shouldRefresh := e.syncHostScheduleOnStartup(runCtx)
-		if shouldRefresh {
+		scheduled, action := e.syncHostScheduleOnStartup(runCtx)
+		if action == refreshEverything {
 			e.RefreshAll(runCtx)
 		} else {
 			// A fresh aggregate cache can outlive the local Droid sign-in.
 			e.recoverChangedFactoryLogin(runCtx)
+			if action == refreshExpired {
+				e.refreshExpiredReadings(runCtx)
+			}
 			e.pushLiveUpdates()
 		}
+		e.mu.Lock()
+		e.startupChecked = true
+		e.mu.Unlock()
 
 		if scheduled {
 			for {
@@ -494,14 +504,14 @@ func (e *Engine) Start(ctx context.Context) {
 // syncHostScheduleOnStartup reconciles host.schedule registration for on-demand wake-ups
 // without resetting host v2.7.1 lastFiredAt / missedSlots bookkeeping.
 // Returns (hostScheduleActive, shouldRefreshNow).
-func (e *Engine) syncHostScheduleOnStartup(ctx context.Context) (bool, bool) {
+func (e *Engine) syncHostScheduleOnStartup(ctx context.Context) (bool, startupRefresh) {
 	interval := e.refreshInterval()
 	if e.host == nil || !e.hasHostCapability("host.schedule") {
 		e.mu.Lock()
 		e.hostScheduleActive = false
 		e.lastScheduledSeconds = 0
 		e.mu.Unlock()
-		return false, !e.hasFreshCachedReadings(interval)
+		return false, e.startupRefreshPlan(interval)
 	}
 
 	sec := int(interval / time.Second)
@@ -529,52 +539,64 @@ func (e *Engine) syncHostScheduleOnStartup(ctx context.Context) (bool, bool) {
 				e.lastScheduledSeconds = sec
 				e.mu.Unlock()
 				// A queued interval already covers this startup. Older hosts omit the flag.
-				if item.MissedSlots > 0 && item.PendingDelivery {
-					return true, false
+				if item.PendingDelivery {
+					e.mu.Lock()
+					if !e.intervalReceived {
+						e.pendingIntervalUntil = e.now().Add(interval)
+					}
+					e.mu.Unlock()
+					return true, refreshNothing
 				}
-				shouldRefresh := item.MissedSlots > 0 || !e.hasFreshCachedReadings(interval)
-				return true, shouldRefresh
+				if item.MissedSlots > 0 {
+					return true, refreshEverything
+				}
+				return true, e.startupRefreshPlan(interval)
 			}
 		}
 	}
 
 	scheduled := e.syncHostSchedule(ctx)
-	return scheduled, !e.hasFreshCachedReadings(interval)
+	return scheduled, e.startupRefreshPlan(interval)
 }
 
-func (e *Engine) hasFreshCachedReadings(maxAge time.Duration) bool {
-	if maxAge <= 0 {
-		return false
-	}
+type startupRefresh uint8
+
+const (
+	refreshNothing startupRefresh = iota
+	refreshExpired
+	refreshEverything
+)
+
+func (e *Engine) startupRefreshPlan(maxAge time.Duration) startupRefresh {
 	now := e.now()
 	e.mu.RLock()
+	defer e.mu.RUnlock()
 	st := e.state
-	e.mu.RUnlock()
 
-	// Any enabled credential that has never been probed yet requires an immediate refresh.
+	// Never let another credential suppress first-time discovery.
 	for _, p := range st.Providers {
 		if _, err := endpoint.Parse(p.BaseURL); err != nil {
 			continue
 		}
 		for _, c := range p.Credentials {
 			if c.Enabled && c.ConnectionState == "untested" {
-				return false
+				return refreshEverything
 			}
 		}
 	}
-	// Any saved Factory account with empty CheckedAt requires a refresh.
 	for _, a := range st.Factory.Accounts {
 		if a.CheckedAt == "" {
-			return false
+			return refreshEverything
 		}
 	}
-
 	latest := newestStateRefreshTime(st)
-	if latest.IsZero() {
-		return false
+	if latest.IsZero() || now.Before(latest) || now.Sub(latest) >= maxAge {
+		return refreshEverything
 	}
-	age := now.Sub(latest)
-	return age >= 0 && age < maxAge
+	if len(e.expiredSourcesLocked(now)) != 0 {
+		return refreshExpired
+	}
+	return refreshNothing
 }
 
 func newestStateRefreshTime(st store.State) time.Time {
@@ -660,8 +682,15 @@ func (e *Engine) HandleScheduleFiredEvent(_ context.Context, ev ScheduleFiredEve
 	if ev.ID != hostScheduleRefreshID {
 		return
 	}
+	e.mu.Lock()
+	e.intervalReceived = true
+	e.pendingIntervalUntil = e.now().Add(time.Duration(max(60, e.options.RefreshIntervalSeconds)) * time.Second)
+	e.mu.Unlock()
 	e.launchBackground(func(bgCtx context.Context) {
 		e.RefreshAllRoutine(bgCtx)
+		e.mu.Lock()
+		e.pendingIntervalUntil = time.Time{}
+		e.mu.Unlock()
 	})
 }
 
@@ -1981,6 +2010,7 @@ func (e *Engine) VerifyCredential(ctx context.Context, providerID, credID string
 // MARK: - Declarative Action Dispatcher
 
 type actionPayload struct {
+	KeyCount     string         `json:"keyCount,omitempty"`
 	Pool         string         `json:"pool,omitempty"`
 	Receipt      string         `json:"receipt,omitempty"`
 	AccountID    string         `json:"accountId,omitempty"`
@@ -3337,7 +3367,8 @@ func convertProtoQuotas(raw []*gatewayv1.QuotaMetric) []store.QuotaItem {
 		}
 		switch m.GetKind() {
 		case gatewayv1.QuotaMetricKind_QUOTA_METRIC_KIND_REMAINING_PERCENT:
-			if amt < 0 || amt > 100 {
+			// Preserve source semantics in the probe, never copy request counts into a plan.
+			if isRequestCounter(m.GetScope()) || amt < 0 || amt > 100 {
 				continue
 			}
 			item.Kind = store.QuotaKindPercent

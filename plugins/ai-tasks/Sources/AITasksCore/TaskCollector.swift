@@ -1046,7 +1046,7 @@ enum CodexSessionStore {
             dbPath: historyPath,
             cacheOnlyWhenEmpty: false
         ) {
-            loadLiveTurnCandidates(historyPath: historyPath)
+            loadLiveTurnCandidates(historyPath: historyPath, now: now)
         }
         guard let candidates else {
             return nil
@@ -1097,7 +1097,7 @@ enum CodexSessionStore {
         )
     }
 
-    private static func loadLiveTurnCandidates(historyPath: String) -> [IndexedSession]? {
+    private static func loadLiveTurnCandidates(historyPath: String, now: Date) -> [IndexedSession]? {
         ReadOnlySQLite.withDatabase(path: historyPath) { db in
             let schema = SQLiteFileCache.columns(db: db, dbPath: historyPath, tables: ["thread_turns", "thread_items"])
             guard let turnCols = schema["thread_turns"], !turnCols.isEmpty else { return nil }
@@ -1161,9 +1161,16 @@ enum CodexSessionStore {
 
             let ordinalExpr = hasOrdinal ? "ifnull(t.rollout_ordinal, '')" : "''"
             let completedExpr = turnCols.contains("completed_at") ? "ifnull(t.completed_at, '')" : "''"
-            let failedBranch = turnCols.contains("completed_at")
-                ? "OR (t.status = 'failed' AND t.completed_at IS NOT NULL)"
-                : ""
+            let hasEnd = turnCols.contains("completed_at")
+            let failedBranch = hasEnd ? """
+                OR (t.status IN ('failed', 'completed') AND t.completed_at IS NOT NULL
+                    AND (CASE WHEN t.completed_at > 10000000000 THEN t.completed_at / 1000.0 ELSE t.completed_at END)
+                        > CASE WHEN t.status = 'completed' THEN ?1 ELSE ?2 END)
+                """ : ""
+            let cutoffs: [ReadOnlySQLite.Value] = hasEnd ? [
+                .double(now.timeIntervalSince1970 - TaskSession.doneConfirmationWindow),
+                .double(now.timeIntervalSince1970 - TaskSession.failedRetentionLimit - 1)
+            ] : []
             let sql = """
             SELECT t.thread_id,
                    ifnull(t.started_at, ''),
@@ -1180,7 +1187,7 @@ enum CodexSessionStore {
               \(newerCondition)
             ORDER BY ifnull(t.started_at, 0) DESC
             """
-            guard let rows = db.queryRows(sql, limit: 128) else { return nil }
+            guard let rows = db.queryRows(sql, bindings: cutoffs, limit: 512) else { return nil }
             return TaskSession.parseCodexTurnRows(rows)
         }
     }

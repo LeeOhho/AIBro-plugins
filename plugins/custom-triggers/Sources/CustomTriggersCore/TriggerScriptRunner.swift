@@ -1065,6 +1065,7 @@ private final class ActiveProcessHandle: ScriptRunHandle, @unchecked Sendable {
     private var timeoutTimer: (any DispatchSourceTimer)?
     private var outputBuffer = Data()
     private var finished = false
+    private var requestedExit: (TriggerRunOutcome,String?)?
     private var selfRetain: ActiveProcessHandle?
     private let startedAt: Date
     private let locale: TriggerLocale
@@ -1217,9 +1218,6 @@ private final class ActiveProcessHandle: ScriptRunHandle, @unchecked Sendable {
 
     func stopSync() {
         // Guaranteed synchronous teardown of the child process group before plugin exit.
-        let targetPID: pid_t = lock.withLock { finished ? -1 : pid }
-        guard targetPID > 0 else { return }
-        _ = Darwin.kill(-targetPID, SIGTERM)
         queue.sync {
             self.terminateWithOutcome(.stopped, fallbackMessage: nil)
         }
@@ -1236,33 +1234,35 @@ private final class ActiveProcessHandle: ScriptRunHandle, @unchecked Sendable {
         let (targetPID, alreadyFinished) = lock.withLock { (pid, finished) }
         guard !alreadyFinished, targetPID > 0 else { return }
 
+        guard requestedExit == nil else { return }
+        requestedExit = (outcome, fallbackMessage)
         _ = Darwin.kill(-targetPID, SIGTERM)
-        let deadline = Date.now.addingTimeInterval(0.45)
-        var status: Int32 = 0
         var reaped = false
-        while Date.now < deadline {
-            let w = Darwin.waitpid(targetPID, &status, WNOHANG)
-            if w == targetPID || (w == -1 && errno == ECHILD) {
-                reaped = true
-                break
-            }
-            usleep(15_000)
-        }
-        if !reaped {
-            _ = Darwin.kill(-targetPID, SIGKILL)
-            let killDeadline = Date.now.addingTimeInterval(0.35)
-            while Date.now < killDeadline {
-                let w = Darwin.waitpid(targetPID, &status, WNOHANG)
-                if w == targetPID || (w == -1 && errno == ECHILD) {
-                    break
+        func pollGroup(until deadline: ContinuousClock.Instant) -> Bool {
+            repeat {
+                if !reaped {
+                    var status: Int32 = 0
+                    let w = Darwin.waitpid(targetPID, &status, WNOHANG)
+                    reaped = w == targetPID || (w == -1 && errno == ECHILD)
                 }
+                if reaped, Darwin.kill(-targetPID,0) == -1 && errno == ESRCH { return true }
                 usleep(15_000)
+            } while ContinuousClock.now < deadline
+            return false
+        }
+        // A shell can exit before the programs it started. Signal only our isolated group.
+        if !pollGroup(until:.now + .milliseconds(450)) {
+            _ = Darwin.kill(-targetPID, SIGKILL)
+            if !pollGroup(until:.now + .milliseconds(350)) {
+                // The dispatch source owns an unreaped leader. Never report success on timeout.
+                guard reaped else { return }
+                finish(outcome:.failed,exitCode:nil,
+                       fallbackMessage:locale.t("无法确认任务已停止","Could not confirm the action stopped"))
+                return
             }
         }
         let rfd = lock.withLock { readFD }
-        if rfd >= 0 {
-            drainOutputFD(rfd)
-        }
+        if rfd >= 0 { drainOutputFD(rfd) }
         finish(outcome: outcome, exitCode: nil, fallbackMessage: fallbackMessage)
     }
 
@@ -1300,6 +1300,10 @@ private final class ActiveProcessHandle: ScriptRunHandle, @unchecked Sendable {
         let rfd = lock.withLock { readFD }
         if rfd >= 0 {
             drainOutputFD(rfd)
+        }
+        if let (outcome, message) = requestedExit {
+            finish(outcome:outcome,exitCode:nil,fallbackMessage:message)
+            return
         }
         let exitedNormally = (status & 0x7F) == 0
         let code: Int32

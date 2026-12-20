@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum AITaskPhase: String, Equatable, Sendable {
@@ -42,10 +43,17 @@ struct AITask: Equatable, Sendable, Identifiable {
     /// True when backed by a verified status database/lease rather than raw process heuristics.
     var indexed: Bool = false
 
-    var id: String { "pid-\(pid)" }
+    /// Opaque stable keys distinguish a new turn from a reused synthetic PID.
+    var turnKey: String?
+    /// Only the observed end time is allowed to start the short completion window.
+    var completedAt: Date?
+    var id: String { turnKey ?? "pid-\(pid)" }
+
+    var visibleElapsed: Int? { resident && !indexed ? nil : elapsedSeconds }
+
 
     func continues(_ previous: AITask) -> Bool {
-        guard pid == previous.pid, toolName == previous.toolName, project == previous.project,
+        guard id == previous.id, pid == previous.pid, toolName == previous.toolName, project == previous.project,
               title == previous.title, indexed == previous.indexed, resident == previous.resident else { return false }
         if let elapsedSeconds, let old = previous.elapsedSeconds, elapsedSeconds < old { return false }
         if let steps = facts.stepCount, let old = previous.facts.stepCount, steps < old { return false }
@@ -58,49 +66,6 @@ struct AITaskSnapshot: Equatable, Sendable {
     var tasks: [AITask]
     /// True when at least one known AI desktop/CLI host process is running on this machine.
     var hasOpenAIHosts: Bool = false
-    /// In-memory count of observed changes per sample, scoped to this live session.
-    var activity: [String: [Double]] = [:]
-    var stages: [String: [Stage]] = [:]
-
-    // Only a closed vocabulary is kept. Never retain command lines, task
-    // contents, paths, project names or unknown child process names here.
-    enum Stage: Equatable, Sendable {
-        case phase(AITaskPhase)
-        case tool(String)
-
-        init(_ task: AITask) {
-            if task.phase == .running, let name = task.facts.currentTool,
-               ["Shell", "Edit", "Thinking", "Writing", "Web", "Compacting",
-                "Subagent", "Image", "Sleep", "Read", "test", "pytest", "xctest"].contains(name) {
-                self = .tool(name)
-            } else { self = .phase(task.phase) }
-        }
-    }
-
-    mutating func observe(after previous: Self) {
-        let earlier = Dictionary(previous.tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        activity.removeAll(keepingCapacity: true)
-        stages.removeAll(keepingCapacity: true)
-        for task in tasks.prefix(128) {
-            let stage = Stage(task)
-            stages[task.id] = [stage]
-            guard collectedAt >= previous.collectedAt, let old = earlier[task.id], task.continues(old) else { continue }
-            var samples = previous.activity[task.id] ?? []
-            var steps = 0
-            if let current = task.facts.stepCount, let prior = old.facts.stepCount, prior >= 0 {
-                steps = current - prior
-            }
-            let changes = [old.phase != task.phase, old.facts.currentTool != task.facts.currentTool,
-                           old.facts.fileCount != task.facts.fileCount, old.facts.openTodos != task.facts.openTodos]
-            let sample = Double(steps) + Double(changes.filter { $0 }.count)
-            samples.append(sample)
-            activity[task.id] = Array(samples.suffix(66))
-            var recent = previous.stages[task.id] ?? [Stage(old)]
-            if recent.last != stage { recent.append(stage) }
-            stages[task.id] = Array(recent.suffix(4))
-        }
-    }
-
     static let empty = AITaskSnapshot(collectedAt: .distantPast, tasks: [], hasOpenAIHosts: false)
 }
 
@@ -131,6 +96,8 @@ struct IndexedSession: Equatable, Sendable {
     var title: String? = nil
     var phase: AITaskPhase = .running
     var facts: TaskFacts = .empty
+    var turnOrdinal: Int64?
+    var completedAt: Date?
 }
 
 typealias AntigravitySession = IndexedSession
@@ -167,7 +134,6 @@ struct CompletedConfirmation: Equatable, Sendable {
 
 struct TaskLifecycleState: Equatable, Sendable {
     var residentMemory: [Int32: ResidentMemory] = [:]
-    var previousRunning: [String: AITask] = [:]
     var recentlyDone: [String: CompletedConfirmation] = [:]
 }
 
@@ -181,8 +147,6 @@ enum TaskSession {
     static let failedRetentionLimit: TimeInterval = 15 * 60
     /// In-memory green-check confirmation window after a running turn completes (never persisted).
     static let doneConfirmationWindow: TimeInterval = 10
-    /// Minimum observed duration (for non-indexed process tasks) before showing a `done` confirmation.
-    static let minimumProcessSecondsForDoneConfirmation = 3
     /// Tolerance for clock / `ps etime` rounding when comparing activity against host process start.
     static let hostStartSlack: TimeInterval = 120
     /// Tolerance for minor forward clock skew; timestamps beyond this or before 2020 are invalid.
@@ -625,7 +589,10 @@ enum TaskSession {
             let validStart = validTimestamp(session.startedAt, now: now)
             let validActivity = validTimestamp(session.lastActivityAt, now: now)
             let validObserved = validTimestamp(observedProgress[session.id], now: now)
-            let effectiveActivity = maxDate(maxDate(validStart, validActivity), validObserved)
+            let terminal = session.phase == .failed || session.phase == .done
+            let effectiveActivity = terminal
+                ? validTimestamp(session.completedAt, now: now) ?? validActivity ?? validStart
+                : maxDate(maxDate(validStart, validActivity), validObserved)
             guard let effectiveActivity else { return false }
 
             if enforceInactivityWindow {
@@ -636,7 +603,7 @@ enum TaskSession {
                 case .failed: failedRetentionLimit
                 case .done: doneConfirmationWindow
                 }
-                guard idleSeconds <= limit else { return false }
+                guard session.phase == .done ? idleSeconds < limit : idleSeconds <= limit else { return false }
             }
 
             if let hostEarliestStartedAt, session.phase != .failed {
@@ -771,7 +738,17 @@ enum TaskSession {
         now: Date,
         showProject: Bool
     ) -> AITask {
-        let elapsed = validTimestamp(session.startedAt, now: now).map { max(0, Int(now.timeIntervalSince($0))) }
+        let terminal = session.phase == .done || session.phase == .failed
+        let end = terminal ? validTimestamp(session.completedAt, now: now) : now
+        let elapsed = validTimestamp(session.startedAt, now: now).flatMap { start -> Int? in
+            guard let end, start <= end, end <= now else { return nil }
+            return Int(end.timeIntervalSince(start))
+        }
+        // Do not expose thread IDs, local file names or titles in a row identifier.
+        let ordinal = session.turnOrdinal.map(String.init) ?? "-"
+        let stamp = session.startedAt?.timeIntervalSince1970.bitPattern ?? 0
+        let key = "\(toolName)\u{1f}\(session.id)\u{1f}\(stamp)\u{1f}\(ordinal)"
+        let turnKey = SHA256.hash(data: Data(key.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
         return AITask(
             pid: syntheticPID(for: pidKey),
             toolName: toolName,
@@ -780,7 +757,9 @@ enum TaskSession {
             project: showProject ? session.project : nil,
             title: session.title,
             facts: session.facts,
-            indexed: true
+            indexed: true,
+            turnKey: "task-" + turnKey,
+            completedAt: terminal ? end : nil
         )
     }
 
@@ -841,9 +820,10 @@ enum TaskSession {
             case "inProgress":
                 phase = .running
                 activity = maxDate(row.startedAt, row.lastItemAt)
-            case "failed":
-                phase = .failed
-                activity = maxDate(row.completedAt, maxDate(row.lastItemAt, row.startedAt))
+            case "failed", "completed":
+                if row.status == "completed", row.completedAt == nil { return nil }
+                phase = row.status == "failed" ? .failed : .done
+                activity = row.completedAt ?? maxDate(row.lastItemAt, row.startedAt)
             default:
                 return nil
             }
@@ -857,7 +837,9 @@ enum TaskSession {
                 startedAt: row.startedAt,
                 lastActivityAt: activity,
                 phase: phase,
-                facts: facts
+                facts: facts,
+                turnOrdinal: row.ordinal,
+                completedAt: row.completedAt
             )
         }.sorted { $0.id < $1.id }
     }
@@ -880,7 +862,9 @@ enum TaskSession {
                 lastActivityAt: session.lastActivityAt,
                 title: titles[session.id] ?? session.title,
                 phase: session.phase,
-                facts: mergedFacts
+                facts: mergedFacts,
+                turnOrdinal: session.turnOrdinal,
+                completedAt: session.completedAt
             )
         }
     }
@@ -902,7 +886,10 @@ enum TaskSession {
             }
             guard !meta.archived else { return nil }
             let mtime = meta.rolloutPath.flatMap { rolloutMtimes[$0] }
-            var activity = maxDate(maxDate(session.lastActivityAt, session.startedAt), maxDate(meta.updatedAt, mtime))
+            var activity = session.lastActivityAt
+            if session.phase != .failed, session.phase != .done {
+                activity = maxDate(maxDate(activity, session.startedAt), maxDate(meta.updatedAt, mtime))
+            }
             if session.phase == .running, activeLockIDs.contains(session.id) {
                 activity = maxDate(activity, now)
             }
@@ -917,7 +904,9 @@ enum TaskSession {
                 lastActivityAt: activity,
                 title: meta.title ?? session.title,
                 phase: session.phase,
-                facts: mergedFacts
+                facts: mergedFacts,
+                turnOrdinal: session.turnOrdinal,
+                completedAt: session.completedAt
             )
         }
     }
@@ -1022,7 +1011,9 @@ enum TaskSession {
     static func sessionTitle(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...48).contains(trimmed.count) else { return nil }
-        guard !trimmed.unicodeScalars.contains(where: { $0.value < 32 }) else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { $0.value < 32 }),
+              trimmed.range(of: #"(?:^|\s)(?:[/~]|\.\.?/|\$ |(?:ba|z)?sh\s+-|sudo\s|env\s|curl\s|git\s+-|python[\d.]*\s+-)|https?://|--?(?:api[-_]?key|token|password)\b"#,
+                            options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
         return trimmed
     }
 
@@ -1131,72 +1122,43 @@ enum TaskSession {
         return refineOrder(refined)
     }
 
-    /// Full lifecycle refinement:
-    /// 1. Refines resident helpers & interactive CLI streaks (`residentGrace`).
-    /// 2. Emits a brief in-memory `done` green-check confirmation (`doneConfirmationWindow`, 10s)
-    ///    when a verified or sustained running turn cleanly completes, then lets it disappear.
+    /// A missing turn can be a partial sample. Keep only explicit completion
+    /// records, without extending their deadline on each poll.
     static func refineLifecycle(
         tasks: [AITask],
         now: Date,
         state: inout TaskLifecycleState
     ) -> [AITask] {
-        let active = refineResident(tasks: tasks, now: now, memory: &state.residentMemory)
-        let activeIDs = Set(active.map(\.id))
-
-        // Detect running turns that just finished cleanly (not replaced by attention/failed).
-        for (id, prevTask) in state.previousRunning where !activeIDs.contains(id) {
-            let qualified = prevTask.indexed
-                || (prevTask.elapsedSeconds ?? 0) >= minimumProcessSecondsForDoneConfirmation
-            guard qualified else { continue }
-            let completedTask = AITask(
-                pid: prevTask.pid,
-                toolName: prevTask.toolName,
-                elapsedSeconds: prevTask.elapsedSeconds,
-                phase: .done,
-                project: prevTask.project,
-                resident: false,
-                title: prevTask.title,
-                facts: TaskFacts(
-                    model: prevTask.facts.model,
-                    effort: prevTask.facts.effort,
-                    branch: prevTask.facts.branch,
-                    fileCount: prevTask.facts.fileCount,
-                    additions: prevTask.facts.additions,
-                    deletions: prevTask.facts.deletions,
-                    currentTool: nil,
-                    openTodos: prevTask.facts.openTodos,
-                    stepCount: prevTask.facts.stepCount,
-                    nested: prevTask.facts.nested,
-                    agentName: prevTask.facts.agentName
-                ),
-                indexed: prevTask.indexed
-            )
-            state.recentlyDone[id] = CompletedConfirmation(task: completedTask, completedAt: now)
+        let observed = uniqueTasks(refineResident(tasks: tasks, now: now, memory: &state.residentMemory))
+        var active = [AITask]()
+        for task in observed {
+            if task.phase == .done {
+                let end = task.completedAt ?? state.recentlyDone[task.id]?.completedAt ?? now
+                state.recentlyDone[task.id] = CompletedConfirmation(task: task, completedAt: end)
+            } else {
+                state.recentlyDone[task.id] = nil
+                active.append(task)
+            }
         }
-
-        // Prune expired or restarted `done` confirmations.
-        state.recentlyDone = state.recentlyDone.filter { id, entry in
-            !activeIDs.contains(id) && now >= entry.completedAt && now.timeIntervalSince(entry.completedAt) < doneConfirmationWindow
+        state.recentlyDone = state.recentlyDone.filter { _, entry in
+            now >= entry.completedAt && now.timeIntervalSince(entry.completedAt) < doneConfirmationWindow
         }
+        return refineOrder(active + state.recentlyDone.values.map(\.task))
+    }
 
-        // Record current running tasks for next tick's transition detection.
-        var nextRunning: [String: AITask] = [:]
-        for task in active where task.phase == .running {
-            nextRunning[task.id] = task
-        }
-        state.previousRunning = nextRunning
-
-        let doneTasks = state.recentlyDone.values.map(\.task)
-        return refineOrder(active + doneTasks)
+    static func uniqueTasks(_ tasks: [AITask]) -> [AITask] {
+        var seen = Set<String>()
+        return refineOrder(tasks).filter { seen.insert($0.id).inserted }
     }
 
     private static func refineOrder(_ tasks: [AITask]) -> [AITask] {
         tasks.sorted { lhs, rhs in
             if lhs.phase != rhs.phase { return phaseRank(lhs.phase) < phaseRank(rhs.phase) }
-            let lhsElapsed = lhs.elapsedSeconds ?? -1
-            let rhsElapsed = rhs.elapsedSeconds ?? -1
+            let lhsElapsed = lhs.visibleElapsed ?? -1
+            let rhsElapsed = rhs.visibleElapsed ?? -1
             if lhsElapsed != rhsElapsed { return lhsElapsed > rhsElapsed }
             if lhs.toolName != rhs.toolName { return lhs.toolName < rhs.toolName }
+            if lhs.turnKey != nil || rhs.turnKey != nil { return lhs.id < rhs.id }
             return lhs.pid < rhs.pid
         }
     }
