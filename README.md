@@ -8,9 +8,13 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。当
 
 ## 官方插件列表
 
+### AI Bro 3.6.1
+
+[AI Bro 3.6.1](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.6.1) 修复了主窗口和菜单栏切换时的重影。已安装下表版本的用户只需更新基座。
+
 ### AI Bro 3.6.0 配套版本
 
-建议搭配 [AI Bro 3.6.0](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.6.0) 使用。在「插件管理」中，点卡片上的「安装」或「更新」。停用插件会保留数据和顺序。
+[AI Bro 3.6.0](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.6.0) 和 3.6.1 使用同一组插件。在「插件管理」中，点卡片上的「安装」或「更新」。停用插件会保留数据和顺序。
 
 [官方目录](registry.json)包含以下八个插件，ID 前缀为 `com.aibro.plugin.`。各版改动见[变更记录](CHANGELOG.md)。
 
