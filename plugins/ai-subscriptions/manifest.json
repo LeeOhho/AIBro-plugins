@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.ai-subscriptions",
   "name": "AI 订阅",
   "nameEn": "AI Subscriptions",
-  "version": "1.17.1",
+  "version": "1.17.2",
   "minHostVersion": "2.2.0",
   "category": "访问服务",
   "categoryEn": "Service access",

@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.google-translate",
   "name": "谷歌翻译",
   "nameEn": "Google Translate",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "minHostVersion": "3.4.0",
   "category": "受控网页",
   "categoryEn": "Isolated web app",
