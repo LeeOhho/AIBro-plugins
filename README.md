@@ -8,6 +8,25 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。当
 
 ## 官方插件列表
 
+### AI Bro 3.7.0 配套版本
+
+[AI Bro 3.7.0](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.7.0) 为主窗口和菜单栏加入局部动效。更新基座后，已安装的上一版插件也能使用这些动效。本次八款插件同步发布兼容补丁，权限、设置和最低基座版本均保持不变。
+
+在「插件管理」中点「安装」或「更新」。[官方目录](registry.json)中的插件 ID 均以 `com.aibro.plugin.` 开头。各版改动见[变更记录](CHANGELOG.md)。
+
+| 插件 | ID 后缀 | 版本 | 最低基座版本 | 搭配 AI Bro 3.7.0 的体验 |
+| --- | --- | --- | --- | --- |
+| AI 订阅 | `ai-subscriptions` | [1.17.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-subscriptions-v1.17.2) | 2.2.0 | 切换 Factory 额度池时，只有该服务的读数和重置时间移动。展开服务明细时，箭头随内容转动。 |
+| AI 用量 | `local-usage` | [1.8.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/local-usage-v1.8.2) | 2.2.0 | 切换用量范围时，数字和柱图分开落位。点选时段只突出选中列，拖动时读数跟随指针。 |
+| AI 环境 | `mac-monitor` | [2.9.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/mac-monitor-v2.9.2) | 1.1.0 | 在本机状态与工具之间切换时，内容按方向移入。按 CPU 或内存排序时，只有表头和进程列表移动。 |
+| AI 任务 | `ai-tasks` | [1.7.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-tasks-v1.7.2) | 1.3.1 | 切换或清除筛选时，任务列表跟随生效的选项移动。后台刷新保持原位。 |
+| 工作助手 | `attendance` | [2.9.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/attendance-v2.9.2) | 3.4.0 | 翻月时，月份与日历同向移动。打卡只带动今日工时，补卡时突出变化的日期。 |
+| 投资趋势 | `market-trends` | [1.5.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.5.2) | 3.4.0 | 切换标的或时间范围时，走势按方向展开。点选行情时，光标轻微回弹。 |
+| 自定义触发 | `custom-triggers` | [1.6.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.6.2) | 3.4.0 | 新增任务时整行移入。已有任务返回结果时，只有结果一栏移动。 |
+| 谷歌翻译 | `google-translate` | [1.7.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.7.2) | 3.4.0 | 切换翻译方向时，两侧语言同步移动，箭头原地旋转。译文返回后单独移入。 |
+
+## 历史版本
+
 ### AI Bro 3.6.1
 
 [AI Bro 3.6.1](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.6.1) 修复了主窗口和菜单栏切换时的重影。已安装下表版本的用户只需更新基座。
@@ -15,8 +34,6 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。当
 ### AI Bro 3.6.0 配套版本
 
 [AI Bro 3.6.0](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.6.0) 和 3.6.1 使用同一组插件。在「插件管理」中，点卡片上的「安装」或「更新」。停用插件会保留数据和顺序。
-
-[官方目录](registry.json)包含以下八个插件，ID 前缀为 `com.aibro.plugin.`。各版改动见[变更记录](CHANGELOG.md)。
 
 | 插件 | ID 后缀 | 版本 | 最低基座版本 | 功能与改进 |
 | --- | --- | --- | --- | --- |
@@ -28,8 +45,6 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。当
 | 投资趋势 | `market-trends` | [1.5.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/market-trends-v1.5.1) | 3.4.0 | 报价、涨幅和基准一致，历史曲线按真实时间显示。 |
 | 自定义触发 | `custom-triggers` | [1.6.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/custom-triggers-v1.6.1) | 3.4.0 | 保留菜单栏显示偏好，运行中的任务可随时停止。 |
 | 谷歌翻译 | `google-translate` | [1.7.1](https://github.com/LeeOhho/AIBro-plugins/releases/tag/google-translate-v1.7.1) | 3.4.0 | 替换原文后可撤销，交换语言可直接使用当前译文。 |
-
-## 历史版本
 
 ### AI Bro 3.5.0 配套版本
 
