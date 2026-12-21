@@ -2,7 +2,7 @@ import Foundation
 
 public enum MarketPresenter {
     public static let pluginID = "com.aibro.plugin.market-trends"
-    public static let pluginVersion = "1.5.1"
+    public static let pluginVersion = "1.5.2"
 
     // MARK: - Menu Bar Payload
 

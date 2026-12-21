@@ -2,7 +2,7 @@ import Foundation
 
 public enum AttendancePresenter {
     public static let pluginID = "com.aibro.plugin.attendance"
-    public static let pluginVersion = "2.9.1"
+    public static let pluginVersion = "2.9.2"
 
     public static func pluginDisplayName(locale: AttendanceLocale) -> String {
         locale.t("工作助手", "Work Assistant")

@@ -539,7 +539,7 @@ func manifestJSONValid() throws {
     #expect(obj["id"] as? String == "com.aibro.plugin.mac-monitor")
     #expect(obj["name"] as? String == "AI 环境")
     #expect(obj["nameEn"] as? String == "AI Environment")
-    #expect(obj["version"] as? String == "2.9.1")
+    #expect(obj["version"] as? String == "2.9.2")
     #expect(obj["version"] as? String == MacMonitorPresenter.pluginVersion)
     #expect(obj["minHostVersion"] as? String == "1.1.0")
     #expect(obj["schemaVersion"] as? Int == 1)

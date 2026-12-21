@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.custom-triggers",
   "name": "自定义触发",
   "nameEn": "Custom Triggers",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "minHostVersion": "3.4.0",
   "category": "本地执行",
   "categoryEn": "Local actions",
