@@ -18,7 +18,7 @@
 | 插件 | 优先核查 |
 |---|---|
 | [AI 订阅](../plugins/ai-subscriptions/AGENTS.md) | [厂商规则](ai-subscriptions.md)、凭据作用域、导入边界、缺读数、迟到响应 |
-| [AI 用量](../plugins/local-usage/AGENTS.md) | 隔离坏文件、跨日合计、增量重放、来源隐私 |
+| [AI 用量](../plugins/local-usage/AGENTS.md) | 常驻读数固定今天，弹层每次打开默认今天且始终可选今天、7 天、30 天、90 天、全部。用同一时段核对合计、柱图、摘要和工具下的模型，覆盖空记录、跨日合计、坏文件隔离、增量重放与来源隐私 |
 | [AI 环境](../plugins/mac-monitor/AGENTS.md) | 状态不明、扫描后对象变化、执行范围、空闲开销 |
 | [AI 任务](../plugins/ai-tasks/AGENTS.md) | 新旧会话、进程退出、菜单与主窗同步 |
 | [工作助手](../plugins/attendance/AGENTS.md) | 跨日、补卡撤销、Wi-Fi 计划、旧数据迁移 |

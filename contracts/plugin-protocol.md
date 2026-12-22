@@ -511,12 +511,12 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 | `host.hotkeys` | `system.hotkeys`，按插件和动作保存用户选定组合。保留键、已占用和新注册失败都保留旧键。关闭、停用、卸载、退出时注销。 |
 | `host.screenCapture` | `system.screenCapture`。基座的可见按钮或已绑定热键发起一次选择。窗口、单屏和区域在用户确定后才采集。 |
 | `host.screenSequence` | 额外声明 `system.screenSequence`。固定区域由用户手动滚动，帧间隔至少 260 ms，会话最长 120 秒，有可见停止入口。 |
-| `host.screenRecording` | 额外声明 `system.screenRecording`。`system.audio`、`system.microphone` 分别控制系统声音和麦克风，二者每次缺省关闭。单次会话最长一小时，暂停时停止采集。 |
+| `host.screenRecording` | 额外声明 `system.screenRecording`。只有声明 `system.audio` 才可在本次录制时选择系统声音，默认关闭。单次会话最长一小时，暂停时停止采集。 |
 | `host.assets.v1` | `media.process`。基座持有图像，只有本次选定的处理器收到本次操作所需的像素。录屏视频不传给插件。 |
 | `host.clipboard` | `clipboard.read` 和 `clipboard.write` 分开。只在用户明确导入时读取。复制图片写入 PNG，满足预算时同时提供 TIFF。复制文件或绝对路径才建立私有临时文件。插件休眠仍可使用，停用、卸载和退出后回收。用户另存的文件不属于临时文件。 |
 | `host.content.open` | `content.share`。接收端在清单顶层声明 `acceptsContent`。`text` 要求可编辑查询草稿，`image` 要求宿主管理的媒体视图。目标由用户选择，交接前复查启用状态，接收端获得副本，不能按来源路径回读。|
 
-`host.permissions.status` 分开报告清单内的系统授权状态和用户复用许可。首次捕获前不探测屏幕，状态为 `notDetermined`。实际采集仍需本次操作和实时系统许可。普通 `host.permissions.request` 不能请求捕获和麦克风，即使来自通用 `page.action` 也返回 -32004。未声明权限按 -32003 拒绝，已关闭复用按 -32006 拒绝。系统拒绝只影响该动作。取消、忙碌、过期、来源丢失在原生交互内结束，绝不转为其他捕获方式。未提供任意后台调用的捕获、热键注入、键盘监听、剪贴板读写或跨插件 RPC。
+`host.permissions.status` 分开报告清单内的系统授权状态和用户复用许可。首次捕获前不探测屏幕，状态为 `notDetermined`。实际采集仍需本次操作和实时系统许可。普通 `host.permissions.request` 不能请求捕获，即使来自通用 `page.action` 也返回 -32004。旧权限名 `system.microphone` 只保留为协议 v1 的历史标识。宿主不查询、不授权、不提供录音，状态列表不含该项，直接请求按无效参数返回 -32602。未声明权限按 -32003 拒绝，已关闭复用按 -32006 拒绝。系统拒绝只影响该动作。取消、忙碌、过期、来源丢失在原生交互内结束，绝不转为其他捕获方式。未提供任意后台调用的捕获、热键注入、键盘监听、剪贴板读写或跨插件 RPC。
 
 ### 二进制帧
 
@@ -530,7 +530,9 @@ AI Bro `v2.1.0+` 广播 `"ui.webView"` 与 `"manifest.webApp"`，`v2.7.2+` 额�
 
 ### 从弹层打开主窗（3.6）
 
-宿主广告 `ui.page.fromPopover` 时，`popover.render` 可返回 `alignPageOnOpen: true`。仅在用户从该弹层显式打开同一插件且通过导航检查后，宿主发一次 `page.render` 并带 `params.fromPopover: true`。插件据此取弹层对应的只读范围，如全部任务或今日用量。此标志不代表刷新数据、提交表单、授权、运行操作或访问剪贴板。旧宿主、普通导航、被动预热、定时刷新均可缺省。显式打开优先于较早的读写结果，用户随后做的新选择继续优先。
+宿主广告 `ui.page.fromPopover` 时，`popover.render` 可返回 `alignPageOnOpen: true`。仅在用户从该弹层显式打开同一插件且通过导航检查后，宿主发一次 `page.render` 并带 `params.fromPopover: true`。插件据此取弹层对应的只读范围，如全部任务或正在查看的用量时段。此标志不代表刷新数据、提交表单、授权、运行操作或访问剪贴板。旧宿主、普通导航、被动预热、定时刷新均可缺省。显式打开优先于较早的读写结果，用户随后做的新选择继续优先。
+
+宿主声明 `ui.popover.temporaryScope` 时，插件可在展示非默认范围的 `popover.render` 结果中标记 `temporaryScope: true`。本次查看期间的刷新保留选择。离开该通道或关闭弹层后，宿主丢弃临时文档，再次进入时用 `params.resetScope: true` 读取默认范围。该参数仅恢复只读视图，不执行 `page.action`，不写入主窗偏好。未成功取得默认文档时可重复请求。缺省和旧宿主沿用原行为。
 
 ### 临时页面
 

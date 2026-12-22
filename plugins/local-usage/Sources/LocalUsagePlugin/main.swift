@@ -169,7 +169,11 @@ private actor LocalUsageCoordinator {
     private var selectedDay: Date?
     private var usesProbe: Bool { hostCapabilities.contains("ui.linkedProbe") }
     private var localTime: Bool { usesProbe && resolvedHostCapabilities().supportsCivilTime }
+    // The status item is today's receipt. Browsing a range never changes it or the page preference.
     private var menuWindow: UsageDashboardWindow { localTime ? .hours24 : activeWindow }
+    private var popoverWindow: UsageDashboardWindow = .hours24
+    private var visiblePopoverWindow: UsageDashboardWindow { localTime ? popoverWindow : activeWindow }
+    private var pageFollowsPopover = false
     private var lastFirstDay: Date?
     private var scopeRevision = 0
     private var focusedTool: UsageSource?
@@ -915,8 +919,10 @@ private actor LocalUsageCoordinator {
 
             case "popover.render":
                 lastUserInteractionAt = .now
+                if localTime && params["resetScope"] as? Bool == true { popoverWindow = .hours24 }
                 let owner = try await ensureMonitor(dataDirectory: nil)
-                let summary = try await cachedSummary(monitor: owner, window: menuWindow, source: nil)
+                let summary = try await cachedSummary(monitor: owner, window: visiblePopoverWindow, source: nil)
+                guard reads.canPublish(summary, window: visiblePopoverWindow) else { throw CancellationError() }
                 let caps = resolvedHostCapabilities()
                 let doc = UsageDeclarativePresenter.popoverDocument(
                     summary: summary,
@@ -935,7 +941,8 @@ private actor LocalUsageCoordinator {
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 if localTime && params["fromPopover"] as? Bool == true {
                     scopeRevision &+= 1
-                    activeWindow = .hours24
+                    activeWindow = popoverWindow
+                    pageFollowsPopover = true
                     selectedDay = nil
                     persistPreferences()
                 }
@@ -949,6 +956,11 @@ private actor LocalUsageCoordinator {
             case "page.action":
                 lastUserInteractionAt = .now
                 let actionID = params["actionId"] as? String ?? ""
+                if localTime, let period = UsageDashboardWindow.allCases.first(where: { $0.menuActionID == actionID }) {
+                    // A null page result tells the host to refresh only this popover.
+                    popoverWindow = period
+                    return writer.writeResponse(id: id, result: NSNull())
+                }
                 let owner = try await ensureMonitor(dataDirectory: nil)
                 guard let updatedDoc = try await handlePageAction(actionID: actionID, monitor: owner) else {
                     return writer.writeError(id: id, code: -32602, message: "Invalid action")
@@ -1106,7 +1118,10 @@ private actor LocalUsageCoordinator {
             return nil
         }
 
-        if windowChanged { scopeRevision &+= 1 }
+        if windowChanged {
+            pageFollowsPopover = false
+            scopeRevision &+= 1
+        }
         if windowChanged && !localTime {
             let popSummary = try await cachedSummary(monitor: monitor, window: menuWindow, source: nil)
             // Host v2.7.3+ automatically increments `popoverRevisions` on `page.action` return;
@@ -1138,7 +1153,8 @@ private actor LocalUsageCoordinator {
             guard activeWindow == requestedWindow, scopeRevision == requestedRevision else {
                 throw CancellationError()
             }
-            if !pageSummary.offersWindow {
+            // An explicit handoff keeps the chosen period even when all recorded days fit inside it.
+            if !pageSummary.offersWindow && !pageFollowsPopover {
                 activeWindow = .allTime
                 pageSummary = try await cachedSummary(monitor: monitor, window: .allTime, source: nil, menu: false)
             } else if let selectedDay, let first = pageSummary.firstDay, selectedDay < first {

@@ -116,7 +116,7 @@ struct UsageProbeData: Sendable {
         }
     }
 
-    func payload(_ summary: UsageDashboardSummary, locale: String, local: Bool = false) -> [String: Any] {
+    func payload(_ summary: UsageDashboardSummary, locale: String, local: Bool = false, menu: Bool = false) -> [String: Any] {
         let english = locale.hasPrefix("en")
         let buckets = summary.trendBuckets
         let now = summary.generatedAt
@@ -162,7 +162,7 @@ struct UsageProbeData: Sendable {
             points.append(point)
         }
         let periods: [[String: Any]] = UsageDashboardWindow.allCases.filter { window in
-            !local || offers(window, now: now) || window == summary.window
+            menu || !local || offers(window, now: now) || window == summary.window
         }.map { window in
             let days = String(window.rawValue.dropLast())
             let text: String
@@ -171,7 +171,7 @@ struct UsageProbeData: Sendable {
             case .allTime: text = english ? "All" : "全部"
             default: text = english ? "\(days)d" : "\(days) 天"
             }
-            return ["id": window.probeActionID, "title": text, "selected": window == summary.window]
+            return ["id": menu ? window.menuActionID : window.probeActionID, "title": text, "selected": window == summary.window]
         }
         let scale: String = switch summary.trendUnit {
         case .weekOfYear: english ? "Week" : "周"

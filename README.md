@@ -8,16 +8,16 @@ AI Bro 从 `registry.json` 读取可安装插件，下载并核对 SHA-256。当
 
 ## 官方插件列表
 
-### AI Bro 3.7.0 配套版本
+### 当前版本
 
-[AI Bro 3.7.0](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.7.0) 为主窗口和菜单栏加入局部动效。更新基座后，已安装的上一版插件也能使用这些动效。本次八款插件同步发布兼容补丁，权限、设置和最低基座版本均保持不变。
+[AI Bro 3.7.2](https://github.com/LeeOhho/AIBro-releases/releases/tag/v3.7.2) 配合 AI 用量 1.8.3，打开菜单栏就能查看今天的用量，切换时段也不会改变常驻数字。其他七款插件沿用 3.7.0 配套版本。
 
 在「插件管理」中点「安装」或「更新」。[官方目录](registry.json)中的插件 ID 均以 `com.aibro.plugin.` 开头。各版改动见[变更记录](CHANGELOG.md)。
 
-| 插件 | ID 后缀 | 版本 | 最低基座版本 | 搭配 AI Bro 3.7.0 的体验 |
+| 插件 | ID 后缀 | 版本 | 最低基座版本 | 主要功能 |
 | --- | --- | --- | --- | --- |
 | AI 订阅 | `ai-subscriptions` | [1.17.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-subscriptions-v1.17.2) | 2.2.0 | 切换 Factory 额度池时，只有该服务的读数和重置时间移动。展开服务明细时，箭头随内容转动。 |
-| AI 用量 | `local-usage` | [1.8.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/local-usage-v1.8.2) | 2.2.0 | 切换用量范围时，数字和柱图分开落位。点选时段只突出选中列，拖动时读数跟随指针。 |
+| AI 用量 | `local-usage` | [1.8.3](https://github.com/LeeOhho/AIBro-plugins/releases/tag/local-usage-v1.8.3) | 2.2.0 | 菜单栏可切换今天、7 天、30 天、90 天、全部。重新打开默认显示今天。 |
 | AI 环境 | `mac-monitor` | [2.9.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/mac-monitor-v2.9.2) | 1.1.0 | 在本机状态与工具之间切换时，内容按方向移入。按 CPU 或内存排序时，只有表头和进程列表移动。 |
 | AI 任务 | `ai-tasks` | [1.7.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/ai-tasks-v1.7.2) | 1.3.1 | 切换或清除筛选时，任务列表跟随生效的选项移动。后台刷新保持原位。 |
 | 工作助手 | `attendance` | [2.9.2](https://github.com/LeeOhho/AIBro-plugins/releases/tag/attendance-v2.9.2) | 3.4.0 | 翻月时，月份与日历同向移动。打卡只带动今日工时，补卡时突出变化的日期。 |

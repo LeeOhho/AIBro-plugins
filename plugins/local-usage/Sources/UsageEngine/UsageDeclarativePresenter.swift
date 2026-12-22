@@ -36,6 +36,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
     public var supportsInspector: Bool
     public var supportsMirrorTrace: Bool
     public var supportsCivilTime = false
+    public var supportsTemporaryScope = false
     public var supportsCompactHierarchy: Bool
 
     public init(
@@ -89,6 +90,7 @@ public struct UsageHostCapabilities: Equatable, Sendable {
             supportsMirrorTrace: hostCapabilities.contains("ui.mirrorTrace"),
             supportsCompactHierarchy: hostCapabilities.contains("ui.linkedProbe.compactHierarchy")
         )
+        caps.supportsTemporaryScope = hostCapabilities.contains("ui.popover.temporaryScope")
         caps.supportsCivilTime = caps.supportsCompactHierarchy && hostCapabilities.contains("ui.linkedProbe.localTime")
         return caps
     }
@@ -126,7 +128,7 @@ public enum UsageDistributionMode: String, Equatable, Sendable {
 ///   `30d/90d` 13-week `heatmap` -> collapsible Top-6 wash models -> collapsible Top-5 Tools / Projects switch.
 public enum UsageDeclarativePresenter {
     public static let pluginID = "com.aibro.plugin.local-usage"
-    public static let pluginVersion = "1.8.2"
+    public static let pluginVersion = "1.8.3"
 
     /// Semantic version comparison for optional Host enhancements (`nil`/empty defaults to `defaultIfUnknown`).
     public static func isHostVersionAtLeast(
@@ -1205,7 +1207,12 @@ public enum UsageDeclarativePresenter {
         let total = summary.totalTokens.total
         let resolvedScan = effectiveScanState(summary: summary, explicit: scanState, isRefreshing: isRefreshing, locale: locale)
         if supportsTimeline, let probe = summary.probe {
-            return timeline(probe, summary, locale, compact: true, hierarchy: capabilities.supportsCompactHierarchy, local: capabilities.supportsCivilTime)
+            var document = timeline(probe, summary, locale, compact: true,
+                                    hierarchy: capabilities.supportsCompactHierarchy, local: capabilities.supportsCivilTime)
+            if capabilities.supportsCivilTime && capabilities.supportsTemporaryScope && summary.window != .hours24 {
+                document["temporaryScope"] = true
+            }
+            return document
         }
         let effectiveIndent = supportsRowIndent && capabilities.supportsRowIndent
         var blocks: [[String: Any]] = []
@@ -1482,14 +1489,13 @@ public enum UsageDeclarativePresenter {
         _ locale: String, compact: Bool, hierarchy: Bool, local: Bool
     ) -> [String: Any] {
         var blocks: [[String: Any]] = []
-        if compact && !local { blocks.append(menuPeriods(summary, locale: locale, linked: hierarchy)) }
+        if compact { blocks.append(menuPeriods(summary, locale: locale, linked: hierarchy && !local)) }
         // Source health spans all history. It cannot qualify a particular time range.
         if summary.totalTokens.total == 0 && !summary.pendingSources.isEmpty {
             blocks.append(["type": "callout", "id": "loading", "tone": "neutral", "message": "",
                            "title": t("正在读取用量…", "Reading usage…", locale: locale)])
         }
-        var payload = probe.payload(summary, locale: locale, local: local)
-        if local && compact { payload["periods"] = nil }
+        var payload = probe.payload(summary, locale: locale, local: local, menu: local && compact)
         if hierarchy {
             payload["compactHierarchy"] = true
             if compact && !local { payload["breakdownTitle"] = t("AGENT / 模型", "AGENT / MODEL", locale: locale) }
@@ -2167,5 +2173,5 @@ public enum UsageDeclarativePresenter {
 
 extension UsageDashboardWindow {
     var probeActionID: String { self == .hours24 ? "probe.day" : "window.\(rawValue)" }
-    fileprivate var menuActionID: String { self == .hours24 ? "menu.today" : "menu.\(rawValue)" }
+    package var menuActionID: String { self == .hours24 ? "menu.today" : "menu.\(rawValue)" }
 }

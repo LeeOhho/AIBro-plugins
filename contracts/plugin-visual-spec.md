@@ -176,7 +176,7 @@ node scripts/contracts.mjs lint-doc path/to/document.json [--surface popover|pag
 
 宿主提供 `ui.linkedProbe.localTime` 时，使用 `compactHierarchy: true` 和 `initialSelectionMode: "range"` 的时间轴可为全部点提供 `hasRecord`。旧宿主不传。一个点只画一根可命中的柱，不再传分段 `samples`。未来时段 `available: false`、`hasRecord: false`、值 0，鼠标和键盘均跳过。已经过去且无记录的时段可选，用横线。已计请求而用量为零的时段传 `hasRecord: true` 与实际指标。全空无纵轴读数。`summaryMetrics[].help` 可附本地统计原数及来源计数，最多 1536 字节，不含凭据、路径和消息内容。
 
-日期选择限本地可查日。周期或日期变化须更换 `groupID`，同一范围内稳定使用时间戳和来源、模型身份作为各自 ID。弹层与主窗独立选点。弹层只读分组，可点柱。`alignPageOnOpen` 让显式打开主窗带入这一时段。主窗点结构行定位峰值，相同最高值取最早，再点恢复原点。数据版次变化按身份重算，不复用旧列序。组内单一子项省略重复合计。只有一个正数来源不显示单独占比。
+日期选择限本地可查日。周期或日期变化须更换 `groupID`，同一范围内稳定使用时间戳和来源、模型身份作为各自 ID。弹层与主窗独立选点。弹层只读分组，可点柱。弹层支持周期时，分段动作与 `periods` 的 ID 和顺序一致，切换只更新该范围的读数。临时选择可用 `ui.popover.temporaryScope` 在重新打开时恢复默认周期。`alignPageOnOpen` 让显式打开主窗带入这一时段。主窗点结构行定位峰值，相同最高值取最早，再点恢复原点。数据版次变化按身份重算，不复用旧列序。组内单一子项省略重复合计。只有一个正数来源不显示单独占比。
 
 ### 周期行
 
