@@ -3,7 +3,7 @@
   "id": "com.aibro.plugin.local-usage",
   "name": "AI 用量",
   "nameEn": "AI Usage",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "minHostVersion": "2.2.0",
   "category": "本机统计",
   "categoryEn": "Local statistics",

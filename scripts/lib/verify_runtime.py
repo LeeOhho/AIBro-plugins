@@ -44,6 +44,20 @@ def verify_reply(method: str, message: dict, manifest: dict, protocol_version: i
         raise ValueError(f"{method} returned an empty document")
 
 
+USAGE_PERIOD_IDS = ["menu.today", "menu.7d", "menu.30d", "menu.90d", "menu.all"]
+
+
+def verify_usage_period(document: dict, expected: str) -> None:
+    blocks = document["blocks"]
+    actions = blocks[0].get("items", [])
+    primary = [item["id"] for item in actions if item.get("style") == "primary"]
+    if [item["id"] for item in actions] != USAGE_PERIOD_IDS or primary != [expected]:
+        raise ValueError("usage popover lost its five periods or selected the wrong one")
+    probe = next(block["probe"] for block in blocks if block["type"] == "linkedProbe")
+    if [period["id"] for period in probe["periods"] if period.get("selected")] != [expected]:
+        raise ValueError("usage chart is still showing another period")
+
+
 def exercise(child, manifest: dict, handshake: dict, limit: int) -> None:
     def send(**data):
         child.stdin.write(json.dumps({"jsonrpc": "2.0", **data}).encode() + b"\n")
@@ -53,11 +67,18 @@ def exercise(child, manifest: dict, handshake: dict, limit: int) -> None:
     deadline = time.monotonic() + 30
     with selectors.DefaultSelector() as ready:
         ready.register(child.stdout, selectors.EVENT_READ)
-        for index, (method, params) in enumerate((
+        requests = [
             ("plugin.handshake", handshake), ("page.render", {}),
             ("page.action", {"actionId": "audit.unsupported"}), ("page.action", {}),
             ("popover.render", {}),
-        )):
+        ]
+        usage = manifest["id"] == "com.aibro.plugin.local-usage" and "ui.linkedProbe.localTime" in handshake["hostCapabilities"]
+        selected = "menu.today"
+        if usage:
+            for period in USAGE_PERIOD_IDS[1:] + USAGE_PERIOD_IDS[:1]:
+                requests.extend([("page.action", {"actionId": period}), ("popover.render", {})])
+            requests.extend([("page.action", {"actionId": "menu.1d"}), ("popover.render", {})])
+        for index, (method, params) in enumerate(requests):
             request = f"review-{index}"
             send(id=request, method=method, params=params)
             while True:
@@ -87,7 +108,14 @@ def exercise(child, manifest: dict, handshake: dict, limit: int) -> None:
                     continue
                 if reply.get("id") != request or reply.get("jsonrpc") != "2.0":
                     raise ValueError(f"{method} returned a malformed response ID or RPC version")
-                verify_reply(method, reply, manifest, handshake["protocolVersion"])
+                if usage and method == "page.action" and params.get("actionId") in USAGE_PERIOD_IDS:
+                    if "error" in reply or "result" not in reply or reply["result"] is not None:
+                        raise ValueError("usage popover action failed or replaced the main page")
+                    selected = params["actionId"]
+                else:
+                    verify_reply(method, reply, manifest, handshake["protocolVersion"])
+                    if usage and method == "popover.render":
+                        verify_usage_period(reply["result"], selected)
                 break
         send(method="plugin.shutdown", params={})
         child.stdin.close()

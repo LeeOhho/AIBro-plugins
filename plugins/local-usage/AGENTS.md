@@ -20,9 +20,10 @@
 
 - 回归 `testLateDashboardReadsNeverRewindMenuOrRetagHeatmapWithNewerRevision` 同一次读取的统计和修订号必须来自同一份数据库快照。切换周期、采集或退出后旧异步结果不得回写。
 
-- 打包回归 `scripts/lib/verify_runtime.py` 验证未知及缺失的操作标识返回 `-32602`。非法日期、工具或动作不能改写当前统计范围。
+- 打包回归 `scripts/lib/verify_runtime.py` 依次切换五个弹层时段并核对真实回包。弹层操作不能回写主窗文档。未知及缺失的操作标识返回 `-32602`。非法日期、工具或动作不能改写当前统计范围。
 
-- 回归 `localHourLedgerUsesTheSameCutoffAndLeavesMissingHoursUnknown` 3.6 的弹层和尾标固定本地今天，只在主窗切周期。每小时只有一柱，截止时刻不计入，空时段、仅有请求和未来状态分别表达。最早记录限定可选日期和等价周期。原周期联动测试保留在 3.5 协议兼容层。
+- 回归 `localHourLedgerUsesTheSameCutoffAndLeavesMissingHoursUnknown` 常驻读数与侧栏尾标固定本地今天。弹层切换独立于主窗历史选择。每小时只有一柱，截止时刻不计入，空时段、仅有请求和未来状态分别表达。最早记录限定主窗可选日期和等价周期。原周期联动测试保留在 3.5 协议兼容层。
+- 回归 `localPopoverPeriodsKeepTheirTotalsAndFullChoices` 每次打开弹层默认本地今天。历史不足或没有记录，仍完整展示今天、7 天、30 天、90 天、全部。切换后选中项、合计、柱图、摘要及工具下的模型使用同一范围。刷新不重置，显式打开主窗才带入该选择。常驻读数固定今天不应限制弹层浏览。
 - 回归 `emptyLocalDayOmitsUnavailableRequestHelpOnBothSurfaces` 首装或当天无请求时省略请求明细。空字符串会令基座拒绝整块用量面板，主窗、菜单栏和双语都要验收。
 
 - 回归 `noReadingAndARecordedZeroHaveDistinctMenuLabels` 状态栏紧凑、标准、详细和悬停读数都区分无记录与有请求但零用量。

@@ -258,6 +258,65 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
     try bytes.write(to: root.appendingPathComponent(key + ".json"), options: .atomic)
 }
 
+private func checkPopoverPeriods(_ blocks: [[String: Any]], locale: String, selected: Int) throws {
+    let ids = ["menu.today", "menu.7d", "menu.30d", "menu.90d", "menu.all"]
+    let titles = locale == "en" ? ["Today", "7 days", "30 days", "90 days", "All time"]
+                                : ["今天", "7 天", "30 天", "90 天", "全部"]
+    #expect(blocks.first?["id"] as? String == "pop-window-actions")
+    let actions = try #require(blocks.first?["items"] as? [[String: String]])
+    #expect(actions.compactMap { $0["id"] } == ids)
+    #expect(actions.compactMap { $0["title"] } == titles)
+    #expect(actions.filter { $0["style"] == "primary" }.compactMap { $0["id"] } == [ids[selected]])
+    let probe = try #require(blocks.last?["probe"] as? [String: Any])
+    let periods = try #require(probe["periods"] as? [[String: Any]])
+    #expect(periods.compactMap { $0["id"] as? String } == ids)
+    #expect(periods.filter { $0["selected"] as? Bool == true }.compactMap { $0["id"] as? String } == [ids[selected]])
+}
+
+@Test func localPopoverPeriodsKeepTheirTotalsAndFullChoices() throws {
+    let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
+        .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+    let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 12))!
+    let today = calendar.startOfDay(for: now)
+    let db = try UsageDatabase(url: root.appendingPathComponent("periods.sqlite"), clock: { now })
+    let caps = UsageHostCapabilities.resolve(hostCapabilities: [
+        "ui.linkedProbe", "ui.linkedProbe.compactHierarchy", "ui.linkedProbe.localTime", "ui.page.fromPopover",
+        "ui.popover.temporaryScope"
+    ], hostVersion: "3.7.2")
+    // Midnight at each inclusive start, the preceding day, and yesterday evening.
+    let hoursAgo = [0, 1, 6*24, 7*24, 29*24, 30*24, 89*24, 90*24]
+    let records = hoursAgo.enumerated().map { index, hours in
+        UsageRecord(source: index.isMultiple(of: 2) ? .codex : .pi, eventID: "p\(index)",
+                    date: today.addingTimeInterval(-Double(hours) * 3600),
+                    model: "shared", tokens: UsageTokens(input: Int64(1 << index)))
+    }
+    try db.commit(records, cursor: UsageLogCursor(), id: "periods")
+    for (index, window) in UsageDashboardWindow.allCases.enumerated() {
+        let summary = try db.dashboardSummary(window: window, now: now, calendar: calendar, probeDay: today)
+        let total: Int64 = [1, 7, 31, 127, 255][index]
+        #expect(summary.totalTokens.total == total)
+        for locale in ["zh-Hans", "en"] {
+            let doc = UsageDeclarativePresenter.popoverDocument(summary: summary, locale: locale, capabilities: caps)
+            let blocks = try #require(doc["blocks"] as? [[String: Any]])
+            try checkPopoverPeriods(blocks, locale: locale, selected: index)
+            #expect((doc["temporaryScope"] as? Bool ?? false) == (index != 0))
+            let probe = try #require(blocks.last?["probe"] as? [String: Any])
+            #expect(probe["compactHierarchy"] as? Bool == true)
+            let points = try #require(probe["points"] as? [[String: Any]])
+            #expect(points.compactMap { $0["value"] as? Int64 }.reduce(0, +) == total)
+            let series = try #require(probe["series"] as? [[String: Any]])
+            #expect(series.count == (index == 0 ? 1 : 2))
+            #expect(series.flatMap { $0["values"] as? [Int64] ?? [] }.reduce(0, +) == total)
+            let metrics = try #require(probe["summaryMetrics"] as? [[String: Any]])
+            #expect(metrics.first?["value"] as? String == String([1, 3, 5, 7, 8][index]))
+        }
+    }
+}
+
 @Test func localHourLedgerUsesTheSameCutoffAndLeavesMissingHoursUnknown() throws {
     let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AIBRO_TEST_SCRATCH_ROOT"] ?? ".build/test-scratch")
         .appendingPathComponent(UUID().uuidString)
@@ -292,7 +351,7 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
                        : UsageDeclarativePresenter.pageDocument(summary: summary, capabilities: caps)
         try capture(mini ? "usage-cutoff-mini" : "usage-cutoff", doc)
         let blocks = try #require(doc["blocks"] as? [[String:Any]])
-        #expect(blocks.count == 1)
+        #expect(blocks.count == (mini ? 2 : 1))
         let probe = try #require(blocks.last?["probe"] as? [String:Any])
         let points = try #require(probe["points"] as? [[String:Any]])
         #expect(points.count == 24)
@@ -308,7 +367,7 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
         #expect(hour.compactMap { $0["value"] as? String } == ["570","98.9%","83.47M / 193.86k"])
         #expect((stats.first?["help"] as? String)?.contains("Pi") == true)
         if mini {
-            #expect(probe["periods"] == nil)
+            try checkPopoverPeriods(blocks, locale: "zh-Hans", selected: 0)
             #expect(doc["alignPageOnOpen"] as? Bool == true)
         } else {
             let options = try #require(probe["periods"] as? [[String:Any]])
@@ -378,6 +437,7 @@ private func capture(_ key: String, _ document: [String: Any]) throws {
             let stats = try #require(probe["summaryMetrics"] as? [[String:Any]])
             #expect(stats.first?["value"] as? String == "0")
             #expect(stats.first?["help"] == nil)
+            if mini { try checkPopoverPeriods(blocks, locale: locale, selected: 0) }
             let points = try #require(probe["points"] as? [[String:Any]])
             #expect(points.count == 24)
             #expect(points.allSatisfy { $0["hasRecord"] as? Bool == false })
