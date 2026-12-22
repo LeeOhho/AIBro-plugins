@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-21T06:46:03Z",
+  "updatedAt": "2026-12-22T12:14:28Z",
   "plugins": [
     {
       "id": "com.aibro.plugin.ai-subscriptions",
@@ -78,15 +78,15 @@
       "id": "com.aibro.plugin.local-usage",
       "name": "AI 用量",
       "nameEn": "AI Usage",
-      "version": "1.8.2",
+      "version": "1.8.3",
       "minHostVersion": "2.2.0",
       "summary": "按工具和模型统计用量，找出每天的使用高峰。",
       "summaryEn": "See usage by tool and model and locate daily peaks.",
       "icon": "chart.bar",
       "platform": "darwin-arm64",
-      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/local-usage-v1.8.2/local-usage-1.8.2-darwin-arm64.tar.gz",
-      "sha256": "b1bc37a1debf482a22b7bb54a5153f677d65ffff5ba4a1d426db32bae0bf9ea3",
-      "sizeBytes": 1113652,
+      "downloadURL": "https://github.com/LeeOhho/AIBro-plugins/releases/download/local-usage-v1.8.3/local-usage-1.8.3-darwin-arm64.tar.gz",
+      "sha256": "c1855cf129ce829ca4d319b1fd03065e1cb5d576e25ff3cd25459683dea56f5c",
+      "sizeBytes": 1114858,
       "capabilities": [
         "local.usage",
         "ui.page",
